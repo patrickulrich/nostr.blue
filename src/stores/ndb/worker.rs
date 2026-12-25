@@ -1,13 +1,14 @@
-use super::commands::{NdbEvent, NdbRequest, NoteData, ProfileData};
+use super::commands::{NdbEvent, NdbRequest, NoteData};
 use crate::stores::ndb::get_ndb;
-use nostrdb::{NoteKey, Transaction};
+use nostrdb::Transaction;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 static CMD_CHANNEL: OnceLock<Sender<NdbRequest>> = OnceLock::new();
-static WAKE_RX: OnceLock<Mutex<Option<Receiver<()>>>> = OnceLock::new();
+static WAKE_RX_SLOT: LazyLock<(Mutex<(Option<Receiver<()>>, bool)>, Condvar)> =
+    LazyLock::new(|| (Mutex::new((None, false)), Condvar::new()));
 
 /// The worker's own wake channel. Everything that needs the worker's
 /// attention lands here — [`send_request`] pokes it after enqueueing, and
@@ -32,10 +33,13 @@ enum Flow {
 }
 
 /// Timeout of the worker's blocking wait once the database is open. Only a
-/// safety net: requests and ingests arrive as pokes and wake it at once.
-const WORKER_HEARTBEAT: Duration = Duration::from_millis(50);
-/// Cadence of the pre-init wait for the database to be opened.
-const INIT_POLL: Duration = Duration::from_millis(100);
+/// long safety net (60s): requests and ingests arrive as immediate pokes on
+/// `WORKER_WAKE_TX` so an idle native client sleeps with near-zero wakeups
+/// instead of waking 20×/s.
+const WORKER_HEARTBEAT: Duration = Duration::from_secs(60);
+/// Cadence of the pre-init wait for the database to be opened (also woken
+/// immediately via `WORKER_WAKE_TX` when `set_wake_receiver` runs).
+const INIT_POLL: Duration = Duration::from_millis(500);
 
 static NDB_EVENT_CHANNELS: OnceLock<(
     tokio::sync::mpsc::UnboundedSender<NdbEvent>,
@@ -43,7 +47,18 @@ static NDB_EVENT_CHANNELS: OnceLock<(
 )> = OnceLock::new();
 
 pub fn set_wake_receiver(rx: Receiver<()>) {
-    let _ = WAKE_RX.set(Mutex::new(Some(rx)));
+    let (lock, cvar) = &*WAKE_RX_SLOT;
+    {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.1 {
+            guard.0 = Some(rx);
+            guard.1 = true;
+        }
+    }
+    cvar.notify_all();
+    if let Some(tx) = WORKER_WAKE_TX.get() {
+        let _ = tx.send(WorkerWake::Request);
+    }
 }
 
 pub fn ndb_event_sender() -> Option<&'static tokio::sync::mpsc::UnboundedSender<NdbEvent>> {
@@ -92,17 +107,17 @@ pub fn start_ndb_worker() -> Result<(), String> {
 /// ingest interrupts the worker's blocking wait instead of being polled
 /// for. Blocks on `recv` — no polling — for the life of the database.
 fn bridge_ingestion_wakes() {
-    // The database open registers the receiver just before the worker is
-    // started; wait for it in case that order ever changes.
-    let rx = loop {
-        let taken = WAKE_RX
-            .get()
-            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
-        match taken {
-            Some(rx) => break rx,
-            // Registered but already taken by another bridge: nothing to do.
-            None if WAKE_RX.get().is_some() => return,
-            None => std::thread::sleep(INIT_POLL),
+    // Wait on Condvar (zero polling) until `set_wake_receiver` installs the
+    // channel from `open_shared_database`.
+    let (lock, cvar) = &*WAKE_RX_SLOT;
+    let rx = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.1 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match guard.0.take() {
+            Some(rx) => rx,
+            None => return,
         }
     };
     while rx.recv().is_ok() {
@@ -111,15 +126,6 @@ fn bridge_ingestion_wakes() {
         }
     }
     // Sender dropped: the database is gone.
-}
-
-pub fn stop_ndb_worker() {
-    if let Some(tx) = CMD_CHANNEL.get() {
-        let _ = tx.send(NdbRequest::Shutdown);
-        if let Some(wake) = WORKER_WAKE_TX.get() {
-            let _ = wake.send(WorkerWake::Request);
-        }
-    }
 }
 
 pub fn send_request(req: NdbRequest) -> Result<(), String> {
@@ -160,10 +166,17 @@ fn wait_one_turn(
         Err(RecvTimeoutError::Timeout) => false,
         Err(RecvTimeoutError::Disconnected) => return (Flow::Shutdown, false),
     };
-    while let Ok(wake) = wake_rx.try_recv() {
-        poll_subscriptions |= wake == WorkerWake::Ingest;
+    // E10: Bound drain loops per turn so a burst of ingests or queued commands
+    // cannot starve subscription polls or spin indefinitely on one turn.
+    const MAX_WAKES_PER_TURN: usize = 256;
+    const MAX_CMDS_PER_TURN: usize = 128;
+    for _ in 0..MAX_WAKES_PER_TURN {
+        match wake_rx.try_recv() {
+            Ok(wake) => poll_subscriptions |= wake == WorkerWake::Ingest,
+            Err(_) => break,
+        }
     }
-    loop {
+    for _ in 0..MAX_CMDS_PER_TURN {
         match cmd_rx.try_recv() {
             Ok(req) => {
                 if handle(req) == Flow::Shutdown {
@@ -174,6 +187,7 @@ fn wait_one_turn(
             Err(TryRecvError::Disconnected) => return (Flow::Shutdown, false),
         }
     }
+    (Flow::Continue, poll_subscriptions)
 }
 
 fn worker_loop(cmd_rx: Receiver<NdbRequest>, wake_rx: Receiver<WorkerWake>) {
@@ -212,23 +226,11 @@ fn handle_request(
     subscriptions: &mut HashMap<String, nostrdb::Subscription>,
 ) -> Flow {
     match req {
-        NdbRequest::Shutdown => return Flow::Shutdown,
-        NdbRequest::QueryNoteKeys {
-            filter_jsons,
-            limit,
-            reply,
-        } => {
-            let filters = parse_filters(&filter_jsons);
-            let _ = reply.send(query_note_keys_sync(&filters, limit));
-        }
-        NdbRequest::GetNoteData { key, reply } => {
-            let _ = reply.send(get_note_data_by_key_sync(key));
-        }
         NdbRequest::GetNoteDataById { id, reply } => {
             let _ = reply.send(get_note_data_by_id_sync(&id));
         }
-        NdbRequest::GetProfile { pubkey, reply } => {
-            let _ = reply.send(get_profile_sync(&pubkey));
+        NdbRequest::HasProfile { pubkey, reply } => {
+            let _ = reply.send(has_profile_sync(&pubkey));
         }
         NdbRequest::Subscribe {
             key,
@@ -240,73 +242,46 @@ fn handle_request(
             let _ = reply.send(result);
         }
         NdbRequest::Unsubscribe { key } => {
-            if let Some(sub) = subscriptions.remove(&key) {
-                if let Some(ndb) = get_ndb() {
+            if let Some(sub) = subscriptions.remove(&key)
+                && let Some(ndb) = get_ndb() {
                     let mut ndb_inner = (*ndb).clone();
                     let _ = ndb_inner.unsubscribe(sub);
                 }
-            }
         }
     }
     Flow::Continue
-}
-
-fn query_note_keys_sync(
-    filters: &[nostrdb::Filter],
-    limit: i32,
-) -> Result<Vec<(NoteKey, u64)>, String> {
-    let ndb = get_ndb().ok_or("NDB not initialized")?;
-    let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    let results = ndb
-        .query(&txn, filters, limit)
-        .map_err(|e| format!("Query: {}", e))?;
-    Ok(results
-        .into_iter()
-        .map(|r| (r.note_key, r.note.created_at()))
-        .collect())
-}
-
-fn get_note_data_by_key_sync(key: NoteKey) -> Result<NoteData, String> {
-    let ndb = get_ndb().ok_or("NDB not initialized")?;
-    let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    let note = ndb
-        .get_note_by_key(&txn, key)
-        .map_err(|e| format!("Get note: {}", e))?;
-    Ok(note_to_note_data(&note))
 }
 
 fn get_note_data_by_id_sync(id: &[u8; 32]) -> Result<Option<NoteData>, String> {
     let ndb = get_ndb().ok_or("NDB not initialized")?;
     let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
     let result = match ndb.get_note_by_id(&txn, id) {
-        Ok(note) => Ok(Some(note_to_note_data(&note))),
+        Ok(note) => {
+            let data = note_to_note_data(&note);
+            if super::policy_db::is_note_data_suppressed_by_policy(
+                &data.id,
+                &data.pubkey,
+                data.kind,
+                data.created_at,
+                &data.tags,
+            ) {
+                Ok(None)
+            } else {
+                Ok(Some(data))
+            }
+        }
         Err(_) => Ok(None),
     };
     drop(txn);
     result
 }
 
-fn get_profile_sync(pubkey: &[u8; 32]) -> Result<Option<ProfileData>, String> {
+fn has_profile_sync(pubkey: &[u8; 32]) -> Result<bool, String> {
     let ndb = get_ndb().ok_or("NDB not initialized")?;
     let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    match ndb.get_profile_by_pubkey(&txn, pubkey) {
-        Ok(record) => {
-            let profile = record.record().profile();
-            let data = ProfileData {
-                name: profile.and_then(|p| p.name().map(|s| s.to_string())),
-                display_name: profile.and_then(|p| p.display_name().map(|s| s.to_string())),
-                about: profile.and_then(|p| p.about().map(|s| s.to_string())),
-                picture: profile.and_then(|p| p.picture().map(|s| s.to_string())),
-                banner: profile.and_then(|p| p.banner().map(|s| s.to_string())),
-                nip05: profile.and_then(|p| p.nip05().map(|s| s.to_string())),
-                website: profile.and_then(|p| p.website().map(|s| s.to_string())),
-                lud16: profile.and_then(|p| p.lud16().map(|s| s.to_string())),
-            };
-            drop(txn);
-            Ok(Some(data))
-        }
-        Err(_) => Ok(None),
-    }
+    let exists = ndb.get_profile_by_pubkey(&txn, pubkey).is_ok();
+    drop(txn);
+    Ok(exists)
 }
 
 fn subscribe_sync(
@@ -343,6 +318,15 @@ fn poll_all_subscriptions(subscriptions: &HashMap<String, nostrdb::Subscription>
                     .iter()
                     .filter_map(|k| ndb.get_note_by_key(&txn, *k).ok())
                     .map(|note| note_to_note_data(&note))
+                    .filter(|data| {
+                        !super::policy_db::is_note_data_suppressed_by_policy(
+                            &data.id,
+                            &data.pubkey,
+                            data.kind,
+                            data.created_at,
+                            &data.tags,
+                        )
+                    })
                     .collect(),
                 Err(_) => Vec::new(),
             };
@@ -395,15 +379,13 @@ mod tests {
         (wake_tx, wake_rx, cmd_tx, cmd_rx)
     }
 
-    /// Records the keys of the `Unsubscribe` requests it handles. `Shutdown`
-    /// maps to `Flow::Shutdown` exactly as `handle_request` does.
+    /// Records the keys of the `Unsubscribe` requests it handles.
     fn recorder(handled: &mut Vec<String>) -> impl FnMut(NdbRequest) -> Flow + '_ {
         move |req| match req {
             NdbRequest::Unsubscribe { key } => {
                 handled.push(key);
                 Flow::Continue
             }
-            NdbRequest::Shutdown => Flow::Shutdown,
             _ => Flow::Continue,
         }
     }
@@ -451,20 +433,6 @@ mod tests {
         let (flow, poll) = wait_one_turn(&wake_rx, &cmd_rx, Duration::from_millis(20), recorder(&mut handled));
         assert_eq!((flow, poll), (Flow::Continue, false));
         assert!(handled.is_empty());
-    }
-
-    /// `Shutdown` ends the drain at once; requests behind it are not run.
-    #[test]
-    fn shutdown_ends_the_drain() {
-        let (wake_tx, wake_rx, cmd_tx, cmd_rx) = channels();
-        cmd_tx.send(unsubscribe("before")).unwrap();
-        cmd_tx.send(NdbRequest::Shutdown).unwrap();
-        cmd_tx.send(unsubscribe("after")).unwrap();
-        wake_tx.send(WorkerWake::Request).unwrap();
-        let mut handled = Vec::new();
-        let (flow, poll) = wait_one_turn(&wake_rx, &cmd_rx, Duration::from_secs(60), recorder(&mut handled));
-        assert_eq!((flow, poll), (Flow::Shutdown, false));
-        assert_eq!(handled, vec!["before".to_string()]);
     }
 
     /// A request arriving without a poke is still picked up — on the

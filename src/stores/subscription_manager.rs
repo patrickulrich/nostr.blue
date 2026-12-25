@@ -16,135 +16,16 @@
 //!   hand-rolled `subscribe + notifications() + loop + select!` boilerplate)
 //! - `spawn_stream_listener` - one listener for a caller-owned *set* of REQs
 //! - `FilterDiffTracker` - skip-when-unchanged diffing for re-targeting
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
+use nostr_sdk::relay::SubscribeAutoCloseOptions;
 use nostr_sdk::prelude::{Client, Filter, SubscriptionId};
 use nostr::types::url::RelayUrl;
 use std::sync::Arc;
 use std::time::Duration;
-/// Subscribe for real-time updates with auto-close after inactivity
-///
-/// The subscription will close automatically after the specified duration
-/// of inactivity following EOSE (End Of Stored Events). This prevents
-/// resource leaks while allowing real-time event streaming.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `idle_timeout_secs` - Seconds of inactivity after EOSE before auto-close (default: 300)
-///
-/// # Returns
-/// The subscription ID for tracking and manual cleanup if needed
-pub async fn subscribe_realtime(
-    client: &Client,
-    filter: Filter,
-    idle_timeout_secs: Option<u64>,
-) -> Result<SubscriptionId, String> {
-    let timeout = Duration::from_secs(idle_timeout_secs.unwrap_or(300));
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitDurationAfterEOSE(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
-/// Subscribe for a one-time fetch that closes after EOSE
-///
-/// The subscription will close automatically once all relays have sent EOSE
-/// (End Of Stored Events). Use this for initial data fetches where you don't
-/// need ongoing updates.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `timeout` - Maximum time to wait for events
-///
-/// # Returns
-/// The subscription ID (subscription will auto-close)
-#[allow(dead_code)]
-pub async fn subscribe_once(
-    client: &Client,
-    filter: Filter,
-    timeout: Duration,
-) -> Result<SubscriptionId, String> {
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::ExitOnEOSE)
-        .timeout(Some(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
-/// Subscribe and wait for a specific number of events after EOSE
-///
-/// Useful when you expect a certain number of new events and want to
-/// close the subscription once they arrive.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `event_count` - Number of events to wait for after EOSE (max 65535)
-/// * `timeout` - Maximum time to wait
-///
-/// # Returns
-/// The subscription ID
-#[allow(dead_code)]
-pub async fn subscribe_for_events(
-    client: &Client,
-    filter: Filter,
-    event_count: u16,
-    timeout: Duration,
-) -> Result<SubscriptionId, String> {
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(event_count))
-        .timeout(Some(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
-/// Subscribe with full control over auto-close behavior
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `exit_policy` - When to auto-close the subscription
-/// * `timeout` - Optional maximum time for the subscription
-/// * `idle_timeout` - Optional timeout for idle connections
-///
-/// # Returns
-/// The subscription ID
-#[allow(dead_code)]
-pub async fn subscribe_with_options(
-    client: &Client,
-    filter: Filter,
-    exit_policy: ReqExitPolicy,
-    timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-) -> Result<SubscriptionId, String> {
-    let mut auto_close = SubscribeAutoCloseOptions::default().exit_policy(exit_policy);
-    if let Some(t) = timeout {
-        auto_close = auto_close.timeout(Some(t));
-    }
-    if let Some(t) = idle_timeout {
-        auto_close = auto_close.idle_timeout(Some(t));
-    }
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
 /// Unsubscribe from a subscription
 ///
 /// Helper to cleanly unsubscribe and log the result
 pub async fn unsubscribe(client: &Client, subscription_id: &SubscriptionId) {
+    crate::stores::subscription_coordinator::unregister_subscription_holder(subscription_id);
     let _ = client.unsubscribe(subscription_id).await;
     log::debug!("Unsubscribed from {:?}", subscription_id);
 }
@@ -172,7 +53,6 @@ pub enum SubTarget {
     /// with both `#e` and `#q`).
     AutoMulti(Vec<Filter>),
     /// Explicit per-relay filters.
-    #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
     Targeted(Vec<(RelayUrl, Vec<Filter>)>),
 }
 
@@ -209,9 +89,15 @@ impl SpawnedSubscription {
         }
     }
 
+    /// Subscription ID registered with the relay pool / dispatcher.
+    pub fn id(&self) -> &SubscriptionId {
+        &self.sub_id
+    }
+
     /// Close the subscription everywhere (dispatcher unlisten + relay CLOSE).
     /// Idempotent-best-effort: safe to call more than once.
     pub async fn shutdown(mut self) {
+        crate::stores::subscription_coordinator::unregister_subscription_holder(&self.sub_id);
         if let Some(handle) = self.handle.take() {
             handle.unregister().await;
         }
@@ -224,7 +110,6 @@ impl SpawnedSubscription {
         drop(self.fallback_cancel.take());
     }
 
-    #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
     pub fn sub_id(&self) -> &SubscriptionId {
         &self.sub_id
     }
@@ -239,10 +124,11 @@ impl Drop for SpawnedSubscription {
         if self.closed || std::thread::panicking() {
             return;
         }
+        crate::stores::subscription_coordinator::unregister_subscription_holder(&self.sub_id);
         let client = self.client.clone();
         let sub_id = self.sub_id.clone();
         let handle = self.handle.take();
-        crate::platform::spawn::spawn_catch_unwind("sub_drop", async move {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("sub_drop", async move {
             if let Some(handle) = handle {
                 handle.unregister().await;
             }
@@ -261,6 +147,7 @@ impl Drop for SpawnedSubscription {
 /// to pool-auto routing only when nothing survives. Shared by the
 /// aggregation interaction streamer and [`subscribe_target_with_id`] (and
 /// through it [`spawn_subscription_opts`]).
+#[allow(dead_code)]
 pub async fn subscribe_target(
     client: &Client,
     target: SubTarget,
@@ -287,70 +174,65 @@ pub async fn subscribe_target_with_id(
         SubTarget::AutoMulti(filters) => {
             subscribe_auto_with_id(client, filters, close_opts, id).await
         }
-        SubTarget::Targeted(targets) => {
+        SubTarget::Targeted(mut targets) => {
+            // Skip currently rate-limited targets when other targets in the
+            // same scoped call are healthy — never emptying the list or
+            // degrading privacy-scoped targets to public READ relays.
+            if targets.len() > 1 {
+                let candidate_urls: Vec<RelayUrl> =
+                    targets.iter().map(|(u, _)| u.clone()).collect();
+                let allowed: std::collections::HashSet<RelayUrl> =
+                    crate::stores::relay::refusal::filter_available_relays(candidate_urls)
+                        .into_iter()
+                        .collect();
+                if !allowed.is_empty() && allowed.len() < targets.len() {
+                    targets.retain(|(u, _)| allowed.contains(u));
+                }
+            }
             match targeted_subscribe(client, targets.clone(), close_opts, id.clone()).await {
                 Ok(output) => Ok(output),
                 Err(e) => {
                     // Targeted subscriptions hard-fail the ENTIRE call if any
                     // URL is not a pool member (`RelayNotFound`). Intersect
-                    // with pool membership and retry; degrade to the global
-                    // pool if nothing survives (same contract as
-                    // `use_relay_subscription_to`).
-                    let members: std::collections::HashSet<String> = client
+                    // using canonical `RelayUrl` equality (handling trailing
+                    // slashes identically to `pool.relays`) and retry.
+                    let members: std::collections::HashSet<RelayUrl> = client
                         .relays()
                         .all()
                         .await
-                        .keys()
-                        .map(|u| u.as_str().to_string())
+                        .into_keys()
                         .collect();
-                    let member_urls: Vec<RelayUrl> = targets
+                    let dropped: Vec<String> = targets
                         .iter()
-                        .map(|(u, _)| u.clone())
-                        .filter(|u| members.contains(u.as_str()))
+                        .filter(|(u, _)| !members.contains(u))
+                        .map(|(u, _)| u.as_str().to_string())
                         .collect();
-                    let dropped: Vec<&str> = targets
-                        .iter()
-                        .map(|(u, _)| u.as_str())
-                        .filter(|u| !members.contains(*u))
+                    let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
+                        .into_iter()
+                        .filter(|(u, _)| members.contains(u))
                         .collect();
                     if !dropped.is_empty() {
                         log::warn!(
                             "spawn_subscription: {} not in pool ({}), retrying with {}/{} member relays",
                             dropped.join(", "),
                             e,
-                            member_urls.len(),
-                            targets.len()
+                            retry.len(),
+                            retry.len() + dropped.len()
                         );
                     }
-                    if member_urls.is_empty() {
-                        // Degrade to pool-auto with the UNION of the targets'
-                        // filters: `SubTarget::Targeted` carries per-relay
-                        // filter lists, and taking only the first relay's
-                        // first filter would silently drop every other
-                        // filter. Per-relay scoping is lost (every filter
-                        // goes to every READ relay) — logged, since all
-                        // current callers pass identical per-relay filters.
-                        let mut union: Vec<Filter> = Vec::new();
-                        for (_, fs) in &targets {
-                            for f in fs {
-                                if !union.contains(f) {
-                                    union.push(f.clone());
-                                }
-                            }
-                        }
-                        if union.is_empty() {
-                            return Err(nostr_sdk::error::Error::other("empty filters"));
-                        }
+                    if retry.is_empty() {
+                        // Fail closed: never broadcast targeted/privacy-scoped
+                        // filters (NIP-17 DMs, Mostro P2P, private groups, search)
+                        // to all public READ relays when none of the target URLs
+                        // are in the pool.
                         log::warn!(
-                            "spawn_subscription: no targeted URLs in pool; broadcasting {} merged filter(s) pool-wide (per-relay scoping lost)",
-                            union.len()
+                            "spawn_subscription: none of {} targeted URL(s) are in the pool; failing closed",
+                            dropped.len()
                         );
-                        subscribe_auto_with_id(client, union, close_opts, id).await
+                        Err(nostr_sdk::error::Error::other(
+                            "none of the targeted relays are in the pool",
+                        ))
                     } else {
-                        let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
-                            .into_iter()
-                            .filter(|(u, _)| members.contains(u.as_str()))
-                            .collect();
                         targeted_subscribe(client, retry, close_opts, id).await
                     }
                 }
@@ -391,6 +273,7 @@ async fn targeted_subscribe(
 /// events land in the shared SDK database (and reach any dispatcher
 /// subscriber by id). The id is pre-generated; the returned guard closes the
 /// REQ on `shutdown`/drop.
+#[allow(dead_code)] // Public listener-less tracked subscription primitive; exercised by unit tests.
 pub async fn subscribe_tracked(
     client: Arc<Client>,
     filters: Vec<Filter>,
@@ -448,12 +331,6 @@ pub fn stale_check(f: impl Fn() -> bool + 'static) -> StaleCheck {
     std::sync::Arc::new(std::sync::Mutex::new(Box::new(f)))
 }
 
-/// Build a [`SubFilter`]; see [`on_event`].
-#[allow(clippy::arc_with_non_send_sync)]
-pub fn sub_filter(f: impl Fn(&SubscriptionId) -> bool + 'static) -> SubFilter {
-    std::sync::Arc::new(std::sync::Mutex::new(Box::new(f)))
-}
-
 /// Component-scoped [`spawn_subscription_opts`]: the listener is tied to the
 /// current reactive scope (dies with the component) — the right default for
 /// feeds and card subscriptions.
@@ -464,7 +341,41 @@ pub async fn spawn_subscription(
     is_stale: StaleCheck,
     on_event: OnEvent,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, false, is_stale, on_event, None).await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        false,
+        None,
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
+}
+
+/// Component-scoped [`spawn_subscription_opts`] that registers `holder_id` in
+/// `subscription_coordinator` BEFORE the REQ goes out so fast EOSE frames never
+/// race holder registration (and unregisters it automatically if subscribe fails).
+pub async fn spawn_subscription_with_holder(
+    client: Arc<Client>,
+    target: SubTarget,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    holder_id: String,
+    is_stale: StaleCheck,
+    on_event: OnEvent,
+) -> Result<SpawnedSubscription, String> {
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        false,
+        Some(holder_id),
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
 }
 
 /// App-lifetime [`spawn_subscription_opts`]: the listener survives route
@@ -477,7 +388,17 @@ pub async fn spawn_subscription_forever(
     is_stale: StaleCheck,
     on_event: OnEvent,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, true, is_stale, on_event, None).await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        true,
+        None,
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
 }
 
 /// [`spawn_subscription_forever`] with a stream-end hook — see [`OnEnd`].
@@ -489,8 +410,17 @@ pub async fn spawn_subscription_forever_with_end(
     on_event: OnEvent,
     on_end: OnEnd,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, true, is_stale, on_event, Some(on_end))
-        .await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        true,
+        None,
+        is_stale,
+        on_event,
+        Some(on_end),
+    )
+    .await
 }
 
 /// Subscribe and fan events to `on_event` through the notification
@@ -511,21 +441,22 @@ pub async fn spawn_subscription_forever_with_end(
 ///   from the effect re-run that already unsubscribes old ids).
 /// - `forever`: app-lifetime scope vs component scope.
 /// - `on_end`: optional one-shot stream-end hook (see [`OnEnd`]).
+#[allow(clippy::too_many_arguments)]
 async fn spawn_subscription_opts(
     client: Arc<Client>,
     target: SubTarget,
     close_opts: Option<SubscribeAutoCloseOptions>,
     forever: bool,
+    holder_id: Option<String>,
     is_stale: StaleCheck,
     on_event: OnEvent,
     on_end: Option<OnEnd>,
 ) -> Result<SpawnedSubscription, String> {
     fn run_end_hook(on_end: &Option<OnEnd>) {
-        if let Some(hook) = on_end {
-            if let Ok(mut cb) = hook.lock() {
+        if let Some(hook) = on_end
+            && let Ok(mut cb) = hook.lock() {
                 cb();
             }
-        }
     }
     fn run_stale_check(is_stale: &StaleCheck) -> bool {
         is_stale.lock().map(|f| f()).unwrap_or(true)
@@ -544,6 +475,12 @@ async fn spawn_subscription_opts(
     }
 
     let sub_id = SubscriptionId::generate();
+    if let Some(ref holder) = holder_id {
+        crate::stores::subscription_coordinator::register_subscription_holder(
+            &sub_id,
+            holder.clone(),
+        );
+    }
 
     if let Some((handle, mut rx)) =
         crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id.clone())
@@ -563,6 +500,7 @@ async fn spawn_subscription_opts(
         if let Err(e) =
             subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
         {
+            crate::stores::subscription_coordinator::unregister_subscription_holder(&sub_id);
             handle.unregister().await;
             return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
@@ -609,11 +547,10 @@ async fn spawn_subscription_opts(
                             if run_stale_check(&is_stale) {
                                 break;
                             }
-                            if recent.insert((subscription_id.clone(), event.id)) {
-                                if let Ok(mut cb) = on_event.lock() {
+                            if recent.insert((subscription_id.clone(), event.id))
+                                && let Ok(mut cb) = on_event.lock() {
                                     cb(&event);
                                 }
-                            }
                         }
                     }
                     Some(nostr_sdk::client::ClientNotification::Message { message, .. }) => {
@@ -621,18 +558,15 @@ async fn spawn_subscription_opts(
                             subscription_id,
                             event,
                         } = message.as_ref()
-                        {
-                            if **subscription_id == fallback_sub {
+                            && **subscription_id == fallback_sub {
                                 if run_stale_check(&is_stale) {
                                     break;
                                 }
-                                if recent.insert(((**subscription_id).clone(), event.id)) {
-                                    if let Ok(mut cb) = on_event.lock() {
+                                if recent.insert(((**subscription_id).clone(), event.id))
+                                    && let Ok(mut cb) = on_event.lock() {
                                         cb(event);
                                     }
-                                }
                             }
-                        }
                     }
                     Some(nostr_sdk::client::ClientNotification::Shutdown) => break,
                     None => break,
@@ -644,6 +578,7 @@ async fn spawn_subscription_opts(
         if let Err(e) =
             subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
         {
+            crate::stores::subscription_coordinator::unregister_subscription_holder(&sub_id);
             let _ = cancel_tx.send(());
             return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
@@ -676,9 +611,6 @@ pub enum WatchEnd {
 }
 
 /// The client's notification stream (`Client::notifications()`).
-type NotificationStream =
-    std::pin::Pin<Box<dyn futures::Stream<Item = nostr_sdk::client::ClientNotification> + Send>>;
-
 /// One REQ, open, with its listener already attached: what a
 /// request/response flow holds between "subscribe" and "wait for the reply".
 ///
@@ -696,7 +628,7 @@ type NotificationStream =
 /// one shape misses replies.
 pub struct ReqWatcher {
     guard: SpawnedSubscription,
-    notifications: NotificationStream,
+    frames: crate::stores::notification_dispatcher::SubFrameStream,
     sub_id: SubscriptionId,
     recent: crate::stores::notification_dispatcher::RecentEvents,
 }
@@ -709,18 +641,19 @@ impl ReqWatcher {
         close_opts: Option<SubscribeAutoCloseOptions>,
         context: &str,
     ) -> Result<Self, String> {
-        // Listen first: anything a relay sends before this stream exists is
-        // dropped by the SDK's broadcast channel, and a fast relay can
-        // answer within the same tick as the subscribe.
+        // Listen first: multiplex through `NotificationDispatcher` when
+        // `client` is the active global client, falling back to
+        // `client.notifications()` for standalone/test clients.
         let client: Arc<Client> = client.into();
-        let notifications = client.notifications();
         let sub_id = SubscriptionId::generate();
+        let frames =
+            crate::stores::notification_dispatcher::SubFrameStream::open(&client, sub_id.clone());
         subscribe_target_with_id(&client, target, close_opts, sub_id.clone())
             .await
             .map_err(|e| format!("{context}: subscribe failed: {e}"))?;
         Ok(Self {
             guard: SpawnedSubscription::track(client, sub_id.clone()),
-            notifications,
+            frames,
             sub_id,
             recent: crate::stores::notification_dispatcher::RecentEvents::new(),
         })
@@ -731,6 +664,7 @@ impl ReqWatcher {
     ///
     /// `on_event` returns `Some` for the event that ends the watch; anything
     /// else is dropped and the watch continues.
+    #[allow(dead_code)]
     pub async fn wait<T, F, Fut>(
         &mut self,
         deadline: Duration,
@@ -742,6 +676,52 @@ impl ReqWatcher {
     {
         self.wait_inner::<T, F, Fut, fn() -> bool>(deadline, None, on_event)
             .await
+    }
+
+    /// Like [`ReqWatcher::wait`], and exits early once `idle_timeout` elapses
+    /// with no new matching events (resetting the idle window after each
+    /// delivered event). Replaces SDK `.close_on(idle_timeout)` so `close()`
+    /// always sends a real `CLOSE` frame immediately.
+    pub async fn wait_with_idle<T, F, Fut>(
+        &mut self,
+        deadline: Duration,
+        idle_timeout: Duration,
+        mut on_event: F,
+    ) -> (Option<T>, WatchEnd)
+    where
+        F: FnMut(nostr::event::Event) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        use crate::stores::notification_dispatcher::SubFrame;
+
+        let deadline_fut = crate::platform::timer::sleep(deadline);
+        tokio::pin!(deadline_fut);
+        let idle_fut = crate::platform::timer::sleep(idle_timeout);
+        tokio::pin!(idle_fut);
+
+        loop {
+            tokio::select! {
+                _ = &mut deadline_fut => return (None, WatchEnd::TimedOut),
+                _ = &mut idle_fut => return (None, WatchEnd::TimedOut),
+                frame = self.frames.next_frame() => {
+                    match frame {
+                        None | Some(SubFrame::Shutdown) => {
+                            return (None, WatchEnd::StreamClosed);
+                        }
+                        Some(SubFrame::Event(event)) => {
+                            if !self.recent.insert((self.sub_id.clone(), event.id)) {
+                                continue;
+                            }
+                            idle_fut.as_mut().set(crate::platform::timer::sleep(idle_timeout));
+                            if let Some(answer) = on_event((*event).clone()).await {
+                                return (Some(answer), WatchEnd::Answered);
+                            }
+                        }
+                        Some(SubFrame::Eose(_)) | Some(SubFrame::Closed { .. }) => {}
+                    }
+                }
+            }
+        }
     }
 
     /// [`ReqWatcher::wait`], and `stop` is checked every `every` in between
@@ -776,8 +756,7 @@ impl ReqWatcher {
         Fut: std::future::Future<Output = Option<T>>,
         P: FnMut() -> bool,
     {
-        use futures::StreamExt;
-        use nostr_sdk::client::ClientNotification;
+        use crate::stores::notification_dispatcher::SubFrame;
 
         let deadline_fut = crate::platform::timer::sleep(deadline);
         tokio::pin!(deadline_fut);
@@ -788,8 +767,6 @@ impl ReqWatcher {
         tokio::pin!(tick);
 
         loop {
-            let next = self.notifications.next();
-            futures::pin_mut!(next);
             tokio::select! {
                 _ = &mut deadline_fut => return (None, WatchEnd::TimedOut),
                 _ = &mut tick, if poll.is_some() => {
@@ -801,47 +778,24 @@ impl ReqWatcher {
                     }
                     tick.as_mut().set(crate::platform::timer::sleep(*every));
                 }
-                notification = next => {
-                    if matches!(notification, None | Some(ClientNotification::Shutdown)) {
-                        return (None, WatchEnd::StreamClosed);
-                    }
-                    let Some(event) = self.event_of(notification) else {
-                        continue;
-                    };
-                    if let Some(answer) = on_event(event).await {
-                        return (Some(answer), WatchEnd::Answered);
+                frame = self.frames.next_frame() => {
+                    match frame {
+                        None | Some(SubFrame::Shutdown) => {
+                            return (None, WatchEnd::StreamClosed);
+                        }
+                        Some(SubFrame::Event(event)) => {
+                            if !self.recent.insert((self.sub_id.clone(), event.id)) {
+                                continue;
+                            }
+                            if let Some(answer) = on_event((*event).clone()).await {
+                                return (Some(answer), WatchEnd::Answered);
+                            }
+                        }
+                        Some(SubFrame::Eose(_)) | Some(SubFrame::Closed { .. }) => {}
                     }
                 }
             }
         }
-    }
-
-    /// The event a notification carries for this REQ, the first time it is
-    /// seen. Stream ends are handled by the caller.
-    fn event_of(
-        &mut self,
-        notification: Option<nostr_sdk::client::ClientNotification>,
-    ) -> Option<nostr::event::Event> {
-        use nostr::message::relay::RelayMessage;
-        use nostr_sdk::client::ClientNotification;
-        let event = match notification? {
-            ClientNotification::Event {
-                subscription_id,
-                event,
-                ..
-            } if subscription_id == self.sub_id => *event,
-            ClientNotification::Message { message, .. } => match message.as_ref() {
-                RelayMessage::Event {
-                    subscription_id,
-                    event,
-                } if **subscription_id == self.sub_id => (**event).clone(),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        self.recent
-            .insert((self.sub_id.clone(), event.id))
-            .then_some(event)
     }
 
     /// Close the REQ and release its listener.
@@ -850,76 +804,13 @@ impl ReqWatcher {
     }
 }
 
-/// Which subscription ids a [`spawn_stream_listener`] listener delivers.
-pub type SubFilter = std::sync::Arc<std::sync::Mutex<Box<dyn Fn(&SubscriptionId) -> bool>>>;
-
-/// A long-lived listener on the client's notification stream that hands
-/// `on_event` every event arriving under a subscription id `accepts`.
-///
-/// For a caller that owns a *set* of REQs with one shared handler — the home
-/// feed's author batches — and keeps its own lifecycle for them, which
-/// [`spawn_subscription`] (one guard per REQ) does not fit. It replaces the
-/// hand-rolled `spawn + notifications() + loop + sub-id match + stale-check`
-/// boilerplate: both event shapes are consumed and deduplicated, the stale
-/// check runs before every callback, and the listener ends when the stream
-/// does. Component-scoped, like [`spawn_subscription`].
-pub fn spawn_stream_listener(
-    client: Arc<Client>,
-    is_stale: StaleCheck,
-    accepts: SubFilter,
-    on_event: OnEvent,
-) {
-    use futures::StreamExt;
-    use nostr::message::relay::RelayMessage;
-    use nostr_sdk::client::ClientNotification;
-
-    // Listen before returning. `Client::notifications` subscribes at the
-    // moment it is called, so doing it here — not inside the task, which
-    // only runs on its first poll — means nothing that arrives after this
-    // call is dropped for want of a listener.
-    let mut notifications = client.notifications();
-    crate::platform::spawn::spawn_catch_unwind("sub_stream", async move {
-        let mut recent = crate::stores::notification_dispatcher::RecentEvents::new();
-        // Stream end (client shut down / dropped) ends the listener.
-        while let Some(notification) = notifications.next().await {
-            if is_stale.lock().map(|stale| stale()).unwrap_or(true) {
-                break;
-            }
-            let (sub_id, event) = match notification {
-                ClientNotification::Event {
-                    subscription_id,
-                    event,
-                    ..
-                } => (subscription_id, *event),
-                ClientNotification::Message { message, .. } => match message.as_ref() {
-                    RelayMessage::Event {
-                        subscription_id,
-                        event,
-                    } => ((**subscription_id).clone(), (**event).clone()),
-                    _ => continue,
-                },
-                ClientNotification::Shutdown => break,
-            };
-            if !accepts.lock().map(|accept| accept(&sub_id)).unwrap_or(false) {
-                continue;
-            }
-            if !recent.insert((sub_id, event.id)) {
-                continue;
-            }
-            if let Ok(mut callback) = on_event.lock() {
-                callback(&event);
-            }
-        }
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Filter diffing (skip-when-unchanged)
 // ---------------------------------------------------------------------------
 
 /// Outcome of diffing a desired per-relay filter map against the last
 /// applied one.
-#[allow(dead_code)] // consumed as re-targeting lands in use_relay_subscription (plan phase 3)
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionDiff {
     /// Desired == last applied: skip every relay round-trip. This is the
@@ -941,20 +832,19 @@ pub enum SubscriptionDiff {
 /// exposed by nostr-sdk 0.45 (duplicate sub ids per relay error; unsubscribe
 /// is all-relays), so the diff here is used to SKIP the churn, not to send
 /// per-relay deltas.
-#[allow(dead_code)] // consumed as re-targeting lands in use_relay_subscription (plan phase 3)
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FilterDiffTracker {
     last: Option<std::collections::HashMap<String, Vec<Filter>>>,
 }
 
+#[cfg(test)]
 impl FilterDiffTracker {
-    #[allow(dead_code)]
     pub fn new() -> Self {
         Self { last: None }
     }
 
     /// Diff `desired` against the last applied map without recording it.
-    #[allow(dead_code)]
     pub fn diff(
         &self,
         desired: &std::collections::HashMap<RelayUrl, Vec<Filter>>,
@@ -972,11 +862,10 @@ impl FilterDiffTracker {
             }
         }
         for url in last.keys() {
-            if !desired.keys().any(|u| u.as_str() == url) {
-                if let Ok(relay_url) = RelayUrl::parse(url) {
+            if !desired.keys().any(|u| u.as_str() == url)
+                && let Ok(relay_url) = RelayUrl::parse(url) {
                     removed.push(relay_url);
                 }
-            }
         }
 
         if added_or_changed.is_empty() && removed.is_empty() {
@@ -990,7 +879,6 @@ impl FilterDiffTracker {
     }
 
     /// Record `desired` as the newly applied map (call after subscribing).
-    #[allow(dead_code)]
     pub fn applied(&mut self, desired: &std::collections::HashMap<RelayUrl, Vec<Filter>>) {
         self.last = Some(
             desired
@@ -1001,7 +889,6 @@ impl FilterDiffTracker {
     }
 
     /// Forget the last applied map (e.g. after an explicit unsubscribe).
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.last = None;
     }
@@ -1349,137 +1236,5 @@ mod local_relay_tests {
             0,
             "a watcher dropped without close must not leak its REQ"
         );
-    }
-
-    /// Turn the Dioxus loop until `done` holds, for up to ~5s.
-    async fn drive_until(vdom: &mut VirtualDom, mut done: impl FnMut() -> bool) -> bool {
-        for _ in 0..250 {
-            vdom.process_events();
-            if done() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        vdom.process_events();
-        done()
-    }
-
-    /// Two REQs with the same filter: the listener accepts one of them, and
-    /// the relay delivers every matching event under both. Each event must
-    /// reach the callback exactly once — through the accepted REQ, in either
-    /// notification shape.
-    #[tokio::test]
-    async fn the_stream_listener_delivers_each_event_of_the_accepted_req_once() {
-        let rig = Rig::new().await;
-        let vdom = VirtualDom::new(|| rsx! { div {} });
-        let runtime = vdom.runtime();
-        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
-        let mut vdom = vdom;
-
-        let wanted = subscribe_target(&rig.watcher, SubTarget::Auto(rig.filter()), None)
-            .await
-            .unwrap()
-            .value;
-        let _ignored = subscribe_target(&rig.watcher, SubTarget::Auto(rig.filter()), None)
-            .await
-            .unwrap()
-            .value;
-
-        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = delivered.clone();
-        runtime.in_scope(ScopeId::ROOT, || {
-            spawn_stream_listener(
-                std::sync::Arc::new(rig.watcher.clone()),
-                stale_check(|| false),
-                sub_filter(move |sub_id| *sub_id == wanted),
-                on_event(move |event| {
-                    sink.lock().unwrap().push(event.content.clone());
-                }),
-            );
-        });
-
-        // Rendezvous on a probe before testing anything: an event from the
-        // other client reaching the listener proves the whole path — its
-        // REQs, the relay's live delivery to them, the listener — is up.
-        //
-        // The relay registers a REQ only once it has answered it, and these
-        // REQs take no backlog (`limit(0)`: live events only). An event the
-        // session happens to broadcast in that window is dropped live and
-        // nothing returns it — a race of publishing concurrently with a
-        // REQ's registration, not of this listener. So: let the REQs settle
-        // first, and retry the probe a few times rather than let that window
-        // decide the outcome.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut probe_live = false;
-        for attempt in 0..3 {
-            rig.publish(&rig.sender, &format!("probe {attempt}")).await;
-            if drive_until(&mut vdom, || delivered.lock().unwrap().len() == 1).await {
-                probe_live = true;
-                break;
-            }
-        }
-        assert!(
-            probe_live,
-            "three probes in a row never arrived: the path under test is not live"
-        );
-        delivered.lock().unwrap().clear();
-
-        // "from another client" arrives as a first-seen event; "own echo"
-        // only as the raw message (the SDK leaves a client's own events out
-        // of `Event` notifications).
-        rig.publish(&rig.sender, "from another client").await;
-        rig.publish(&rig.watcher, "own echo").await;
-        assert!(drive_until(&mut vdom, || delivered.lock().unwrap().len() >= 2).await);
-        // A later delivery of either must not add a third.
-        for _ in 0..5 {
-            vdom.process_events();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            *delivered.lock().unwrap(),
-            vec!["from another client".to_string(), "own echo".to_string()],
-            "each event once, in arrival order, whatever shape it arrived in"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stale_stream_listener_delivers_nothing() {
-        let rig = Rig::new().await;
-        let vdom = VirtualDom::new(|| rsx! { div {} });
-        let runtime = vdom.runtime();
-        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
-        let mut vdom = vdom;
-        let _sub = subscribe_target(&rig.watcher, SubTarget::Auto(rig.filter()), None)
-            .await
-            .unwrap();
-        let delivered = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let sink = delivered.clone();
-        let started = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let checks = started.clone();
-        runtime.in_scope(ScopeId::ROOT, || {
-            spawn_stream_listener(
-                std::sync::Arc::new(rig.watcher.clone()),
-                stale_check(move || {
-                    *checks.lock().unwrap() += 1;
-                    true
-                }),
-                sub_filter(|_| true),
-                on_event(move |_| *sink.lock().unwrap() += 1),
-            );
-        });
-        // The listener must actually have run and judged itself stale —
-        // not merely never have been polled. (Settle first, as above: the
-        // event has to reach the REQ for the listener to see it at all.)
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        rig.publish(&rig.sender, "ignored").await;
-        assert!(
-            drive_until(&mut vdom, || *started.lock().unwrap() >= 1).await,
-            "the listener never ran"
-        );
-        for _ in 0..10 {
-            vdom.process_events();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(*delivered.lock().unwrap(), 0);
     }
 }

@@ -26,9 +26,9 @@ pub fn DeflockFilterBar() -> Element {
     });
 
     rsx! {
-        div { class: "fixed bottom-20 left-4 right-4 z-[60] bg-black/70 backdrop-blur-md rounded-xl p-3 max-w-md mx-auto pointer-events-auto",
+        div { class: "bg-card text-card-foreground border border-border rounded-xl p-3 max-w-xs",
             input {
-                class: "w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white placeholder:text-white/40 mb-2",
+                class: "w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground mb-2",
                 r#type: "text",
                 placeholder: "Search cameras...",
                 value: "{search_input}",
@@ -62,7 +62,7 @@ pub fn DeflockFilterBar() -> Element {
                                 class: if is_active {
                                     "px-2.5 py-1 rounded-full text-xs font-medium bg-red-500 text-white"
                                 } else {
-                                    "px-2.5 py-1 rounded-full text-xs font-medium bg-white/5 text-white/60 border border-white/10"
+                                    "px-2.5 py-1 rounded-full text-xs font-medium bg-secondary text-muted-foreground border border-border hover:bg-accent"
                                 },
                                 onclick: move |_| {
                                     let mut filters = deflock_store::FILTERS.read().clone();
@@ -82,15 +82,15 @@ pub fn DeflockFilterBar() -> Element {
 
             if !operators.is_empty() {
                 details { class: "mt-2",
-                    summary { class: "text-xs text-white/60 cursor-pointer hover:text-white",
+                    summary { class: "text-xs text-muted-foreground cursor-pointer hover:text-foreground",
                         "Operators ({operators.len()})"
                     }
-                    div { class: "mt-1 max-h-32 overflow-y-auto",
+                    div { class: "mt-1 max-h-32 overflow-y-auto scrollbar-styled",
                         for op in operators {
                             {
                                 let is_active = current_filters.operators.contains(&op);
                                 rsx! {
-                                    label { class: "flex items-center gap-2 text-xs text-white/70 py-0.5",
+                                    label { class: "flex items-center gap-2 text-xs text-muted-foreground py-0.5",
                                         input {
                                             r#type: "checkbox",
                                             checked: is_active,

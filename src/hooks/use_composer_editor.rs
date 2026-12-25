@@ -179,20 +179,16 @@ pub fn apply_insert(content: &str, caret: usize, text: &str) -> (String, usize) 
 pub fn spacing_wrap(content: &str, caret: usize, text: &str) -> String {
     let pos = floor_char_boundary(content, caret);
     let mut spaced = text.to_string();
-    if pos > 0 {
-        if let Some(prev) = content[..pos].chars().last() {
-            if !prev.is_whitespace() {
+    if pos > 0
+        && let Some(prev) = content[..pos].chars().last()
+            && !prev.is_whitespace() {
                 spaced.insert(0, ' ');
             }
-        }
-    }
-    if pos < content.len() {
-        if let Some(next) = content[pos..].chars().next() {
-            if !next.is_whitespace() {
+    if pos < content.len()
+        && let Some(next) = content[pos..].chars().next()
+            && !next.is_whitespace() {
                 spaced.push(' ');
             }
-        }
-    }
     spaced
 }
 
@@ -321,11 +317,10 @@ impl UseComposerEditor {
 
     pub fn clear_draft(&self) {
         let ctx = self.draft_context.read().clone();
-        if let Some(ref ctx) = ctx {
-            if let Some(pk) = auth_store::get_pubkey() {
+        if let Some(ref ctx) = ctx
+            && let Some(pk) = auth_store::get_pubkey() {
                 note_draft_store::clear_note_draft(&pk, ctx);
             }
-        }
     }
 
     /// Wire-format content: pretty `@Name` labels replaced by canonical

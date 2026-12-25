@@ -19,7 +19,6 @@
 //! # Submodules
 //! - `counting`: Count computation, batch fetching, NIP-45 support, sync
 //! - `streaming`: Real-time interaction streaming via subscriptions
-#![allow(unused_imports)]
 
 mod counting;
 mod streaming;
@@ -27,7 +26,8 @@ mod streaming;
 pub use counting::*;
 pub use streaming::*;
 
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr_sdk::prelude::{EventId, Kind};
 use std::collections::HashMap;
@@ -42,6 +42,14 @@ pub struct InteractionCounts {
     pub reposts: usize,
     pub zaps: usize,
     pub zap_amount_sats: u64,
+    /// Verified Scruple (`kind:9322`) tip count for this event
+    pub scruple_tips: usize,
+    /// Verified Scruple (`kind:9322`) tip total in exact grains
+    pub scruple_tip_grains: u64,
+    /// Verified Bitcoin Cash (`kind:9323` + legacy `kind:9735` `#bch-tip`) tip count for this event
+    pub bch_tips: usize,
+    /// Verified Bitcoin Cash tip total in exact on-chain satoshis
+    pub bch_tip_sats: u64,
     /// Whether the current user has liked this event (None if not checked)
     pub user_liked: Option<bool>,
     /// The current user's reaction emoji if they reacted (None if not checked or no reaction)
@@ -54,6 +62,10 @@ pub struct InteractionCounts {
     pub user_repost_id: Option<String>,
     /// Whether the current user has zapped this event (None if not checked)
     pub user_zapped: Option<bool>,
+    /// Whether the current user has sent a Scruple tip to this event (None if not checked)
+    pub user_scruple_tipped: Option<bool>,
+    /// Whether the current user has sent a verified BCH tip to this event (None if not checked)
+    pub user_bch_tipped: Option<bool>,
 }
 
 impl InteractionCounts {
@@ -74,6 +86,10 @@ impl InteractionCounts {
         self.reposts = self.reposts.max(other.reposts);
         self.zaps = self.zaps.max(other.zaps);
         self.zap_amount_sats = self.zap_amount_sats.max(other.zap_amount_sats);
+        self.scruple_tips = self.scruple_tips.max(other.scruple_tips);
+        self.scruple_tip_grains = self.scruple_tip_grains.max(other.scruple_tip_grains);
+        self.bch_tips = self.bch_tips.max(other.bch_tips);
+        self.bch_tip_sats = self.bch_tip_sats.max(other.bch_tip_sats);
         if other.user_liked.is_some() {
             self.user_liked = other.user_liked;
         }
@@ -92,6 +108,12 @@ impl InteractionCounts {
         if other.user_zapped.is_some() {
             self.user_zapped = other.user_zapped;
         }
+        if other.user_scruple_tipped.is_some() {
+            self.user_scruple_tipped = other.user_scruple_tipped;
+        }
+        if other.user_bch_tipped.is_some() {
+            self.user_bch_tipped = other.user_bch_tipped;
+        }
     }
 
     /// Add another observation's counters into this one (R4 review).
@@ -105,6 +127,12 @@ impl InteractionCounts {
         self.reposts += other.reposts;
         self.zaps += other.zaps;
         self.zap_amount_sats += other.zap_amount_sats;
+        self.scruple_tips += other.scruple_tips;
+        self.scruple_tip_grains = self
+            .scruple_tip_grains
+            .saturating_add(other.scruple_tip_grains);
+        self.bch_tips += other.bch_tips;
+        self.bch_tip_sats = self.bch_tip_sats.saturating_add(other.bch_tip_sats);
     }
 }
 
@@ -176,6 +204,7 @@ pub fn merge_counts_batch_into(
 /// decrease, so relay-side deletions stay high until a real remount.
 /// User-state fields still propagate — `merge_max` prefers an explicit
 /// `Some`, so un-like/un-repost toggles work.
+#[cfg(test)]
 pub fn merge_counts_monotonic(
     map: &mut HashMap<String, InteractionCounts>,
     incoming: HashMap<String, InteractionCounts>,
@@ -190,24 +219,33 @@ pub fn merge_counts_monotonic(
     }
 }
 
-/// Cache entry with TTL tracking
+/// Cache entry with TTL and session-generation tracking so per-user interaction
+/// flags (`user_liked`, `user_reposted`, `user_zapped`) never leak across
+/// account switches or logouts.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedCounts {
     pub(crate) counts: InteractionCounts,
     pub(crate) cached_at: Instant,
+    pub(crate) session_gen: u64,
 }
 
 impl CachedCounts {
     pub(crate) fn new(counts: InteractionCounts) -> Self {
+        Self::new_for_session(counts, crate::stores::auth_store::session_generation())
+    }
+
+    pub(crate) fn new_for_session(counts: InteractionCounts, session_gen: u64) -> Self {
         Self {
             counts,
             cached_at: Instant::now(),
+            session_gen,
         }
     }
 
-    /// Check if cache entry is still valid (within TTL)
+    /// Check if cache entry is still valid (within TTL and matching current session)
     pub(crate) fn is_valid(&self, ttl: Duration) -> bool {
-        self.cached_at.elapsed() < ttl
+        self.session_gen == crate::stores::auth_store::session_generation()
+            && self.cached_at.elapsed() < ttl
     }
 }
 
@@ -232,17 +270,32 @@ impl CountsCache {
 
     /// Get cached counts if they exist and are still valid
     pub(crate) fn get(&mut self, event_id: &str) -> Option<InteractionCounts> {
-        if let Some(cached) = self.cache.get(event_id) {
-            if cached.is_valid(self.ttl) {
+        if let Some(cached) = self.cache.get(event_id)
+            && cached.is_valid(self.ttl) {
                 return Some(cached.counts.clone());
             }
-        }
         // Pop expired entry outside the borrow
         self.cache.pop(event_id);
         None
     }
 
+    /// Cache counts for an event under `session_gen`, dropping stale writes if
+    /// the session switched while the fetch was in flight.
+    pub(crate) fn insert_for_session(
+        &mut self,
+        event_id: String,
+        counts: InteractionCounts,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
+        }
+        self.cache
+            .put(event_id, CachedCounts::new_for_session(counts, session_gen));
+    }
+
     /// Cache counts for an event
+    #[allow(dead_code)]
     pub(crate) fn insert(&mut self, event_id: String, counts: InteractionCounts) {
         self.cache.put(event_id, CachedCounts::new(counts));
     }
@@ -262,17 +315,24 @@ impl CountsCache {
         result
     }
 
-    /// Cache multiple counts at once
-    pub(crate) fn insert_batch(&mut self, counts_map: HashMap<String, InteractionCounts>) {
+    /// Cache multiple counts at once, tagged with the session captured before
+    /// the fetch started so cross-account races are discarded.
+    pub(crate) fn insert_batch_for_session(
+        &mut self,
+        counts_map: HashMap<String, InteractionCounts>,
+        session_gen: u64,
+    ) {
+        if session_gen != crate::stores::auth_store::session_generation() {
+            return;
+        }
         for (event_id, counts) in counts_map {
-            self.insert(event_id, counts);
+            self.insert_for_session(event_id, counts, session_gen);
         }
     }
 
     /// Invalidate (remove) cached counts for an event
     ///
     /// Useful when user publishes a new interaction (like, repost, etc.)
-    #[allow(dead_code)]
     pub(crate) fn invalidate(&mut self, event_id: &str) {
         self.cache.pop(event_id);
     }
@@ -281,7 +341,7 @@ impl CountsCache {
     ///
     /// Updates an existing cache entry with new interaction data.
     /// If the event isn't cached, this is a no-op.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn increment(
         &mut self,
         event_id: &str,
@@ -329,23 +389,6 @@ impl CountsCache {
             }
         }
     }
-
-    /// Get mutable counts for incremental update during sync
-    #[allow(dead_code)]
-    pub(crate) fn get_or_create_mut(&mut self, event_id: &str) -> &mut InteractionCounts {
-        let needs_create = self
-            .cache
-            .get(event_id)
-            .map(|c| !c.is_valid(self.ttl))
-            .unwrap_or(true);
-        if needs_create {
-            self.cache.put(
-                event_id.to_string(),
-                CachedCounts::new(InteractionCounts::default()),
-            );
-        }
-        &mut self.cache.get_mut(event_id).unwrap().counts
-    }
 }
 
 /// Cache configuration:
@@ -362,6 +405,17 @@ pub(crate) fn is_reply_kind(kind: Kind) -> bool {
     matches!(kind, Kind::TextNote | Kind::Comment)
 }
 
+/// Clear all entries in the L2 interaction counts cache (called on logout /
+/// account switch so per-user `user_liked`/`user_reposted`/`user_zapped` flags
+/// never bleed across accounts).
+pub fn clear_interaction_counts_cache() {
+    let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
+        log::warn!("Counts cache mutex was poisoned, recovering");
+        poisoned.into_inner()
+    });
+    cache.cache.clear();
+}
+
 /// Invalidate cached counts for an event
 ///
 /// Call this when the user publishes a new interaction (like, repost, reply)
@@ -373,7 +427,6 @@ pub(crate) fn is_reply_kind(kind: Kind) -> bool {
 /// publish_reaction(event_id, content).await?;
 /// invalidate_interaction_counts(&event_id);
 /// ```
-#[allow(dead_code)]
 pub fn invalidate_interaction_counts(event_id: &str) {
     {
         let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
@@ -656,8 +709,8 @@ mod tests {
     fn test_cache_ttl_expiration() {
         let mut cache = CountsCache::new(10, Duration::from_secs(300));
         cache.insert("key".to_string(), InteractionCounts::default());
-        // Set cached_at to the past so the entry is expired
-        cache.cache.get_mut("key").unwrap().cached_at = Instant::now() - Duration::from_secs(600);
+        // Expire the entry by dropping the TTL to zero (elapsed >= 0 is never < 0)
+        cache.ttl = Duration::ZERO;
         assert!(cache.get("key").is_none());
         // Verify the expired entry was removed from the cache
         assert!(cache.cache.peek("key").is_none());

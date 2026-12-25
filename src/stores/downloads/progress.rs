@@ -32,14 +32,15 @@ pub fn note_playback_position(track_id: &str, position: f64, duration: Option<f6
         return;
     }
     // Skip (and clear) positions that are effectively "finished".
-    if let Some(dur) = duration {
-        if dur.is_finite() && dur > 0.0 && position >= dur - FINISHED_MARGIN_SECS {
+    if let Some(dur) = duration
+        && dur.is_finite() && dur > 0.0 && position >= dur - FINISHED_MARGIN_SECS {
             THROTTLE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(track_id);
             #[cfg(feature = "native")]
             {
+                super::manager::on_track_playback_completed(track_id);
                 let track_id = track_id.to_string();
                 crate::platform::spawn::spawn_detached(async move {
                     let _ = super::db::delete_position(&track_id).await;
@@ -54,13 +55,13 @@ pub fn note_playback_position(track_id: &str, position: f64, duration: Option<f6
             }
             return;
         }
-    }
     let quantized = (position as u64).saturating_sub((position as u64) % 5) as f64;
     {
         let mut guard = THROTTLE.lock().unwrap_or_else(|e| e.into_inner());
+        // Skip only identical quantized positions — allow backward seeks/rewinds to persist.
         if guard
             .get(track_id)
-            .is_some_and(|last| quantized <= *last)
+            .is_some_and(|last| (quantized - *last).abs() < 5.0)
         {
             return;
         }
@@ -81,7 +82,7 @@ pub fn note_playback_position(track_id: &str, position: f64, duration: Option<f6
             PlaybackPosition {
                 position_secs: quantized,
                 duration_secs: duration.filter(|d| d.is_finite() && *d > 0.0),
-                updated_at: chrono::Utc::now().timestamp().max(0) as u64,
+                updated_at: crate::platform::timestamp::now_secs(),
             },
         );
         prune_web_map(&mut map);
@@ -101,24 +102,6 @@ pub async fn get_position(track_id: &str) -> Option<PlaybackPosition> {
     #[cfg(feature = "web")]
     {
         load_web_map().get(track_id).copied()
-    }
-}
-
-/// Most recently updated positions, newest first. Reserved for
-/// continue-listening surfaces beyond the current resume-on-play behavior.
-#[allow(dead_code)]
-pub async fn recent_positions(limit: u32) -> Vec<(String, PlaybackPosition)> {
-    #[cfg(feature = "native")]
-    {
-        super::db::recent_positions(limit).await.unwrap_or_default()
-    }
-    #[cfg(feature = "web")]
-    {
-        let mut entries: Vec<(String, PlaybackPosition)> =
-            load_web_map().into_iter().collect();
-        entries.sort_by_key(|(_, pos)| std::cmp::Reverse(pos.updated_at));
-        entries.truncate(limit as usize);
-        entries
     }
 }
 

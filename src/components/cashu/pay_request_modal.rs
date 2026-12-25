@@ -266,11 +266,13 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
                 },
                 PayState::Success { amount } => rsx! {
                     div { class: "text-center py-8",
-                        div { class: "text-6xl mb-4", "✅" }
-                        h3 { class: "text-xl font-bold text-green-500 mb-2", "Payment Sent!" }
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface text-emerald-500 flex items-center justify-center mx-auto mb-4",
+                            crate::components::icons::CheckCircleIcon { class: "w-7 h-7".to_string() }
+                        }
+                        h3 { class: "text-xl font-bold text-emerald-600 dark:text-emerald-400 mb-2", "Payment Sent!" }
                         p { class: "text-lg", "{amount} sats" }
                         button {
-                            class: "mt-6 w-full py-3 bg-green-500 hover:bg-green-600 text-white rounded-lg font-semibold transition",
+                            class: "mt-6 w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-semibold transition cursor-pointer",
                             onclick: move |_| on_close.call(()),
                             "Done"
                         }
@@ -278,8 +280,10 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
                 },
                 PayState::Error { message } => rsx! {
                     div { class: "text-center py-8",
-                        div { class: "text-6xl mb-4", "❌" }
-                        h3 { class: "text-xl font-bold text-red-500 mb-2", "Error" }
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface text-destructive flex items-center justify-center mx-auto mb-4",
+                            crate::components::icons::XCircleIcon { class: "w-7 h-7".to_string() }
+                        }
+                        h3 { class: "text-xl font-bold text-destructive mb-2", "Error" }
                         p { class: "text-muted-foreground mb-6", "{message}" }
                         button {
                             class: "w-full py-3 bg-accent hover:bg-accent/80 rounded-lg font-semibold transition",

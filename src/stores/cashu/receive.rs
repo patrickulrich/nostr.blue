@@ -16,7 +16,6 @@ use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
 /// P2PK lock info extracted from token preview
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct P2PKLockInfo {
     pub lock_pubkey_hex: String,
     pub is_ours: bool,
@@ -34,7 +33,6 @@ pub struct TokenPreview {
     /// Optional memo from sender
     pub memo: Option<String>,
     /// Estimated fee to redeem (if known, from CDK TokenData)
-    #[allow(dead_code)]
     pub redeem_fee: Option<u64>,
     /// Number of proofs in token
     pub proof_count: usize,
@@ -89,8 +87,19 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
     let mint_url_str = token_data.mint_url.to_string();
     let is_new_mint = !cashu_cdk_bridge::has_mint(&mint_url_str).await;
     let p2pk_locked = {
-        let our_pubkey = crate::stores::auth_store::get_pubkey()
-            .and_then(|pk| super::internal::nostr_pubkey_to_cdk_pubkey(&pk).ok());
+        let mut our_pubkeys: Vec<cdk::nuts::PublicKey> = Vec::new();
+        if let Some(pk) = crate::stores::auth_store::get_pubkey()
+            .and_then(|pk| super::internal::nostr_pubkey_to_cdk_pubkey(&pk).ok())
+        {
+            our_pubkeys.push(pk);
+        }
+        if let Some(wallet_privkey) = super::signals::WALLET_STATE
+            .read()
+            .as_ref()
+            .and_then(|w| w.privkey.clone())
+            && let Ok(sk) = cdk::nuts::SecretKey::from_hex(&wallet_privkey) {
+                our_pubkeys.push(sk.public_key());
+            }
         token_data
             .proofs
             .first()
@@ -102,11 +111,10 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
                     c.pubkeys()
                         .and_then(|pks| pks.first().cloned())
                         .map(|pk| {
-                            let is_ours = our_pubkey.as_ref().is_some_and(|ours| {
-                                ours.to_hex() == pk.to_hex()
-                            });
+                            let pk_hex = pk.to_hex();
+                            let is_ours = our_pubkeys.iter().any(|ours| ours.to_hex() == pk_hex);
                             P2PKLockInfo {
-                                lock_pubkey_hex: pk.to_hex(),
+                                lock_pubkey_hex: pk_hex,
                                 is_ours,
                                 is_p2bk: has_p2bk,
                             }
@@ -151,7 +159,6 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
     })
 }
 /// Receive ecash from a token string (default options - no DLEQ verification)
-#[allow(dead_code)]
 pub async fn receive_tokens(token_string: String) -> Result<u64, String> {
     receive_tokens_with_options(token_string, ReceiveTokensOptions::default()).await
 }
@@ -262,8 +269,8 @@ pub async fn receive_tokens_with_options(
     let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
     match super::keyset::wallet_keyset_infos(&wallet).await {
         Ok(keysets) => {
-            if let Ok(proofs) = token.proofs(&keysets) {
-                if let Some(first_proof) = proofs.first() {
+            if let Ok(proofs) = token.proofs(&keysets)
+                && let Some(first_proof) = proofs.first() {
                     let keyset_id = first_proof.keyset_id;
                     if let Some(keyset_info) = keysets.iter().find(|k| k.id == keyset_id) {
                         if !keyset_info.active {
@@ -276,7 +283,6 @@ pub async fn receive_tokens_with_options(
                         log::warn!("Keyset {} not found on mint {}", keyset_id, mint_url);
                     }
                 }
-            }
         }
         Err(e) => {
             log::debug!("Could not fetch keysets to verify status: {}", e);
@@ -288,15 +294,15 @@ pub async fn receive_tokens_with_options(
         "Using {} P2PK signing keys for receive",
         p2pk_signing_keys.len()
     );
-    if log::log_enabled!(log::Level::Debug) {
-        if let Ok(keysets) = super::keyset::wallet_keyset_infos(&wallet).await {
-            if let Ok(proofs) = token.proofs(&keysets) {
+    if log::log_enabled!(log::Level::Debug)
+        && let Ok(keysets) = super::keyset::wallet_keyset_infos(&wallet).await
+            && let Ok(proofs) = token.proofs(&keysets) {
                 for proof in &proofs {
                     use cdk::nuts::SpendingConditions;
                     let spending_conditions: Option<SpendingConditions> =
                         (&proof.secret).try_into().ok();
-                    if let Some(conditions) = spending_conditions {
-                        if let Some(pubkeys) = conditions.pubkeys() {
+                    if let Some(conditions) = spending_conditions
+                        && let Some(pubkeys) = conditions.pubkeys() {
                             for pubkey in pubkeys {
                                 log::debug!(
                                     "Token P2PK locked to pubkey: {}",
@@ -304,17 +310,19 @@ pub async fn receive_tokens_with_options(
                                 );
                             }
                         }
-                    }
                 }
             }
-        }
-    }
     if !options.preimages.is_empty() {
         log::info!(
             "Using {} HTLC preimages for receive (NUT-14)",
             options.preimages.len()
         );
     }
+    let pre_receive_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
     let receive_opts = ReceiveOptions {
         p2pk_signing_keys,
         preimages: options.preimages.clone(),
@@ -363,16 +371,22 @@ pub async fn receive_tokens_with_options(
         }
     };
     log::info!("Received {} sats", u64::from(amount_received));
-    let new_proofs = wallet
+    let all_unspent_proofs = wallet
         .get_unspent_proofs()
         .await
         .map_err(|e| format!("Failed to get proofs: {}", e))?;
+    // Publish ONLY newly received proofs so we never duplicate pre-existing
+    // unspent proofs across multiple NIP-60 kind-7375 token events.
+    let new_proofs: Vec<_> = all_unspent_proofs
+        .into_iter()
+        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
+        .collect();
     let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
     let event_id =
         super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
     log::info!("Queued token event: {}", event_id);
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.push(TokenData {
@@ -380,7 +394,7 @@ pub async fn receive_tokens_with_options(
             mint: mint_url.clone(),
             unit: "sat".to_string(),
             proofs: proof_data.clone(),
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         });
         register_proofs_in_event_map(&event_id, &proof_data);
         super::signals::update_wallet_balances();
@@ -395,5 +409,86 @@ pub async fn receive_tokens_with_options(
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync WalletRepository state after receive: {}", e);
     }
+    Ok(amount)
+}
+
+/// Receive pre-witnessed CDK [`Proof`](cdk::nuts::Proof)s into the wallet using
+/// additional P2PK signing keys (e.g. a Mostro trade secret key to complete a
+/// 2-of-3 Cashu escrow swap alongside the counterparty's or daemon's witness
+/// signature, or post-locktime seller recovery).
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub async fn receive_proofs_with_extra_keys(
+    mint_url: &str,
+    cdk_proofs: Vec<cdk::nuts::Proof>,
+    extra_signing_keys: Vec<cdk::nuts::SecretKey>,
+    memo: Option<String>,
+) -> Result<u64, String> {
+    let mint_url = normalize_mint_url(mint_url);
+    if !cashu_cdk_bridge::has_mint(&mint_url).await {
+        super::mint_mgmt::validate_mint_for_wallet(&mint_url).await?;
+    }
+    let _lock_guard = try_acquire_mint_lock(&mint_url)
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
+    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
+    let pre_receive_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
+
+    let mut p2pk_signing_keys = collect_p2pk_signing_keys().await;
+    p2pk_signing_keys.extend(extra_signing_keys);
+    let receive_opts = cdk::wallet::ReceiveOptions {
+        p2pk_signing_keys,
+        ..Default::default()
+    };
+    let amount_received = wallet
+        .receive_proofs(cdk_proofs, receive_opts, memo, None)
+        .await
+        .map_err(|e| format!("Failed to sweep Cashu escrow proofs: {e}"))?;
+    let amount = u64::from(amount_received);
+
+    let all_unspent_proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .map_err(|e| format!("Failed to read swept proofs: {e}"))?;
+    let new_proofs: Vec<ProofData> = all_unspent_proofs
+        .iter()
+        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
+        .map(cdk_proof_to_proof_data)
+        .collect();
+    if !new_proofs.is_empty() {
+        let event_id = match super::events::publish_token_event(
+            &mint_url,
+            "sat",
+            &new_proofs,
+            vec![],
+            None,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!("Cashu escrow sweep NIP-60 publish failed ({amount} sats): {e}");
+                format!("pending_{}", uuid::Uuid::new_v4())
+            }
+        };
+        {
+            let store = WALLET_TOKENS.resolve();
+            let mut data = store.data();
+            let mut tokens = data.write();
+            tokens.push(TokenData {
+                event_id: event_id.clone(),
+                mint: mint_url.clone(),
+                unit: "sat".to_string(),
+                proofs: new_proofs.clone(),
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+            register_proofs_in_event_map(&event_id, &new_proofs);
+            super::signals::update_wallet_balances();
+        }
+        let _ = super::events::create_history_event("in", amount, vec![event_id], vec![]).await;
+    }
+    let _ = cashu_cdk_bridge::sync_wallet_state().await;
     Ok(amount)
 }

@@ -53,16 +53,7 @@ pub fn StoryAuthorName(pubkey: String) -> Element {
 }
 
 pub fn short_key(pubkey: &str) -> String {
-    let len = pubkey.chars().count();
-    if len > 12 {
-        format!(
-            "{}…{}",
-            &pubkey[..6],
-            &pubkey[len - 6..]
-        )
-    } else {
-        pubkey.to_string()
-    }
+    nostrblue_protocol::format::truncate_mid(pubkey, 6, 6, "…")
 }
 
 /// First letter of a profile's name, for the avatar fallback.

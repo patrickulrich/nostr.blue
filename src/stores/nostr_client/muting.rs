@@ -3,11 +3,22 @@
 //! Functions for muting posts, blocking users, and reporting content (NIP-51, NIP-56).
 use super::fetching::{fetch_events_aggregated, get_client};
 use super::signals::HAS_SIGNER;
-use crate::stores::replaceable_publish::{ListMutation, publish_verified_replaceable};
+use crate::stores::replaceable_publish::{
+    ListMutation, publish_verified_private_list_mutation,
+};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static BLOSSOM_SERVERS_PROVIDER: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+/// Register the callback that returns the active Blossom servers for BUD-09
+/// blob reports without coupling `nostr_client` upward to `blossom_store`.
+pub fn set_blossom_servers_provider(provider: fn() -> Vec<String>) {
+    let _ = BLOSSOM_SERVERS_PROVIDER.set(provider);
+}
 /// Fetch the mute list (kind 10000) from relays
 /// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
 ///
@@ -58,15 +69,9 @@ async fn fetch_mute_list(fresh: bool) -> std::result::Result<Option<nostr::event
         }
     }
 }
-/// Get all muted event IDs
+/// Get all muted event IDs (both public and NIP-44/NIP-04 private entries)
 pub async fn get_muted_posts() -> std::result::Result<Vec<String>, String> {
-    match fetch_mute_list(false).await? {
-        Some(event) => {
-            let muted_posts: Vec<String> = event.tags.event_ids().map(|id| id.to_hex()).collect();
-            Ok(muted_posts)
-        }
-        None => Ok(Vec::new()),
-    }
+    Ok(get_mute_list_data().await?.muted_posts.into_iter().collect())
 }
 /// Get muted posts, blocked users and muted words in a single fetch.
 ///
@@ -96,7 +101,18 @@ fn absorb_tag(data: &mut MuteListData, tag: &nostr::event::Tag) {
         }
         "word" => {
             if let Some(word) = tag.content() {
-                data.muted_words.insert(word.to_string());
+                let trimmed = word.trim();
+                if !trimmed.is_empty() {
+                    data.muted_words.insert(trimmed.to_string());
+                }
+            }
+        }
+        "t" => {
+            if let Some(hashtag) = tag.content() {
+                let normalized = hashtag.trim().trim_start_matches('#');
+                if !normalized.is_empty() {
+                    data.muted_words.insert(normalized.to_string());
+                }
             }
         }
         _ => {}
@@ -117,7 +133,21 @@ pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
                             absorb_tag(&mut data, tag);
                         }
                     }
-                    Err(e) => log::debug!("Mute list content is not a readable private list: {e}"),
+                    Err(e) => {
+                        let requires_signer = dioxus::dioxus_core::Runtime::try_current()
+                            .is_some()
+                            && crate::stores::auth_store::AUTH_STATE
+                                .peek()
+                                .login_method
+                                .as_ref()
+                                .is_some_and(crate::stores::auth_store::LoginMethod::requires_signer);
+                        if requires_signer {
+                            return Err(format!(
+                                "Failed to decrypt private mute list entries: {e}"
+                            ));
+                        }
+                        log::debug!("Mute list content is not a readable private list: {e}");
+                    }
                 }
             }
             Ok(data)
@@ -158,12 +188,12 @@ pub async fn is_post_muted(event_id: String) -> std::result::Result<bool, String
 /// The user's mute list kind (NIP-51).
 const MUTE_LIST_KIND: nostr::event::Kind = nostr::event::Kind::MuteList;
 
-/// Apply one change to the user's mute list through the verified-publish
-/// helper: the change is applied to the newest version of the list, every
-/// tag it does not name and the `content` are kept verbatim, and nothing is
-/// published when the current version cannot be established.
+/// Apply one change to the user's mute list through the private-by-default
+/// verified-publish helper: additions are NIP-44 encrypted into `content`,
+/// removals strip matching entries from both public `tags` and private
+/// `content`, and unknown public/private tags are kept verbatim.
 async fn mutate_mute_list(mutation: ListMutation) -> std::result::Result<(), String> {
-    publish_verified_replaceable(
+    publish_verified_private_list_mutation(
         MUTE_LIST_KIND,
         None,
         mutation,
@@ -193,10 +223,14 @@ fn tag_names_pubkey(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> 
 }
 
 fn tag_names_word(tag: &nostr::event::Tag, word: &str) -> bool {
-    tag.kind() == "word" && tag.content().is_some_and(|w| w.eq_ignore_ascii_case(word))
+    let target = word.trim().trim_start_matches('#');
+    (tag.kind() == "word" || tag.kind() == "t")
+        && tag
+            .content()
+            .is_some_and(|w| w.trim().trim_start_matches('#').eq_ignore_ascii_case(target))
 }
 
-/// Mute a post (add to mute list kind 10000)
+/// Mute a post (add to mute list kind 10000 as a private NIP-44 entry)
 /// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
 pub async fn mute_post(event_id: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
@@ -205,9 +239,13 @@ pub async fn mute_post(event_id: String) -> std::result::Result<(), String> {
     log::info!("Muting post: {}", event_id);
     let target_event_id =
         nostr::event::EventId::parse(&event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::event(target_event_id))).await
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::event(target_event_id),
+        move |tag| tag_names_event(tag, &target_event_id),
+    ))
+    .await
 }
-/// Unmute a post (remove from mute list)
+/// Unmute a post (remove from both public and private entries of mute list)
 pub async fn unmute_post(event_id: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -219,16 +257,9 @@ pub async fn unmute_post(event_id: String) -> std::result::Result<(), String> {
     mutate_mute_list(ListMutation::remove_where(move |tag| tag_names_event(tag, &target_event_id)))
         .await
 }
-/// Get all blocked user pubkeys
+/// Get all blocked user pubkeys (both public and NIP-44/NIP-04 private entries)
 pub async fn get_blocked_users() -> std::result::Result<Vec<String>, String> {
-    match fetch_mute_list(false).await? {
-        Some(event) => {
-            let blocked_users: Vec<String> =
-                event.tags.public_keys().map(|pk| pk.to_hex()).collect();
-            Ok(blocked_users)
-        }
-        None => Ok(Vec::new()),
-    }
+    Ok(get_mute_list_data().await?.blocked_users.into_iter().collect())
 }
 /// Check if a user is blocked using cached data (synchronous, O(1))
 pub fn is_user_blocked_cached(
@@ -244,7 +275,7 @@ pub async fn is_user_blocked(pubkey: String) -> std::result::Result<bool, String
     let blocked_users = get_blocked_users().await?;
     Ok(blocked_users.contains(&normalized_pubkey))
 }
-/// Block a user (adds to mute list and publishes)
+/// Block a user (adds to mute list kind 10000 as a private NIP-44 entry)
 pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -253,9 +284,13 @@ pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     log::info!("Blocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::public_key(target_pubkey))).await
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::public_key(target_pubkey),
+        move |tag| tag_names_pubkey(tag, &target_pubkey),
+    ))
+    .await
 }
-/// Unblock a user (remove from mute list)
+/// Unblock a user (remove from both public and private entries of mute list)
 pub async fn unblock_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -271,15 +306,8 @@ pub async fn get_muted_words() -> std::result::Result<Vec<String>, String> {
     Ok(get_mute_list_data().await?.muted_words.into_iter().collect())
 }
 
-#[allow(dead_code)]
-pub fn is_word_muted(word: &str, muted_words: &HashSet<String>) -> bool {
-    let word_lower = word.to_lowercase();
-    muted_words
-        .iter()
-        .any(|w| w.to_lowercase() == word_lower)
-}
 
-/// Mute a word or phrase (NIP-51 `word` tag)
+/// Mute a word or phrase (NIP-51 `word` tag, stored privately via NIP-44)
 pub async fn mute_word(word: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -289,7 +317,12 @@ pub async fn mute_word(word: String) -> std::result::Result<(), String> {
         return Err("Word cannot be empty".to_string());
     }
     log::info!("Muting word: {}", word);
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::custom("word", vec![word]))).await
+    let check_word = word.clone();
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::custom("word", vec![word]),
+        move |tag| tag_names_word(tag, &check_word),
+    ))
+    .await
 }
 
 /// Unmute a word or phrase
@@ -322,12 +355,34 @@ const NIP56_REPORT_TYPES: &[&str] = &[
 /// When `blob_hashes` is non-empty (BUD-09), the report also carries `x`
 /// tags for the referenced Blossom blobs and is additionally `PUT` to the
 /// `/report` endpoint of every configured Blossom server.
+#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
 pub async fn report_post(
     event_id: String,
     author_pubkey: String,
     report_type: String,
     details: Option<String>,
     blob_hashes: Vec<String>,
+) -> std::result::Result<String, String> {
+    report_post_with_extra_tags(
+        event_id,
+        author_pubkey,
+        report_type,
+        details,
+        blob_hashes,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Report a post with optional extra Nostr tags (e.g. `["a", community_a_tag]`
+/// for NIP-72 community-scoped reports).
+pub async fn report_post_with_extra_tags(
+    event_id: String,
+    author_pubkey: String,
+    report_type: String,
+    details: Option<String>,
+    blob_hashes: Vec<String>,
+    extra_tags: Vec<nostr::event::Tag>,
 ) -> std::result::Result<String, String> {
     let client = get_client().ok_or("Client not initialized")?;
     super::fetching::ensure_relays_ready(&client).await;
@@ -354,11 +409,11 @@ pub async fn report_post(
     let target_pubkey =
         PublicKey::parse(&author_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let report = Report::from_str(&report_type).unwrap_or(Report::Other);
+    // Per NIP-56, note/event reports carry an unmarked `p` tag identifying the
+    // reported note's author alongside the marked `e` tag. Marking `p` with the
+    // report type misattributes a post report as a profile-level report.
     let tags = vec![
-        Tag::from(nostr::nips::nip56::Nip56Tag::PublicKey {
-            public_key: target_pubkey,
-            report: report.clone(),
-        }),
+        Tag::public_key(target_pubkey),
         Tag::from(nostr::nips::nip56::Nip56Tag::Event {
             id: target_event_id,
             report,
@@ -372,11 +427,13 @@ pub async fn report_post(
             tags.push(Tag::custom("x", vec![hash.clone(), report_type.clone()]));
         }
     }
+    tags.extend(extra_tags);
     let content = details.unwrap_or_default();
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(1984), content).tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign report: {}", e))?;
+    crate::stores::social::wot_store::ingest_live_report(&event);
     let event_id = event.id.to_hex();
     // BUD-09: fan the signed report out to every configured Blossom server.
     if !blob_hashes.is_empty() {
@@ -386,13 +443,19 @@ pub async fn report_post(
         // runs outside the Dioxus runtime — a GlobalSignal read there panics
         // ("Must be called from inside a Dioxus runtime"). The closure below
         // must only touch plain values.
-        let servers = crate::stores::media::blossom_store::get_servers();
+        let servers = BLOSSOM_SERVERS_PROVIDER
+            .get()
+            .map(|f| f())
+            .unwrap_or_default();
         crate::platform::spawn::spawn_detached(async move {
             for server in servers {
                 let Ok(url) = nostr::types::Url::parse(&server) else {
                     continue;
                 };
-                let client = nostr_blossom::client::BlossomClient::new(url);
+                let Ok(http) = crate::platform::http::http_client_cloned() else {
+                    continue;
+                };
+                let client = nostr_blossom::client::BlossomClient::with_client(url, http);
                 match client.report_blobs(&report_event).await {
                     Ok(()) => log::info!("BUD-09 report accepted by {server}"),
                     Err(e) => log::debug!("BUD-09 report to {server} failed: {e}"),
@@ -407,5 +470,59 @@ pub async fn report_post(
         std::collections::HashMap::new(),
     ).await;
     log::info!("Report queued: {}", event_id);
+    Ok(event_id)
+}
+
+/// Report a user profile (publish NIP-56 kind 1984 event with marked `p` tag).
+///
+/// Immediately ingests the signed report into `wot_store` so the reporter sees
+/// their own warning state without waiting for relay echo.
+pub async fn report_user(
+    target_pubkey: String,
+    report_type: String,
+    details: Option<String>,
+) -> std::result::Result<String, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    super::fetching::ensure_relays_ready(&client).await;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let report_type = report_type.trim().to_lowercase();
+    if report_type.is_empty() {
+        return Err("Report type cannot be empty (NIP-56)".to_string());
+    }
+    if !NIP56_REPORT_TYPES.contains(&report_type.as_str()) {
+        log::warn!(
+            "Unknown NIP-56 report type '{}', proceeding (may be a future type)",
+            report_type
+        );
+    }
+    let normalized = crate::utils::nips::nip19::normalize_pubkey(&target_pubkey)?;
+    log::info!("Reporting user: {} for: {}", normalized, report_type);
+    use nostr::event::{EventBuilder, Kind, Tag};
+    use nostr::key::PublicKey;
+    use nostr::nips::nip56::{Nip56Tag, Report};
+    use std::str::FromStr;
+    let pk = PublicKey::from_hex(&normalized).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let report = Report::from_str(&report_type).unwrap_or(Report::Other);
+    let tags = vec![Tag::from(Nip56Tag::PublicKey {
+        public_key: pk,
+        report,
+    })];
+    let content = details.unwrap_or_default();
+    let builder = EventBuilder::new(Kind::from(1984), content).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign user report: {}", e))?;
+    let event_id = event.id.to_hex();
+    crate::stores::social::wot_store::ingest_live_report(&event);
+    crate::stores::publish_queue::enqueue(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("report".to_string()),
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    log::info!("User report queued: {}", event_id);
     Ok(event_id)
 }

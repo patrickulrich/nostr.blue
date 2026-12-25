@@ -12,10 +12,10 @@
 //! All state is process-global and keyed by `publisher_id` (one entry per
 //! concurrent nest — in practice there's only one).
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Connection configuration captured at join time so we can reconnect without
 /// the caller having to pass everything again.
@@ -37,6 +37,12 @@ enum DesiredState {
 struct SessionState {
     cfg: Option<NestConfig>,
     desired: DesiredState,
+    /// Monotonic generation bumped on every `track_join` / `clear`. Checked
+    /// across every `.await` in `recycle()` so a recycle in flight cannot
+    /// re-open the mic or reconnect after `leave_room()`.
+    generation: u64,
+    /// Per-publisher async mutex serializing concurrent `recycle()` calls.
+    recycle_lock: Arc<tokio::sync::Mutex<()>>,
     /// Speaker pubkeys we're subscribed to. Re-issued after a reconnect.
     subs: HashSet<String>,
     /// Set to true when the user has been demoted from speaker. Prevents
@@ -44,19 +50,23 @@ struct SessionState {
     declined_publish: AtomicBool,
 }
 
+static NEXT_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
+
 impl Default for SessionState {
     fn default() -> Self {
         Self {
             cfg: None,
             desired: DesiredState::Off,
+            generation: NEXT_SESSION_GEN.fetch_add(1, Ordering::SeqCst),
+            recycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             subs: HashSet::new(),
             declined_publish: AtomicBool::new(false),
         }
     }
 }
 
-static REGISTRY: Lazy<Mutex<HashMap<String, SessionState>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static REGISTRY: LazyLock<Mutex<HashMap<String, SessionState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn with_state<F, R>(publisher_id: &str, f: F) -> R
 where
@@ -77,6 +87,7 @@ pub fn track_join(publisher_id: &str, cfg: NestConfig, publish: bool) {
         } else {
             DesiredState::Listener
         };
+        s.generation = NEXT_SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     });
 }
 
@@ -99,6 +110,7 @@ pub fn track_unsubscribe(publisher_id: &str, participant_pubkey: &str) {
 /// Set / clear the declined-publish flag. When true, `recycle_as_speaker` will
 /// refuse and fall back to listener mode. Cleared by Phase 1.4's use_effect
 /// when the host re-promotes the user.
+#[cfg(test)]
 pub fn set_declined_publish(publisher_id: &str, value: bool) {
     with_state(publisher_id, |s| {
         s.declined_publish.store(value, Ordering::Relaxed);
@@ -108,74 +120,181 @@ pub fn set_declined_publish(publisher_id: &str, value: bool) {
 /// Snapshot of whether the user is currently in speaker mode (per the last
 /// successful join). The cliff detector and JWT refresh use this to decide
 /// whether to recycle as listener or speaker.
+#[cfg(test)]
 pub fn is_speaker(publisher_id: &str) -> bool {
     with_state(publisher_id, |s| s.desired == DesiredState::Speaker)
+}
+
+/// Snapshot the speaker pubkeys currently tracked for `publisher_id`.
+pub fn tracked_subscriptions(publisher_id: &str) -> Vec<String> {
+    let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(publisher_id)
+        .map(|s| s.subs.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Re-subscribe to a list of speaker pubkeys after a role-swap reconnect
+/// (`leave_room` + `join_room`), recording each successful subscription back
+/// into both reconnect state and `NEST_ROOM.subscribed_pubkeys`.
+pub async fn resubscribe_all(publisher_id: &str, pubkeys: &[String]) {
+    for pk in pubkeys {
+        match super::room::subscribe_to_participant(publisher_id, pk).await {
+            Ok(()) => {
+                crate::stores::social::nest_room_store::mark_subscribed(pk.clone());
+            }
+            Err(e) => {
+                log::warn!("Resubscribe to participant {pk} failed: {e}");
+            }
+        }
+    }
 }
 
 /// Remove all state for a publisher. Called by `room::leave_room`.
 pub fn clear(publisher_id: &str) {
     let mut map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(publisher_id) {
+        state.desired = DesiredState::Off;
+        state.cfg = None;
+        state.generation = NEXT_SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    }
     map.remove(publisher_id);
 }
 
-/// Tear down the current session and re-establish it with the same desired
-/// state and subscriptions. Uses exponential backoff (1s, 2s, 4s ... 30s cap)
-/// matching the existing `join_room_with_retry` policy.
-///
-/// Called by:
-/// - Phase 2.2 cliff detector (when audio frames stop arriving for a speaker)
-/// - Phase 2.4 JWT refresh timer (proactive 540s recycle)
-/// - Phase 2.5 network-change handler
-///
-/// Returns Ok(()) if the session was re-established (or was already Off),
-/// Err with the last error otherwise.
+fn generation_is_current(publisher_id: &str, expected_gen: u64) -> bool {
+    let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(publisher_id).is_some_and(|s| {
+        s.generation == expected_gen && s.desired != DesiredState::Off && s.cfg.is_some()
+    })
+}
+
 pub async fn recycle(publisher_id: &str) -> Result<(), String> {
-    let (cfg, desired, declined, subs) = with_state(publisher_id, |s| {
-        (
-            s.cfg.clone(),
-            s.desired,
-            s.declined_publish.load(Ordering::Relaxed),
-            s.subs.clone(),
-        )
-    });
-    let Some(cfg) = cfg else {
-        return Ok(()); // nothing to recycle
+    let recycle_lock = {
+        let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(publisher_id) {
+            Some(s) if s.cfg.is_some() && s.desired != DesiredState::Off => s.recycle_lock.clone(),
+            _ => return Ok(()),
+        }
     };
-    if desired == DesiredState::Off {
-        return Ok(());
-    }
+    let _serial = recycle_lock.lock().await;
+
+    let (cfg, desired, declined, subs, expected_gen) = {
+        let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(publisher_id) {
+            Some(s) if s.cfg.is_some() && s.desired != DesiredState::Off => (
+                s.cfg.clone().unwrap(),
+                s.desired,
+                s.declined_publish.load(Ordering::Relaxed),
+                s.subs.clone(),
+                s.generation,
+            ),
+            _ => return Ok(()),
+        }
+    };
 
     // Tear down the old session.
     let _ = super::js_disconnect(publisher_id).await;
+    if !generation_is_current(publisher_id, expected_gen) {
+        return Ok(());
+    }
 
     // Decide whether to come back as listener or speaker.
     let want_publish = desired == DesiredState::Speaker && !declined;
 
-    // Re-join with retry (exponential backoff is handled inside).
-    super::js_init(publisher_id).await?;
-    let jwt = super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish).await?;
-    super::js_connect(
-        publisher_id,
-        &cfg.auth_url,
-        &cfg.relay_url,
-        &cfg.namespace,
-        &jwt,
-        &cfg.my_pubkey,
-    )
-    .await?;
+    // Re-join with exponential backoff retry (1s, 2s, 4s; up to 3 attempts).
+    const MAX_RETRIES: u32 = 3;
+    let mut last_err = String::new();
+    let mut connected = false;
+    for attempt in 0..MAX_RETRIES {
+        if attempt > 0 {
+            let delay_ms = (1000u64 * (1u64 << (attempt - 1))).min(8_000) as u32;
+            crate::platform::timer::sleep_ms(delay_ms).await;
+        }
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        if let Err(e) = super::js_init(publisher_id).await {
+            last_err = e;
+            continue;
+        }
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        let jwt = match super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish)
+            .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                last_err = e;
+                let _ = super::js_disconnect(publisher_id).await;
+                continue;
+            }
+        };
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        match super::js_connect(
+            publisher_id,
+            &cfg.auth_url,
+            &cfg.relay_url,
+            &cfg.namespace,
+            &jwt,
+            &cfg.my_pubkey,
+        )
+        .await
+        {
+            Ok(()) => {
+                connected = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                let _ = super::js_disconnect(publisher_id).await;
+            }
+        }
+    }
+    if !connected {
+        return Err(if last_err.is_empty() {
+            "Reconnect failed".to_string()
+        } else {
+            last_err
+        });
+    }
+    if !generation_is_current(publisher_id, expected_gen) {
+        let _ = super::js_disconnect(publisher_id).await;
+        return Ok(());
+    }
 
-    // If speaker mode, restart publishing.
-    if want_publish {
+    // Re-check declined_publish & generation right before opening microphone.
+    let still_speaker = {
+        let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(publisher_id).is_some_and(|s| {
+            s.generation == expected_gen
+                && s.desired == DesiredState::Speaker
+                && !s.declined_publish.load(Ordering::Relaxed)
+        })
+    };
+    if want_publish && still_speaker {
         super::js_publish_audio(publisher_id).await?;
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
     }
 
     // Re-issue all subscriptions.
     for pk in &subs {
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
         let _ = super::js_subscribe_audio(publisher_id, pk).await;
     }
 
     // Update desired state if we fell back from speaker to listener.
-    if desired == DesiredState::Speaker && !want_publish {
+    if desired == DesiredState::Speaker && !want_publish && generation_is_current(publisher_id, expected_gen) {
         with_state(publisher_id, |s| s.desired = DesiredState::Listener);
     }
 

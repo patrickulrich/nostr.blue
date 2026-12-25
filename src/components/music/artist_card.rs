@@ -106,12 +106,11 @@ pub fn ArtistCard(props: ArtistCardProps) -> Element {
         };
         let stamp = lookup.bump();
         spawn(async move {
-            if let Ok(profile) = profiles::fetch_profile(pubkey).await {
-                if !lookup.is_stale(stamp) {
+            if let Ok(profile) = profiles::fetch_profile(pubkey).await
+                && !lookup.is_stale(stamp) {
                     display_name.set(profile.get_display_name());
                     avatar_url.set(profile.picture.clone().filter(|picture| !picture.is_empty()));
                 }
-            }
         });
     }));
     let key = artist_key(&props.artist);

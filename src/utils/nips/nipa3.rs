@@ -68,6 +68,16 @@ impl PayToMethodDef {
             "zcash" => Some(format!("zcash:{addr}")),
             "nano" => Some(format!("nano:{addr}")),
             "solana" => Some(format!("solana:{addr}")),
+            "scruple" => Some(format!("scruple:{addr}")),
+            "bitcoincash" => {
+                if let Ok(norm) = nostrblue_protocol::bch_tips::normalize_cashaddr(addr) {
+                    Some(norm)
+                } else if addr.to_ascii_lowercase().starts_with("bitcoincash:") {
+                    Some(addr.to_string())
+                } else {
+                    Some(format!("bitcoincash:{addr}"))
+                }
+            }
             "cashme" => {
                 let handle = strip_handle(addr);
                 Some(format!("https://cash.app/${handle}"))
@@ -107,6 +117,8 @@ impl PayToMethodDef {
             "zcash" => is_zcash_address(addr),
             "nano" => is_nano_address(addr),
             "solana" => is_solana_address(addr),
+            "scruple" => nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr),
+            "bitcoincash" => nostrblue_protocol::bch_tips::is_valid_cashaddr(addr),
             "cashme" | "venmo" | "paypal" | "revolut" => is_payment_handle(addr),
             "bip352" => is_silent_payment_code(addr),
             "bip353" => is_handle_domain(addr),
@@ -125,6 +137,8 @@ pub const PAYMENT_METHODS: &[PayToMethodDef] = &[
     PayToMethodDef { type_key: "zcash", label: "Zcash", ticker: "ZEC", render: RenderKind::Generic, placeholder: "zs1… / u1… (Zcash address)" },
     PayToMethodDef { type_key: "nano", label: "Nano", ticker: "XNO", render: RenderKind::Generic, placeholder: "nano_… (Nano address)" },
     PayToMethodDef { type_key: "solana", label: "Solana", ticker: "SOL", render: RenderKind::Generic, placeholder: "Base58 Solana address" },
+    PayToMethodDef { type_key: "scruple", label: "Scruple", ticker: "XSL", render: RenderKind::Generic, placeholder: "xsl1p… (Scruple L1 address)" },
+    PayToMethodDef { type_key: "bitcoincash", label: "Bitcoin Cash", ticker: "BCH", render: RenderKind::Generic, placeholder: "bitcoincash:q…" },
     PayToMethodDef { type_key: "cashme", label: "Cash App", ticker: "Cash App", render: RenderKind::Generic, placeholder: "$cashtag" },
     PayToMethodDef { type_key: "venmo", label: "Venmo", ticker: "Venmo", render: RenderKind::Generic, placeholder: "@username" },
     PayToMethodDef { type_key: "paypal", label: "PayPal", ticker: "PayPal", render: RenderKind::Generic, placeholder: "PayPal.me username" },
@@ -144,6 +158,8 @@ fn canonical_alias(type_str: &str) -> Option<&'static str> {
         "zec" => Some("zcash"),
         "xno" | "xrb" => Some("nano"),
         "sol" => Some("solana"),
+        "xsl" => Some("scruple"),
+        "bch" => Some("bitcoincash"),
         "cashapp" => Some("cashme"),
         "sp" | "silentpayments" => Some("bip352"),
         "bip353" | "dns" => Some("bip353"),
@@ -372,14 +388,13 @@ fn strip_handle(address: &str) -> &str {
 
 fn is_bitcoin_address(address: &str) -> bool {
     // Mainnet on-chain address (base58, bech32, bech32m).
-    if let Ok(unchecked) = bitcoin::Address::from_str(address) {
-        if unchecked
+    if let Ok(unchecked) = bitcoin::Address::from_str(address)
+        && unchecked
             .require_network(bitcoin::Network::Bitcoin)
             .is_ok()
         {
             return true;
         }
-    }
     // BIP-352 silent payment codes are also valid bitcoin targets.
     is_silent_payment_code(address)
 }
@@ -746,5 +761,48 @@ mod tests {
         assert_eq!(event.kind.as_u16(), KIND_PAYMENT_TARGETS);
         assert_eq!(parse_payto_targets(&event), targets);
         assert!(event.tags.iter().any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("alt")));
+    }
+
+    #[test]
+    fn scruple_alias_uri_and_validation() {
+        assert_eq!(normalize_type("XSL"), "scruple");
+        let def = method_for("xsl").expect("scruple method exists");
+        assert_eq!(def.type_key, "scruple");
+        assert_eq!(def.ticker, "XSL");
+        let valid_addr = "xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93";
+        // Confirm URI formation & validator delegation (non-empty Bech32m invalid checksum fails)
+        assert!(!def.validate("not-a-scruple-address"));
+        let t = PayToTarget {
+            payto_type: "scruple".into(),
+            address: valid_addr.into(),
+        };
+        assert_eq!(uri_for(&t).as_deref(), Some("scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93"));
+    }
+
+    #[test]
+    fn bitcoincash_alias_uri_and_validation() {
+        assert_eq!(normalize_type("BCH"), "bitcoincash");
+        let def = method_for("bch").expect("bitcoincash method exists");
+        assert_eq!(def.type_key, "bitcoincash");
+        assert_eq!(def.ticker, "BCH");
+
+        let bare = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
+        let full = "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
+        assert!(def.validate(full));
+        assert!(def.validate(bare));
+        assert!(!def.validate("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+        assert!(!def.validate("ecash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603"));
+
+        // Single bitcoincash: prefix guaranteed whether stored bare or prefixed.
+        let t_full = PayToTarget {
+            payto_type: "bitcoincash".into(),
+            address: full.into(),
+        };
+        let t_bare = PayToTarget {
+            payto_type: "bitcoincash".into(),
+            address: bare.into(),
+        };
+        assert_eq!(uri_for(&t_full).as_deref(), Some(full));
+        assert_eq!(uri_for(&t_bare).as_deref(), Some(full));
     }
 }

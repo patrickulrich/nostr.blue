@@ -37,15 +37,10 @@ pub fn ScriptureAudioMenu(
                 VolumeIcon { class: "w-4 h-4".to_string() }
             }
             if is_open() {
-                // A press anywhere else closes the menu; it is a menu, not a dialog.
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-                div { class: "absolute right-0 mt-2 w-56 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
+                crate::components::ActionMenuPanel {
+                    label: heading.clone(),
+                    is_open,
+                    class: Some("absolute right-0 mt-2 w-56 bg-background border border-border rounded-lg shadow-lg z-50 py-1".to_string()),
                     p { class: "px-4 py-1.5 text-xs font-medium text-muted-foreground uppercase tracking-wide", "{heading}" }
                     div { class: "h-px bg-border mx-2 my-1" }
                     for voice in voices.iter() {

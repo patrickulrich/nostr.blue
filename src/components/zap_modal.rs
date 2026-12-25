@@ -2,6 +2,11 @@ use crate::services::lnurl;
 use crate::stores::nostr_client::get_client;
 #[cfg(feature = "cashu")]
 use crate::stores::cashu;
+#[cfg(feature = "scruple")]
+use crate::stores::scruple;
+#[cfg(feature = "bch")]
+use crate::stores::bch;
+use crate::services::payments::asset::PaymentAsset;
 use crate::components::LightningInvoicePanel;
 use crate::platform::lightning;
 use crate::stores::publish_queue::signing::sign_event_builder_with_signer;
@@ -9,10 +14,10 @@ use crate::stores::{nwc_store, settings_store, signer};
 use crate::utils::nips::dip03::{self, ZapVisibility};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
-use nostr::prelude::{EventId, PublicKey, RelayUrl};
+use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
+use nostr::prelude::{EventId, PublicKey, RelayUrl, Tag};
 use std::time::Duration;
-#[cfg(feature = "cashu")]
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::{DialogDescription, DialogTitle};
 use crate::components::{ZapVisibilitySelector, Modal};
@@ -33,15 +38,14 @@ async fn collect_zap_relays(relay_hints: Option<&Vec<String>>) -> Vec<RelayUrl> 
         }
     }
 
-    if relays.is_empty() {
-        if let Some(client) = get_client() {
+    if relays.is_empty()
+        && let Some(client) = get_client() {
             for relay in client.relays().await.into_keys() {
                 if relays.iter().all(|existing| existing != &relay) {
                     relays.push(relay);
                 }
             }
         }
-    }
 
     relays.truncate(MAX_RELAYS);
     relays
@@ -84,18 +88,54 @@ async fn zap_with_nwc(
     mut loading: Signal<bool>,
 ) -> Result<bool, String> {
     check_zap_invoice(invoice, amount_msats, zap_request_json)?;
-    match nwc_store::pay_invoice(invoice.to_string()).await {
-        Ok(_) => {
+    match nwc_store::pay_invoice_verified(invoice.to_string()).await {
+        nwc_store::NwcPayOutcome::Paid { .. } => {
             log::info!("NWC payment successful");
             loading.set(false);
             zap_sent(&toast, "Nostr Wallet Connect");
             Ok(true)
         }
-        Err(e) => {
-            log::warn!("NWC payment failed: {}", e);
+        nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+            loading.set(false);
+            Err(msg)
+        }
+        nwc_store::NwcPayOutcome::Failed(e) => {
+            log::warn!("NWC payment failed (safe to fall back): {}", e);
             Ok(false)
         }
     }
+}
+
+/// Clamp a requested satoshi zap amount into optional `[min, max]` bounds,
+/// ensuring at least 1 sat when `min` is unset or 0.
+pub(crate) fn clamp_zap_amount(requested: u64, min: Option<u64>, max: Option<u64>) -> u64 {
+    let floor = min.unwrap_or(1).max(1);
+    let mut amt = requested.max(floor);
+    if let Some(ceiling) = max
+        && ceiling >= floor {
+            amt = amt.min(ceiling);
+        }
+    amt
+}
+
+/// Validate a zap amount in satoshis against optional `[min, max]` bounds.
+pub(crate) fn validate_zap_amount(
+    amount: u64,
+    min: Option<u64>,
+    max: Option<u64>,
+) -> Result<(), String> {
+    if amount == 0 {
+        return Err("Zap amount must be at least 1 sat".to_string());
+    }
+    if let Some(floor) = min
+        && amount < floor {
+            return Err(format!("Amount must be at least {floor} sats"));
+        }
+    if let Some(ceiling) = max
+        && amount > ceiling {
+            return Err(format!("Amount must be at most {ceiling} sats"));
+        }
+    Ok(())
 }
 
 #[derive(Props, Clone, PartialEq)]
@@ -109,17 +149,60 @@ pub struct ZapModalProps {
     pub initial_amount: Option<u64>,
     #[props(default)]
     pub relay_hints: Option<Vec<String>>,
+    /// Extra tags attached to the outer kind-9734 zap request across all
+    /// visibilities (e.g. `["poll_option", "0"]` for kind-6969 zap polls).
+    #[props(default)]
+    pub extra_tags: Vec<Tag>,
+    /// Optional inclusive minimum satoshi amount enforced by the modal.
+    #[props(default)]
+    pub min_amount: Option<u64>,
+    /// Optional inclusive maximum satoshi amount enforced by the modal.
+    #[props(default)]
+    pub max_amount: Option<u64>,
+    /// When `true`, forces NIP-57 Lightning zaps only — suppresses Cashu
+    /// nutzaps and generic NIP-A3 chips so verifiable kind-9735 receipts are
+    /// always produced.
+    #[props(default = false)]
+    pub lightning_only: bool,
+    /// Optional subtitle shown beneath the modal title (e.g. chosen poll option).
+    #[props(default)]
+    pub subtitle: Option<String>,
+    /// Optional NIP-57 zap splits parsed from the target event's `zap` tags.
+    #[props(default)]
+    pub zap_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit>,
+    /// Optional ZapRaiser goal in satoshis parsed from the target event's `zapraiser` tag.
+    #[props(default)]
+    pub zapraiser_target_sats: Option<u64>,
+    /// Current satoshis raised toward the ZapRaiser goal.
+    #[props(default = 0)]
+    pub zapraiser_raised_sats: u64,
+    /// Optional NIP-33 coordinate (`kind:pubkey:d-tag`) for addressable targets (e.g. articles).
+    #[props(default)]
+    pub target_coordinate: Option<String>,
+    /// Optional target Nostr event kind (forwarded in `k` tag for Scruple & BCH Tips).
+    #[props(default)]
+    pub target_kind: Option<u16>,
+    /// Optional asset tab to focus immediately on open (e.g. clicking an emerald BCH chip).
+    #[props(default)]
+    pub initial_asset: Option<PaymentAsset>,
+    /// Optional callback invoked after payment completes (before closing).
+    #[props(default)]
+    pub on_success: Option<EventHandler<()>>,
     pub on_close: EventHandler<()>,
 }
 #[component]
 pub fn ZapModal(props: ZapModalProps) -> Element {
     let open = use_signal(|| true);
-    let initial_amount = props.initial_amount.unwrap_or(21);
-    let initial_custom_amount = props
-        .initial_amount
-        .filter(|amount| !PRESET_AMOUNTS.contains(amount))
-        .map(|amount| amount.to_string())
-        .unwrap_or_default();
+    let initial_amount = clamp_zap_amount(
+        props.initial_amount.unwrap_or(21),
+        props.min_amount,
+        props.max_amount,
+    );
+    let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+        String::new()
+    } else {
+        initial_amount.to_string()
+    };
     let mut zap_amount = use_signal(|| initial_amount);
     let mut custom_amount = use_signal(|| initial_custom_amount.clone());
     // NIP-A3 payment targets: generic methods render a QR/copy panel in
@@ -131,6 +214,9 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
+    let mut split_invoices = use_signal(Vec::<(String, u64, String)>::new);
+    // Optional per-zap wallet override (`None` = use user's enabled rails in priority order).
+    let mut selected_wallet_override = use_signal(|| None::<String>);
     let webln_available = lightning::webln_available();
     let toast = consume_toast();
     #[cfg(feature = "cashu")]
@@ -139,14 +225,58 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut checking_nutzap = use_signal(|| false);
     #[cfg(feature = "cashu")]
     let nutzap_request_version = use_stale_guard();
+    #[cfg(feature = "scruple")]
+    let mut scruple_tip_config =
+        use_signal(|| None::<nostrblue_protocol::scruple_tips::ScrupleTipConfig>);
+    #[cfg(feature = "scruple")]
+    let scruple_config_guard = use_stale_guard();
+    #[cfg(feature = "scruple")]
+    let mut scruple_mode = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_amount_grains = use_signal(|| 100_000u64);
+    #[cfg(feature = "scruple")]
+    let mut scruple_custom_input = use_signal(String::new);
+    #[cfg(feature = "scruple")]
+    let mut scruple_in_xsl = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_anonymous = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_sending = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_error = use_signal(|| None::<String>);
+    let mut bch_mode = use_signal(|| {
+        !props.lightning_only && props.initial_asset == Some(PaymentAsset::BchSats)
+    });
+    let mut bch_amount_sats = use_signal(|| 5_000u64);
+    let mut bch_custom_input = use_signal(String::new);
+    let mut bch_in_bch = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let mut bch_recipient_info = use_signal(|| None::<bch::BchRecipientInfo>);
+    #[cfg(feature = "bch")]
+    let bch_addr_guard = use_stale_guard();
+    #[cfg(feature = "bch")]
+    let mut bch_loading_addr = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let mut bch_anonymous = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let mut bch_sending = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let mut bch_error = use_signal(|| None::<String>);
     {
         let initial_amount_prop = props.initial_amount;
-        use_effect(use_reactive!(|initial_amount_prop| {
-            let initial_amount = initial_amount_prop.unwrap_or(21);
-            let initial_custom_amount = initial_amount_prop
-                .filter(|amount| !PRESET_AMOUNTS.contains(amount))
-                .map(|amount| amount.to_string())
-                .unwrap_or_default();
+        let min_amount_prop = props.min_amount;
+        let max_amount_prop = props.max_amount;
+        use_effect(use_reactive!(|initial_amount_prop, min_amount_prop, max_amount_prop| {
+            let initial_amount = clamp_zap_amount(
+                initial_amount_prop.unwrap_or(21),
+                min_amount_prop,
+                max_amount_prop,
+            );
+            let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+                String::new()
+            } else {
+                initial_amount.to_string()
+            };
             zap_amount.set(initial_amount);
             custom_amount.set(initial_custom_amount);
         }));
@@ -154,8 +284,14 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     #[cfg(feature = "cashu")]
     {
         let recipient_pubkey = props.recipient_pubkey.clone();
-        use_effect(use_reactive!(|recipient_pubkey| {
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
             let current_version = nutzap_request_version.bump();
+            if lightning_only {
+                nutzap_mint.set(None);
+                checking_nutzap.set(false);
+                return;
+            }
             let pubkey_snapshot = recipient_pubkey.clone();
             checking_nutzap.set(true);
             nutzap_mint.set(None);
@@ -173,14 +309,90 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             });
         }));
     }
+    #[cfg(feature = "scruple")]
+    {
+        let recipient_pubkey = props.recipient_pubkey.clone();
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
+            let ver = scruple_config_guard.bump();
+            if lightning_only {
+                scruple_tip_config.set(None);
+                scruple_mode.set(false);
+                return;
+            }
+            let pk = recipient_pubkey.clone();
+            scruple_tip_config.set(scruple::peek_tip_config(&pk));
+            spawn(async move {
+                let res = scruple::fetch_tip_config(&pk, false).await;
+                if scruple_config_guard.current() != ver {
+                    return;
+                }
+                if let Ok(cfg) = res {
+                    scruple_tip_config.set(cfg);
+                }
+            });
+        }));
+    }
+    #[cfg(feature = "bch")]
+    {
+        let recipient_pubkey = props.recipient_pubkey.clone();
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
+            let ver = bch_addr_guard.bump();
+            if lightning_only {
+                bch_recipient_info.set(None);
+                bch_mode.set(false);
+                bch_loading_addr.set(false);
+                return;
+            }
+            let pk = recipient_pubkey.clone();
+            bch_recipient_info.set(bch::peek_recipient_info(&pk));
+            bch_loading_addr.set(true);
+            spawn(async move {
+                let res = bch::fetch_recipient_bch_info(&pk, false).await;
+                if bch_addr_guard.current() != ver {
+                    return;
+                }
+                bch_recipient_info.set(res);
+                bch_loading_addr.set(false);
+            });
+        }));
+    }
+    let notify_success = move || {
+        if let Some(cb) = props.on_success {
+            cb.call(());
+        }
+        props.on_close.call(());
+    };
+    let zap_splits_for_view = props.zap_splits.clone();
+    #[cfg(feature = "scruple")]
+    let recipient_pubkey_for_scruple = props.recipient_pubkey.clone();
+    #[cfg(feature = "scruple")]
+    let target_coordinate_for_scruple = props.target_coordinate.clone();
+    #[cfg(feature = "scruple")]
+    let target_kind_for_scruple = props.target_kind;
+    #[cfg(feature = "scruple")]
+    let event_id_for_scruple = props.event_id.clone();
+    let recipient_pubkey_for_bch = props.recipient_pubkey.clone();
+    #[cfg(feature = "bch")]
+    let target_coordinate_for_bch = props.target_coordinate.clone();
+    #[cfg(feature = "bch")]
+    let target_kind_for_bch = props.target_kind;
+    #[cfg(feature = "bch")]
+    let event_id_for_bch = props.event_id.clone();
     let handle_zap = move |_| {
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
         let lud06 = props.lud06.clone();
+        let extra_tags = props.extra_tags.clone();
+        let min_amount = props.min_amount;
+        let max_amount = props.max_amount;
+        #[cfg(feature = "cashu")]
+        let lightning_only = props.lightning_only;
         // NIP-A3: when the profile declares a lightning payment target and
         // no kind-0 lightning address exists, zap the declared target.
-        if lud16.is_none() && lud06.is_none() {
-            if let Some(target) = payto_targets
+        if lud16.is_none() && lud06.is_none()
+            && let Some(target) = payto_targets
                 .read()
                 .iter()
                 .find(|t| crate::utils::nips::nipa3::render_kind_for(t)
@@ -188,16 +400,21 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             {
                 lud16 = Some(target.address.clone());
             }
-        }
         let amount = *zap_amount.read();
+        if let Err(err) = validate_zap_amount(amount, min_amount, max_amount) {
+            error_msg.set(Some(err));
+            return;
+        }
         let message = zap_message.read().clone();
         let visibility = *zap_visibility.read();
         let event_id_str = props.event_id.clone();
         let relay_hints = props.relay_hints.clone();
+        let zap_splits = props.zap_splits.clone();
         let toast_api = toast;
         loading.set(true);
         error_msg.set(None);
         invoice.set(None);
+        split_invoices.set(Vec::new());
         spawn(async move {
             let signer_type = match signer::get_signer() {
                 Some(s) => s,
@@ -205,14 +422,6 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     error_msg.set(Some(
                         "No signer available. Please connect a signer first.".to_string(),
                     ));
-                    loading.set(false);
-                    return;
-                }
-            };
-            let recipient_pubkey = match PublicKey::parse(&recipient_pubkey_str) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    error_msg.set(Some(format!("Invalid recipient pubkey: {}", e)));
                     loading.set(false);
                     return;
                 }
@@ -235,6 +444,183 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 loading.set(false);
                 return;
             }
+            // General NIP-57 zap split / single-recipient zap forwarding flow
+            // (largest-remainder exact sat allocation).
+            if !zap_splits.is_empty() {
+                let allocations =
+                    nostrblue_protocol::zap_splits::compute_zap_split_allocations(&zap_splits, amount);
+                let msg_opt = (!message.is_empty()).then(|| message.clone());
+                let futs = allocations.into_iter().filter(|a| a.amount_sats > 0).map(|alloc| {
+                    let relays_base = relays.clone();
+                    let extra_tags = extra_tags.clone();
+                    let signer_clone = signer_type.clone();
+                    let msg_clone = msg_opt.clone();
+                    async move {
+                        let pk = PublicKey::parse(&alloc.split.pubkey_hex)
+                            .map_err(|e| format!("Invalid split pubkey: {e}"))?;
+                        let profile = crate::stores::profiles::fetch_profile(alloc.split.pubkey_hex.clone())
+                            .await
+                            .ok();
+                        let meta = profile
+                            .as_ref()
+                            .map(crate::stores::profiles::profile_to_metadata);
+                        let label = profile
+                            .as_ref()
+                            .map(|p| p.get_display_name())
+                            .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&alloc.split.pubkey_hex));
+                        let s_lud16 = meta.as_ref().and_then(|m| m.lud16.clone());
+                        let s_lud06 = meta.as_ref().and_then(|m| m.lud06.clone());
+                        if s_lud16.is_none() && s_lud06.is_none() {
+                            return Err(format!("{label}: no Lightning address"));
+                        }
+                        let mut target_relays = relays_base;
+                        if let Some(ref hint) = alloc.split.relay_hint
+                            && let Ok(r) = RelayUrl::parse(hint)
+                                && !target_relays.contains(&r) {
+                                    target_relays.insert(0, r);
+                                    target_relays.truncate(MAX_RELAYS);
+                                }
+                        let (pay_info, amount_msats) = lnurl::prepare_zap(
+                            s_lud16.as_deref(),
+                            s_lud06.as_deref(),
+                            alloc.amount_sats,
+                        )
+                        .await
+                        .map_err(|e| format!("{label}: {e}"))?;
+                        let zap_req = match visibility {
+                            ZapVisibility::Public => {
+                                let builder = lnurl::create_zap_request_unsigned(
+                                    pk,
+                                    target_relays,
+                                    amount_msats,
+                                    msg_clone,
+                                    event_id,
+                                    None,
+                                    &extra_tags,
+                                );
+                                sign_event_builder_with_signer(builder, signer_clone)
+                                    .await
+                                    .map_err(|e| format!("{label}: {e}"))?
+                            }
+                            ZapVisibility::Anonymous => dip03::build_anonymous_zap_request(
+                                pk,
+                                target_relays,
+                                amount_msats,
+                                msg_clone,
+                                event_id,
+                                None,
+                                &extra_tags,
+                            )
+                            .map_err(|e| format!("{label}: {e}"))?,
+                            ZapVisibility::Private => dip03::build_private_zap_request(
+                                pk,
+                                target_relays,
+                                amount_msats,
+                                msg_clone,
+                                event_id,
+                                None,
+                                &extra_tags,
+                            )
+                            .await
+                            .map_err(|e| format!("{label}: {e}"))?,
+                        };
+                        let lnurl_param = if s_lud16.is_some() { None } else { s_lud06.as_deref() };
+                        let inv_resp = lnurl::request_zap_invoice(
+                            &pay_info.callback,
+                            amount_msats,
+                            &zap_req,
+                            lnurl_param,
+                        )
+                        .await
+                        .map_err(|e| format!("{label}: {e}"))?;
+                        let req_json = zap_req.as_json();
+                        check_zap_invoice(&inv_resp.pr, amount_msats, &req_json)
+                            .map_err(|e| format!("{label}: {e}"))?;
+                        Ok::<(String, u64, String), String>((label, alloc.amount_sats, inv_resp.pr))
+                    }
+                });
+
+                let results = futures::future::join_all(futs).await;
+                let mut ready: Vec<(String, u64, String)> = Vec::new();
+                let mut failures: Vec<String> = Vec::new();
+                for res in results {
+                    match res {
+                        Ok(item) => ready.push(item),
+                        Err(e) => failures.push(e),
+                    }
+                }
+                if ready.is_empty() {
+                    error_msg.set(Some(format!(
+                        "Could not generate split invoices: {}",
+                        failures.join("; ")
+                    )));
+                    loading.set(false);
+                    return;
+                }
+                let nwc_available = nwc_store::is_connected();
+                // Do not auto-pay a partial subset when one or more split
+                // recipients failed invoice generation — let the user inspect
+                // the error and confirm paying the surviving invoices manually.
+                if (nwc_available || webln_available) && failures.is_empty() {
+                    let mut paid = 0usize;
+                    let mut unpaid_manual = Vec::new();
+                    for (label, share_sats, pr) in ready {
+                        if nwc_available {
+                            match nwc_store::pay_invoice_verified(pr.clone()).await {
+                                nwc_store::NwcPayOutcome::Paid { .. } => {
+                                    paid += 1;
+                                }
+                                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                                    // Do NOT fall back to manual QR on ambiguous NWC status
+                                    // to avoid double-paying this split recipient.
+                                    failures.push(format!("{label}: {msg}"));
+                                }
+                                nwc_store::NwcPayOutcome::Failed(_) => {
+                                    unpaid_manual.push((label, share_sats, pr));
+                                }
+                            }
+                        } else if lightning::pay_webln(&pr).await.is_ok() {
+                            paid += 1;
+                        } else {
+                            unpaid_manual.push((label, share_sats, pr));
+                        }
+                    }
+                    if unpaid_manual.is_empty() && failures.is_empty() {
+                        loading.set(false);
+                        zap_sent(&toast_api, &format!("split zap ({paid} recipients)"));
+                        notify_success();
+                        return;
+                    }
+                    if paid > 0 {
+                        toast_api.info(
+                            format!("Paid {paid} split recipients"),
+                            ToastOptions::new()
+                                .description("Remaining invoices are shown below.")
+                                .duration(Duration::from_secs(3)),
+                        );
+                    }
+                    if !failures.is_empty() {
+                        error_msg.set(Some(failures.join("; ")));
+                    }
+                    split_invoices.set(unpaid_manual);
+                    loading.set(false);
+                    return;
+                }
+                if !failures.is_empty() {
+                    error_msg.set(Some(failures.join("; ")));
+                }
+                split_invoices.set(ready);
+                loading.set(false);
+                return;
+            }
+            let recipient_pubkey = match PublicKey::parse(&recipient_pubkey_str) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    error_msg.set(Some(format!("Invalid recipient pubkey: {}", e)));
+                    loading.set(false);
+                    return;
+                }
+            };
             let (pay_info, amount_msats) =
                 match lnurl::prepare_zap(lud16.as_deref(), lud06.as_deref(), amount).await {
                     Ok(info) => info,
@@ -258,6 +644,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     );
                     match sign_event_builder_with_signer(builder, signer_type.clone()).await {
                         Ok(event) => event,
@@ -276,6 +663,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     ) {
                         Ok(event) => event,
                         Err(e) => {
@@ -293,6 +681,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     )
                     .await
                     {
@@ -334,14 +723,133 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 loading.set(false);
                 return;
             }
-            let payment_preference = settings_store::SETTINGS
-                .read()
-                .payment_method_preference
-                .clone();
+            let chosen_override = selected_wallet_override.read().clone();
+            let settings_snap = settings_store::SETTINGS.read().clone();
+            #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
+            let ordered_rails = settings_snap
+                .payments
+                .effective_ordered_rails(&settings_snap);
+            let payment_preference = settings_snap.payment_method_preference.clone();
             let nwc_available = nwc_store::is_connected();
-            match payment_preference.as_str() {
+
+            // Explicit per-zap wallet selection from inline multi-rail pills.
+            if let Some(ref forced_rail) = chosen_override {
+                use nostrblue_protocol::wallet_keys::rail_ids;
+                match forced_rail.as_str() {
+                    rail_ids::EXTERNAL_QR => {
+                        invoice.set(Some(inv_clone.clone()));
+                        loading.set(false);
+                        return;
+                    }
+                    rail_ids::NWC if nwc_available => {
+                        match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
+                            Ok(true) => {
+                                notify_success();
+                                return;
+                            }
+                            Ok(false) => {
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                            Err(e) => {
+                                error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    rail_ids::WEBLN if webln_available => {
+                        match lightning::pay_webln(&inv_clone).await {
+                            Ok(()) => {
+                                loading.set(false);
+                                zap_sent(&toast_api, "WebLN");
+                                notify_success();
+                                return;
+                            }
+                            Err(e) => {
+                                error_msg.set(Some(format!("WebLN payment failed: {e}")));
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "cashu")]
+                    rail_ids::CASHU_LIGHTNING => {
+                        let target = crate::services::payments::coordinator::PaymentTarget {
+                            amount_sats: amount,
+                            bolt11: Some(inv_clone.clone()),
+                            ..Default::default()
+                        };
+                        match crate::services::payments::coordinator::pay_via_rail(
+                            rail_ids::CASHU_LIGHTNING,
+                            &target,
+                            None,
+                        )
+                        .await
+                        {
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } => {
+                                loading.set(false);
+                                zap_sent(&toast_api, "Cashu Lightning");
+                                notify_success();
+                                return;
+                            }
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                error_msg.set(Some(reason));
+                                loading.set(false);
+                                return;
+                            }
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Failed { reason, .. } => {
+                                error_msg.set(Some(reason));
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // If Cashu Lightning melt is top priority in user's multi-rail settings (and no direct nutzap ran)
+            #[cfg(feature = "cashu")]
+            if chosen_override.is_none()
+                && ordered_rails.first().map(String::as_str)
+                    == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING)
+                && crate::services::payments::coordinator::pick_cashu_mint(amount, &[])
+                    .is_some_and(|(_, bal)| bal >= amount)
+            {
+                let target = crate::services::payments::coordinator::PaymentTarget {
+                    amount_sats: amount,
+                    bolt11: Some(inv_clone.clone()),
+                    ..Default::default()
+                };
+                if let crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } =
+                    crate::services::payments::coordinator::pay_via_rail(
+                        nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING,
+                        &target,
+                        None,
+                    )
+                    .await
+                {
+                    loading.set(false);
+                    zap_sent(&toast_api, "Cashu Lightning");
+                    notify_success();
+                    return;
+                }
+            }
+
+            let effective_pref = if chosen_override.as_deref()
+                == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_DIRECT)
+            {
+                "cashu_first"
+            } else {
+                payment_preference.as_str()
+            };
+            match effective_pref {
                 #[cfg(feature = "cashu")]
-                "cashu_first" => {
+                "cashu_first" if !lightning_only => {
                     // DIP-03 private/anonymous zaps can't ride nutzaps (kind 7374
                     // exposes the sender) — go straight to Lightning.
                     let is_public = visibility == ZapVisibility::Public;
@@ -363,7 +871,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                             Either::Right(_) => {}
                         }
-                        if let Some(mint) = nutzap_mint.read().as_ref() {
+                        let selected_nutzap_mint = nutzap_mint.read().clone();
+                        if let Some(mint) = selected_nutzap_mint.as_ref() {
                             if mint.unit != "sat" {
                                 log::info!(
                                     "Mint {} uses unit '{}', not sats - skipping nutzap",
@@ -414,7 +923,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                     .duration(Duration::from_secs(3))
                                                     .permanent(false),
                                             );
-                                            props.on_close.call(());
+                                            notify_success();
                                             return;
                                         }
                                         Err(e) => {
@@ -441,7 +950,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     if nwc_available {
                         match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -457,7 +966,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     log::info!("Attempting payment with NWC");
                     match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -478,7 +987,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     if nwc_available {
                         match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -496,7 +1005,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     Ok(()) => {
                         loading.set(false);
                         zap_sent(&toast_api, "WebLN");
-                        props.on_close.call(());
+                        notify_success();
                         return;
                     }
                     Err(e) => {
@@ -507,7 +1016,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     log::info!("WebLN failed, trying NWC as fallback");
                     match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -527,12 +1036,17 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "bg-background shadow-lg mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background shadow-lg mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 props.on_close.call(());
             })),
             div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
+                div { class: "min-w-0",
+                    DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
+                    if let Some(sub) = props.subtitle.as_ref() {
+                        p { class: "text-sm text-muted-foreground mt-0.5 truncate", "{sub}" }
+                    }
+                }
                 DialogDescription {
                     class: "sr-only",
                     "Send sats to {props.recipient_name}, publicly, anonymously or privately"
@@ -544,55 +1058,78 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
             }
             div { class: "p-4 space-y-4",
-                if let Some(inv) = invoice.read().clone() {
+                if let Some(target_sats) = props.zapraiser_target_sats {
+                    {
+                        let pct = ((props.zapraiser_raised_sats as f64 / target_sats.max(1) as f64) * 100.0).min(100.0);
+                        rsx! {
+                            div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-1.5",
+                                div { class: "flex items-center justify-between text-xs font-medium",
+                                    span { class: "text-amber-700 dark:text-amber-300", "⚡ ZapRaiser Goal" }
+                                    span { class: "font-mono", "{props.zapraiser_raised_sats} / {target_sats} sats ({pct:.0}%)" }
+                                }
+                                div { class: "w-full h-2 rounded-full bg-muted overflow-hidden",
+                                    div {
+                                        class: "h-full bg-amber-500 transition-all",
+                                        style: "width: {pct:.1}%;",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !split_invoices.read().is_empty() {
+                    div { class: "space-y-3",
+                        p { class: "text-sm font-medium", "Pay Split Invoices" }
+                        for (idx, (label, share_sats, pr)) in split_invoices.read().iter().cloned().enumerate() {
+                            div {
+                                key: "split-inv-{idx}",
+                                class: "rounded-lg border border-border p-3 space-y-2",
+                                div { class: "flex items-center justify-between text-xs font-medium",
+                                    span { "{label}" }
+                                    span { class: "text-amber-600 dark:text-amber-400 font-mono", "⚡ {share_sats} sats" }
+                                }
+                                div { class: "flex items-center gap-2",
+                                    input {
+                                        r#type: "text",
+                                        readonly: true,
+                                        value: "{pr}",
+                                        class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                                    }
+                                    crate::components::CopyButton { value: pr.clone() }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(inv) = invoice.read().clone() {
                     LightningInvoicePanel {
                         invoice: inv,
-                        on_paid: move |_| props.on_close.call(()),
+                        on_paid: move |_| notify_success(),
                     }
                 } else {
-                    {
-                        // NIP-A3: method chips offer alternative payment
-                        // targets alongside the Lightning zap flow.
-                        let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
-                            payto_targets
-                                .read()
-                                .iter()
-                                .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
-                                    != crate::utils::nips::nipa3::RenderKind::NativeLightning)
-                                .cloned()
-                                .collect();
-                        if generic_targets.is_empty() {
-                            rsx! {}
-                        } else {
+                    if zap_splits_for_view.len() >= 2 {
+                        {
+                            let allocs = nostrblue_protocol::zap_splits::compute_zap_split_allocations(
+                                &zap_splits_for_view,
+                                *zap_amount.read(),
+                            );
                             rsx! {
-                                div { class: "flex flex-wrap gap-2 mb-2",
-                                    button {
-                                        class: if selected_payto.read().is_none() {
-                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                        } else {
-                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                        },
-                                        r#type: "button",
-                                        onclick: move |_| selected_payto.set(None),
-                                        "⚡ Lightning"
+                                div { class: "rounded-lg border border-border bg-muted/40 p-3 space-y-1.5",
+                                    div { class: "text-xs font-semibold text-foreground",
+                                        "Zap Split ({allocs.len()} recipients)"
                                     }
-                                    for target in generic_targets.iter() {
+                                    for alloc in allocs {
                                         {
-                                            let target = target.clone();
-                                            let selected = selected_payto
-                                                .read()
-                                                .as_ref()
-                                                .is_some_and(|s| *s == target);
+                                            let pk = alloc.split.pubkey_hex.clone();
+                                            let name = crate::stores::profiles::get_profile_tracked(&pk)
+                                                .and_then(|m| m.display_name.or(m.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&pk));
                                             rsx! {
-                                                button {
-                                                    class: if selected {
-                                                        "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                                    } else {
-                                                        "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                                    },
-                                                    r#type: "button",
-                                                    onclick: move |_| selected_payto.set(Some(target.clone())),
-                                                    "{crate::utils::nips::nipa3::label_for(&target)}"
+                                                div {
+                                                    key: "split-{pk}",
+                                                    class: "flex items-center justify-between text-xs text-muted-foreground",
+                                                    span { class: "truncate", "{name} ({alloc.percentage:.0}%)" }
+                                                    span { class: "font-mono text-foreground shrink-0", "{alloc.amount_sats} sats" }
                                                 }
                                             }
                                         }
@@ -601,14 +1138,924 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                         }
                     }
-                    if let Some(target) = selected_payto.read().clone() {
-                        crate::components::PayToTargetPanel { target: target.clone() }
+                    if props.lightning_only {
+                        div { class: "bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 text-xs text-amber-700 dark:text-amber-300",
+                            "Zap poll votes use Lightning NIP-57 receipts."
+                        }
                     } else {
+                        {
+                            // NIP-A3: method chips offer alternative payment
+                            // targets alongside the Lightning zap flow.
+                            let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
+                                payto_targets
+                                    .read()
+                                    .iter()
+                                    .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
+                                        != crate::utils::nips::nipa3::RenderKind::NativeLightning)
+                                    .cloned()
+                                    .collect();
+                            #[cfg(feature = "scruple")]
+                            let kind0_scruple_l1_for_chip =
+                                crate::stores::profiles::get_cached_profile(
+                                    &recipient_pubkey_for_scruple,
+                                )
+                                .and_then(|p| p.raw_metadata_json)
+                                .and_then(|raw| {
+                                    nostrblue_protocol::scruple_tips::parse_kind0_scruple_fields(
+                                        &raw,
+                                    )
+                                    .l1_address
+                                });
+                            #[cfg(feature = "scruple")]
+                            let show_scruple_chip = scruple_tip_config.read().is_some()
+                                || generic_targets.iter().any(|t| t.payto_type == "scruple")
+                                || kind0_scruple_l1_for_chip.is_some();
+                            #[cfg(not(feature = "scruple"))]
+                            let show_scruple_chip = false;
+                            let profile_bch_addr = crate::stores::profiles::get_cached_profile(
+                                &recipient_pubkey_for_bch,
+                            )
+                            .and_then(|p| p.bch_address);
+                            let nipa3_bch_addr = generic_targets
+                                .iter()
+                                .find(|t| t.payto_type == "bitcoincash")
+                                .map(|t| t.address.clone());
+                            #[cfg(feature = "bch")]
+                            let discovered_bch_addr = bch_recipient_info
+                                .read()
+                                .as_ref()
+                                .and_then(|i| i.primary_address())
+                                .map(str::to_string)
+                                .or_else(|| nipa3_bch_addr.clone())
+                                .or_else(|| profile_bch_addr.clone());
+                            #[cfg(not(feature = "bch"))]
+                            let discovered_bch_addr =
+                                nipa3_bch_addr.clone().or_else(|| profile_bch_addr.clone());
+                            let user_bch_enabled = {
+                                let settings = settings_store::SETTINGS.read();
+                                settings.payments.is_asset_enabled(
+                                    nostrblue_protocol::wallet_keys::PaymentAssetKind::BchSats,
+                                    &settings,
+                                )
+                            };
+                            let show_bch_chip = discovered_bch_addr.is_some()
+                                || props.initial_asset == Some(PaymentAsset::BchSats)
+                                || (cfg!(feature = "bch") && user_bch_enabled);
+                            let other_generic_targets: Vec<_> = generic_targets
+                                .iter()
+                                .filter(|t| {
+                                    !(show_scruple_chip && t.payto_type == "scruple")
+                                        && !(show_bch_chip && t.payto_type == "bitcoincash")
+                                })
+                                .cloned()
+                                .collect();
+                            if other_generic_targets.is_empty() && !show_scruple_chip && !show_bch_chip {
+                                rsx! {}
+                            } else {
+                                #[cfg(feature = "scruple")]
+                                let is_scruple_active = *scruple_mode.read();
+                                #[cfg(not(feature = "scruple"))]
+                                let is_scruple_active = false;
+                                let is_bch_active = *bch_mode.read();
+                                rsx! {
+                                    div { class: "flex flex-wrap gap-2 mb-2",
+                                        button {
+                                            class: if selected_payto.read().is_none() && !is_scruple_active && !is_bch_active {
+                                                "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                            } else {
+                                                "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                            },
+                                            r#type: "button",
+                                            onclick: move |_| {
+                                                selected_payto.set(None);
+                                                #[cfg(feature = "scruple")]
+                                                scruple_mode.set(false);
+                                                bch_mode.set(false);
+                                            },
+                                            "₿ Bitcoin"
+                                        }
+                                        if show_scruple_chip {
+                                            button {
+                                                class: if is_scruple_active {
+                                                    "px-3 py-1.5 rounded-full bg-teal-600 text-white text-sm font-medium"
+                                                } else {
+                                                    "px-3 py-1.5 rounded-full border border-teal-500/40 text-teal-700 dark:text-teal-300 text-sm hover:bg-teal-500/10"
+                                                },
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    selected_payto.set(None);
+                                                    bch_mode.set(false);
+                                                    #[cfg(feature = "scruple")]
+                                                    {
+                                                        scruple_mode.set(true);
+                                                        scruple_error.set(None);
+                                                    }
+                                                },
+                                                "℈ Scruple"
+                                            }
+                                        }
+                                        if show_bch_chip {
+                                            button {
+                                                class: if is_bch_active {
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 text-white text-sm font-medium"
+                                                } else {
+                                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-sm hover:bg-emerald-500/10"
+                                                },
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    selected_payto.set(None);
+                                                    #[cfg(feature = "scruple")]
+                                                    scruple_mode.set(false);
+                                                    bch_mode.set(true);
+                                                    #[cfg(feature = "bch")]
+                                                    bch_error.set(None);
+                                                },
+                                                crate::components::icons::BchIcon { class: "w-3.5 h-3.5".to_string() }
+                                                "Bitcoin Cash"
+                                            }
+                                        }
+                                        for target in other_generic_targets.iter() {
+                                            {
+                                                let target = target.clone();
+                                                let selected = selected_payto
+                                                    .read()
+                                                    .as_ref()
+                                                    .is_some_and(|s| *s == target);
+                                                rsx! {
+                                                    button {
+                                                        class: if selected {
+                                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                                        } else {
+                                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                                        },
+                                                        r#type: "button",
+                                                        onclick: move |_| {
+                                                            #[cfg(feature = "scruple")]
+                                                            scruple_mode.set(false);
+                                                            bch_mode.set(false);
+                                                            selected_payto.set(Some(target.clone()));
+                                                        },
+                                                        "{crate::utils::nips::nipa3::label_for(&target)}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    {
+                        #[cfg(feature = "scruple")]
+                        let scruple_tab_open = !props.lightning_only && *scruple_mode.read();
+                        #[cfg(not(feature = "scruple"))]
+                        let scruple_tab_open = false;
+
+                        let bch_tab_open = !props.lightning_only && *bch_mode.read();
+
+                        if bch_tab_open {
+                            use nostrblue_protocol::bch_tips::{
+                                format_bch_auto, format_bch_sats_exact, normalize_cashaddr,
+                                parse_bch_to_sats, BCH_DUST_FLOOR_SATS,
+                            };
+                            use nostrblue_protocol::bch_uri::format_bch_payment_uri;
+                            use crate::services::payments::btc_price;
+
+                            let nipa3_bch = payto_targets
+                                .read()
+                                .iter()
+                                .find(|t| t.payto_type == "bitcoincash")
+                                .map(|t| t.address.clone());
+                            let kind0_bch = crate::stores::profiles::get_cached_profile(
+                                &recipient_pubkey_for_bch,
+                            )
+                            .and_then(|p| p.bch_address);
+                            #[cfg(feature = "bch")]
+                            let resolved_bch_addr = bch_recipient_info
+                                .read()
+                                .as_ref()
+                                .and_then(|i| i.primary_address())
+                                .map(str::to_string)
+                                .or(nipa3_bch)
+                                .or(kind0_bch)
+                                .and_then(|raw| normalize_cashaddr(&raw).ok());
+                            #[cfg(not(feature = "bch"))]
+                            let resolved_bch_addr = nipa3_bch
+                                .or(kind0_bch)
+                                .and_then(|raw| normalize_cashaddr(&raw).ok());
+
+                            let is_self_tip = crate::stores::auth_store::get_pubkey()
+                                .is_some_and(|me| me.eq_ignore_ascii_case(&recipient_pubkey_for_bch));
+
+                            let fiat_currency = {
+                                let cur = settings_store::SETTINGS
+                                    .peek()
+                                    .payments
+                                    .display_currency
+                                    .clone();
+                                if cur.trim().is_empty() {
+                                    "USD".to_string()
+                                } else {
+                                    cur.trim().to_ascii_uppercase()
+                                }
+                            };
+                            let has_fiat_rate = btc_price::get_bch_price(&fiat_currency).is_some();
+
+                            const FIAT_PRESETS: [f64; 6] = [0.01, 0.05, 0.10, 0.25, 1.0, 5.0];
+                            const SAT_PRESETS: [(u64, &str); 6] = [
+                                (1_000, "1k sats"),
+                                (5_000, "5k sats"),
+                                (10_000, "10k sats"),
+                                (50_000, "50k sats"),
+                                (100_000, "100k sats"),
+                                (500_000, "500k sats"),
+                            ];
+
+                            #[cfg(feature = "bch")]
+                            let (bch_terms_ok, bch_wallet_ready, bch_spendable) = {
+                                use crate::stores::bch::BchWalletStoreStoreExt;
+                                (
+                                    bch::check_terms_accepted(),
+                                    bch::is_wallet_ready(),
+                                    *bch::BCH_WALLET.resolve().spendable_sats().read(),
+                                )
+                            };
+                            #[cfg(not(feature = "bch"))]
+                            let (_bch_terms_ok, bch_wallet_ready, bch_spendable) = (false, false, 0u64);
+
+                            let cur_sats = *bch_amount_sats.read();
+                            let cur_fiat_str = btc_price::bch_sats_to_fiat(cur_sats, &fiat_currency)
+                                .map(|v| nostrblue_protocol::nip99_commerce::format_market_price_compact(v, &fiat_currency));
+                            let dynamic_bip21_uri = resolved_bch_addr.as_deref().map(|addr| {
+                                format_bch_payment_uri(
+                                    addr,
+                                    (cur_sats >= BCH_DUST_FLOOR_SATS).then_some(cur_sats),
+                                    None,
+                                )
+                                .unwrap_or_else(|_| addr.to_string())
+                            });
+
+                            rsx! {
+                                div { class: "space-y-4",
+                                    // Recipient BCH status banner + inline balance
+                                    if let Some(ref addr) = resolved_bch_addr {
+                                        div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2",
+                                            div { class: "min-w-0 space-y-0.5",
+                                                p { class: "font-semibold", "✓ Recipient accepts Bitcoin Cash (BCH) tips" }
+                                                p { class: "font-mono text-[11px] opacity-85 truncate", "{addr}" }
+                                            }
+                                            if bch_wallet_ready {
+                                                div { class: "text-right shrink-0",
+                                                    p { class: "font-mono font-semibold tabular-nums",
+                                                        "Wallet: {format_bch_auto(bch_spendable)}"
+                                                    }
+                                                    if let Some(bal_fiat) = btc_price::bch_sats_to_fiat(bch_spendable, &fiat_currency) {
+                                                        p { class: "text-[11px] opacity-80 tabular-nums",
+                                                            "≈ {nostrblue_protocol::nip99_commerce::format_market_price_compact(bal_fiat, &fiat_currency)}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "rounded-xl border border-border bg-muted/40 p-3.5 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2",
+                                            span {
+                                                {
+                                                    #[cfg(feature = "bch")]
+                                                    {
+                                                        if *bch_loading_addr.read() {
+                                                            "Looking up recipient's Bitcoin Cash address (NIP-A3 / kind:30078 / kind:0)…"
+                                                        } else {
+                                                            "Recipient has not published a Bitcoin Cash address yet."
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "bch"))]
+                                                    {
+                                                        "Recipient has not published a Bitcoin Cash address yet."
+                                                    }
+                                                }
+                                            }
+                                            {
+                                                #[cfg(feature = "bch")]
+                                                {
+                                                    let pk_refresh = recipient_pubkey_for_bch.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *bch_loading_addr.read(),
+                                                            class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-foreground text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                                                            onclick: move |_| {
+                                                                let pk = pk_refresh.clone();
+                                                                bch_loading_addr.set(true);
+                                                                spawn(async move {
+                                                                    let res = bch::fetch_recipient_bch_info(&pk, true).await;
+                                                                    bch_recipient_info.set(res);
+                                                                    bch_loading_addr.set(false);
+                                                                });
+                                                            },
+                                                            "Refresh"
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "bch"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if is_self_tip {
+                                        div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300",
+                                            "You cannot send a BCH tip to your own account from this modal. Use /bchwallet to manage your own UTXOs."
+                                        }
+                                    }
+
+                                    // Amount presets (fiat-first with dust & balance clamping, sat fallback offline)
+                                    div { class: "space-y-2",
+                                        div { class: "flex items-center justify-between",
+                                            label { class: "block text-sm font-medium", "Select Amount (Bitcoin Cash)" }
+                                            button {
+                                                r#type: "button",
+                                                class: "text-xs text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer",
+                                                onclick: move |_| {
+                                                    let next = !*bch_in_bch.peek();
+                                                    bch_in_bch.set(next);
+                                                },
+                                                if *bch_in_bch.read() { "Input: BCH" } else { "Input: sats" }
+                                            }
+                                        }
+
+                                        if has_fiat_rate {
+                                            div { class: "grid grid-cols-3 gap-2",
+                                                for fiat_val in FIAT_PRESETS {
+                                                    {
+                                                        let est_sats = btc_price::fiat_to_bch_sats(fiat_val, &fiat_currency).unwrap_or(0);
+                                                        let below_dust = est_sats < BCH_DUST_FLOOR_SATS;
+                                                        let over_bal = bch_wallet_ready && est_sats.saturating_add(250) > bch_spendable;
+                                                        let disabled_chip = below_dust || over_bal;
+                                                        let selected = cur_sats == est_sats && !disabled_chip;
+                                                        let fiat_lbl = nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat_val, &fiat_currency);
+                                                        rsx! {
+                                                            button {
+                                                                key: "fiat-{fiat_lbl}",
+                                                                r#type: "button",
+                                                                disabled: disabled_chip,
+                                                                title: if below_dust {
+                                                                    "Below 546-sat BCH dust limit"
+                                                                } else if over_bal {
+                                                                    "Exceeds wallet spendable BCH balance"
+                                                                } else {
+                                                                    ""
+                                                                },
+                                                                class: if selected {
+                                                                    "px-2.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer flex flex-col items-center"
+                                                                } else {
+                                                                    "px-2.5 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex flex-col items-center"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    bch_amount_sats.set(est_sats);
+                                                                    bch_custom_input.set(String::new());
+                                                                    #[cfg(feature = "bch")]
+                                                                    bch_error.set(None);
+                                                                },
+                                                                span { "{fiat_lbl}" }
+                                                                span { class: "text-[10px] opacity-80 font-mono tabular-nums",
+                                                                    "{format_bch_auto(est_sats)}"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "grid grid-cols-3 gap-2",
+                                                for (sats, lbl) in SAT_PRESETS {
+                                                    {
+                                                        let over_bal = bch_wallet_ready && sats.saturating_add(250) > bch_spendable;
+                                                        let selected = cur_sats == sats;
+                                                        rsx! {
+                                                            button {
+                                                                key: "bch-sat-{sats}",
+                                                                r#type: "button",
+                                                                disabled: over_bal,
+                                                                class: if selected {
+                                                                    "px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                                                                } else {
+                                                                    "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer disabled:opacity-40"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    bch_amount_sats.set(sats);
+                                                                    bch_custom_input.set(String::new());
+                                                                    #[cfg(feature = "bch")]
+                                                                    bch_error.set(None);
+                                                                },
+                                                                "{lbl}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        div { class: "flex items-center gap-2 mt-2",
+                                            input {
+                                                class: "flex-1 px-3 py-2 bg-background border border-border rounded text-sm font-mono",
+                                                r#type: "text",
+                                                inputmode: "decimal",
+                                                placeholder: if *bch_in_bch.read() { "Custom BCH (e.g. 0.001)" } else { "Custom sats (min 546)" },
+                                                value: "{bch_custom_input}",
+                                                oninput: move |e| {
+                                                    let val = e.value();
+                                                    bch_custom_input.set(val.clone());
+                                                    let parsed = if *bch_in_bch.peek() {
+                                                        parse_bch_to_sats(&val).ok()
+                                                    } else {
+                                                        val.trim().replace(',', "").parse::<u64>().ok()
+                                                    };
+                                                    if let Some(s) = parsed {
+                                                        bch_amount_sats.set(s);
+                                                        #[cfg(feature = "bch")]
+                                                        bch_error.set(None);
+                                                    }
+                                                },
+                                            }
+                                            div { class: "text-right shrink-0",
+                                                p { class: "text-xs font-mono text-foreground", "{format_bch_sats_exact(cur_sats)}" }
+                                                if let Some(ref f) = cur_fiat_str {
+                                                    p { class: "text-[10px] text-emerald-600 dark:text-emerald-400 tabular-nums", "≈ {f}" }
+                                                }
+                                            }
+                                        }
+                                        if cur_sats < BCH_DUST_FLOOR_SATS {
+                                            p { class: "text-[11px] text-destructive",
+                                                "Minimum Bitcoin Cash tip is {BCH_DUST_FLOOR_SATS} sats (dust floor)."
+                                            }
+                                        }
+                                    }
+
+                                    // Built-in 1-click BCH tipping section (`#[cfg(feature = "bch")]`)
+                                    {
+                                        #[cfg(feature = "bch")]
+                                        {
+                                            let rpk_bch = recipient_pubkey_for_bch.clone();
+                                            let addr_for_send = resolved_bch_addr.clone();
+                                            let eid_bch = event_id_for_bch.clone();
+                                            let coord_bch = target_coordinate_for_bch.clone();
+                                            let kind_bch = target_kind_for_bch;
+                                            let toast_bch = toast;
+                                            let can_send_builtin = resolved_bch_addr.is_some()
+                                                && !is_self_tip
+                                                && cur_sats >= BCH_DUST_FLOOR_SATS
+                                                && bch_terms_ok
+                                                && (!bch_wallet_ready || cur_sats.saturating_add(250) <= bch_spendable)
+                                                && !*bch_sending.read();
+                                            rsx! {
+                                                if !bch_terms_ok {
+                                                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-1.5 text-xs",
+                                                        p { class: "font-semibold text-foreground",
+                                                            "Want 1-click BCH tipping?"
+                                                        }
+                                                        p { class: "text-muted-foreground",
+                                                            "Activate your self-custodial Bitcoin Cash wallet at /bchwallet, or scan the BIP-21 QR below with any external BCH wallet."
+                                                        }
+                                                        Link {
+                                                            to: crate::routes::Route::BchWallet { tab: None },
+                                                            class: "inline-flex items-center px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition",
+                                                            "Open BCH Wallet →"
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "space-y-2",
+                                                        input {
+                                                            class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
+                                                            r#type: "text",
+                                                            placeholder: "Optional public tip message…",
+                                                            value: "{zap_message}",
+                                                            oninput: move |e| zap_message.set(e.value()),
+                                                        }
+                                                        label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked: *bch_anonymous.read(),
+                                                                onchange: move |e| bch_anonymous.set(e.checked()),
+                                                            }
+                                                            span { "Send anonymously (sign Nostr tip receipt with an ephemeral key)" }
+                                                        }
+                                                    }
+
+                                                    if let Some(ref err) = *bch_error.read() {
+                                                        p { class: "text-xs text-destructive break-words", "{err}" }
+                                                    }
+
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: !can_send_builtin,
+                                                        class: "w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let Some(raddr) = addr_for_send.clone() else {
+                                                                bch_error.set(Some("Recipient has no Bitcoin Cash address".to_string()));
+                                                                return;
+                                                            };
+                                                            let rpk = rpk_bch.clone();
+                                                            let eid = eid_bch.clone();
+                                                            let coord = coord_bch.clone();
+                                                            let k_opt = kind_bch;
+                                                            let comment = zap_message.peek().clone();
+                                                            let anon = *bch_anonymous.peek();
+                                                            let sats = *bch_amount_sats.peek();
+                                                            bch_sending.set(true);
+                                                            bch_error.set(None);
+                                                            spawn(async move {
+                                                                if !bch::is_wallet_ready()
+                                                                    && let Err(e) = bch::init_wallet().await
+                                                                {
+                                                                    bch_error.set(Some(e));
+                                                                    bch_sending.set(false);
+                                                                    return;
+                                                                }
+                                                                match bch::send_bch_tip(bch::SendBchTipRequest {
+                                                                    recipient_pubkey: rpk,
+                                                                    recipient_address: raddr,
+                                                                    amount_sats: sats,
+                                                                    comment,
+                                                                    target_event_id: eid,
+                                                                    target_relay_hint: None,
+                                                                    target_coordinate: coord,
+                                                                    target_kind: k_opt,
+                                                                    anonymous: anon,
+                                                                    is_superchat: false,
+                                                                })
+                                                                .await
+                                                                {
+                                                                    Ok(outcome) => {
+                                                                        log::info!(
+                                                                            "BCH tip sent: tx={}:{} receipt={:?}",
+                                                                            outcome.txid,
+                                                                            outcome.vout,
+                                                                            outcome.receipt_event_id
+                                                                        );
+                                                                        toast_bch.success(
+                                                                            "BCH Tip Sent!".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description(format!(
+                                                                                    "Sent {} (fee {} sats · 0% platform fee)",
+                                                                                    format_bch_auto(outcome.amount_sats),
+                                                                                    outcome.fee_sats
+                                                                                ))
+                                                                                .duration(Duration::from_secs(3))
+                                                                                .permanent(false),
+                                                                        );
+                                                                        bch_sending.set(false);
+                                                                        notify_success();
+                                                                    }
+                                                                    Err(e) => {
+                                                                        bch_error.set(Some(e));
+                                                                        bch_sending.set(false);
+                                                                    }
+                                                                }
+                                                            });
+                                                        },
+                                                        if *bch_sending.read() {
+                                                            "Signing & Broadcasting BCH…"
+                                                        } else {
+                                                            "Send {format_bch_auto(cur_sats)} BCH Tip (0% Fee)"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(feature = "bch"))]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
+
+                                    // Dynamic BIP-21 QR for external BCH wallets, guests, and playstore
+                                    if let (Some(addr), Some(uri)) = (resolved_bch_addr.as_ref(), dynamic_bip21_uri.as_ref()) {
+                                        div { class: "pt-3 border-t border-border/60 flex flex-col items-center gap-3",
+                                            p { class: "text-[11px] font-medium text-muted-foreground",
+                                                "Or scan with any external Bitcoin Cash wallet"
+                                            }
+                                            div { class: "p-2.5 bg-white rounded-xl border border-border",
+                                                crate::components::qr_code::QrCodeSvg {
+                                                    value: uri.clone(),
+                                                    label: Some(format!("Bitcoin Cash payment QR for {addr}")),
+                                                    class: Some("w-40 h-40".to_string()),
+                                                }
+                                            }
+                                            div { class: "flex flex-wrap items-center justify-center gap-2",
+                                                crate::components::copy_button::CopyButton {
+                                                    value: addr.clone(),
+                                                    label: Some("Copy CashAddr".to_string()),
+                                                    icon: true,
+                                                }
+                                                if uri != addr {
+                                                    crate::components::copy_button::CopyButton {
+                                                        value: uri.clone(),
+                                                        label: Some("Copy BIP-21 URI".to_string()),
+                                                        icon: true,
+                                                    }
+                                                }
+                                                {
+                                                    #[cfg(feature = "external_payment_uris")]
+                                                    {
+                                                        rsx! {
+                                                            a {
+                                                                href: "{uri}",
+                                                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground",
+                                                                "Open Wallet"
+                                                            }
+                                                        }
+                                                    }
+                                                    #[cfg(not(feature = "external_payment_uris"))]
+                                                    {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if scruple_tab_open {
+                            #[cfg(feature = "scruple")]
+                            {
+                                use crate::stores::scruple::ScrupleWalletStoreStoreExt;
+                                use nostrblue_protocol::scruple_tips::{
+                                    format_grains_exact, format_scruple_auto,
+                                    parse_kind0_scruple_fields, SCRUPLE_L1_DUST_GRAINS,
+                                };
+                                const SCRUPLE_PRESETS: [(u64, &str); 6] = [
+                                    (10_000, "10k gr"),
+                                    (50_000, "50k gr"),
+                                    (10_000_000, "0.1 XSL"),
+                                    (50_000_000, "0.5 XSL"),
+                                    (100_000_000, "1 XSL"),
+                                    (500_000_000, "5 XSL"),
+                                ];
+                                let cfg_snap = scruple_tip_config.read().clone();
+                                let kind0_scruple =
+                                    crate::stores::profiles::get_cached_profile(
+                                        &recipient_pubkey_for_scruple,
+                                    )
+                                    .and_then(|p| p.raw_metadata_json)
+                                    .map(|raw| parse_kind0_scruple_fields(&raw));
+                                let l1_target_opt = payto_targets
+                                    .read()
+                                    .iter()
+                                    .find(|t| t.payto_type == "scruple")
+                                    .cloned();
+                                let recip_pk_scruple = recipient_pubkey_for_scruple.clone();
+                                let event_id_scruple = event_id_for_scruple.clone();
+                                let coord_scruple = target_coordinate_for_scruple.clone();
+                                let kind_scruple = target_kind_for_scruple;
+                                let toast_scruple = toast;
+                                let terms_accepted = scruple::check_terms_accepted();
+                                let wallet_ready = scruple::is_wallet_ready();
+                                let scruple_store = scruple::SCRUPLE_WALLET.resolve();
+                                let ecash_bal = *scruple_store.ecash_balance_grains().read();
+                                let l1_bal = *scruple_store.onchain_spendable_grains().read();
+                                let joined_feds = scruple_store.federations().read().clone();
+                                let matched_swap_fee = cfg_snap.as_ref().and_then(|cfg| {
+                                    joined_feds
+                                        .iter()
+                                        .filter(|f| cfg.accepts_federation(&f.federation_id))
+                                        .max_by_key(|f| f.unspent_grains)
+                                        .map(|f| f.swap_fee_grains)
+                                });
+                                let l1_addr_for_send = l1_target_opt
+                                    .as_ref()
+                                    .map(|t| t.address.clone())
+                                    .or_else(|| {
+                                        kind0_scruple.as_ref().and_then(|k| k.l1_address.clone())
+                                    });
+                                let min_l1_label = format_grains_exact(SCRUPLE_L1_DUST_GRAINS);
+
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        if !terms_accepted {
+                                            div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2 text-xs",
+                                                p { class: "font-semibold text-foreground",
+                                                    "Set up your Scruple Wallet first"
+                                                }
+                                                p { class: "text-muted-foreground",
+                                                    "Accept the Scruple wallet terms and initialize your 24-word Funding Key before sending Scruple tips."
+                                                }
+                                                Link {
+                                                    to: crate::routes::Route::ScrupleWallet { tab: None },
+                                                    class: "inline-flex items-center px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition",
+                                                    "Open Scruple Wallet →"
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref cfg) = cfg_snap {
+                                            div { class: "rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 text-xs text-teal-800 dark:text-teal-200 flex flex-wrap items-center justify-between gap-2",
+                                                span {
+                                                    "✓ Recipient accepts instant private Scruple Tips (kind:9322) across {cfg.mints.len()} mint(s)."
+                                                }
+                                                if wallet_ready {
+                                                    span { class: "font-mono font-semibold tabular-nums",
+                                                        "Spending: {format_scruple_auto(ecash_bal)}"
+                                                    }
+                                                }
+                                            }
+                                        } else if l1_addr_for_send.is_some() {
+                                            div { class: "rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2",
+                                                span {
+                                                    "Recipient has a Scruple On-Chain L1 address (min {min_l1_label})."
+                                                }
+                                                if wallet_ready {
+                                                    span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                        "Saving: {format_scruple_auto(l1_bal)}"
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        div { class: "space-y-2",
+                                            div { class: "flex items-center justify-between",
+                                                label { class: "block text-sm font-medium", "Select Amount (Scruple)" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "text-xs text-primary hover:underline cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let next = !*scruple_in_xsl.peek();
+                                                        scruple_in_xsl.set(next);
+                                                    },
+                                                    if *scruple_in_xsl.read() { "Input: XSL" } else { "Input: grains" }
+                                                }
+                                            }
+                                            div { class: "grid grid-cols-3 gap-2",
+                                                for (amt, label) in SCRUPLE_PRESETS {
+                                                    button {
+                                                        key: "{amt}",
+                                                        r#type: "button",
+                                                        class: if *scruple_amount_grains.read() == amt {
+                                                            "px-3 py-2 rounded-lg bg-teal-600 text-white text-xs font-semibold cursor-pointer"
+                                                        } else {
+                                                            "px-3 py-2 rounded-lg bg-secondary text-secondary-foreground hover:bg-secondary/80 text-xs font-medium cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            scruple_amount_grains.set(amt);
+                                                            scruple_custom_input.set(String::new());
+                                                            scruple_error.set(None);
+                                                        },
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-2 mt-2",
+                                                input {
+                                                    class: "flex-1 px-3 py-2 bg-background border border-border rounded text-sm font-mono",
+                                                    r#type: "text",
+                                                    placeholder: if *scruple_in_xsl.read() { "Custom XSL (e.g. 0.25)" } else { "Custom grains (e.g. 25000)" },
+                                                    value: "{scruple_custom_input}",
+                                                    oninput: move |e| {
+                                                        let val = e.value();
+                                                        scruple_custom_input.set(val.clone());
+                                                        if let Ok(g) = crate::components::scruple::parse_scruple_input_to_grains(&val, *scruple_in_xsl.peek()) {
+                                                            scruple_amount_grains.set(g);
+                                                            scruple_error.set(None);
+                                                        }
+                                                    },
+                                                }
+                                                span { class: "text-xs font-mono text-muted-foreground shrink-0",
+                                                    "{format_grains_exact(*scruple_amount_grains.read())}"
+                                                }
+                                            }
+                                        }
+
+                                        if cfg_snap.is_some() {
+                                            div { class: "space-y-2",
+                                                input {
+                                                    class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
+                                                    r#type: "text",
+                                                    placeholder: "Optional tip note…",
+                                                    value: "{zap_message}",
+                                                    oninput: move |e| zap_message.set(e.value()),
+                                                }
+                                                label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        checked: *scruple_anonymous.read(),
+                                                        onchange: move |e| scruple_anonymous.set(e.checked()),
+                                                    }
+                                                    span { "Send anonymously (sign kind:9322 with a fresh ephemeral key)" }
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(ref err) = *scruple_error.read() {
+                                            p { class: "text-xs text-destructive break-words", "{err}" }
+                                        }
+
+                                        button {
+                                            r#type: "button",
+                                            disabled: *scruple_sending.read() || !terms_accepted,
+                                            class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                let amt = *scruple_amount_grains.peek();
+                                                let comment = zap_message.peek().clone();
+                                                let anon = *scruple_anonymous.peek();
+                                                let has_cfg = scruple_tip_config.peek().is_some();
+                                                if has_cfg && let Some(fee) = matched_swap_fee && amt <= fee {
+                                                    scruple_error.set(Some(format!(
+                                                        "Tip amount ({}) must exceed the federation swap fee ({}).",
+                                                        format_grains_exact(amt),
+                                                        format_grains_exact(fee)
+                                                    )));
+                                                    return;
+                                                }
+                                                let rpk = recip_pk_scruple.clone();
+                                                let eid = event_id_scruple.clone();
+                                                let coord = coord_scruple.clone();
+                                                let k_opt = kind_scruple;
+                                                let l1_addr = l1_addr_for_send.clone();
+                                                scruple_sending.set(true);
+                                                scruple_error.set(None);
+                                                spawn(async move {
+                                                    if !scruple::check_terms_accepted() {
+                                                        scruple_error.set(Some("Accept Scruple Wallet terms at /scruplewallet first.".to_string()));
+                                                        scruple_sending.set(false);
+                                                        return;
+                                                    }
+                                                    if !scruple::is_wallet_ready()
+                                                        && let Err(e) = scruple::init_wallet().await
+                                                    {
+                                                        scruple_error.set(Some(e));
+                                                        scruple_sending.set(false);
+                                                        return;
+                                                    }
+                                                    let outcome = if has_cfg {
+                                                        scruple::send_scruple_tip(scruple::SendScrupleTipRequest {
+                                                            recipient_pubkey: rpk,
+                                                            amount_grains: amt,
+                                                            comment,
+                                                            target_event_id: eid,
+                                                            target_coordinate: coord,
+                                                            target_kind: k_opt,
+                                                            anonymous: anon,
+                                                            federation_id: None,
+                                                        })
+                                                        .await
+                                                        .map(|r| format!("Sent {} Scruple tip!", format_scruple_auto(r.amount_grains)))
+                                                    } else if let Some(addr) = l1_addr {
+                                                        scruple::send_l1_with_options(&addr, amt, None, true)
+                                                            .await
+                                                            .map(|r| format!("Broadcast {} on Scruple L1!", format_scruple_auto(r.amount_grains)))
+                                                    } else {
+                                                        Err("Recipient has no Scruple tip config or L1 address".to_string())
+                                                    };
+                                                    match outcome {
+                                                        Ok(desc) => {
+                                                            toast_scruple.success(
+                                                                "Scruple sent!".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description(desc)
+                                                                    .duration(Duration::from_secs(3))
+                                                                    .permanent(false),
+                                                            );
+                                                            scruple_sending.set(false);
+                                                            notify_success();
+                                                        }
+                                                        Err(e) => {
+                                                            scruple_error.set(Some(e));
+                                                            scruple_sending.set(false);
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                            if *scruple_sending.read() {
+                                                "Proving STARK & Sending Scruple…"
+                                            } else if cfg_snap.is_some() {
+                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} Tip"
+                                            } else {
+                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} On-Chain"
+                                            }
+                                        }
+
+                                        if let Some(ref target) = l1_target_opt {
+                                            div { class: "pt-3 border-t border-border/60",
+                                                crate::components::PayToTargetPanel { target: target.clone() }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "scruple"))]
+                            {
+                                rsx! {}
+                            }
+                        } else if let Some(target) = selected_payto.read().clone() {
+                            rsx! { crate::components::PayToTargetPanel { target: target.clone() } }
+                        } else {
+                            rsx! {
                     {
                         #[cfg(feature = "cashu")]
                         {
                             rsx! {
-                                if settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
+                                if !props.lightning_only && settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
                                     if *checking_nutzap.read() {
                                         div { class: "bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4",
                                             p { class: "text-sm text-blue-700 dark:text-blue-300",
@@ -652,16 +2099,47 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         }
                     }
                     div { class: "space-y-2",
-                        label { class: "block text-sm font-medium mb-2", "Select Amount (sats)" }
+                        div { class: "flex items-center justify-between mb-2",
+                            label { class: "block text-sm font-medium", "Select Amount (sats)" }
+                            if props.min_amount.is_some() || props.max_amount.is_some() {
+                                span { class: "text-xs text-muted-foreground",
+                                    {
+                                        match (props.min_amount, props.max_amount) {
+                                            (Some(min), Some(max)) if min == max => format!("Exact: {min} sats"),
+                                            (Some(min), Some(max)) => format!("Allowed: {min}–{max} sats"),
+                                            (Some(min), None) => format!("Min: {min} sats"),
+                                            (None, Some(max)) => format!("Max: {max} sats"),
+                                            (None, None) => String::new(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         div { class: "grid grid-cols-3 gap-2",
                             for amount in PRESET_AMOUNTS {
-                                button {
-                                    class: if *zap_amount.read() == amount { "px-4 py-2 rounded bg-primary text-primary-foreground font-medium" } else { "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80" },
-                                    onclick: move |_| {
-                                        custom_amount.set(String::new());
-                                        zap_amount.set(amount);
-                                    },
-                                    "{amount}"
+                                {
+                                    let out_of_range = validate_zap_amount(amount, props.min_amount, props.max_amount).is_err();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: out_of_range,
+                                            class: if out_of_range {
+                                                "px-4 py-2 rounded bg-muted text-muted-foreground/50 cursor-not-allowed"
+                                            } else if *zap_amount.read() == amount {
+                                                "px-4 py-2 rounded bg-primary text-primary-foreground font-medium"
+                                            } else {
+                                                "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80"
+                                            },
+                                            onclick: move |_| {
+                                                if !out_of_range {
+                                                    custom_amount.set(String::new());
+                                                    zap_amount.set(amount);
+                                                    error_msg.set(None);
+                                                }
+                                            },
+                                            "{amount}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -669,12 +2147,15 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             input {
                                 class: "flex-1 px-3 py-2 bg-background border border-border rounded",
                                 r#type: "number",
+                                min: props.min_amount.unwrap_or(1).max(1).to_string(),
+                                max: props.max_amount.map(|m| m.to_string()).unwrap_or_default(),
                                 placeholder: "Custom amount",
                                 value: "{custom_amount}",
                                 oninput: move |e| {
                                     custom_amount.set(e.value());
                                     if let Ok(amt) = e.value().parse::<u64>() {
                                         zap_amount.set(amt);
+                                        error_msg.set(validate_zap_amount(amt, props.min_amount, props.max_amount).err());
                                     }
                                 },
                             }
@@ -684,6 +2165,76 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     ZapVisibilitySelector {
                         visibility: zap_visibility,
                         recipient: props.recipient_name.clone(),
+                    }
+                    // Multi-rail inline Bitcoin provider switcher (strictly filtered to BtcSats)
+                    {
+                        use nostrblue_protocol::wallet_keys::{
+                            find_rail_spec, rail_ids, PaymentAssetKind,
+                        };
+                        let settings_snap = settings_store::SETTINGS.read().clone();
+                        let active_rails: Vec<String> = settings_snap
+                            .payments
+                            .effective_ordered_rails_for_asset(
+                                PaymentAssetKind::BtcSats,
+                                &settings_snap,
+                            )
+                            .into_iter()
+                            .filter(|r| r != rail_ids::WEBLN || webln_available)
+                            .collect();
+                        if !active_rails.is_empty() {
+                            rsx! {
+                                div { class: "space-y-1.5",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        span { class: "text-xs font-medium text-muted-foreground", "Bitcoin provider" }
+                                        Link {
+                                            to: crate::routes::Route::SettingsPayments {},
+                                            onclick: move |_| props.on_close.call(()),
+                                            class: "text-xs text-primary hover:underline",
+                                            "Manage providers"
+                                        }
+                                    }
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        button {
+                                            r#type: "button",
+                                            class: if selected_wallet_override.read().is_none() {
+                                                "px-2.5 py-1 rounded-full text-xs font-medium bg-primary text-primary-foreground"
+                                            } else {
+                                                "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent"
+                                            },
+                                            onclick: move |_| selected_wallet_override.set(None),
+                                            "Auto"
+                                        }
+                                        for rail_id in active_rails.iter() {
+                                            {
+                                                let rid = rail_id.clone();
+                                                let selected = selected_wallet_override
+                                                    .read()
+                                                    .as_deref()
+                                                    == Some(rail_id.as_str());
+                                                let label = find_rail_spec(rail_id)
+                                                    .map(|s| s.short_label)
+                                                    .unwrap_or(rail_id.as_str());
+                                                rsx! {
+                                                    button {
+                                                        key: "zap-rail-{rail_id}",
+                                                        r#type: "button",
+                                                        class: if selected {
+                                                            "px-2.5 py-1 rounded-full text-xs font-medium bg-primary text-primary-foreground"
+                                                        } else {
+                                                            "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent"
+                                                        },
+                                                        onclick: move |_| selected_wallet_override.set(Some(rid.clone())),
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            rsx! {}
+                        }
                     }
                     div { class: "space-y-2",
                         label { class: "block text-sm font-medium",
@@ -717,8 +2268,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             "Cancel"
                         }
                         button {
-                            class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium",
-                            disabled: *loading.read(),
+                            class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium disabled:opacity-50 disabled:cursor-not-allowed",
+                            disabled: *loading.read() || validate_zap_amount(*zap_amount.read(), props.min_amount, props.max_amount).is_err(),
                             onclick: handle_zap,
                             if *loading.read() {
                                 "⚡ Creating invoice..."
@@ -727,9 +2278,36 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                         }
                     }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_zap_amount_enforces_bounds() {
+        assert_eq!(clamp_zap_amount(0, None, None), 1);
+        assert_eq!(clamp_zap_amount(21, Some(100), None), 100);
+        assert_eq!(clamp_zap_amount(500, None, Some(100)), 100);
+        assert_eq!(clamp_zap_amount(21, Some(50), Some(100)), 50);
+        assert_eq!(clamp_zap_amount(75, Some(50), Some(100)), 75);
+        assert_eq!(clamp_zap_amount(200, Some(50), Some(100)), 100);
+    }
+
+    #[test]
+    fn validate_zap_amount_checks_min_and_max() {
+        assert!(validate_zap_amount(0, None, None).is_err());
+        assert!(validate_zap_amount(1, None, None).is_ok());
+        assert!(validate_zap_amount(20, Some(21), Some(100)).is_err());
+        assert!(validate_zap_amount(21, Some(21), Some(100)).is_ok());
+        assert!(validate_zap_amount(100, Some(21), Some(100)).is_ok());
+        assert!(validate_zap_amount(101, Some(21), Some(100)).is_err());
     }
 }

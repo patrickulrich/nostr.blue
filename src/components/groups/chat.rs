@@ -1,258 +1,261 @@
+//! NIP-29 Group Chat Timeline & Composer — powered by the shared `src/components/chat/` kit.
+//!
+//! Fixes:
+//! - True chronological ascending timeline (oldest top, newest bottom — fixes inverted list + `.take(80)` newest-truncation bug)
+//! - Correct argument order on `delete_group_event(relay_url, event_id, group_id)`
+//! - Self-delete via NIP-09 `kind:5` for non-admin members (`delete_own_group_message`)
+//! - Real server-backed pin/unpin (`kind:9010` via `toggle_server_pin_message`)
+//! - Inline `PollCard` rendering for `kind:1068` group polls
+//! - Blossom media attachments & NIP-30 custom emoji tags in `ChatComposerBar`
+
+use crate::components::chat::{
+    format_chat_day_label, ChatComposerBar, ChatDateDivider, ChatMessageRow, ChatReactionChip,
+    ChatReplyContext, ChatTimeline,
+};
 use crate::components::groups::system_message::GroupSystemMessage;
-use crate::components::rich_content::RichContent;
+use crate::components::icons::{EditIcon, PinIcon, TrashIcon};
+use crate::components::PollCard;
 use crate::stores::auth_store;
 use crate::stores::profiles;
 use crate::stores::social::group_store::{
-    delete_group_event, edit_group_message, is_pinned, send_group_message, send_group_reaction,
-    toggle_pin_message, GroupMessage,
+    delete_group_event, delete_own_group_message, edit_group_message, is_pinned,
+    send_group_message, send_group_reaction, toggle_server_pin_message, GroupAdmin, GroupMessage,
+    KIND_POLL,
 };
-use crate::utils::time;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-
-const QUICK_EMOJIS: &[&str] = &["❤️", "👍", "😂", "🔥", "👏"];
-
-const PUBKEY_COLORS: &[&str] = &[
-    "text-red-500", "text-orange-500", "text-amber-500", "text-yellow-500",
-    "text-lime-500", "text-green-500", "text-emerald-500", "text-teal-500",
-    "text-cyan-500", "text-sky-500", "text-blue-500", "text-indigo-500",
-    "text-violet-500", "text-purple-500", "text-fuchsia-500", "text-pink-500",
-    "text-rose-500",
-];
-
-fn pubkey_color(pubkey: &str) -> &'static str {
-    let hash = pubkey.bytes().fold(0u32, |acc, b| acc.wrapping_add(b as u32));
-    PUBKEY_COLORS[(hash as usize) % PUBKEY_COLORS.len()]
-}
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostr::event::Event as NostrEvent;
+use std::collections::HashMap;
+use std::time::Duration;
 
 #[component]
 pub fn GroupChatView(
+    /// Chronological ascending messages (oldest first, newest last).
     messages: Vec<GroupMessage>,
+    admins: Vec<GroupAdmin>,
     is_admin: bool,
     relay_url: String,
     group_id: String,
-    sentinel_id: String,
+    loading: bool,
     has_more: bool,
     pagination_loading: bool,
+    on_load_older: EventHandler<()>,
     on_reply: EventHandler<GroupMessage>,
     on_edit: EventHandler<GroupMessage>,
     on_delete: EventHandler<String>,
 ) -> Element {
-    rsx! {
-        div { class: "flex-1 overflow-y-auto p-4 space-y-3 flex flex-col-reverse",
-            for msg in messages {
-                if msg.is_system {
-                    GroupSystemMessage {
-                        key: "{msg.id}",
-                        message: msg.clone(),
-                    }
-                } else {
-                    GroupMessageItem {
-                        key: "{msg.id}",
-                        message: msg.clone(),
-                        is_admin,
-                        relay_url: relay_url.clone(),
-                        group_id: group_id.clone(),
-                        on_reply,
-                        on_edit,
-                        on_delete,
-                    }
-                }
-            }
-            if has_more {
-                div {
-                    id: "{sentinel_id}",
-                    class: "py-2 flex justify-center",
-                    if pagination_loading {
-                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin text-muted-foreground" }
-                    }
-                }
-            }
-        }
-    }
-}
+    let toast = consume_toast();
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
-#[component]
-fn GroupMessageItem(
-    message: GroupMessage,
-    is_admin: bool,
-    relay_url: String,
-    group_id: String,
-    on_reply: EventHandler<GroupMessage>,
-    on_edit: EventHandler<GroupMessage>,
-    on_delete: EventHandler<String>,
-) -> Element {
-    let ts = time::format_time_ago(message.created_at);
-    let mut show_actions = use_signal(|| false);
-    let mut profile = use_signal(|| None::<profiles::Profile>);
-    let author_pk = message.author.clone();
+    let role_by_pk: HashMap<String, String> = admins
+        .iter()
+        .filter(|a| !a.role.trim().is_empty())
+        .map(|a| (a.pubkey.to_ascii_lowercase(), a.role.clone()))
+        .collect();
 
-    {
-        let pk = author_pk.clone();
-        use_effect(move || {
-            let pk = pk.clone();
-            spawn(async move {
-                if let Ok(p) = profiles::fetch_profile(pk).await {
-                    profile.set(Some(p));
-                }
-            });
+    let msg_by_id: HashMap<String, &GroupMessage> =
+        messages.iter().map(|m| (m.id.clone(), m)).collect();
+
+    let container_id = format!(
+        "group-chat-timeline-{}",
+        group_id
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(12)
+            .collect::<String>()
+    );
+    let room_key = format!("{relay_url}|{group_id}");
+
+    let relay_for_react = relay_url.clone();
+    let gid_for_react = group_id.clone();
+    let handle_react = use_callback(move |(ev, emoji): (NostrEvent, String)| {
+        let r = relay_for_react.clone();
+        let g = gid_for_react.clone();
+        let eid = ev.id.to_hex();
+        let author = ev.pubkey.to_hex();
+        let toast_c = toast;
+        spawn(async move {
+            if let Err(err) = send_group_reaction(&r, &g, &eid, &author, &emoji).await {
+                toast_c.error(err, ToastOptions::new().duration(Duration::from_secs(3)));
+            }
         });
-    }
-
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| truncate_pubkey(&author_pk));
-    let color_class = pubkey_color(&author_pk);
-    let initial = display_name.chars().next().unwrap_or('?');
+    });
 
     rsx! {
-        div { class: "flex gap-3 group/msg",
-            div { class: "flex-shrink-0",
-                div { class: "w-8 h-8 rounded-full bg-muted flex items-center justify-center text-xs font-semibold text-muted-foreground overflow-hidden",
-                    if let Some(url) = profile.read().as_ref().and_then(|p| p.picture.clone()).filter(|u| !u.is_empty()) {
-                        img {
-                            class: "w-full h-full object-cover",
-                            src: "{url}",
-                            loading: "lazy",
+        ChatTimeline {
+            container_id,
+            room_key,
+            message_count: messages.len(),
+            loading,
+            has_more,
+            loading_more: pagination_loading,
+            on_load_older,
+            empty_title: "No messages yet".to_string(),
+            empty_subtitle: "Start the conversation in this group.".to_string(),
+            for (idx, msg) in messages.iter().enumerate() {
+                {
+                    let cur_day = msg.created_at / 86_400;
+                    let prev_day = idx
+                        .checked_sub(1)
+                        .and_then(|i| messages.get(i))
+                        .map(|m| m.created_at / 86_400);
+                    let day_label = (prev_day != Some(cur_day))
+                        .then(|| format_chat_day_label(msg.created_at));
+
+                    if msg.is_system {
+                        rsx! {
+                            div { key: "sys-{msg.id}",
+                                if let Some(label) = day_label {
+                                    ChatDateDivider { label }
+                                }
+                                GroupSystemMessage { message: msg.clone() }
+                            }
                         }
                     } else {
-                        "{initial}"
-                    }
-                }
-            }
-            div { class: "flex-1 min-w-0",
-                div { class: "flex items-baseline gap-2",
-                    span { class: "text-sm font-semibold {color_class}", "{display_name}" }
-                    span { class: "text-xs text-muted-foreground", "{ts}" }
-                    button {
-                        class: "text-xs text-muted-foreground opacity-0 group-hover/msg:opacity-100 transition hover:text-foreground ml-auto",
-                        onclick: move |_| show_actions.set(!show_actions()),
-                        "..."
-                    }
-                }
-                if let Some(reply_id) = &message.reply_to {
-                    div { class: "text-xs text-muted-foreground mb-1 border-l-2 border-primary/30 pl-2",
-                        "Reply to {truncate_pubkey(reply_id)}"
-                    }
-                }
-                div { class: "text-sm text-foreground",
-                    RichContent {
-                        content: message.content.clone(),
-                        tags: message.event.tags.iter().cloned().collect(),
-                    }
-                }
-                if !message.reactions.is_empty() {
-                    div { class: "flex flex-wrap gap-1 mt-1",
-                        for (emoji, pubkeys) in message.reactions.iter() {
-                            {
-                                let my_pk = auth_store::get_pubkey();
-                                let is_mine = my_pk.as_ref().map(|pk| pubkeys.contains(pk)).unwrap_or(false);
-                                let count = pubkeys.len();
-                                let border = if is_mine { "border border-primary/30" } else { "border border-border" };
-                                let bg = if is_mine { "bg-primary/10" } else { "bg-accent/50" };
-                                rsx! {
-                                    span {
-                                        key: "{emoji}",
-                                        class: "text-xs px-1.5 py-0.5 rounded-full {border} {bg} cursor-default",
-                                        "{emoji} {count}"
-                                    }
+                        let reply_ctx = msg.reply_to.as_ref().and_then(|rid| {
+                            msg_by_id.get(rid).map(|orig| {
+                                let author_name = profiles::get_profile(&orig.author)
+                                    .and_then(|m| profiles::display_name_or_name(&m))
+                                    .unwrap_or_else(|| truncate_pubkey(&orig.author));
+                                ChatReplyContext {
+                                    event_id: rid.clone(),
+                                    author_name,
+                                    snippet: orig.content.chars().take(120).collect(),
                                 }
-                            }
-                        }
-                    }
-                }
-                if show_actions() {
-                    div { class: "flex gap-2 mt-1",
-                        for emoji in QUICK_EMOJIS {
-                            {
-                                let relay = relay_url.clone();
-                                let gid = group_id.clone();
-                                let eid = message.id.clone();
-                                let author = message.author.clone();
-                                let emoji_str = emoji.to_string();
-                                rsx! {
-                                    button {
-                                        key: "{emoji_str}",
-                                        class: "text-xs px-1.5 py-0.5 rounded bg-accent hover:bg-accent/80 transition",
-                                        onclick: move |_| {
-                                            let relay = relay.clone();
-                                            let gid = gid.clone();
-                                            let eid = eid.clone();
-                                            let author = author.clone();
-                                            let emoji = emoji_str.clone();
-                                            spawn(async move {
-                                                let _ = send_group_reaction(&relay, &gid, &eid, &author, &emoji).await;
-                                            });
-                                        },
-                                        "{emoji_str}"
-                                    }
+                            })
+                        });
+
+                        let chips: Vec<ChatReactionChip> = msg
+                            .reactions
+                            .iter()
+                            .map(|(em, authors)| ChatReactionChip {
+                                emoji: em.clone(),
+                                count: authors.len(),
+                                reacted_by_me: !my_pk.is_empty()
+                                    && authors.iter().any(|a| a.eq_ignore_ascii_case(&my_pk)),
+                            })
+                            .collect();
+
+                        let is_own = !my_pk.is_empty() && msg.author.eq_ignore_ascii_case(&my_pk);
+                        let role_badge = role_by_pk.get(&msg.author.to_ascii_lowercase()).cloned();
+                        let pinned = is_pinned(&relay_url, &group_id, &msg.id);
+                        let is_poll = msg.event.kind.as_u16() == KIND_POLL;
+
+                        let msg_for_reply = msg.clone();
+                        let msg_for_edit = msg.clone();
+                        let relay_pin = relay_url.clone();
+                        let gid_pin = group_id.clone();
+                        let eid_pin = msg.id.clone();
+                        let relay_del = relay_url.clone();
+                        let gid_del = group_id.clone();
+                        let eid_del = msg.id.clone();
+
+                        rsx! {
+                            div { key: "{msg.id}",
+                                if let Some(label) = day_label {
+                                    ChatDateDivider { label }
                                 }
-                            }
-                        }
-                        button {
-                            class: "text-xs px-2 py-1 rounded bg-accent hover:bg-accent/80 transition text-foreground",
-                            onclick: {
-                                let msg = message.clone();
-                                move |_| on_reply.call(msg.clone())
-                            },
-                            "Reply"
-                        }
-                        {
-                            let my_pk = auth_store::get_pubkey();
-                            let is_own = my_pk.as_ref().map(|pk| pk == &message.author).unwrap_or(false);
-                            if is_own {
-                                let msg = message.clone();
-                                rsx! {
-                                    button {
-                                        class: "text-xs px-2 py-1 rounded bg-accent hover:bg-accent/80 transition text-foreground",
-                                        onclick: move |_| on_edit.call(msg.clone()),
-                                        "Edit"
-                                    }
-                                }
-                            } else {
-                                rsx! {}
-                            }
-                        }
-                        if is_admin {
-                            {
-                                let relay = relay_url.clone();
-                                let gid = group_id.clone();
-                                let eid = message.id.clone();
-                                let pinned = is_pinned(&relay_url, &group_id, &message.id);
-                                rsx! {
-                                    if pinned {
-                                        span { class: "text-xs px-2 py-1 rounded bg-primary/20 text-primary", "📌" }
-                                    }
-                                    button {
-                                        class: "text-xs px-2 py-1 rounded bg-accent hover:bg-accent/80 transition text-foreground",
-                                        onclick: {
-                                            let relay = relay.clone();
-                                            let gid = gid.clone();
-                                            let eid = eid.clone();
-                                            move |_| {
-                                                let relay = relay.clone();
-                                                let gid = gid.clone();
-                                                let eid = eid.clone();
-                                                toggle_pin_message(&relay, &gid, &eid);
+                                ChatMessageRow {
+                                    event: msg.event.clone(),
+                                    reply_context: reply_ctx,
+                                    reactions: chips,
+                                    show_wot_cue: true,
+                                    role_badge,
+                                    is_pinned: pinned,
+                                    is_edited: msg.edited,
+                                    on_reply: move |_| on_reply.call(msg_for_reply.clone()),
+                                    on_react: handle_react,
+                                    custom_body: if is_poll {
+                                        Some(rsx! {
+                                            div { class: "max-w-md",
+                                                PollCard { event: msg.event.clone() }
                                             }
-                                        },
-                                        if pinned { "Unpin" } else { "Pin" }
-                                    }
-                                    button {
-                                        class: "text-xs px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/30 transition text-red-600 dark:text-red-400",
-                                        onclick: move |_| {
-                                            let relay = relay.clone();
-                                            let gid = gid.clone();
-                                            let eid = eid.clone();
-                                            on_delete.call(eid.clone());
-                                            spawn(async move {
-                                                let _ = delete_group_event(&relay, &gid, &eid).await;
-                                            });
-                                        },
-                                        "Delete"
-                                    }
+                                        })
+                                    } else {
+                                        None
+                                    },
+                                    extra_actions: if is_admin || is_own {
+                                        Some(rsx! {
+                                            if is_admin {
+                                                button {
+                                                    r#type: "button",
+                                                    title: if pinned { "Unpin message (NIP-29)" } else { "Pin message (NIP-29)" },
+                                                    aria_label: if pinned { "Unpin message" } else { "Pin message" },
+                                                    class: if pinned {
+                                                        "p-1.5 rounded-lg text-amber-500 hover:bg-accent transition cursor-pointer"
+                                                    } else {
+                                                        "p-1.5 rounded-lg text-muted-foreground hover:text-amber-500 hover:bg-accent transition cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        let r = relay_pin.clone();
+                                                        let g = gid_pin.clone();
+                                                        let e = eid_pin.clone();
+                                                        let toast_c = toast;
+                                                        spawn(async move {
+                                                            match toggle_server_pin_message(&r, &g, &e).await {
+                                                                Ok(now_pinned) => toast_c.success(
+                                                                    if now_pinned { "Message pinned".to_string() } else { "Message unpinned".to_string() },
+                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                ),
+                                                                Err(err) => toast_c.error(
+                                                                    err,
+                                                                    ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                ),
+                                                            }
+                                                        });
+                                                    },
+                                                    PinIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
+                                            }
+                                            if is_own && !is_poll {
+                                                button {
+                                                    r#type: "button",
+                                                    title: "Edit message",
+                                                    aria_label: "Edit message",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                                    onclick: move |_| on_edit.call(msg_for_edit.clone()),
+                                                    EditIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                title: "Delete message",
+                                                aria_label: "Delete message",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-accent transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    let r = relay_del.clone();
+                                                    let g = gid_del.clone();
+                                                    let e = eid_del.clone();
+                                                    let toast_c = toast;
+                                                    spawn(async move {
+                                                        // Fixed argument order: (relay_url, event_id, group_id)
+                                                        let res = if is_admin {
+                                                            delete_group_event(&r, &e, &g).await
+                                                        } else {
+                                                            delete_own_group_message(&r, &e, &g).await
+                                                        };
+                                                        match res {
+                                                            Ok(_) => {
+                                                                on_delete.call(e);
+                                                                toast_c.success(
+                                                                    "Message deleted".to_string(),
+                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                );
+                                                            }
+                                                            Err(err) => toast_c.error(
+                                                                err,
+                                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                                            ),
+                                                        }
+                                                    });
+                                                },
+                                                TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    },
                                 }
                             }
                         }
@@ -267,104 +270,92 @@ fn GroupMessageItem(
 pub fn GroupChatComposer(
     relay_url: String,
     group_id: String,
-    reply_to: Signal<Option<GroupMessage>>,
-    editing: Signal<Option<GroupMessage>>,
+    reply_to: Option<GroupMessage>,
+    editing: Option<GroupMessage>,
+    on_clear_reply: EventHandler<()>,
+    on_clear_edit: EventHandler<()>,
+    on_sent: EventHandler<GroupMessage>,
 ) -> Element {
-    let mut content = use_signal(String::new);
+    let toast = consume_toast();
+    let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
 
-    {
-        let editing_msg = editing;
-        use_effect(move || {
-            if let Some(msg) = editing_msg.read().as_ref() {
-                content.set(msg.content.clone());
+    // Pre-fill draft when starting an edit
+    let edit_content_for_effect = editing.as_ref().map(|e| (e.id.clone(), e.content.clone()));
+    use_effect(use_reactive(&edit_content_for_effect, move |edit_pair| {
+        if let Some((_, content)) = edit_pair {
+            draft.set(content);
+        }
+    }));
+
+    let reply_banner = reply_to.as_ref().map(|m| {
+        let name = profiles::get_profile(&m.author)
+            .and_then(|meta| profiles::display_name_or_name(&meta))
+            .unwrap_or_else(|| truncate_pubkey(&m.author));
+        let snippet: String = m.content.chars().take(90).collect();
+        (name, snippet)
+    });
+    let edit_banner = editing.as_ref().map(|_| "Editing your message".to_string());
+
+    let reply_id = reply_to.as_ref().map(|m| m.id.clone());
+    let edit_id = editing.as_ref().map(|m| m.id.clone());
+
+    let handle_send = use_callback(move |text: String| {
+        if *sending.peek() {
+            return;
+        }
+        let r = relay_url.clone();
+        let g = group_id.clone();
+        let rep = reply_id.clone();
+        let ed = edit_id.clone();
+        let is_edit = ed.is_some();
+        let toast_c = toast;
+        sending.set(true);
+        spawn(async move {
+            let result = if let Some(orig_id) = ed {
+                edit_group_message(&r, &g, &orig_id, &text).await
+            } else {
+                send_group_message(&r, &g, &text, rep.as_deref()).await
+            };
+            sending.set(false);
+            match result {
+                Ok(ev) => {
+                    draft.set(String::new());
+                    on_clear_reply.call(());
+                    on_clear_edit.call(());
+                    if let Some(mut parsed) =
+                        crate::stores::social::group_store::parse_group_message(&ev)
+                    {
+                        if is_edit {
+                            parsed.edited = true;
+                        }
+                        on_sent.call(parsed);
+                    }
+                }
+                Err(err) => {
+                    toast_c.error(
+                        format!("Relay rejected message: {err}"),
+                        ToastOptions::new().duration(Duration::from_secs(4)),
+                    );
+                }
             }
         });
-    }
-
-    let is_editing = editing.read().is_some();
-
-    let relay_for_key = relay_url.clone();
-    let group_for_key = group_id.clone();
-    let relay_for_btn = relay_url.clone();
-    let group_for_btn = group_id.clone();
-
-    macro_rules! send_logic {
-        ($relay:expr, $grp:expr) => {
-            if !content().is_empty() && !*sending.read() {
-                let relay = $relay.clone();
-                let grp = $grp.clone();
-                let msg_text = content();
-                content.set(String::new());
-                sending.set(true);
-                let edit_msg = editing();
-                if let Some(em) = edit_msg {
-                    let eid = em.id.clone();
-                    editing.set(None);
-                    spawn(async move {
-                        let _ = edit_group_message(&relay, &grp, &eid, &msg_text).await;
-                        sending.set(false);
-                    });
-                } else {
-                    let reply = reply_to.as_ref().map(|r| r.id.clone());
-                    reply_to.set(None);
-                    spawn(async move {
-                        let _ = send_group_message(&relay, &grp, &msg_text, reply.as_deref()).await;
-                        sending.set(false);
-                    });
-                }
-            }
-        };
-    }
+    });
 
     rsx! {
-        div { class: "border-t border-border p-3",
-            if let Some(reply) = reply_to.as_ref() {
-                div { class: "flex items-center gap-2 mb-2 text-xs text-muted-foreground",
-                    span { "Replying to {truncate_pubkey(&reply.author)}" }
-                    button {
-                        class: "ml-auto text-muted-foreground hover:text-foreground",
-                        onclick: move |_| reply_to.set(None),
-                        "x"
-                    }
-                }
-            }
-            if let Some(msg) = editing.as_ref() {
-                div { class: "flex items-center gap-2 mb-2 text-xs text-primary",
-                    span { "Editing message" }
-                    span { class: "text-muted-foreground truncate max-w-48", "{truncate_pubkey(&msg.id)}" }
-                    button {
-                        class: "ml-auto text-muted-foreground hover:text-foreground",
-                        onclick: move |_| {
-                            editing.set(None);
-                            content.set(String::new());
-                        },
-                        "x"
-                    }
-                }
-            }
-            div { class: "flex gap-2",
-                input {
-                    class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary text-sm",
-                    r#type: "text",
-                    placeholder: if is_editing { "Edit message..." } else { "Message..." },
-                    value: "{content}",
-                    oninput: move |e| content.set(e.value()),
-                    onkeypress: move |e: KeyboardEvent| {
-                        if e.key() == Key::Enter {
-                            send_logic!(relay_for_key, group_for_key);
-                        }
-                    },
-                }
-                button {
-                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
-                    disabled: content().is_empty() || *sending.read(),
-                    onclick: move |_| {
-                        send_logic!(relay_for_btn, group_for_btn);
-                    },
-                    if *sending.read() { "..." } else if is_editing { "Save" } else { "Send" }
-                }
-            }
+        ChatComposerBar {
+            draft,
+            sending: *sending.read(),
+            placeholder: "Message group…".to_string(),
+            reply_banner,
+            on_cancel_reply: move |_| on_clear_reply.call(()),
+            edit_banner,
+            on_cancel_edit: move |_| {
+                draft.set(String::new());
+                on_clear_edit.call(());
+            },
+            signed_out_label: "Sign in to chat in this group".to_string(),
+            on_send: handle_send,
         }
     }
 }

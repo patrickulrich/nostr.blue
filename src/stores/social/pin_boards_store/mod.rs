@@ -6,101 +6,31 @@
 //! ## Submodules
 //! - `fetch`: All async fetch, subscribe, and query functions
 //! - `publish`: All publish, create, update, delete functions
-#![allow(dead_code)]
-#![allow(unused_imports)]
 mod fetch;
 mod publish;
-use crate::utils::event::{first_tag_value, all_tag_values};
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client;
+use crate::utils::event::{all_tag_values, first_tag_value};
 use crate::utils::nip73::ExternalContentId;
 use dioxus::prelude::*;
 pub use fetch::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
+pub use nostrblue_protocol::pinboards::{
+    canonicalize_coordinate, coordinate_kind, default_domain_for_content_type,
+    derive_moodboard_palette, detect_board_domain, infer_content_type_for_kind,
+    is_cyclic_board_pin, is_playable_pin_kind, parse_board_attachments, parse_board_kind_hints,
+    parse_pin_geo_hint, preset_for, remove_board_from_addresses, section_label_for_tag,
+    union_board_addresses, BoardAttachment, BoardDomainId, PinContentType, PinGeoHint, BOARD_DOMAIN_PRESETS, KIND_PIN,
+    KIND_PINBOARD,
+};
 pub use publish::*;
-use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use nostr::event::FinalizeEvent;
-/// Kind 30067 - Pinboard Set (board metadata only, addressable event)
-pub const KIND_PINBOARD: u16 = 30067;
-/// Kind 39067 - Pin (individual content reference, regular event)
-pub const KIND_PIN: u16 = 39067;
 const PINBOARD_CACHE_SIZE: usize = 100;
 const PIN_CACHE_SIZE: usize = 500;
-/// Content type enum - inferred from pin reference
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PinContentType {
-    Text,
-    Link,
-    Image,
-    Video,
-    Profile,
-    Note,
-    Recipe,
-    Community,
-    CodeRepo,
-    Podcast,
-    Music,
-    CalendarEvent,
-    Article,
-    LiveStream,
-    Badge,
-    Pinboard,
-    Book,
-    Location,
-}
-impl std::fmt::Display for PinContentType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PinContentType::Text => write!(f, "text"),
-            PinContentType::Link => write!(f, "link"),
-            PinContentType::Image => write!(f, "image"),
-            PinContentType::Video => write!(f, "video"),
-            PinContentType::Profile => write!(f, "profile"),
-            PinContentType::Note => write!(f, "note"),
-            PinContentType::Recipe => write!(f, "recipe"),
-            PinContentType::Community => write!(f, "community"),
-            PinContentType::CodeRepo => write!(f, "code_repo"),
-            PinContentType::Podcast => write!(f, "podcast"),
-            PinContentType::Music => write!(f, "music"),
-            PinContentType::CalendarEvent => write!(f, "calendar_event"),
-            PinContentType::Article => write!(f, "article"),
-            PinContentType::LiveStream => write!(f, "live_stream"),
-            PinContentType::Badge => write!(f, "badge"),
-            PinContentType::Pinboard => write!(f, "pinboard"),
-            PinContentType::Book => write!(f, "book"),
-            PinContentType::Location => write!(f, "location"),
-        }
-    }
-}
-impl PinContentType {
-    /// Get display name for UI
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            PinContentType::Text => "Text",
-            PinContentType::Link => "Link",
-            PinContentType::Image => "Image",
-            PinContentType::Video => "Video",
-            PinContentType::Profile => "Profile",
-            PinContentType::Note => "Note",
-            PinContentType::Recipe => "Recipe",
-            PinContentType::Community => "Community",
-            PinContentType::CodeRepo => "Code Repository",
-            PinContentType::Podcast => "Podcast",
-            PinContentType::Music => "Music",
-            PinContentType::CalendarEvent => "Calendar Event",
-            PinContentType::Article => "Article",
-            PinContentType::LiveStream => "Live Stream",
-            PinContentType::Badge => "Badge",
-            PinContentType::Pinboard => "Pinboard",
-            PinContentType::Book => "Book",
-            PinContentType::Location => "Location",
-        }
-    }
-}
 /// Pinboard (Kind 30067) - Board metadata only, no pins embedded
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pinboard {
@@ -114,6 +44,10 @@ pub struct Pinboard {
     pub description: Option<String>,
     pub image: Option<String>,
     pub tags: Vec<String>,
+    /// Optional content-kind affinity hints (`k` tags, NBIP-01 v1.1).
+    pub kind_hints: Vec<u16>,
+    /// Optional companion `a` attachments (`soundtrack`, `event`, NBIP-01 v1.1).
+    pub attachments: Vec<BoardAttachment>,
     /// If true, anyone can pin to this board and all pins are shown
     /// If false (default), only the owner's pins are displayed
     pub collaborative: bool,
@@ -128,6 +62,19 @@ impl Pinboard {
         } else {
             &self.title
         }
+    }
+
+    /// Detect the registered Design Guide §15 domain preset for this board.
+    pub fn domain_id(&self) -> BoardDomainId {
+        detect_board_domain(&self.tags, &self.kind_hints)
+    }
+
+    /// Optional attached soundtrack coordinate (`34139:...` playlist or `31237:...` radio).
+    pub fn soundtrack_coordinate(&self) -> Option<&str> {
+        self.attachments.iter().find_map(|a| match a {
+            BoardAttachment::Soundtrack { coordinate, .. } => Some(coordinate.as_str()),
+            _ => None,
+        })
     }
 }
 /// Pin reference - what content is being pinned
@@ -157,22 +104,7 @@ impl PinReference {
         match self {
             PinReference::Event { id, .. } => id.clone(),
             PinReference::Coordinate { address, .. } => {
-                // Normalize naddr / "kind:pubkey:d" into the canonical
-                // coordinate string form used by the spec's d-tag examples.
-                let coord_opt = if address.starts_with("naddr1") {
-                    Coordinate::from_bech32(address).ok()
-                } else {
-                    Coordinate::parse(address).ok()
-                };
-                match coord_opt {
-                    Some(coord) => format!(
-                        "{}:{}:{}",
-                        coord.kind.as_u16(),
-                        coord.public_key.to_hex(),
-                        coord.identifier
-                    ),
-                    None => address.clone(),
-                }
+                canonicalize_coordinate(address).unwrap_or_else(|| address.clone())
             }
             PinReference::External { content, .. } => content.to_string(),
         }
@@ -204,31 +136,8 @@ impl PinReference {
             },
             PinReference::Event { .. } => PinContentType::Note,
             PinReference::Coordinate { address, .. } => {
-                let kind_opt = if address.starts_with("naddr1") {
-                    Coordinate::from_bech32(address)
-                        .ok()
-                        .map(|c| c.kind.as_u16() as u32)
-                } else {
-                    address
-                        .split(':')
-                        .next()
-                        .and_then(|s| s.parse::<u32>().ok())
-                };
-                if let Some(kind) = kind_opt {
-                    return match kind {
-                        30023 => PinContentType::Article,
-                        30078 => PinContentType::Recipe,
-                        34550 => PinContentType::Community,
-                        30617 => PinContentType::CodeRepo,
-                        31922 | 31923 => PinContentType::CalendarEvent,
-                        30311 => PinContentType::LiveStream,
-                        30009 => PinContentType::Badge,
-                        30067 => PinContentType::Pinboard,
-                        31337 | 32267 => PinContentType::Music,
-                        39701 => PinContentType::Link,
-                        0 => PinContentType::Profile,
-                        _ => PinContentType::Note,
-                    };
+                if let Some(kind) = coordinate_kind(address) {
+                    return infer_content_type_for_kind(kind, &[]);
                 }
                 PinContentType::Note
             }
@@ -255,6 +164,8 @@ pub struct Pin {
     pub board_addresses: Vec<String>,
     pub reference: PinReference,
     pub title: Option<String>,
+    pub image: Option<String>,
+    pub geo: Option<PinGeoHint>,
     pub content: String,
     pub tags: Vec<String>,
     pub event: NostrEvent,
@@ -266,9 +177,26 @@ impl Pin {
     pub fn content_type(&self) -> PinContentType {
         self.reference.infer_content_type()
     }
-    /// Check if this is a profile pin (no board reference)
+    /// Check if this is an unboarded pin (Pin Inbox — zero A tags).
     pub fn is_profile_pin(&self) -> bool {
         self.board_addresses.is_empty()
+    }
+    /// Whether this pin points to playable audio/video media.
+    pub fn is_playable(&self) -> bool {
+        if self.content_type().is_playable() {
+            return true;
+        }
+        if let PinReference::Coordinate { address, .. } = &self.reference {
+            return coordinate_kind(address).is_some_and(is_playable_pin_kind);
+        }
+        false
+    }
+    /// Human-readable section labels derived from this pin's `t` tags (`day-1`, `food`, etc.).
+    pub fn section_labels(&self) -> Vec<String> {
+        self.tags
+            .iter()
+            .filter_map(|t| section_label_for_tag(t))
+            .collect()
     }
     /// Get display title (falls back to content type name)
     pub fn display_title(&self) -> String {
@@ -277,29 +205,17 @@ impl Pin {
             .unwrap_or_else(|| self.content_type().display_name().to_string())
     }
 }
-/// Combined view for rendering a board with its pins
-#[derive(Clone, Debug, PartialEq)]
-pub struct PinboardWithPins {
-    pub board: Pinboard,
-    pub pins: Vec<Pin>,
-}
-impl PinboardWithPins {
-    /// Get pin count
-    pub fn pin_count(&self) -> usize {
-        self.pins.len()
-    }
-    /// Check if board is empty
-    pub fn is_empty(&self) -> bool {
-        self.pins.is_empty()
-    }
-}
 /// Input data for creating/updating a pinboard
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PinboardInput {
     pub title: String,
     pub description: Option<String>,
     pub image: Option<String>,
     pub tags: Vec<String>,
+    /// Optional content-kind affinity hints (`k` tags).
+    pub kind_hints: Vec<u16>,
+    /// Optional companion `a` attachments (`soundtrack`, `event`).
+    pub attachments: Vec<BoardAttachment>,
     /// If true, anyone can pin to this board and all pins are shown
     pub collaborative: bool,
 }
@@ -317,6 +233,8 @@ pub struct PinInput {
     pub reference: PinReference,
     pub title: Option<String>,
     pub image: Option<String>,
+    /// Optional geographic coordinates (`location` + `g` tags for Trip Boards).
+    pub geo: Option<PinGeoHint>,
     pub content: String,
     pub tags: Vec<String>,
 }
@@ -337,39 +255,70 @@ pub struct PinMetadata {
 pub struct BoardReaction {
     pub event_id: String,
     pub pubkey: String,
-    pub content: String,
-    pub created_at: u64,
 }
 /// Represents a zap receipt
 #[derive(Clone, Debug)]
 pub struct BoardZap {
-    pub event_id: String,
-    pub sender_pubkey: Option<String>,
     pub amount_msats: u64,
-    pub comment: Option<String>,
-    pub created_at: u64,
 }
-/// Alias for backwards compatibility during migration
-pub type PinBoard = Pinboard;
-pub type PinBoardInput = PinboardInput;
-pub type PinBoardContentType = PinContentType;
 /// Pinboards cache (keyed by a_tag)
-pub static PINBOARDS_CACHE: GlobalSignal<LruCache<String, Pinboard>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap()));
+pub static PINBOARDS_CACHE: LazyLock<Mutex<LruCache<String, Pinboard>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap())));
 /// Pins cache (keyed by event_id)
-pub static PINS_CACHE: GlobalSignal<LruCache<String, Pin>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PIN_CACHE_SIZE).unwrap()));
-/// Loading state
-pub static LOADING_PINBOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization state
-pub static PINBOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
+pub static PINS_CACHE: LazyLock<Mutex<LruCache<String, Pin>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PIN_CACHE_SIZE).unwrap())));
+/// O(1) reactive lookup of the signed-in user's pinned targets (`d_tag -> board a_tags`).
+/// A present key with an empty `Vec` represents an unboarded Pin Inbox item.
+pub static USER_PINS_BY_TARGET: GlobalEntityStore<String, Vec<String>> =
+    Global::new(|| EntityMap::new(1000));
+/// Whether `USER_PINS_BY_TARGET` has been hydrated for the current session.
+pub static USER_PINS_HYDRATED: GlobalSignal<bool> = GlobalSignal::new(|| false);
+/// Single-flight in-flight guard preventing concurrent `PinSaveButton` mounts
+/// from issuing duplicate `fetch_my_pins()` network requests.
+pub(crate) static USER_PINS_HYDRATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record or update a signed-in user's pin membership in the O(1) reactive store.
+pub fn record_user_pin(d_tag: String, board_addresses: Vec<String>) {
+    if !d_tag.is_empty() && dioxus_core::Runtime::try_current().is_some() {
+        USER_PINS_BY_TARGET
+            .resolve()
+            .insert_entry(d_tag, board_addresses);
+    }
+}
+
+/// Remove a pin target from the signed-in user's O(1) reactive store (global delete).
+pub fn remove_user_pin_from_registry(d_tag: &str) {
+    if !d_tag.is_empty() && dioxus_core::Runtime::try_current().is_some() {
+        USER_PINS_BY_TARGET.resolve().remove_entry(d_tag);
+    }
+}
+
+/// Reactive O(1) check: whether the signed-in user currently has `d_tag` pinned (on any board or Pin Inbox).
+pub fn is_target_pinned_reactive(d_tag: &str) -> bool {
+    USER_PINS_BY_TARGET.resolve().get_tracked(d_tag).is_some()
+}
+
+/// Reactive O(1) lookup of the signed-in user's board coordinates containing `d_tag`.
+pub fn boards_for_target_reactive(d_tag: &str) -> Vec<String> {
+    USER_PINS_BY_TARGET
+        .resolve()
+        .get_tracked(d_tag)
+        .unwrap_or_default()
+}
 /// Get a pinboard from cache by a_tag
 pub fn get_cached_pinboard(a_tag: &str) -> Option<Pinboard> {
-    PINBOARDS_CACHE.read().peek(a_tag).cloned()
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(a_tag)
+        .cloned()
 }
 /// Get a pinboard from cache by naddr
 pub fn get_cached_pinboard_by_naddr(naddr: &str) -> Option<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
+    let cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, board)| board.naddr == naddr)
@@ -377,73 +326,67 @@ pub fn get_cached_pinboard_by_naddr(naddr: &str) -> Option<Pinboard> {
 }
 /// Cache a pinboard
 pub fn cache_pinboard(board: Pinboard) {
-    PINBOARDS_CACHE.write().put(board.a_tag.clone(), board);
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(board.a_tag.clone(), board);
 }
 /// Cache multiple pinboards
 pub fn cache_pinboards(boards: &[Pinboard]) {
-    let mut cache = PINBOARDS_CACHE.write();
+    let mut cache = PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for board in boards {
         cache.put(board.a_tag.clone(), board.clone());
     }
 }
-/// Get all cached pinboards
-pub fn get_all_cached_pinboards() -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
-    cache.iter().map(|(_, board)| board.clone()).collect()
-}
-/// Get cached boards by author
-pub fn get_cached_pinboards_by_author(pubkey: &str) -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE.read();
-    cache
-        .iter()
-        .filter(|(_, board)| board.pubkey == pubkey)
-        .map(|(_, board)| board.clone())
-        .collect()
-}
 /// Cache a pin
 pub fn cache_pin(pin: Pin) {
-    PINS_CACHE.write().put(pin.event_id.clone(), pin);
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(pin.event_id.clone(), pin);
 }
 /// Cache multiple pins
 pub fn cache_pins(pins: &[Pin]) {
-    let mut cache = PINS_CACHE.write();
+    let mut cache = PINS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pin in pins {
         cache.put(pin.event_id.clone(), pin.clone());
     }
 }
-/// Get cached pins for a board
-pub fn get_cached_pins_for_board(board_a_tag: &str) -> Vec<Pin> {
-    let cache = PINS_CACHE.read();
-    cache
-        .iter()
-        .filter(|(_, pin)| pin.board_addresses.contains(&board_a_tag.to_string()))
-        .map(|(_, pin)| pin.clone())
-        .collect()
-}
 /// Clear all caches
 pub fn clear_cache() {
-    PINBOARDS_CACHE.write().clear();
-    PINS_CACHE.write().clear();
-    *PINBOARDS_INITIALIZED.write() = false;
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    USER_PINS_HYDRATING.store(false, std::sync::atomic::Ordering::Release);
+    if dioxus_core::Runtime::try_current().is_some() {
+        *USER_PINS_HYDRATED.write() = false;
+        USER_PINS_BY_TARGET.resolve().clear_entries();
+    }
 }
 /// Remove a pinboard from cache
 pub fn remove_pinboard_from_cache(a_tag: &str) {
-    PINBOARDS_CACHE.write().pop(a_tag);
+    PINBOARDS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(a_tag);
 }
 /// Remove a pin from cache
 pub fn remove_pin_from_cache(event_id: &str) {
-    PINS_CACHE.write().pop(event_id);
+    PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(event_id);
 }
-/// Alias for old cache function
-pub fn get_cached_board(a_tag: &str) -> Option<Pinboard> {
-    get_cached_pinboard(a_tag)
-}
-/// Check if URL is an image
+/// Check if URL is an image (delegates to shared protocol extension check).
 fn is_image_url(url: &str) -> bool {
-    let extensions = [
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico",
-    ];
-    extensions.iter().any(|ext| url.ends_with(ext)) || url.contains("image") || url.contains("/i/")
+    nostrblue_protocol::parsing::content_parser::is_image_url(url)
 }
 /// Check if URL is a video
 fn is_video_url(url: &str) -> bool {
@@ -487,6 +430,8 @@ pub fn parse_pinboard_event(
     let description = first_tag_value(&event.tags, "description");
     let image = first_tag_value(&event.tags, "image");
     let tags = all_tag_values(&event.tags, "t");
+    let kind_hints = parse_board_kind_hints(event);
+    let attachments = parse_board_attachments(event);
     let collaborative = event
         .tags
         .iter()
@@ -504,6 +449,8 @@ pub fn parse_pinboard_event(
         description,
         image,
         tags,
+        kind_hints,
+        attachments,
         collaborative,
         is_owner,
         event: event.clone(),
@@ -525,9 +472,9 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
                 if let Some(address) = slice.get(1) {
                     if address.starts_with("30067:") {
                         board_addresses.push(address.to_string());
-                    } else if address.starts_with("naddr1") {
-                        if let Ok(coord) = Coordinate::from_bech32(address) {
-                            if coord.kind.as_u16() == KIND_PINBOARD {
+                    } else if address.starts_with("naddr1")
+                        && let Ok(coord) = Coordinate::from_bech32(address)
+                            && coord.kind.as_u16() == KIND_PINBOARD {
                                 let a_tag = format!(
                                     "{}:{}:{}",
                                     coord.kind.as_u16(),
@@ -536,8 +483,6 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
                                 );
                                 board_addresses.push(a_tag);
                             }
-                        }
-                    }
                 }
             }
             Some("a") => {
@@ -572,6 +517,8 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
         return None;
     };
     let title = first_tag_value(&event.tags, "title");
+    let image = first_tag_value(&event.tags, "image");
+    let geo = parse_pin_geo_hint(event);
     let tags = all_tag_values(&event.tags, "t");
     // Spec requires a d tag on pins; tolerate legacy pins without one.
     let d_tag = event
@@ -589,6 +536,8 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
         board_addresses,
         reference,
         title,
+        image,
+        geo,
         content: event.content.clone(),
         tags,
         event: event.clone(),
@@ -600,31 +549,52 @@ pub(crate) fn extract_event_metadata(event: &NostrEvent, kind: u16) -> PinMetada
     let title = first_tag_value(tags, "title");
     let image = first_tag_value(tags, "image");
     let summary = first_tag_value(tags, "summary");
-    let content_type = match kind {
-        30023 => {
-            if tags
-                .hashtags()
-                .any(|tag| tag == crate::utils::recipe::RECIPE_TAG_PREFIX)
-            {
-                Some(PinContentType::Recipe)
-            } else {
-                Some(PinContentType::Article)
-            }
-        }
-        30078 => Some(PinContentType::Recipe),
-        34550 => Some(PinContentType::Community),
-        30617 => Some(PinContentType::CodeRepo),
-        31922 | 31923 => Some(PinContentType::CalendarEvent),
-        30311 => Some(PinContentType::LiveStream),
-        30009 => Some(PinContentType::Badge),
-        30067 => Some(PinContentType::Pinboard),
-        31337 | 32267 => Some(PinContentType::Music),
-        39701 => Some(PinContentType::Link),
-        0 => Some(PinContentType::Profile),
-        1 => Some(PinContentType::Note),
-        20 => Some(PinContentType::Image),
-        21 | 22 => Some(PinContentType::Video),
-        _ => None,
+    let hashtags: Vec<String> = tags.hashtags().map(str::to_string).collect();
+    let inferred = infer_content_type_for_kind(kind, &hashtags);
+    let content_type = if matches!(
+        kind,
+        0 | 1
+            | 11
+            | 20
+            | 21
+            | 22
+            | 54
+            | 1111
+            | 1337
+            | 30009
+            | 30023
+            | 30040
+            | 30041
+            | 30054
+            | 30067
+            | 30311
+            | 30312
+            | 30313
+            | 30402
+            | 30405
+            | 30617
+            | 30817
+            | 30818
+            | 31237
+            | 31337
+            | 31871
+            | 31872
+            | 31922
+            | 31923
+            | 31924
+            | 32267
+            | 34139
+            | 34235
+            | 34236
+            | 34259
+            | 34550
+            | 36787
+            | 37515
+            | 39701
+    ) {
+        Some(inferred)
+    } else {
+        None
     };
     PinMetadata {
         content_type,
@@ -636,13 +606,6 @@ pub(crate) fn extract_event_metadata(event: &NostrEvent, kind: u16) -> PinMetada
 /// Build a filter for fetching pinboards
 pub fn pinboards_filter(limit: usize) -> Filter {
     Filter::new().kind(Kind::Custom(KIND_PINBOARD)).limit(limit)
-}
-/// Build a filter for a specific pinboard by coordinate
-pub fn pinboard_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PINBOARD))
-        .author(pubkey)
-        .identifier(identifier)
 }
 /// Build a filter for pinboards by author
 pub fn pinboards_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
@@ -666,30 +629,11 @@ pub fn pinboards_by_hashtag_filter(hashtag: &str, limit: usize) -> Filter {
         .hashtag(hashtag)
         .limit(limit)
 }
-/// Build a filter for pins referencing a board (uppercase A per NIP spec)
-pub fn pins_for_board_filter(board_a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PIN))
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), board_a_tag)
-        .limit(limit)
-}
 /// Build a filter for pins by author
 pub fn pins_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_PIN))
         .author(pubkey)
-        .limit(limit)
-}
-/// Build a filter for pins by author referencing a specific board (uppercase A per NIP spec)
-pub fn pins_by_author_for_board_filter(
-    pubkey: PublicKey,
-    board_a_tag: &str,
-    limit: usize,
-) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PIN))
-        .author(pubkey)
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), board_a_tag)
         .limit(limit)
 }
 /// Build a filter for reactions on a pinboard
@@ -704,13 +648,6 @@ pub fn pinboard_zaps_filter(a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::ZapReceipt)
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
-}
-/// Build a filter for reactions on a pin
-pub fn pin_reactions_filter(event_id: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Reaction)
-        .custom_tag(SingleLetterTag::from_char('e').unwrap(), event_id)
         .limit(limit)
 }
 

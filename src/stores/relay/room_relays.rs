@@ -177,15 +177,16 @@ pub async fn ensure_room_relays(client: &nostr_sdk::client::Client, urls: &[Stri
 /// (READ/WRITE flags), it is left alone.
 pub async fn cleanup_room_relays(client: &nostr_sdk::client::Client, urls: &[String]) {
     let all = client.relays().all().await;
-    let gossip_only: HashSet<String> = all
+    let gossip_only: HashSet<RelayUrl> = all
         .iter()
         .filter(|(_, relay)| is_gossip_only(&relay.capabilities().load()))
-        .map(|(url, _)| url.as_str().to_string())
+        .map(|(url, _)| url.clone())
         .collect();
     for url in urls {
-        if gossip_only.contains(url.as_str()) {
-            let _ = client.remove_relay(url.as_str()).force().await;
-        }
+        if let Ok(parsed) = RelayUrl::parse(url)
+            && gossip_only.contains(&parsed) {
+                let _ = client.remove_relay(parsed).force().await;
+            }
     }
 }
 
@@ -212,6 +213,7 @@ pub fn is_gossip_only(caps: &RelayCapabilities) -> bool {
 /// shape those relays are actually created with — `GOSSIP` without
 /// `DISCOVERY` — so directory/indexer members are never force-removed by a
 /// profile change even if a stale claim pointed at one.
+#[cfg(test)]
 pub fn is_ephemeral_subscription_relay(caps: &RelayCapabilities, in_use: bool) -> bool {
     in_use && caps.has_all(RelayCapabilities::GOSSIP) && !caps.has_all(RelayCapabilities::DISCOVERY)
 }
@@ -236,18 +238,25 @@ pub fn is_ephemeral_subscription_relay(caps: &RelayCapabilities, in_use: bool) -
 // Consumed by `coverage::cleanup_gossip_relays` (R5 sweep exemption); drop
 // this allow once that call site lands.
 pub fn active_room_relay_urls() -> HashSet<String> {
-    let registry = &crate::stores::social::nest_room_store::NEST_ROOM;
-    let tracked: Vec<String> = match registry.try_peek() {
-        Ok(state) => state.pool_added_relays.clone(),
-        Err(e) => {
-            log::warn!(
-                "Active-room relay registry unreadable ({}); sweep sees no room relays",
-                e
-            );
-            Vec::new()
-        }
-    };
-    normalize_relay_url_set(&tracked)
+    #[cfg(feature = "nests")]
+    {
+        let registry = &crate::stores::social::nest_room_store::NEST_ROOM;
+        let tracked: Vec<String> = match registry.try_peek() {
+            Ok(state) => state.pool_added_relays.clone(),
+            Err(e) => {
+                log::warn!(
+                    "Active-room relay registry unreadable ({}); sweep sees no room relays",
+                    e
+                );
+                Vec::new()
+            }
+        };
+        normalize_relay_url_set(&tracked)
+    }
+    #[cfg(not(feature = "nests"))]
+    {
+        HashSet::new()
+    }
 }
 
 /// Relays an active view outside the nest room added through
@@ -256,27 +265,36 @@ pub fn active_room_relay_urls() -> HashSet<String> {
 /// ([`active_room_relay_urls`]); every other view registers here. Both exist
 /// for one reason: `coverage::cleanup_gossip_relays` must not sweep a
 /// GOSSIP-only relay a live subscription still targets.
-static VIEW_RELAYS_IN_USE: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+static VIEW_RELAYS_IN_USE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Exempt `urls` from the dormant-relay sweep until the matching
-/// [`release_view_relays`]. Register only relays the caller itself added
-/// (`RoomRelayMembership::newly_added`).
+/// [`release_view_relays`]. Reference-counted so two concurrent views sharing
+/// a relay do not clear each other's protection when one unmounts.
 pub fn retain_view_relays(urls: &[String]) {
     let mut held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.extend(normalize_relay_url_set(urls));
+    for url in normalize_relay_url_set(urls) {
+        *held.entry(url).or_insert(0) += 1;
+    }
 }
 
-/// Drop the exemption taken by [`retain_view_relays`]. Call once the relays
-/// were removed or the view no longer subscribes to them.
+/// Drop one exemption taken by [`retain_view_relays`]. Removes the relay only
+/// when its last retaining view releases it.
 pub fn release_view_relays(urls: &[String]) {
     let mut held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     for url in normalize_relay_url_set(urls) {
-        held.remove(&url);
+        if let Some(count) = held.get_mut(&url) {
+            if *count <= 1 {
+                held.remove(&url);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -288,7 +306,7 @@ pub fn active_view_relay_urls() -> HashSet<String> {
     let held = VIEW_RELAYS_IN_USE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set.extend(held.iter().cloned());
+    set.extend(held.keys().cloned());
     set
 }
 
@@ -347,6 +365,7 @@ pub fn diff_pool_membership(urls: &[String], members: &HashSet<RelayUrl>) -> Poo
 /// Pure function over the three input slices — callers pass `user_relays`
 /// sourced reactively from `RELAY_POOL` (see [`user_nip65_relays`]) so the
 /// result tracks changes to the user's relay list.
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub fn effective_room_relays(
     user_relays: &[String],
     naddr_hints: &[String],
@@ -372,8 +391,9 @@ pub fn effective_room_relays(
 /// and whose `has_read` flag is set. Disconnected relays are kept — the
 /// subscription layer will skip them if it can't connect, but the user
 /// explicitly listed them so we honor the intent.
+#[cfg_attr(not(feature = "nests"), allow(dead_code))]
 pub fn user_nip65_relays() -> Vec<String> {
-    let pool = RELAY_POOL.read();
+    let pool = RELAY_POOL.resolve();
     pool.data()
         .read()
         .iter()

@@ -6,6 +6,10 @@ pub struct ScrollAnchor {
     pub scroll_y: f64,
     pub feed_type_label: String,
     pub is_set: bool,
+    /// Number of items that were loaded in `feed_state` when leaving Home so
+    /// Back navigation can hydrate enough cached index entries to land on the
+    /// exact saved `scroll_y` without enlarging fresh-boot initial loads.
+    pub min_items_to_restore: usize,
 }
 
 pub static HOME_SCROLL_ANCHOR: GlobalSignal<ScrollAnchor> = Signal::global(ScrollAnchor::default);
@@ -114,11 +118,6 @@ pub async fn was_popstate_nav() -> bool {
 
 pub async fn clear_popstate_flag() {
     let _ = document::eval("window.__nostrBlueWasPopstate = false").await;
-}
-
-pub async fn get_scroll_y() -> f64 {
-    let result = document::eval("return window.scrollY").await;
-    result.ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
 pub async fn set_scroll_y(y: f64) {

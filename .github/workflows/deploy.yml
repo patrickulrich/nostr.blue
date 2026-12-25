@@ -16,7 +16,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  DX_VERSION: 0.7.11
+  DX_VERSION: 0.7.12
   NODE_VERSION: '24'
   RELEASE_NOTES: "Automated release from main."
 
@@ -51,7 +51,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -79,16 +79,34 @@ jobs:
       - name: Build CSS and JS assets
         run: npm run build:all
 
+      - name: Build lazy Scruple STARK prover WASM
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1; then
+            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+          fi
+          npm run scruple-prover:build
+
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 
+      - name: Verify e2e feature is never enabled in production
+        run: |
+          if grep -qE 'default\s*=.*"e2e"' Cargo.toml; then
+            echo "ERROR: e2e feature must never be in default features" >&2
+            exit 1
+          fi
+
       - name: Build with Dioxus
-        # --debug-symbols=false: dx 0.7.11 defaults it to true, which makes
+        # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
         # wasm-opt run with --debuginfo; binaryen then aborts parsing
         # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
         # silently ships the unoptimized wasm. With strip mode both the
         # bundled binaryen v127 and newer versions succeed.
         run: dx build --release --debug-symbols=false
+
+      - name: Report WASM bundle size
+        run: ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
 
       - name: Mirror index.html to 404.html for SPA routing
         run: cp ./target/dx/nostrblue/release/web/public/index.html ./target/dx/nostrblue/release/web/public/404.html
@@ -110,7 +128,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache Cargo
         uses: actions/cache@v5
@@ -160,6 +178,7 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev \
             libasound2-dev \
+            libopus-dev \
             libudev-dev \
             libatk1.0-dev \
             libcairo2-dev \
@@ -172,33 +191,9 @@ jobs:
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 
       - name: Build AppImage bundle
-        id: build_appimage
-        continue-on-error: true
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: dx bundle --platform desktop --package-types appimage --out-dir dist/linux-release --release --no-default-features --features desktop
-
-      - name: Inspect linuxdeploy cache after bundle
-        if: always()
-        run: |
-          ls -l ~/.cache/tauri || true
-          file ~/.cache/tauri/linuxdeploy-x86_64.AppImage || true
-          ls -l ~/.cache/tauri/linuxdeploy-plugin-gtk.sh ~/.cache/tauri/linuxdeploy-plugin-gstreamer.sh || true
-          head -n 5 ~/.cache/tauri/linuxdeploy-plugin-gtk.sh || true
-          APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage --list-plugins || true
-          APPDIR="$(find target/dx -type d -name '*.AppDir' | head -n1)"
-          echo "APPDIR=$APPDIR"
-          if [ -n "$APPDIR" ]; then
-            APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage \
-              --verbosity 1 \
-              --appdir "$APPDIR" \
-              --plugin gtk \
-              --output appimage || true
-          fi
-
-      - name: Fail if AppImage bundle failed
-        if: steps.build_appimage.outcome != 'success'
-        run: exit 1
 
       - name: Stage release asset
         run: |
@@ -232,7 +227,7 @@ jobs:
           java-version: '17'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 
@@ -307,15 +302,16 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh
 
-      - name: Verify APK metadata
+      - name: Verify FOSS APK metadata & zero-GMS compliance
         run: |
           APK=nostrblue-release.apk
           VERSION="${{ needs.metadata.outputs.version }}"
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
           "$AAPT" dump badging "$APK" > apk-metadata.txt
-          grep -q "package: name='com.nostr.blue'" apk-metadata.txt
+          grep -q "package: name='com.nostr.blue.foss'" apk-metadata.txt
           grep -q "versionName='$VERSION'" apk-metadata.txt
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
+          ./scripts/verify-android-variants.sh --source-only --apk "$APK"
 
       - name: Build Play Store AAB
         env:
@@ -329,13 +325,14 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/google-play.sh
 
-      - name: Verify AAB artifact
+      - name: Verify AAB artifact & Play Store compliance
         run: |
           AAB=nostrblue-android-play-store-release.aab
           test -f "$AAB"
           unzip -l "$AAB" > aab-contents.txt
           grep -q "BundleConfig.pb" aab-contents.txt
           grep -q "base/manifest/AndroidManifest.xml" aab-contents.txt
+          ./scripts/verify-android-variants.sh --no-cargo-tree --aab "$AAB"
 
       - name: Validate AAB with bundletool when available
         env:
@@ -458,3 +455,46 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  publish-zapstore:
+    name: Publish FOSS APK to Zapstore
+    runs-on: ubuntu-latest
+    needs: [metadata, android-build, publish-release]
+    # Opt-in gate: set repository variable ENABLE_ZAPSTORE_PUBLISH=true and
+    # secret ZAPSTORE_SIGN_WITH after completing the one-time local `zsp` wizard
+    # and committing `zapstore.yaml` for `com.nostr.blue.foss`.
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_ZAPSTORE_PUBLISH == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Verify zapstore.yaml exists
+        run: |
+          if [ ! -f zapstore.yaml ]; then
+            echo "ERROR: zapstore.yaml is missing — run the one-time 'zsp' setup wizard first." >&2
+            exit 1
+          fi
+
+      - name: Download signed FOSS APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Setup Go (for zsp)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install Zapstore CLI (zsp)
+        run: go install github.com/zapstore/zsp/v2/cmd/zsp@latest
+
+      - name: Publish release to Zapstore
+        env:
+          SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
+        run: |
+          if [ -z "$SIGN_WITH" ]; then
+            echo "ERROR: ZAPSTORE_SIGN_WITH secret is not set" >&2
+            exit 1
+          fi
+          "$(go env GOPATH)/bin/zsp" publish zapstore.yaml

@@ -1,27 +1,36 @@
+use crate::components::icons::{RefreshIcon, WalletIcon};
 use crate::stores::cashu;
 use dioxus::prelude::*;
+
 const DEFAULT_MINT_URL: &str = "https://mint.minibits.cash/Bitcoin";
+
 #[component]
 pub fn CashuSetupWizard(on_complete: EventHandler<()>) -> Element {
     let mut creating = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+
     rsx! {
         div { class: "max-w-2xl mx-auto p-4",
-            div { class: "bg-card border border-border rounded-lg p-8 text-center",
-                div { class: "text-6xl mb-4", "💰" }
-                h2 { class: "text-2xl font-bold mb-4", "Create Cashu Wallet" }
-                p { class: "text-muted-foreground mb-6",
-                    "Create a new Cashu wallet to store ecash tokens. Your wallet will be encrypted and stored on Nostr relays."
+            div { class: "bg-card border border-border/70 rounded-2xl p-8 text-center shadow-xs",
+                div { class: "w-14 h-14 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center mx-auto mb-4",
+                    WalletIcon { class: "w-6 h-6".to_string() }
+                }
+                h2 { class: "text-xl font-bold text-foreground mb-2", "Create Cashu Wallet" }
+                p { class: "text-sm text-muted-foreground mb-6 max-w-md mx-auto",
+                    "Create a new NIP-60 Cashu wallet to store ecash tokens encrypted on your Nostr relays."
                 }
                 if *creating.read() {
-                    div { class: "text-4xl mb-4 animate-pulse", "🔨" }
-                    p { class: "text-muted-foreground", "Creating wallet..." }
+                    div { class: "flex flex-col items-center gap-3 py-4",
+                        RefreshIcon { class: "w-6 h-6 text-blue-500 animate-spin".to_string() }
+                        p { class: "text-sm text-muted-foreground", "Creating wallet…" }
+                    }
                 } else if let Some(err) = error_msg.read().clone() {
-                    div { class: "p-3 bg-destructive/10 border border-destructive rounded-lg text-destructive text-sm mb-4",
-                        {err}
+                    div { class: "p-3.5 bg-destructive/10 border border-destructive/30 rounded-xl text-destructive text-sm mb-4",
+                        "{err}"
                     }
                     button {
-                        class: "px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition",
+                        r#type: "button",
+                        class: "px-6 py-2.5 bg-blue-500 hover:bg-blue-600 text-white text-sm font-semibold rounded-full shadow-sm shadow-blue-500/25 transition cursor-pointer",
                         onclick: move |_| {
                             error_msg.set(None);
                             creating.set(false);
@@ -30,7 +39,8 @@ pub fn CashuSetupWizard(on_complete: EventHandler<()>) -> Element {
                     }
                 } else {
                     button {
-                        class: "px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition",
+                        r#type: "button",
+                        class: "px-6 py-2.5 bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white text-sm font-semibold rounded-full shadow-sm shadow-blue-500/25 transition cursor-pointer",
                         onclick: move |_| {
                             creating.set(true);
                             error_msg.set(None);
@@ -52,12 +62,11 @@ pub fn CashuSetupWizard(on_complete: EventHandler<()>) -> Element {
                         },
                         "Create Wallet with Default Mint"
                     }
-                    p { class: "text-xs text-muted-foreground mt-4",
-                        "Default mint: "
-                        {DEFAULT_MINT_URL}
+                    p { class: "text-xs text-muted-foreground font-mono mt-4",
+                        "Default mint: {DEFAULT_MINT_URL}"
                     }
-                    p { class: "text-xs text-muted-foreground mt-2",
-                        "You can add more mints later from the wallet settings."
+                    p { class: "text-xs text-muted-foreground mt-1.5",
+                        "You can add or remove mints anytime from your wallet."
                     }
                 }
             }

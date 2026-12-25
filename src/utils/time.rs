@@ -3,6 +3,7 @@ use nostr::types::time::Timestamp;
 
 /// Format a commit date string (typically RFC 3339) to a relative time.
 /// Falls back to the date portion if parsing fails.
+#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
 pub fn format_commit_date(date_str: &str) -> String {
     if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
         let ts = dt.timestamp();
@@ -116,6 +117,7 @@ pub fn format_time_ago(timestamp: u64) -> String {
 /// assert_eq!(safe_duration_millis(-1.0), 0);
 /// assert_eq!(safe_duration_millis(5_000_000.0), u32::MAX); // Clamped
 /// ```
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn safe_duration_millis(seconds: f64) -> u32 {
     if seconds <= 0.0 {
         return 0;
@@ -192,12 +194,6 @@ fn format_future_time(diff: u64, use_long: bool) -> String {
 /// This is a convenience wrapper around format_relative_time_ex with default parameters
 pub fn format_relative_time(timestamp: Timestamp) -> String {
     format_relative_time_ex(timestamp, false, false)
-}
-/// Format a timestamp as a human-readable date and time
-#[allow(dead_code)]
-pub fn format_datetime(timestamp: Timestamp) -> String {
-    let dt = DateTime::from_timestamp(timestamp.as_secs() as i64, 0).unwrap_or_else(Utc::now);
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 /// Format a [`Timestamp`] as an RFC 3339 datetime string.
 ///

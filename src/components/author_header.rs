@@ -24,6 +24,9 @@ pub struct AuthorHeaderProps {
     pub alt: String,
     #[props(default = "font-semibold text-sm hover:underline".to_string())]
     pub name_class: String,
+    /// Optional inline badge rendered right beside the author's display name (e.g. `WotAuthorCue`).
+    #[props(default)]
+    pub badge: Option<Element>,
     /// A line under the name.
     #[props(default)]
     pub subtitle: Option<Element>,
@@ -52,11 +55,14 @@ pub fn AuthorHeader(props: AuthorHeaderProps) -> Element {
                 }
             }
             div { class: "flex-1 min-w-0",
-                Link {
-                    to: profile.clone(),
-                    class: "{props.name_class}",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    "{props.name}"
+                div { class: "flex items-center gap-1.5 min-w-0",
+                    Link {
+                        to: profile.clone(),
+                        class: "{props.name_class}",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        "{props.name}"
+                    }
+                    {props.badge}
                 }
                 {props.subtitle}
             }

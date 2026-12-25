@@ -1,104 +1,144 @@
-//! Create List Modal
+//! Create List Modal (Option A Hybrid)
 //!
-//! Modal for creating new NIP-51 lists with support for:
-//! - People lists (kind 30000)
-//! - Relay lists (kind 30002)
-//! - Bookmark lists (kind 30003)
-//! - Curation lists (kind 30004)
-//!
-//! People lists support NIP-44 encrypted private members.
-use crate::utils::list_kinds::{NAMED_BOOKMARKS, NAMED_CURATIONS, NAMED_PEOPLE, NAMED_RELAYS};
-use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
-use crate::components::modal::DialogTitle;
+//! Creates new lists across NIP-51 named sets, `kind 30029` Shareable Mute Sets,
+//! and optional NBIP-04 Stealth Encrypted Lists (`kind 30078`).
+use crate::components::icons::{
+    BookmarkIcon, GlobeIcon, HashIcon, LayersIcon, LockIcon, ShieldIcon, UsersIcon, XIcon,
+};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// List type for creation
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum ListType {
+use crate::stores::social::lists_store::{
+    create_list_hybrid, publish_mute_set, ListPrivacyMode,
+};
+use dioxus::prelude::*;
+use nostrblue_protocol::list_kinds::{
+    INTEREST_SET, KIND_MUTE_SET, NAMED_BOOKMARKS, NAMED_CURATIONS, NAMED_PEOPLE, NAMED_RELAYS,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CreatableListKind {
     People,
-    Relays,
+    Interests,
     Bookmarks,
     Curations,
+    Relays,
+    MuteSet,
 }
-impl ListType {
-    fn kind(&self) -> u16 {
+
+impl CreatableListKind {
+    const ALL: &'static [Self] = &[
+        Self::People,
+        Self::Interests,
+        Self::Bookmarks,
+        Self::Curations,
+        Self::Relays,
+        Self::MuteSet,
+    ];
+
+    const fn kind(self) -> u16 {
         match self {
-            ListType::People => NAMED_PEOPLE,
-            ListType::Relays => NAMED_RELAYS,
-            ListType::Bookmarks => NAMED_BOOKMARKS,
-            ListType::Curations => NAMED_CURATIONS,
+            Self::People => NAMED_PEOPLE,
+            Self::Interests => INTEREST_SET,
+            Self::Bookmarks => NAMED_BOOKMARKS,
+            Self::Curations => NAMED_CURATIONS,
+            Self::Relays => NAMED_RELAYS,
+            Self::MuteSet => KIND_MUTE_SET,
         }
     }
-    fn label(&self) -> &'static str {
+
+    const fn label(self) -> &'static str {
         match self {
-            ListType::People => "People List",
-            ListType::Relays => "Relay List",
-            ListType::Bookmarks => "Bookmark List",
-            ListType::Curations => "Curation List",
+            Self::People => "People List",
+            Self::Interests => "Interest Set",
+            Self::Bookmarks => "Bookmark Set",
+            Self::Curations => "Curation Set",
+            Self::Relays => "Relay Set",
+            Self::MuteSet => "Mute Set (30029)",
         }
     }
-    fn icon(&self) -> &'static str {
+
+    const fn description(self) -> &'static str {
         match self {
-            ListType::People => "👥",
-            ListType::Relays => "🔗",
-            ListType::Bookmarks => "🔖",
-            ListType::Curations => "📚",
+            Self::People => "Organize contacts into circles & feeds",
+            Self::Interests => "Group hashtags for topic discovery",
+            Self::Bookmarks => "Collect notes, articles, and links",
+            Self::Curations => "Curate shareable article or recipe packs",
+            Self::Relays => "Save relay bundles for custom feeds",
+            Self::MuteSet => "Shareable hidden-words filter pack",
         }
     }
-    fn description(&self) -> &'static str {
-        match self {
-            ListType::People => "Organize contacts into groups",
-            ListType::Relays => "Save relay configurations",
-            ListType::Bookmarks => "Save and organize posts",
-            ListType::Curations => "Curate collections of content",
-        }
-    }
-    fn alt_text(&self) -> &'static str {
-        match self {
-            ListType::People => "List of people",
-            ListType::Relays => "List of relays",
-            ListType::Bookmarks => "List of bookmarks",
-            ListType::Curations => "List of curated content",
-        }
-    }
-    /// Only people lists support private members per NIP-51
-    fn supports_privacy(&self) -> bool {
-        matches!(self, ListType::People)
+
+    const fn supports_privacy(self) -> bool {
+        !matches!(self, Self::MuteSet)
     }
 }
+
 #[derive(Props, Clone, PartialEq)]
 pub struct CreateListModalProps {
     pub on_close: EventHandler<()>,
     pub on_created: EventHandler<()>,
 }
+
 #[component]
 pub fn CreateListModal(props: CreateListModalProps) -> Element {
     let open = use_signal(|| true);
-    let mut list_type = use_signal(|| ListType::People);
+    let mut list_kind = use_signal(|| CreatableListKind::People);
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);
-    let mut is_private_list = use_signal(|| false);
+    let mut initial_words = use_signal(String::new);
+    let mut privacy = use_signal(|| ListPrivacyMode::Public);
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
-    let on_close = props.on_close;
+
     let on_created = props.on_created;
+
     let handle_create = move |_| {
         if *loading.peek() {
             return;
         }
-        let list_type_val = *list_type.read();
-        let name_val = name.read().clone();
-        let desc_val = description.read().clone();
-        let is_private = *is_private_list.read();
-        if name_val.trim().is_empty() {
-            error_msg.set(Some("Please enter a list name".to_string()));
+        let kind_choice = *list_kind.read();
+        let name_val = name.read().trim().to_string();
+        let desc_val = description.read().trim().to_string();
+        let words_val = initial_words.read().clone();
+        let privacy_mode = if kind_choice.supports_privacy() {
+            *privacy.read()
+        } else {
+            ListPrivacyMode::Public
+        };
+        if name_val.is_empty() {
+            error_msg.set(Some("Please enter a list name.".to_string()));
             return;
         }
         loading.set(true);
         error_msg.set(None);
         spawn(async move {
-            match create_list(list_type_val, name_val, desc_val, is_private).await {
+            let res = if kind_choice == CreatableListKind::MuteSet {
+                let words: Vec<String> = words_val
+                    .split([',', '\n'])
+                    .map(|w| w.trim().to_string())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                publish_mute_set(
+                    None,
+                    name_val,
+                    if desc_val.is_empty() { None } else { Some(desc_val) },
+                    words,
+                    vec![],
+                )
+                .await
+                .map(|_| ())
+            } else {
+                create_list_hybrid(
+                    kind_choice.kind(),
+                    name_val,
+                    desc_val,
+                    privacy_mode,
+                    vec![],
+                )
+                .await
+                .map(|_| ())
+            };
+            match res {
                 Ok(_) => {
                     loading.set(false);
                     on_created.call(());
@@ -110,51 +150,70 @@ pub fn CreateListModal(props: CreateListModalProps) -> Element {
             }
         });
     };
+
+    let selected_kind = *list_kind.read();
+    let selected_privacy = *privacy.read();
+
     rsx! {
         Modal {
-            open: open,
+            open,
             size: ModalSize::Lg,
-            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background p-5 sm:p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*loading.peek() {
-                props.on_close.call(())
+                    props.on_close.call(());
                 }
             })),
-            div { class: "flex justify-between items-center mb-6",
-                DialogTitle { class: "text-xl font-bold", "Create New List" }
+            div { class: "flex justify-between items-center mb-5",
+                DialogTitle { class: "text-lg font-bold", "Create New List" }
                 button {
-                    class: "text-muted-foreground hover:text-foreground disabled:opacity-50",
+                    r#type: "button",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer",
                     disabled: *loading.read(),
-                    aria_busy: "{loading}",
                     onclick: move |_| {
                         if !*loading.peek() {
-                            props.on_close.call(())
+                            props.on_close.call(());
                         }
                     },
-                    "✕"
+                    XIcon { class: "w-4 h-4".to_string() }
                 }
             }
-            div { class: "space-y-6",
+
+            div { class: "space-y-5",
+                // List type grid
                 div {
-                    label { class: "block text-sm font-medium mb-3", "List Type" }
-                    div { class: "grid grid-cols-2 gap-3",
-                        for lt in [ListType::People, ListType::Relays, ListType::Bookmarks, ListType::Curations] {
+                    label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2",
+                        "List Type"
+                    }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2.5",
+                        for lt in CreatableListKind::ALL.iter().copied() {
                             {
-                                let lt_for_check = lt;
-                                let lt_for_set = lt;
+                                let active = selected_kind == lt;
                                 rsx! {
                                     button {
                                         key: "{lt.label()}",
-                                        class: if *list_type.read() == lt_for_check { "p-3 border-2 border-primary rounded-lg text-left bg-primary/5" } else { "p-3 border border-border rounded-lg text-left hover:bg-accent" },
+                                        r#type: "button",
+                                        class: if active {
+                                            "p-3 border-2 border-primary rounded-xl text-left bg-primary/5 transition cursor-pointer"
+                                        } else {
+                                            "p-3 border border-border rounded-xl text-left hover:bg-accent/60 transition cursor-pointer"
+                                        },
                                         onclick: move |_| {
-                                            list_type.set(lt_for_set);
-                                            if !lt_for_set.supports_privacy() {
-                                                is_private_list.set(false);
+                                            list_kind.set(lt);
+                                            if !lt.supports_privacy() {
+                                                privacy.set(ListPrivacyMode::Public);
                                             }
                                         },
-                                        div { class: "flex items-center gap-2 mb-1",
-                                            span { class: "text-xl", "{lt.icon()}" }
-                                            span { class: "font-medium", "{lt.label()}" }
+                                        div { class: "flex items-center gap-2 mb-0.5",
+                                            match lt {
+                                                CreatableListKind::People => rsx! { UsersIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                                CreatableListKind::Interests => rsx! { HashIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                                CreatableListKind::Bookmarks => rsx! { BookmarkIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                                CreatableListKind::Curations => rsx! { LayersIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                                CreatableListKind::Relays => rsx! { GlobeIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                                CreatableListKind::MuteSet => rsx! { ShieldIcon { class: "w-4 h-4 text-primary shrink-0".to_string() } },
+                                            }
+                                            span { class: "font-semibold text-sm", "{lt.label()}" }
                                         }
                                         div { class: "text-xs text-muted-foreground", "{lt.description()}" }
                                     }
@@ -163,149 +222,128 @@ pub fn CreateListModal(props: CreateListModalProps) -> Element {
                         }
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Name" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "My Awesome List",
-                        maxlength: "100",
-                        value: "{name}",
-                        oninput: move |e| name.set(e.value().clone()),
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Description (optional)" }
-                    textarea {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                        rows: "2",
-                        placeholder: "What is this list for?",
-                        maxlength: "500",
-                        value: "{description}",
-                        oninput: move |e| description.set(e.value().clone()),
-                    }
-                }
-                if list_type.read().supports_privacy() {
-                    div { class: "p-4 bg-muted/50 rounded-lg",
-                        div { class: "flex items-start gap-3",
-                            input {
-                                r#type: "checkbox",
-                                id: "private-list",
-                                class: "mt-1",
-                                checked: *is_private_list.read(),
-                                onchange: move |e| is_private_list.set(e.checked()),
-                            }
-                            div {
-                                label {
-                                    r#for: "private-list",
-                                    class: "font-medium cursor-pointer",
-                                    "🔒 Private List"
-                                }
-                                p { class: "text-sm text-muted-foreground mt-1",
-                                    "Members will be encrypted with NIP-44. Only you can see who is in this list. "
-                                    "You can still add individual members as public or private later."
-                                }
-                            }
+
+                // Name & Description
+                div { class: "space-y-3",
+                    div {
+                        label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1.5",
+                            "Name"
                         }
-                        div { class: "mt-3 p-3 bg-blue-500/10 border border-blue-500/20 rounded text-sm",
-                            div { class: "flex items-start gap-2",
-                                span { "ℹ️" }
-                                div {
-                                    p { class: "font-medium text-blue-600 dark:text-blue-400",
-                                        "How private lists work:"
-                                    }
-                                    ul { class: "mt-1 text-muted-foreground space-y-1",
-                                        li {
-                                            "• Private members are encrypted in the event content"
-                                        }
-                                        li {
-                                            "• Public members appear in tags (visible to everyone)"
-                                        }
-                                        li {
-                                            "• You can mix public and private members in one list"
-                                        }
-                                        li {
-                                            "• Other apps that support NIP-51 will decrypt your private members"
-                                        }
-                                    }
-                                }
-                            }
+                        input {
+                            class: "w-full px-3 py-2 text-sm bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            r#type: "text",
+                            placeholder: "e.g., Close Research Circle",
+                            maxlength: "100",
+                            value: "{name}",
+                            oninput: move |e| name.set(e.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1.5",
+                            "Description (optional)"
+                        }
+                        textarea {
+                            class: "w-full px-3 py-2 text-sm bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-none",
+                            rows: "2",
+                            placeholder: "What belongs in this list?",
+                            value: "{description}",
+                            oninput: move |e| description.set(e.value()),
                         }
                     }
                 }
-                if let Some(err) = error_msg.read().as_ref() {
-                    div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
+
+                // Initial muted words when creating a 30029 Mute Set
+                if selected_kind == CreatableListKind::MuteSet {
+                    div {
+                        label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1.5",
+                            "Hidden Words or Phrases (comma or newline separated, min 3 chars)"
+                        }
+                        textarea {
+                            class: "w-full px-3 py-2 text-sm bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-none font-mono",
+                            rows: "3",
+                            placeholder: "claim-airdrop.xyz, double your sats",
+                            value: "{initial_words}",
+                            oninput: move |e| initial_words.set(e.value()),
+                        }
+                    }
+                }
+
+                // Option A Hybrid Privacy Selector
+                if selected_kind.supports_privacy() {
+                    div { class: "space-y-2",
+                        label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                            "Privacy Mode"
+                        }
+                        div { class: "grid grid-cols-1 sm:grid-cols-3 gap-2",
+                            for (mode, title, sub) in [
+                                (
+                                    ListPrivacyMode::Public,
+                                    "Public",
+                                    "Shareable; visible to everyone on Nostr"
+                                ),
+                                (
+                                    ListPrivacyMode::InteroperablePrivate,
+                                    "Private Items",
+                                    "NIP-51 interoperable; items NIP-44 encrypted, title public"
+                                ),
+                                (
+                                    ListPrivacyMode::StealthEncrypted,
+                                    "Stealth (Hide Name)",
+                                    "NBIP-04 kind 30078; hides list name & items on Private Outbox"
+                                ),
+                            ] {
+                                {
+                                    let active = selected_privacy == mode;
+                                    rsx! {
+                                        button {
+                                            key: "{title}",
+                                            r#type: "button",
+                                            class: if active {
+                                                "p-3 rounded-xl border-2 border-primary bg-primary/5 text-left transition cursor-pointer"
+                                            } else {
+                                                "p-3 rounded-xl border border-border hover:bg-accent/50 text-left transition cursor-pointer"
+                                            },
+                                            onclick: move |_| privacy.set(mode),
+                                            div { class: "flex items-center gap-1.5 font-semibold text-xs text-foreground mb-1",
+                                                if mode == ListPrivacyMode::Public {
+                                                    GlobeIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                                                } else {
+                                                    LockIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                                                }
+                                                span { "{title}" }
+                                            }
+                                            p { class: "text-[11px] text-muted-foreground leading-snug", "{sub}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref err) = *error_msg.read() {
+                    div { class: "p-3 rounded-lg bg-destructive/10 border border-destructive/20 text-destructive text-xs font-medium",
                         "{err}"
                     }
                 }
-                div { class: "flex gap-3 justify-end pt-2",
+
+                div { class: "flex justify-end gap-2 pt-2 border-t border-border/60",
                     button {
-                        class: "px-4 py-2 text-muted-foreground hover:text-foreground",
+                        r#type: "button",
+                        class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground cursor-pointer",
                         disabled: *loading.read(),
-                        onclick: move |_| on_close.call(()),
+                        onclick: move |_| props.on_close.call(()),
                         "Cancel"
                     }
                     button {
-                        class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
-                        disabled: *loading.read(),
+                        r#type: "button",
+                        class: "px-4 py-2 text-sm font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                        disabled: *loading.read() || name.read().trim().is_empty(),
                         onclick: handle_create,
-                        if *loading.read() {
-                            span { class: "animate-spin", "⏳" }
-                            "Creating..."
-                        } else {
-                            span { "{list_type.read().icon()}" }
-                            "Create List"
-                        }
+                        if *loading.read() { "Creating..." } else { "Create List" }
                     }
                 }
             }
         }
     }
-}
-/// Create a new list
-async fn create_list(
-    list_type: ListType,
-    name: String,
-    description: String,
-    is_private_default: bool,
-) -> Result<(), String> {
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("List name cannot be empty".to_string());
-    }
-    if name.chars().count() > 100 {
-        return Err("List name too long (max 100 characters)".to_string());
-    }
-    let unique_id = uuid::Uuid::new_v4().to_string();
-    let mut tags = vec![
-        Tag::identifier(&unique_id),
-        Tag::custom("name", vec![name.to_string()]),
-        Tag::custom("alt", vec![list_type.alt_text().to_string()]),
-    ];
-    let desc = description.trim();
-    if !desc.is_empty() {
-        let bounded_desc: String = desc.chars().take(500).collect();
-        tags.push(Tag::custom("description", vec![bounded_desc]));
-    }
-    let content = if list_type.supports_privacy() && is_private_default {
-        let pubkey = crate::stores::nostr_client::get_cached_pubkey()
-            .map_err(|e| format!("Failed to get pubkey: {}", e))?;
-        signer
-            .nip44_encrypt(&pubkey, "[]")
-            .await
-            .map_err(|e| format!("Failed to encrypt: {}", e))?
-    } else {
-        String::new()
-    };
-    let builder = EventBuilder::new(Kind::from_u16(list_type.kind()), content).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    Ok(())
 }

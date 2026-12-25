@@ -53,11 +53,10 @@ pub async fn publish_edit(
         seen_pubkeys.insert(notify.to_hex());
     }
     mention_tags.retain(|tag| {
-        if tag.kind() == "p" {
-            if let Some(pk) = tag.content() {
+        if tag.kind() == "p"
+            && let Some(pk) = tag.content() {
                 return seen_pubkeys.insert(pk.to_string());
             }
-        }
         true
     });
     let relay_hint = extract_relay_hint(original_event);

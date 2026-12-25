@@ -1,74 +1,350 @@
-//! Calendar Event Creation Page
+//! Calendar Event Creation & Editing Page (`/calendar/new`)
 //!
-//! Create new calendar events (NIP-52 kinds 31922/31923)
-use crate::components::{DraftDiscardModal, MediaUploader};
+//! Create, duplicate, or edit NIP-52 calendar events (kinds `31922`/`31923`),
+//! optionally targeting public relays, a NIP-29 group relay, or an end-to-end
+//! encrypted Marmot MLS group.
+
+use crate::components::composer::{ComposerDraftBadge, ComposerShell, ComposerWidth};
+use crate::components::icons::{
+    CalendarIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, GlobeIcon, LockIcon, MapPinIcon,
+    UsersIcon, XIcon,
+};
+use crate::components::map::MapCanvas;
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{DraftDiscardModal, MediaUploader, Modal};
+use crate::stores::create_menu_store::CreateAction;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_file_picker, use_unsaved_changes, FilePicked, FileSpec};
+use crate::platform::map::{MapHandle, MapJsEvent};
 use crate::routes::Route;
 use crate::services::geocoding::{self, GeoLocation};
+use crate::stores::calendar_store::{
+    self, Calendar as Nip52Calendar, CalendarEventExtras, CalendarEventStatus, EventTime,
+    RsvpStatus, UnifiedEvent,
+};
 use crate::stores::content::calendar_draft_store;
-use crate::stores::{auth_store, calendar_store};
-use crate::utils::date_helpers::get_today;
+use crate::stores::social::{group_store, marmot_store};
+use crate::stores::{auth_store, settings_store};
+use crate::utils::calendar_time;
 use crate::utils::format::safe_slice;
-use crate::utils::nips::nip52::{CalendarEventType, EventTime};
-#[cfg(feature = "web")]
-use crate::utils::ics::parse_ics;
-use crate::utils::ics::{IcsDateTime, IcsEvent};
+use crate::utils::ics::{self, IcsDateTime, IcsEvent};
+use crate::utils::nips::nip19::parse_naddr;
 use crate::utils::validation::is_valid_http_url;
+use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::events::MouseData;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::ToBech32;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
-#[cfg(feature = "web")]
-use web_sys::HtmlInputElement;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// Maximum ICS file size (1MB)
-#[cfg(feature = "web")]
-const MAX_ICS_FILE_SIZE: u64 = 1_048_576;
-/// Valid participant roles per NIP-52
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostr_sdk::prelude::{PublicKey, ToBech32};
+use nostrblue_protocol::nips::nip52::{
+    date_event_exclusive_end_from_inclusive, date_event_inclusive_end, CalendarEventType,
+    KIND_DATE_CALENDAR_EVENT, KIND_TIME_CALENDAR_EVENT,
+};
+use nostrblue_protocol::places::{Bounds, Point};
+
+/// Maximum ICS file size (1 MiB).
+const ICS_FILE_SPEC: FileSpec = FileSpec {
+    accept: ".ics,text/calendar",
+    max_bytes: 1_048_576,
+};
+
+/// Valid participant roles per NIP-52.
 const VALID_ROLES: &[&str] = &["participant", "speaker", "organizer", "moderator"];
-/// Event type selection
-#[derive(Clone, Copy, PartialEq, Default)]
+
+/// Event type selection.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum EventType {
     #[default]
     TimeBased,
     DateBased,
 }
+
+/// Publishing destination for newly created events.
+#[derive(Clone, PartialEq, Eq, Default)]
+enum PublishDestination {
+    #[default]
+    Public,
+    Nip29 {
+        relay_url: String,
+        group_id: String,
+    },
+    Marmot {
+        mls_group_id: String,
+    },
+}
+
+/// Optional repeat series cadence (Create mode).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum RepeatFrequency {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl RepeatFrequency {
+    fn as_str(self) -> &'static str {
+        match self {
+            RepeatFrequency::None => "none",
+            RepeatFrequency::Daily => "daily",
+            RepeatFrequency::Weekly => "weekly",
+            RepeatFrequency::Monthly => "monthly",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "daily" => RepeatFrequency::Daily,
+            "weekly" => RepeatFrequency::Weekly,
+            "monthly" => RepeatFrequency::Monthly,
+            _ => RepeatFrequency::None,
+        }
+    }
+}
+
+/// Snapshot of schedule/location values when editing an existing event so we
+/// can detect changes and offer to notify RSVP'd attendees.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OriginalScheduleSnapshot {
+    event_coordinate: String,
+    start_date: String,
+    start_time: String,
+    end_date: String,
+    end_time: String,
+    timezone: String,
+    locations_key: String,
+}
+
+fn shift_date_by_frequency(date_str: &str, freq: RepeatFrequency, step: u32) -> Option<String> {
+    if step == 0 || freq == RepeatFrequency::None {
+        return Some(date_str.to_string());
+    }
+    let d = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d").ok()?;
+    let shifted = match freq {
+        RepeatFrequency::None => d,
+        RepeatFrequency::Daily => d.checked_add_signed(Duration::days(i64::from(step)))?,
+        RepeatFrequency::Weekly => d.checked_add_signed(Duration::days(i64::from(step) * 7))?,
+        RepeatFrequency::Monthly => {
+            let total_months = d.year() * 12 + (d.month0() as i32) + (step as i32);
+            let ny = total_months.div_euclid(12);
+            let nm0 = total_months.rem_euclid(12) as u32;
+            let nm = nm0 + 1;
+            let max_day = days_in_calendar_month(ny, nm);
+            NaiveDate::from_ymd_opt(ny, nm, d.day().min(max_day))?
+        }
+    };
+    Some(shifted.format("%Y-%m-%d").to_string())
+}
+
+fn days_in_calendar_month(year: i32, month: u32) -> u32 {
+    let next_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    };
+    next_first
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(28)
+}
+
+fn normalize_coord_or_naddr(input: &str, expected_kinds: &[u16]) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("nostr:").unwrap_or(trimmed);
+    if stripped.starts_with("naddr1") {
+        if let Ok(parsed) = parse_naddr(stripped)
+            && (expected_kinds.is_empty() || expected_kinds.contains(&parsed.kind))
+        {
+            return Some(format!(
+                "{}:{}:{}",
+                parsed.kind, parsed.pubkey, parsed.identifier
+            ));
+        }
+        return None;
+    }
+    let parts: Vec<&str> = stripped.splitn(3, ':').collect();
+    if parts.len() == 3
+        && let Ok(k) = parts[0].parse::<u16>()
+        && (expected_kinds.is_empty() || expected_kinds.contains(&k))
+        && PublicKey::parse(parts[1]).is_ok()
+        && !parts[2].is_empty()
+    {
+        return Some(stripped.to_string());
+    }
+    None
+}
+
+fn compute_default_end(date: &str, time: &str, tz: Option<&str>) -> (String, String) {
+    if let Some(start_ts) = calendar_time::wall_clock_to_timestamp(date, time, tz)
+        && let Some(end_wc) = calendar_time::timestamp_to_wall_clock(start_ts + 3600, tz)
+    {
+        return end_wc;
+    }
+    (date.to_string(), "10:00".to_string())
+}
+
+fn format_ics_datetime_display(dt: &IcsDateTime, use_24h: bool) -> String {
+    match dt {
+        IcsDateTime::Date(d) => d.clone(),
+        IcsDateTime::DateTime(ts) => {
+            calendar_time::format_event_range_local(&EventTime::Timestamp(*ts), None, use_24h)
+        }
+        IcsDateTime::DateTimeWithTz {
+            timestamp,
+            timezone,
+        } => {
+            let local = calendar_time::format_event_range_local(
+                &EventTime::Timestamp(*timestamp),
+                None,
+                use_24h,
+            );
+            format!("{local} ({timezone})")
+        }
+    }
+}
+
+fn filter_iana_timezones(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return vec![
+            "UTC",
+            "America/New_York",
+            "America/Chicago",
+            "America/Denver",
+            "America/Los_Angeles",
+            "America/Sao_Paulo",
+            "Europe/London",
+            "Europe/Berlin",
+            "Europe/Paris",
+            "Europe/Zurich",
+            "Asia/Tokyo",
+            "Asia/Singapore",
+            "Asia/Kolkata",
+            "Australia/Sydney",
+            "Pacific/Auckland",
+        ];
+    }
+    chrono_tz::TZ_VARIANTS
+        .iter()
+        .map(|tz| tz.name())
+        .filter(|name| name.to_lowercase().contains(&q))
+        .take(30)
+        .collect()
+}
+
 #[component]
-pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
-    let open = use_signal(|| true);
-    let navigator = navigator();
+pub fn CalendarEventNew(
+    edit_naddr: Option<String>,
+    g: Option<String>,
+    date: Option<String>,
+    time: Option<String>,
+    duplicate: Option<String>,
+) -> Element {
+    let modal_open = use_signal(|| true);
+    let nav = navigator();
+    let toast = consume_toast();
+    let use_24h = settings_store::SETTINGS
+        .read()
+        .calendar
+        .use_24h_time;
+
+    let initial_today =
+        calendar_time::today_local_date(crate::platform::timestamp::now_secs());
+    let initial_tz = calendar_time::local_iana_timezone()
+        .unwrap_or("UTC")
+        .to_string();
+    let prefill_date = date
+        .as_deref()
+        .filter(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| initial_today.clone());
+    let prefill_time = time
+        .as_deref()
+        .filter(|t| t.len() >= 4 && t.contains(':'))
+        .map(|t| t.chars().take(5).collect::<String>())
+        .unwrap_or_else(|| "09:00".to_string());
+    let (init_end_date, init_end_time) =
+        compute_default_end(&prefill_date, &prefill_time, Some(&initial_tz));
+
+    let initial_point = g
+        .as_deref()
+        .and_then(Bounds::decode)
+        .map(|b| b.center());
+
     let mut title = use_signal(String::new);
     let mut summary = use_signal(String::new);
     let mut content = use_signal(String::new);
     let mut event_type = use_signal(|| EventType::TimeBased);
-    let mut start_date = use_signal(get_today);
-    let mut start_time = use_signal(|| "09:00".to_string());
-    let mut end_date = use_signal(get_today);
-    let mut end_time = use_signal(|| "10:00".to_string());
-    let mut location = use_signal(String::new);
+    let mut start_date = use_signal(move || prefill_date.clone());
+    let mut start_time = use_signal(move || prefill_time.clone());
+    let mut end_date = use_signal(move || init_end_date.clone());
+    let mut end_time = use_signal(move || init_end_time.clone());
+    let mut timezone = use_signal(move || initial_tz.clone());
+    let mut tz_search = use_signal(String::new);
+    let mut show_tz_dropdown = use_signal(|| false);
+    let mut show_end_tz = use_signal(|| false);
+    let mut end_timezone = use_signal(String::new);
+    let mut end_tz_search = use_signal(String::new);
+    let mut show_end_tz_dropdown = use_signal(|| false);
+
+    // Location & map pin (decoupled from exact location text match!)
+    let mut location = use_signal(move || {
+        initial_point
+            .map(|p| format!("{:.5}, {:.5}", p.lat, p.lon))
+            .unwrap_or_default()
+    });
+    let mut selected_point = use_signal(move || initial_point);
+    let mut show_map_picker = use_signal(move || initial_point.is_some());
+    let map_handle = use_hook(MapHandle::default);
     let mut locations = use_signal(Vec::<String>::new);
+    let mut venue_name = use_signal(String::new);
+    let mut location_clarification = use_signal(String::new);
+    let mut reverse_geo_busy = use_signal(|| false);
+
     let mut image_url = use_signal(String::new);
     let mut hashtags_input = use_signal(String::new);
-    let mut timezone = use_signal(get_local_timezone);
+    let mut external_url = use_signal(String::new);
+    let mut references_input = use_signal(String::new);
+    let mut rsvp_limit_input = use_signal(String::new);
+    let mut place_ref_input = use_signal(String::new);
+    let mut live_ref_input = use_signal(String::new);
+    let mut zap_goal_input = use_signal(String::new);
+    let mut preserved_map_uri = use_signal(|| None::<String>);
+    let mut preserved_status = use_signal(|| None::<CalendarEventStatus>);
+    let mut preserved_calendar_refs = use_signal(Vec::<String>::new);
+
+    // Destination & optional calendar / repeat series
+    let mut destination = use_signal(|| PublishDestination::Public);
+    let mut my_calendars = use_signal(Vec::<Nip52Calendar>::new);
+    let mut selected_calendar_d_tags = use_signal(Vec::<String>::new);
+    let mut my_nip29_groups = use_signal(Vec::<group_store::Group>::new);
+    let mut repeat_freq = use_signal(|| RepeatFrequency::None);
+    let mut repeat_count = use_signal(|| 4u32);
+    let mut show_advanced = use_signal(|| false);
+
+    // Nearby Places (feature-gated)
+    #[cfg(feature = "places")]
+    let mut nearby_places = use_signal(Vec::<crate::services::places::Place>::new);
+    #[cfg(feature = "places")]
+    let places_guard = use_stale_guard();
+
+    // Form lifecycle state
     let mut is_publishing = use_signal(|| false);
+    let mut publish_progress = use_signal(|| None::<String>);
     let mut error_message = use_signal(|| None::<String>);
-    #[allow(unused_mut)]
-    let mut ics_events = use_signal(Vec::<IcsEvent>::new);
+    let ics_events = use_signal(Vec::<IcsEvent>::new);
     let mut show_ics_selector = use_signal(|| false);
+    let ics_picker = use_file_picker();
+
+    // Participants
     let mut participants = use_signal(Vec::<(String, String, String)>::new);
     let mut participant_input = use_signal(String::new);
-    // Fix 1: End date/time auto-sync
-    let mut end_manually_set = use_signal(|| false);
-    // Fix 2: Location autocomplete
-    let mut location_suggestions = use_signal(Vec::<GeoLocation>::new);
-    let mut show_location_dropdown = use_signal(|| false);
-    let mut location_debounce = use_signal(|| 0u32);
-    // Fix 3: Participant search (shared typeahead engine)
     let mut show_participant_dropdown = use_signal(|| false);
     let participants_query_enabled = use_signal(|| true);
-    let typeahead_participants = use_signal(Vec::<nostr_sdk::prelude::PublicKey>::new);
+    let typeahead_participants = use_signal(Vec::<PublicKey>::new);
     let participant_typeahead = crate::hooks::use_profile_typeahead::use_profile_typeahead(
         participant_input,
         participants_query_enabled,
@@ -79,117 +355,350 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
         },
     );
     let participant_results = participant_typeahead.results();
+
+    // Auto-sync end date/time
+    let mut end_manually_set = use_signal(|| false);
+
+    // Location autocomplete with stale guard (proxy-safe)
+    let mut location_suggestions = use_signal(Vec::<GeoLocation>::new);
+    let mut show_location_dropdown = use_signal(|| false);
+    let loc_guard = use_stale_guard();
+    let load_guard = use_stale_guard();
+
+    // Edit & duplicate state
     let mut edit_d_tag = use_signal(|| None::<String>);
     let mut show_discard = use_signal(|| false);
     let mut is_edit_mode = use_signal(|| false);
     let mut draft_loaded = use_signal(|| false);
-    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
-    let can_publish = use_memo(move || {
-        let title_val = title();
-        !title_val.trim().is_empty() && !is_publishing()
+    let mut original_snapshot = use_signal(|| None::<OriginalScheduleSnapshot>);
+    let mut notify_attendees = use_signal(|| true);
+    let mut notify_message = use_signal(String::new);
+    let mut rsvp_attendee_pubkeys = use_signal(Vec::<String>::new);
+
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let s = summary.read();
+        let c = content.read();
+        let sd = start_date.read();
+        let st = start_time.read();
+        let ed = end_date.read();
+        let et = end_time.read();
+        let loc = location.read();
+        let locs = locations.read().join("\0");
+        let img = image_url.read();
+        let tags = hashtags_input.read();
+        let vn = venue_name.read();
+        let eu = external_url.read();
+        calculate_multi_hash(&[
+            &t, &s, &c, &sd, &st, &ed, &et, &loc, &locs, &img, &tags, &vn, &eu,
+        ])
     });
-    // Edit mode: load existing event for editing
-    use_effect(use_reactive((&edit_naddr,), move |(edit_naddr,)| {
-        if let Some(ref naddr) = edit_naddr {
-            let naddr = naddr.clone();
-            is_edit_mode.set(true);
+    let unsaved = use_unsaved_changes(content_hash);
+    let can_publish = use_memo(move || !title().trim().is_empty() && !is_publishing());
+
+    // Fetch host's NIP-52 calendars and NIP-29 groups once signed in.
+    use_effect(move || {
+        if !auth_store::AUTH_STATE.read().is_authenticated {
+            return;
+        }
+        if let Some(pk) = auth_store::get_pubkey() {
             spawn(async move {
-                match calendar_store::fetch_unified_event_by_naddr(&naddr).await {
-                    Ok(Some(unified)) => {
-                        if let calendar_store::UnifiedEvent::Calendar(ref cal) = unified {
-                            let my_pk = auth_store::get_pubkey();
-                            if my_pk.as_ref() != Some(&cal.pubkey) {
-                                error_message.set(Some("You can only edit your own events".to_string()));
-                                return;
-                            }
-                            title.set(cal.title.clone());
-                            summary.set(cal.summary.clone().unwrap_or_default());
-                            content.set(cal.content.clone());
-                            image_url.set(cal.image.clone().unwrap_or_default());
-                            locations.set(cal.locations.clone());
-                            hashtags_input.set(cal.hashtags.join(", "));
-                            timezone.set(cal.start_tzid.clone().unwrap_or_default());
-                            edit_d_tag.set(Some(cal.d_tag.clone()));
-                            match cal.event_type {
-                                CalendarEventType::DateBased => {
-                                    event_type.set(EventType::DateBased);
-                                    if let EventTime::Date(ref d) = cal.start {
-                                        start_date.set(d.clone());
-                                    }
-                                    if let Some(EventTime::Date(ref d)) = cal.end {
-                                        end_date.set(d.clone());
-                                    }
-                                }
-                                CalendarEventType::TimeBased => {
-                                    event_type.set(EventType::TimeBased);
-                                    let (sd, st) = timestamp_to_date_time(cal.start_timestamp());
-                                    start_date.set(sd);
-                                    start_time.set(st);
-                                    if let Some(end_ts) = cal.end_timestamp() {
-                                        let (ed, et) = timestamp_to_date_time(end_ts);
-                                        end_date.set(ed);
-                                        end_time.set(et);
-                                    }
-                                }
-                            }
-                            let parts: Vec<(String, String, String)> = cal
-                                .participants
-                                .iter()
-                                .map(|p| {
-                                    let role = p.role.clone().unwrap_or_else(|| "participant".to_string());
-                                    let display = nostr_sdk::prelude::PublicKey::parse(&p.pubkey)
-                                        .ok()
-                                        .and_then(|pk| pk.to_bech32().ok())
-                                        .map(|s| format!("{}...", safe_slice(&s, 12)))
-                                        .unwrap_or_else(|| format!("{}...", safe_slice(&p.pubkey, 8)));
-                                    (p.pubkey.clone(), display, role)
-                                })
-                                .collect();
-                            participants.set(parts);
-                        } else {
-                            error_message.set(Some("Only calendar events can be edited".to_string()));
-                        }
-                    }
-                    Ok(None) => {
-                        error_message.set(Some("Event not found".to_string()));
-                    }
-                    Err(e) => {
-                        error_message.set(Some(format!("Failed to load event: {}", e)));
-                    }
+                let (cals_res, groups_res) = futures::join!(
+                    calendar_store::fetch_calendars(&pk),
+                    group_store::fetch_user_groups(),
+                );
+                if let Ok(cals) = cals_res {
+                    my_calendars.set(cals);
+                }
+                if let Ok(groups) = groups_res {
+                    my_nip29_groups.set(groups);
                 }
             });
         }
-    }));
-    // Draft restore (only when NOT in edit mode)
+    });
+
+    // Nearby Places lookup around selected_point (only when `places` feature is enabled).
+    #[cfg(feature = "places")]
     use_effect(move || {
-        if edit_naddr.is_none() && !*draft_loaded.read() && !*is_edit_mode.read() {
-            draft_loaded.set(true);
-            if let Some(pk) = auth_store::get_pubkey() {
-                if let Some(draft) = calendar_draft_store::read_calendar_draft(&pk) {
-                    if !draft.title.is_empty() {
-                        title.set(draft.title);
-                        summary.set(draft.summary);
-                        content.set(draft.content);
-                        match draft.event_type.as_str() {
-                            "DateBased" => event_type.set(EventType::DateBased),
-                            _ => event_type.set(EventType::TimeBased),
+        let pt_opt = *selected_point.read();
+        let Some(pt) = pt_opt else {
+            nearby_places.set(Vec::new());
+            return;
+        };
+        let Some(cell5) = pt.hash(5) else {
+            return;
+        };
+        let stamp = places_guard.bump();
+        spawn(async move {
+            if let Ok(found) = crate::services::places::fetch_places_for_cells(vec![cell5]).await {
+                if places_guard.is_stale(stamp) {
+                    return;
+                }
+                nearby_places.set(found.into_iter().take(8).collect());
+            }
+        });
+    });
+
+    // Edit OR Duplicate mode loader.
+    use_effect(use_reactive(
+        (&edit_naddr, &duplicate),
+        move |(edit_opt, dup_opt)| {
+            let (target_naddr, editing) = match (edit_opt, dup_opt) {
+                (Some(n), _) => (n, true),
+                (None, Some(n)) => (n, false),
+                (None, None) => return,
+            };
+            is_edit_mode.set(editing);
+            let stamp = load_guard.bump();
+            spawn(async move {
+                match calendar_store::fetch_unified_event_by_naddr(&target_naddr).await {
+                    Ok(Some(UnifiedEvent::Calendar(ref cal))) => {
+                        if load_guard.is_stale(stamp) {
+                            return;
                         }
-                        start_date.set(draft.start_date);
-                        start_time.set(draft.start_time);
-                        end_date.set(draft.end_date);
-                        end_time.set(draft.end_time);
-                        location.set(draft.location);
-                        locations.set(draft.locations);
-                        image_url.set(draft.image_url);
-                        hashtags_input.set(draft.hashtags_input);
-                        timezone.set(draft.timezone);
-                        participants.set(draft.participants);
+                        if editing {
+                            let my_pk = auth_store::get_pubkey();
+                            if my_pk.as_ref() != Some(&cal.pubkey) {
+                                error_message
+                                    .set(Some("You can only edit your own events".to_string()));
+                                return;
+                            }
+                            edit_d_tag.set(Some(cal.d_tag.clone()));
+                            preserved_status.set(Some(cal.status));
+                        } else {
+                            edit_d_tag.set(None);
+                            preserved_status.set(None);
+                        }
+
+                        title.set(if editing {
+                            cal.title.clone()
+                        } else {
+                            format!("{} (Copy)", cal.title)
+                        });
+                        summary.set(cal.summary.clone().unwrap_or_default());
+                        content.set(cal.content.clone());
+                        image_url.set(cal.image.clone().unwrap_or_default());
+                        locations.set(cal.locations.clone());
+                        location.set(String::new());
+                        hashtags_input.set(cal.hashtags.join(", "));
+
+                        let loaded_tz = cal
+                            .start_tzid
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                calendar_time::local_iana_timezone()
+                                    .unwrap_or("UTC")
+                                    .to_string()
+                            });
+                        timezone.set(loaded_tz.clone());
+                        if let Some(ref etz) = cal.end_tzid
+                            && !etz.trim().is_empty()
+                            && etz != &loaded_tz
+                        {
+                            show_end_tz.set(true);
+                            end_timezone.set(etz.clone());
+                        }
+
+                        // Hydrate pin from geohash on edit/duplicate.
+                        if let Some(ref gh) = cal.geohash
+                            && let Some(pt) = Bounds::decode(gh).map(|b| b.center())
+                        {
+                            selected_point.set(Some(pt));
+                        }
+
+                        // Hydrate optional extended NIP-52 fields.
+                        venue_name.set(cal.venue_name.clone().unwrap_or_default());
+                        location_clarification
+                            .set(cal.location_clarification.clone().unwrap_or_default());
+                        external_url.set(cal.external_url.clone().unwrap_or_default());
+                        references_input.set(cal.references.join("\n"));
+                        rsvp_limit_input
+                            .set(cal.rsvp_limit.map(|n| n.to_string()).unwrap_or_default());
+                        place_ref_input.set(cal.place_ref.clone().unwrap_or_default());
+                        live_ref_input.set(cal.live_ref.clone().unwrap_or_default());
+                        zap_goal_input.set(cal.zap_goal_ref.clone().unwrap_or_default());
+                        preserved_map_uri.set(cal.map_uri.clone());
+                        preserved_calendar_refs.set(cal.calendar_refs.clone());
+                        if cal.venue_name.is_some()
+                            || cal.location_clarification.is_some()
+                            || cal.external_url.is_some()
+                            || !cal.references.is_empty()
+                            || cal.rsvp_limit.is_some()
+                            || cal.place_ref.is_some()
+                            || cal.live_ref.is_some()
+                            || cal.zap_goal_ref.is_some()
+                        {
+                            show_advanced.set(true);
+                        }
+
+                        end_manually_set.set(true);
+                        let (snap_sd, snap_st, snap_ed, snap_et) = match cal.event_type {
+                            CalendarEventType::DateBased => {
+                                event_type.set(EventType::DateBased);
+                                let sd = match &cal.start {
+                                    EventTime::Date(d) => d.clone(),
+                                    _ => calendar_time::today_local_date(
+                                        crate::platform::timestamp::now_secs(),
+                                    ),
+                                };
+                                let exclusive_end = match cal.end.as_ref() {
+                                    Some(EventTime::Date(d)) => Some(d.as_str()),
+                                    _ => None,
+                                };
+                                // Convert NIP-52 exclusive end date to inclusive UI end date!
+                                let inclusive_ed = date_event_inclusive_end(&sd, exclusive_end)
+                                    .unwrap_or_else(|| sd.clone());
+                                start_date.set(sd.clone());
+                                end_date.set(inclusive_ed.clone());
+                                (sd, String::new(), inclusive_ed, String::new())
+                            }
+                            CalendarEventType::TimeBased => {
+                                event_type.set(EventType::TimeBased);
+                                let tz_opt = (!loaded_tz.is_empty()).then_some(loaded_tz.as_str());
+                                let (sd, st) = calendar_time::timestamp_to_wall_clock(
+                                    cal.start_timestamp(),
+                                    tz_opt,
+                                )
+                                .unwrap_or_else(|| {
+                                    (
+                                        calendar_time::today_local_date(
+                                            crate::platform::timestamp::now_secs(),
+                                        ),
+                                        "09:00".to_string(),
+                                    )
+                                });
+                                start_date.set(sd.clone());
+                                start_time.set(st.clone());
+                                let end_tz_opt = cal
+                                    .end_tzid
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or(tz_opt);
+                                let (ed, et) = cal
+                                    .end_timestamp()
+                                    .and_then(|ts| {
+                                        calendar_time::timestamp_to_wall_clock(ts, end_tz_opt)
+                                    })
+                                    .unwrap_or_else(|| compute_default_end(&sd, &st, tz_opt));
+                                end_date.set(ed.clone());
+                                end_time.set(et.clone());
+                                (sd, st, ed, et)
+                            }
+                        };
+
+                        let parts: Vec<(String, String, String)> = cal
+                            .participants
+                            .iter()
+                            .map(|p| {
+                                let role =
+                                    p.role.clone().unwrap_or_else(|| "participant".to_string());
+                                let display = PublicKey::parse(&p.pubkey)
+                                    .ok()
+                                    .and_then(|pk| pk.to_bech32().ok())
+                                    .map(|s| format!("{}...", safe_slice(&s, 12)))
+                                    .unwrap_or_else(|| format!("{}...", safe_slice(&p.pubkey, 8)));
+                                (p.pubkey.clone(), display, role)
+                            })
+                            .collect();
+                        participants.set(parts);
+
+                        if editing {
+                            let coord = cal.coordinate.clone();
+                            original_snapshot.set(Some(OriginalScheduleSnapshot {
+                                event_coordinate: coord.clone(),
+                                start_date: snap_sd,
+                                start_time: snap_st,
+                                end_date: snap_ed,
+                                end_time: snap_et,
+                                timezone: loaded_tz,
+                                locations_key: cal.locations.join("|"),
+                            }));
+                            // Preload Going/Maybe attendees so "Notify attendees" shows exact count.
+                            if let Ok(rsvps) = calendar_store::fetch_event_rsvps(&coord).await
+                                && !load_guard.is_stale(stamp)
+                            {
+                                let pks: Vec<String> = rsvps
+                                    .into_iter()
+                                    .filter(|r| {
+                                        matches!(
+                                            r.status,
+                                            RsvpStatus::Accepted | RsvpStatus::Tentative
+                                        )
+                                    })
+                                    .map(|r| r.pubkey)
+                                    .collect();
+                                rsvp_attendee_pubkeys.set(pks);
+                            }
+                            unsaved.mark_saved(*content_hash.peek());
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        if !load_guard.is_stale(stamp) {
+                            error_message
+                                .set(Some("Only calendar events can be edited".to_string()));
+                        }
+                    }
+                    Ok(None) => {
+                        if !load_guard.is_stale(stamp) {
+                            error_message.set(Some("Event not found".to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        if !load_guard.is_stale(stamp) {
+                            error_message.set(Some(format!("Failed to load event: {e}")));
+                        }
                     }
                 }
+            });
+        },
+    ));
+
+    // Draft restore (only when creating fresh without edit_naddr or duplicate).
+    let has_prefill_date = date.is_some();
+    let has_prefill_time = time.is_some();
+    let is_duplicate = duplicate.is_some();
+    use_effect(move || {
+        if edit_naddr.is_none()
+            && duplicate.is_none()
+            && !*draft_loaded.read()
+            && !*is_edit_mode.read()
+        {
+            draft_loaded.set(true);
+            if let Some(pk) = auth_store::get_pubkey()
+                && let Some(draft) = calendar_draft_store::read_calendar_draft(&pk)
+                && !draft.title.is_empty()
+            {
+                title.set(draft.title);
+                summary.set(draft.summary);
+                content.set(draft.content);
+                match draft.event_type.as_str() {
+                    "DateBased" => event_type.set(EventType::DateBased),
+                    _ => event_type.set(EventType::TimeBased),
+                }
+                if !has_prefill_date {
+                    start_date.set(draft.start_date);
+                    end_date.set(draft.end_date);
+                }
+                if !has_prefill_time {
+                    start_time.set(draft.start_time);
+                    end_time.set(draft.end_time);
+                }
+                if initial_point.is_none() {
+                    location.set(draft.location);
+                }
+                locations.set(draft.locations);
+                image_url.set(draft.image_url);
+                hashtags_input.set(draft.hashtags_input);
+                if !draft.timezone.trim().is_empty() {
+                    timezone.set(draft.timezone);
+                }
+                participants.set(draft.participants);
             }
         }
     });
-    // Draft auto-save (only when NOT in edit mode)
+
+    // Draft auto-save (only when creating).
     use_effect(move || {
         if *is_edit_mode.read() {
             return;
@@ -223,20 +732,20 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             calendar_draft_store::save_calendar_draft(&pk, &draft);
         }
     });
-    // Fix 1: Auto-sync end date/time when start changes
+
+    // Auto-sync end date/time when start changes (respecting selected timezone!).
     use_effect(move || {
         let sd = start_date.read().clone();
         let st = start_time.read().clone();
+        let tz = timezone.read().clone();
         let et = *event_type.read();
         if !*end_manually_set.peek() {
             match et {
                 EventType::TimeBased => {
-                    let start_ts = parse_datetime_to_timestamp(&sd, &st);
-                    if start_ts > 0 {
-                        let (new_date, new_time) = timestamp_to_date_time(start_ts + 3600);
-                        end_date.set(new_date);
-                        end_time.set(new_time);
-                    }
+                    let tz_opt = (!tz.trim().is_empty()).then_some(tz.as_str());
+                    let (new_date, new_time) = compute_default_end(&sd, &st, tz_opt);
+                    end_date.set(new_date);
+                    end_time.set(new_time);
                 }
                 EventType::DateBased => {
                     end_date.set(sd);
@@ -244,9 +753,55 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             }
         }
     });
-    // Participant search runs through the shared typeahead engine (keyed on
-    // `participant_input`), so no per-keystroke search orchestration is needed
-    // here — contacts are fetched by the hook itself.
+
+    // Detect schedule/location edits for the "Notify RSVP'd attendees" banner.
+    let schedule_changed = use_memo(move || {
+        let Some(ref snap) = *original_snapshot.read() else {
+            return false;
+        };
+        let mut locs = locations.read().clone();
+        let single = location.read().trim().to_string();
+        if !single.is_empty() && !locs.contains(&single) {
+            locs.push(single);
+        }
+        let cur_locs_key = locs.join("|");
+        snap.start_date != *start_date.read()
+            || snap.end_date != *end_date.read()
+            || (*event_type.read() == EventType::TimeBased
+                && (snap.start_time != *start_time.read()
+                    || snap.end_time != *end_time.read()
+                    || snap.timezone != *timezone.read()))
+            || snap.locations_key != cur_locs_key
+    });
+
+    // Live local preview of chosen start/end time & timezone.
+    let time_preview = use_memo(move || {
+        if *event_type.read() != EventType::TimeBased {
+            return None::<String>;
+        }
+        let sd = start_date.read();
+        let st = start_time.read();
+        let tz = timezone.read();
+        let tz_opt = (!tz.trim().is_empty()).then_some(tz.as_str());
+        let start_ts = calendar_time::wall_clock_to_timestamp(&sd, &st, tz_opt)?;
+        let ed = end_date.read();
+        let et = end_time.read();
+        let etz = end_timezone.read();
+        let end_tz_opt = if *show_end_tz.read() && !etz.trim().is_empty() {
+            Some(etz.as_str())
+        } else {
+            tz_opt
+        };
+        let end_ts = calendar_time::wall_clock_to_timestamp(&ed, &et, end_tz_opt)
+            .filter(|&e| e > start_ts);
+        let local_str = calendar_time::format_event_range_local(
+            &EventTime::Timestamp(start_ts),
+            end_ts.map(EventTime::Timestamp).as_ref(),
+            use_24h,
+        );
+        Some(local_str)
+    });
+
     let add_location = move |_| {
         let loc = location.read().trim().to_string();
         if !loc.is_empty() {
@@ -265,12 +820,13 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             locations.set(locs);
         }
     };
+
     let mut do_add_participant = move || {
         let input = participant_input.read().trim().to_string();
         if input.is_empty() {
             return;
         }
-        let pk = match nostr_sdk::prelude::PublicKey::parse(&input) {
+        let pk = match PublicKey::parse(&input) {
             Ok(pk) => pk,
             Err(_) => {
                 error_message.set(Some(
@@ -282,8 +838,8 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
         let pubkey_hex = pk.to_hex();
         let display = pk
             .to_bech32()
-            .map(|s| format!("{}...", &s[..12]))
-            .unwrap_or_else(|_| format!("{}...", &pubkey_hex[..8]));
+            .map(|s| format!("{}...", safe_slice(&s, 12)))
+            .unwrap_or_else(|_| format!("{}...", safe_slice(&pubkey_hex, 8)));
         let mut parts = participants.read().clone();
         if parts.iter().any(|(pk, _, _)| pk == &pubkey_hex) {
             error_message.set(Some("Participant already added".to_string()));
@@ -302,66 +858,37 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
         parts.retain(|(pk, _, _)| pk != &pubkey_to_remove);
         participants.set(parts);
     };
-    let handle_ics_upload = move |_evt: Event<FormData>| {
-        #[cfg(feature = "web")]
-        {
-            let window = match web_sys::window() {
-                Some(w) => w,
-                None => {
-                    error_message.set(Some("Failed to access window".to_string()));
-                    return;
-                }
-            };
-            let document = match window.document() {
-                Some(d) => d,
-                None => {
-                    error_message.set(Some("Failed to access document".to_string()));
-                    return;
-                }
-            };
-            if let Some(input) = document
-                .get_element_by_id("ics-file-input")
-                .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
-            {
-                if let Some(files) = input.files() {
-                    if let Some(file) = files.get(0) {
-                        let size = file.size() as u64;
-                        if size > MAX_ICS_FILE_SIZE {
-                            error_message.set(Some(format!(
-                                "ICS file too large ({:.1} MB). Maximum size is 1 MB.",
-                                size as f64 / 1_048_576.0,
-                            )));
-                            clear_file_input("ics-file-input");
-                            return;
-                        }
-                    }
-                }
-            }
-            spawn(async move {
-                if let Ok(content) = read_ics_file_content("ics-file-input").await {
-                    let events = parse_ics(&content);
-                    if events.is_empty() {
+
+    // Cross-platform .ics file picker callback (Web, Desktop, Android).
+    let on_ics_picked = move |answer: FilePicked| {
+        let mut error_message = error_message;
+        let mut ics_events = ics_events;
+        let mut show_ics_selector = show_ics_selector;
+        match answer {
+            Ok(file) => match String::from_utf8(file.bytes) {
+                Ok(text) => {
+                    let parsed = ics::parse_ics(&text);
+                    if parsed.is_empty() {
                         error_message.set(Some("No events found in ICS file".to_string()));
-                        clear_file_input("ics-file-input");
                     } else {
                         error_message.set(None);
-                        ics_events.set(events);
+                        ics_events.set(parsed);
                         show_ics_selector.set(true);
-                        clear_file_input("ics-file-input");
                     }
-                } else {
-                    error_message.set(Some("Failed to read ICS file".to_string()));
-                    clear_file_input("ics-file-input");
                 }
-            });
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            error_message.set(Some(
-                "ICS upload is not supported on this platform".to_string(),
-            ));
+                Err(_) => {
+                    error_message.set(Some("ICS file must be valid UTF-8 text".to_string()));
+                }
+            },
+            Err(e) => {
+                if !e.is_empty() && !e.to_lowercase().contains("cancel") {
+                    error_message.set(Some(format!("Failed to read ICS file: {e}")));
+                }
+            }
         }
     };
+    let on_ics_picked_btn = on_ics_picked;
+
     let mut apply_ics_event = move |evt: &IcsEvent| {
         title.set(evt.title.clone());
         content.set(evt.description.clone());
@@ -378,6 +905,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
         } else {
             summary.set(desc.clone());
         }
+        let mut active_tz: Option<String> = None;
         if let Some(ref start) = evt.start {
             match start {
                 IcsDateTime::Date(date_str) => {
@@ -386,19 +914,28 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                 }
                 IcsDateTime::DateTime(ts) => {
                     event_type.set(EventType::TimeBased);
-                    let (date, time) = timestamp_to_date_time(*ts);
-                    start_date.set(date);
-                    start_time.set(time);
+                    let local_tz = calendar_time::local_iana_timezone()
+                        .unwrap_or("UTC")
+                        .to_string();
+                    if let Some((d, t)) = calendar_time::timestamp_to_wall_clock(*ts, Some(&local_tz))
+                    {
+                        start_date.set(d);
+                        start_time.set(t);
+                    }
+                    timezone.set(local_tz.clone());
+                    active_tz = Some(local_tz);
                 }
                 IcsDateTime::DateTimeWithTz {
                     timestamp: ts,
                     timezone: tz,
                 } => {
                     event_type.set(EventType::TimeBased);
-                    let (date, time) = timestamp_to_date_time_in_tz(*ts, tz);
-                    start_date.set(date);
-                    start_time.set(time);
-                    timezone.set(tz.to_string());
+                    if let Some((d, t)) = calendar_time::timestamp_to_wall_clock(*ts, Some(tz)) {
+                        start_date.set(d);
+                        start_time.set(t);
+                    }
+                    timezone.set(tz.clone());
+                    active_tz = Some(tz.clone());
                 }
             }
         }
@@ -406,35 +943,52 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             end_manually_set.set(true);
             match end_dt {
                 IcsDateTime::Date(date_str) => {
-                    end_date.set(date_str.clone());
+                    let sd = start_date.peek().clone();
+                    let inclusive = date_event_inclusive_end(&sd, Some(date_str))
+                        .unwrap_or_else(|| date_str.clone());
+                    end_date.set(inclusive);
                 }
                 IcsDateTime::DateTime(ts) => {
-                    let (date, time) = timestamp_to_date_time(*ts);
-                    end_date.set(date);
-                    end_time.set(time);
+                    if let Some((d, t)) =
+                        calendar_time::timestamp_to_wall_clock(*ts, active_tz.as_deref())
+                    {
+                        end_date.set(d);
+                        end_time.set(t);
+                    }
                 }
                 IcsDateTime::DateTimeWithTz {
                     timestamp: ts,
                     timezone: tz,
                 } => {
-                    let (date, time) = timestamp_to_date_time_in_tz(*ts, tz);
-                    end_date.set(date);
-                    end_time.set(time);
+                    if let Some((d, t)) = calendar_time::timestamp_to_wall_clock(*ts, Some(tz)) {
+                        end_date.set(d);
+                        end_time.set(t);
+                    }
+                    if active_tz.as_deref() != Some(tz.as_str()) {
+                        show_end_tz.set(true);
+                        end_timezone.set(tz.clone());
+                    }
                 }
             }
         }
         if !evt.location.is_empty() {
             location.set(evt.location.clone());
         }
+        if let Some((lat, lon)) = evt.geo
+            && let Some(pt) = Point::new(lat, lon)
+        {
+            selected_point.set(Some(pt));
+        }
         if !evt.url.is_empty() {
-            let mut locs = locations.read().clone();
-            if !locs.contains(&evt.url) {
-                locs.push(evt.url.clone());
-            }
-            locations.set(locs);
+            external_url.set(evt.url.clone());
+            show_advanced.set(true);
+        }
+        if !evt.categories.is_empty() {
+            hashtags_input.set(evt.categories.join(", "));
         }
         show_ics_selector.set(false);
     };
+
     let handle_close = move |_| {
         let has_content = !title.read().is_empty()
             || !summary.read().is_empty()
@@ -442,30 +996,120 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
             || !locations.read().is_empty()
             || !image_url.read().is_empty()
             || !hashtags_input.read().is_empty();
-        if has_content {
+        if has_content && *unsaved.is_dirty.read() {
             show_discard.set(true);
         } else {
-            navigator.go_back();
+            nav.go_back();
         }
     };
+
     let handle_publish = move |_| {
         if !*can_publish.read() {
             return;
         }
-        let title_val = title.read().clone();
-        let summary_val = summary.read().clone();
+        let title_val = title.read().trim().to_string();
+        let summary_val = summary.read().trim().to_string();
         let content_val = content.read().clone();
         let event_type_val = *event_type.read();
         let start_date_val = start_date.read().clone();
         let start_time_val = start_time.read().clone();
         let end_date_val = end_date.read().clone();
         let end_time_val = end_time.read().clone();
+        let tz_val = timezone.read().trim().to_string();
+        let end_tz_val = if *show_end_tz.read() {
+            end_timezone.read().trim().to_string()
+        } else {
+            String::new()
+        };
+        let point_val = *selected_point.peek();
         let locations_val = locations.read().clone();
-        let single_location = location.read().clone();
-        let image_val = image_url.read().clone();
+        let single_location = location.read().trim().to_string();
+        let venue_val = venue_name.read().trim().to_string();
+        let clar_val = location_clarification.read().trim().to_string();
+        let image_val = image_url.read().trim().to_string();
         let hashtags_val = hashtags_input.read().clone();
-        let timezone_val = timezone.read().clone();
+        let ext_url_val = external_url.read().trim().to_string();
+        let refs_val = references_input.read().clone();
+        let limit_str = rsvp_limit_input.read().trim().to_string();
+        let place_str = place_ref_input.read().trim().to_string();
+        let live_str = live_ref_input.read().trim().to_string();
+        let goal_str = zap_goal_input.read().trim().to_string();
+        let map_uri_val = preserved_map_uri.read().clone();
+        let status_val = *preserved_status.read();
+        let cal_refs_val = preserved_calendar_refs.read().clone();
+        let selected_cals = selected_calendar_d_tags.read().clone();
         let edit_d_tag_val = edit_d_tag.read().clone();
+        let dest_val = destination.read().clone();
+        let rep_freq = if *is_edit_mode.read() {
+            RepeatFrequency::None
+        } else {
+            *repeat_freq.read()
+        };
+        let rep_count = if rep_freq == RepeatFrequency::None {
+            1
+        } else {
+            (*repeat_count.read()).clamp(2, 12)
+        };
+        let should_notify = *is_edit_mode.read()
+            && *schedule_changed.read()
+            && *notify_attendees.read()
+            && !rsvp_attendee_pubkeys.read().is_empty();
+        let notify_msg_val = notify_message.read().trim().to_string();
+        let notify_pks = rsvp_attendee_pubkeys.read().clone();
+        let edit_coord_opt = original_snapshot
+            .read()
+            .as_ref()
+            .map(|s| s.event_coordinate.clone());
+
+        // Validate optional fields early before starting async publish.
+        let rsvp_limit = if limit_str.is_empty() {
+            None
+        } else {
+            match limit_str.parse::<u32>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    error_message.set(Some(
+                        "Attendee capacity must be a positive whole number".to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+        if !ext_url_val.is_empty() && !is_valid_http_url(&ext_url_val) {
+            error_message.set(Some(
+                "External website / tickets URL must start with http:// or https://".to_string(),
+            ));
+            return;
+        }
+        let place_ref = if place_str.is_empty() {
+            None
+        } else {
+            match normalize_coord_or_naddr(&place_str, &[37515]) {
+                Some(c) => Some(c),
+                None => {
+                    error_message.set(Some(
+                        "Linked Place must be a valid kind-37515 coordinate or naddr1..."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+        let live_ref = if live_str.is_empty() {
+            None
+        } else {
+            match normalize_coord_or_naddr(&live_str, &[30311, 30312, 30313]) {
+                Some(c) => Some(c),
+                None => {
+                    error_message.set(Some(
+                        "Linked Nest / Live Activity must be a valid kind 30311/30312/30313 coordinate or naddr1..."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+
         let participants_val: Vec<(String, String)> = participants
             .read()
             .iter()
@@ -473,202 +1117,472 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                 if VALID_ROLES.contains(&role.as_str()) {
                     Some((pk.clone(), role.clone()))
                 } else {
-                    log::warn!("Skipping participant with invalid role: {}", role);
                     None
                 }
             })
             .collect();
+
         is_publishing.set(true);
+        publish_progress.set(None);
         error_message.set(None);
-        let nav = navigator;
+        let nav_handle = nav;
+        let toast_api = toast;
+
         spawn(async move {
             let mut all_locations = locations_val;
-            if !single_location.trim().is_empty() {
-                all_locations.push(single_location.trim().to_string());
+            if !single_location.is_empty() && !all_locations.contains(&single_location) {
+                all_locations.push(single_location);
             }
             let hashtags: Vec<String> = hashtags_val
                 .split([',', ' ', '#'])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let result = match event_type_val {
-                EventType::DateBased => {
-                    let end_date_opt = if end_date_val != start_date_val {
-                        Some(end_date_val.as_str())
-                    } else {
-                        None
-                    };
-                    calendar_store::publish_date_event(
-                        &title_val,
-                        &start_date_val,
-                        end_date_opt,
-                        if summary_val.is_empty() {
-                            None
-                        } else {
-                            Some(&summary_val)
-                        },
-                        if content_val.is_empty() {
-                            None
-                        } else {
-                            Some(&content_val)
-                        },
-                        if image_val.is_empty() {
-                            None
-                        } else {
-                            Some(&image_val)
-                        },
-                        &all_locations,
-                        &hashtags,
-                        &participants_val,
-                        edit_d_tag_val.as_deref(),
-                    )
-                    .await
-                }
-                EventType::TimeBased => {
-                    let start_ts = parse_datetime_to_timestamp(&start_date_val, &start_time_val);
-                    let end_ts = parse_datetime_to_timestamp(&end_date_val, &end_time_val);
-                    calendar_store::publish_time_event(
-                        &title_val,
-                        start_ts,
-                        if end_ts > start_ts {
-                            Some(end_ts)
-                        } else {
-                            None
-                        },
-                        if summary_val.is_empty() {
-                            None
-                        } else {
-                            Some(&summary_val)
-                        },
-                        if content_val.is_empty() {
-                            None
-                        } else {
-                            Some(&content_val)
-                        },
-                        if image_val.is_empty() {
-                            None
-                        } else {
-                            Some(&image_val)
-                        },
-                        &all_locations,
-                        &hashtags,
-                        &participants_val,
-                        if timezone_val.is_empty() {
-                            None
-                        } else {
-                            Some(&timezone_val)
-                        },
-                        edit_d_tag_val.as_deref(),
-                    )
-                    .await
-                }
-            };
-            match result {
-                Ok(naddr) => {
-                    if let Some(pk) = auth_store::get_pubkey() {
-                        calendar_draft_store::clear_calendar_draft(&pk);
+            let references: Vec<String> = refs_val
+                .split(['\n', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_valid_http_url(s))
+                .map(str::to_string)
+                .collect();
+
+            // Marmot MLS private group destination: strictly encrypted inside MLS,
+            // never published to public relays, never added to public 31924 calendars.
+            if let PublishDestination::Marmot { mls_group_id } = dest_val {
+                let kind = match event_type_val {
+                    EventType::DateBased => KIND_DATE_CALENDAR_EVENT,
+                    EventType::TimeBased => KIND_TIME_CALENDAR_EVENT,
+                };
+                let first_loc = all_locations.first().map(String::as_str);
+                let mut published_count = 0u32;
+                for idx in 0..rep_count {
+                    if rep_count > 1 {
+                        publish_progress.set(Some(format!(
+                            "Sending encrypted event {}/{}…",
+                            idx + 1,
+                            rep_count
+                        )));
                     }
-                    nav.push(Route::AddressViewer { address: naddr });
+                    let Some(occ_start_date) =
+                        shift_date_by_frequency(&start_date_val, rep_freq, idx)
+                    else {
+                        error_message.set(Some("Invalid start date".to_string()));
+                        is_publishing.set(false);
+                        publish_progress.set(None);
+                        return;
+                    };
+                    let occ_end_date = shift_date_by_frequency(&end_date_val, rep_freq, idx)
+                        .unwrap_or_else(|| occ_start_date.clone());
+                    let (start_str, end_opt, tz_opt) = match event_type_val {
+                        EventType::DateBased => {
+                            let excl = match date_event_exclusive_end_from_inclusive(
+                                &occ_start_date,
+                                Some(&occ_end_date),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    error_message.set(Some(e));
+                                    is_publishing.set(false);
+                                    publish_progress.set(None);
+                                    return;
+                                }
+                            };
+                            (occ_start_date, excl, None)
+                        }
+                        EventType::TimeBased => {
+                            let tz_ref = (!tz_val.is_empty()).then_some(tz_val.as_str());
+                            let Some(sts) = calendar_time::wall_clock_to_timestamp(
+                                &occ_start_date,
+                                &start_time_val,
+                                tz_ref,
+                            ) else {
+                                error_message.set(Some("Invalid start date/time or timezone".to_string()));
+                                is_publishing.set(false);
+                                publish_progress.set(None);
+                                return;
+                            };
+                            let end_tz_ref = (!end_tz_val.is_empty())
+                                .then_some(end_tz_val.as_str())
+                                .or(tz_ref);
+                            let ets = calendar_time::wall_clock_to_timestamp(
+                                &occ_end_date,
+                                &end_time_val,
+                                end_tz_ref,
+                            )
+                            .filter(|&e| e > sts);
+                            (
+                                sts.to_string(),
+                                ets.map(|e| e.to_string()),
+                                tz_ref.map(str::to_string),
+                            )
+                        }
+                    };
+                    let desc_body = if !content_val.trim().is_empty() {
+                        content_val.trim().to_string()
+                    } else {
+                        summary_val.clone()
+                    };
+                    if let Err(e) = calendar_store::publish_marmot_calendar_event(
+                        &mls_group_id,
+                        kind,
+                        None,
+                        &title_val,
+                        &start_str,
+                        end_opt.as_deref(),
+                        tz_opt.as_deref(),
+                        first_loc,
+                        &desc_body,
+                    )
+                    .await
+                    {
+                        error_message.set(Some(format!(
+                            "Failed to publish encrypted group event: {e}"
+                        )));
+                        is_publishing.set(false);
+                        publish_progress.set(None);
+                        return;
+                    }
+                    published_count += 1;
                 }
-                Err(e) => {
-                    error_message.set(Some(e));
+                if let Some(pk) = auth_store::get_pubkey() {
+                    calendar_draft_store::clear_calendar_draft(&pk);
+                }
+                unsaved.mark_saved(*content_hash.peek());
+                toast_api.success(
+                    if published_count > 1 {
+                        format!("Shared {published_count} encrypted events in MLS group")
+                    } else {
+                        "Shared encrypted event in MLS group".to_string()
+                    },
+                    ToastOptions::new(),
+                );
+                nav_handle.push(Route::Calendar {});
+                return;
+            }
+
+            let nip29_group = match dest_val {
+                PublishDestination::Nip29 {
+                    relay_url,
+                    group_id,
+                } => Some((relay_url, group_id)),
+                _ => None,
+            };
+
+            let extras = CalendarEventExtras {
+                end_tzid: (!end_tz_val.is_empty()).then_some(end_tz_val.clone()),
+                references,
+                calendar_refs: cal_refs_val,
+                place_ref,
+                live_ref,
+                zap_goal_ref: (!goal_str.is_empty()).then_some(goal_str),
+                venue_name: (!venue_val.is_empty()).then_some(venue_val),
+                location_clarification: (!clar_val.is_empty()).then_some(clar_val),
+                map_uri: map_uri_val,
+                external_url: (!ext_url_val.is_empty()).then_some(ext_url_val),
+                rsvp_limit,
+                status: status_val,
+                nip29_group,
+                preserved_extra_tags: Vec::new(),
+            };
+
+            let mut first_naddr: Option<String> = None;
+            let mut published_coords: Vec<String> = Vec::new();
+            let my_pk = auth_store::get_pubkey().unwrap_or_default();
+
+            for idx in 0..rep_count {
+                if rep_count > 1 {
+                    publish_progress.set(Some(format!(
+                        "Publishing occurrence {}/{}…",
+                        idx + 1,
+                        rep_count
+                    )));
+                }
+                let Some(occ_start_date) =
+                    shift_date_by_frequency(&start_date_val, rep_freq, idx)
+                else {
+                    error_message.set(Some("Invalid start date".to_string()));
                     is_publishing.set(false);
+                    publish_progress.set(None);
+                    return;
+                };
+                let occ_end_date = shift_date_by_frequency(&end_date_val, rep_freq, idx)
+                    .unwrap_or_else(|| occ_start_date.clone());
+                let d_tag_for_occ = if idx == 0 {
+                    edit_d_tag_val.as_deref()
+                } else {
+                    None
+                };
+
+                let res = match event_type_val {
+                    EventType::DateBased => {
+                        // Convert inclusive UI end date to NIP-52 exclusive end date!
+                        let exclusive_end = match date_event_exclusive_end_from_inclusive(
+                            &occ_start_date,
+                            Some(&occ_end_date),
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error_message.set(Some(e));
+                                is_publishing.set(false);
+                                publish_progress.set(None);
+                                return;
+                            }
+                        };
+                        calendar_store::publish_date_event_with_extras(
+                            &title_val,
+                            &occ_start_date,
+                            exclusive_end.as_deref(),
+                            (!summary_val.is_empty()).then_some(summary_val.as_str()),
+                            (!content_val.trim().is_empty()).then_some(content_val.as_str()),
+                            (!image_val.is_empty()).then_some(image_val.as_str()),
+                            &all_locations,
+                            point_val,
+                            &hashtags,
+                            &participants_val,
+                            d_tag_for_occ,
+                            &extras,
+                        )
+                        .await
+                    }
+                    EventType::TimeBased => {
+                        let tz_ref = (!tz_val.is_empty()).then_some(tz_val.as_str());
+                        let Some(start_ts) = calendar_time::wall_clock_to_timestamp(
+                            &occ_start_date,
+                            &start_time_val,
+                            tz_ref,
+                        ) else {
+                            error_message.set(Some(
+                                "Invalid start date/time or unrecognized IANA timezone"
+                                    .to_string(),
+                            ));
+                            is_publishing.set(false);
+                            publish_progress.set(None);
+                            return;
+                        };
+                        let end_tz_ref = (!end_tz_val.is_empty())
+                            .then_some(end_tz_val.as_str())
+                            .or(tz_ref);
+                        let end_ts = calendar_time::wall_clock_to_timestamp(
+                            &occ_end_date,
+                            &end_time_val,
+                            end_tz_ref,
+                        );
+                        if let Some(et) = end_ts
+                            && et < start_ts
+                        {
+                            error_message.set(Some(
+                                "End date/time must be after start date/time".to_string(),
+                            ));
+                            is_publishing.set(false);
+                            publish_progress.set(None);
+                            return;
+                        }
+                        calendar_store::publish_time_event_with_extras(
+                            &title_val,
+                            start_ts,
+                            end_ts.filter(|&e| e > start_ts),
+                            (!summary_val.is_empty()).then_some(summary_val.as_str()),
+                            (!content_val.trim().is_empty()).then_some(content_val.as_str()),
+                            (!image_val.is_empty()).then_some(image_val.as_str()),
+                            &all_locations,
+                            point_val,
+                            &hashtags,
+                            &participants_val,
+                            tz_ref,
+                            d_tag_for_occ,
+                            &extras,
+                        )
+                        .await
+                    }
+                };
+
+                match res {
+                    Ok(naddr) => {
+                        if let Ok(parsed) = parse_naddr(&naddr) {
+                            published_coords.push(format!(
+                                "{}:{}:{}",
+                                parsed.kind, parsed.pubkey, parsed.identifier
+                            ));
+                        } else if !my_pk.is_empty()
+                            && let Some(d) = d_tag_for_occ
+                        {
+                            let k = if event_type_val == EventType::DateBased {
+                                KIND_DATE_CALENDAR_EVENT
+                            } else {
+                                KIND_TIME_CALENDAR_EVENT
+                            };
+                            published_coords.push(format!("{k}:{my_pk}:{d}"));
+                        }
+                        if first_naddr.is_none() {
+                            first_naddr = Some(naddr);
+                        }
+                    }
+                    Err(e) => {
+                        error_message.set(Some(e));
+                        is_publishing.set(false);
+                        publish_progress.set(None);
+                        return;
+                    }
                 }
+            }
+
+            // Add newly published event(s) to selected 31924 calendars.
+            if !selected_cals.is_empty() && !published_coords.is_empty() {
+                for cal_d in &selected_cals {
+                    for coord in &published_coords {
+                        let _ =
+                            calendar_store::update_calendar_membership(cal_d, coord, true).await;
+                    }
+                }
+            }
+
+            // Notify RSVP'd attendees when editing changed schedule/location.
+            if should_notify
+                && let Some(coord) = edit_coord_opt.or_else(|| published_coords.first().cloned())
+            {
+                let msg = if notify_msg_val.is_empty() {
+                    format!(
+                        "Updated event details for \"{title_val}\" — please check the latest time and location."
+                    )
+                } else {
+                    notify_msg_val
+                };
+                let _ =
+                    calendar_store::publish_organizer_update(&coord, &msg, &notify_pks).await;
+            }
+
+            if let Some(pk) = auth_store::get_pubkey() {
+                calendar_draft_store::clear_calendar_draft(&pk);
+            }
+            unsaved.mark_saved(*content_hash.peek());
+            if rep_count > 1 {
+                toast_api.success(
+                    format!("Published {rep_count} events in series"),
+                    ToastOptions::new(),
+                );
+            }
+            if let Some(naddr) = first_naddr {
+                nav_handle.push(Route::CalendarEventDetail {
+                    naddr,
+                    from: Some("calendar".to_string()),
+                });
+            } else {
+                nav_handle.push(Route::Calendar {});
             }
         });
     };
-    rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        button {
-                            class: "p-1 hover:bg-accent rounded transition",
-                            onclick: handle_close,
-                            crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
-                        }
-                        h1 { class: "text-lg font-bold",
-                            if *is_edit_mode.read() { "Edit Event" } else { "Create Event" }
-                        }
-                    }
-                    div { class: "flex items-center gap-2",
-                        button {
-                            class: "px-3 py-2 text-sm text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition",
-                            onclick: handle_close,
-                            "Cancel"
-                        }
-                        button {
-                            class: if *can_publish.read() { "px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition" } else { "px-4 py-2 bg-muted text-muted-foreground rounded-lg font-medium cursor-not-allowed" },
-                            disabled: !*can_publish.read(),
-                            onclick: handle_publish,
-                            if *is_publishing.read() {
-                                "Publishing..."
-                            } else {
-                                "Publish"
-                            }
-                        }
-                    }
-                }
-            }
-            if *show_discard.read() {
-                DraftDiscardModal {
-                    on_save: move |_| {
-                        show_discard.set(false);
-                        navigator.go_back();
-                    },
-                    on_discard: move |_| {
-                        if let Some(pk) = auth_store::get_pubkey() {
-                            calendar_draft_store::clear_calendar_draft(&pk);
-                        }
-                        show_discard.set(false);
-                        navigator.go_back();
-                    },
-                    on_continue: move |_| {
-                        show_discard.set(false);
-                    },
-                }
-            }
-            if !is_authenticated {
-                div { class: "p-8 text-center",
-                    div { class: "text-4xl mb-4", "🔒" }
-                    h3 { class: "text-lg font-medium mb-2", "Sign in required" }
-                    p { class: "text-muted-foreground mb-4", "You need to sign in to create events" }
-                    Link {
-                        to: Route::Settings {},
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg inline-block",
-                        "Sign In"
-                    }
-                }
+
+    let marmot_groups = marmot_store::MARMOT_GROUPS.read().clone();
+    let is_marmot_dest = matches!(*destination.read(), PublishDestination::Marmot { .. });
+    let tz_matches = filter_iana_timezones(&tz_search.read());
+    let end_tz_matches = filter_iana_timezones(&end_tz_search.read());
+    let page_title = if *is_edit_mode.read() {
+        "Edit Event".to_string()
+    } else if is_duplicate {
+        "Duplicate Event".to_string()
+    } else {
+        "Create Event".to_string()
+    };
+    let submit_label = if *is_edit_mode.read() {
+        "Save Changes".to_string()
+    } else if is_marmot_dest {
+        "Send Encrypted".to_string()
+    } else {
+        "Publish".to_string()
+    };
+    let submitting_label = publish_progress
+        .read()
+        .clone()
+        .unwrap_or_else(|| {
+            if *is_edit_mode.read() {
+                "Saving…".to_string()
             } else {
-                div { class: "p-4 max-w-2xl mx-auto",
-                    if let Some(err) = error_message.read().as_ref() {
-                        div { class: "mb-4 p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500",
-                            "{err}"
-                        }
-                    }
-                    div { class: "mb-6 p-4 bg-muted/50 rounded-lg border border-border",
-                        div { class: "flex items-center gap-2 mb-2",
-                            span { class: "text-xl", "📅" }
-                            span { class: "font-medium", "Import from Calendar" }
-                        }
-                        p { class: "text-sm text-muted-foreground mb-3",
-                            "Import event details from an .ics file (iCalendar format)"
-                        }
-                        label { class: "inline-flex items-center gap-2 px-4 py-2 bg-accent hover:bg-accent/80 rounded-lg cursor-pointer transition",
-                            input {
-                                r#type: "file",
-                                accept: ".ics,text/calendar",
-                                class: "hidden",
-                                id: "ics-file-input",
-                                onchange: handle_ics_upload,
+                "Publishing…".to_string()
+            }
+        });
+    let draft_badge = if *draft_loaded.read() && !*is_edit_mode.read() {
+        Some(ComposerDraftBadge::Saved("Draft restored".to_string()))
+    } else if *unsaved.is_dirty.read() {
+        Some(ComposerDraftBadge::Dirty)
+    } else {
+        None
+    };
+
+    rsx! {
+        // Hidden cross-platform .ics file input wired to use_file_picker
+        input {
+            id: "{ics_picker.input_id()}",
+            r#type: "file",
+            accept: ".ics,text/calendar",
+            class: "hidden",
+            onchange: move |_| ics_picker.take_input(ICS_FILE_SPEC, on_ics_picked),
+        }
+
+        ComposerShell {
+            action: Some(CreateAction::Event),
+            title: page_title,
+            subtitle: Some("NIP-52 · Public, NIP-29 group, or Marmot MLS event".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::Calendar {}),
+            on_back: handle_close,
+            submit_label,
+            submitting_label,
+            can_submit: *can_publish.read(),
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            draft_badge,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            div { class: "space-y-5",
+                    // Edit-mode schedule change notification banner
+                    if *is_edit_mode.read() && *schedule_changed.read() && !rsvp_attendee_pubkeys.read().is_empty() {
+                        div { class: "p-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 space-y-2.5",
+                            label { class: "flex items-center gap-2 text-sm font-medium text-foreground cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *notify_attendees.read(),
+                                    onchange: move |e| notify_attendees.set(e.checked()),
+                                }
+                                "Notify {rsvp_attendee_pubkeys.read().len()} RSVP'd attendees of this update"
                             }
-                            span { class: "text-lg", "📁" }
-                            span { "Choose .ics File" }
+                            if *notify_attendees.read() {
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3 py-2 text-sm bg-background rounded-xl border border-border focus:border-blue-500 focus:outline-hidden",
+                                    placeholder: "Optional message (e.g., Moved 30 minutes later due to room change)",
+                                    value: "{notify_message}",
+                                    oninput: move |e| notify_message.set(e.value()),
+                                }
+                            }
                         }
                     }
+
+                    // Cross-platform .ics Import Strip (Create mode)
+                    if !*is_edit_mode.read() {
+                        div { class: "p-4 bg-card rounded-2xl border border-border flex flex-wrap items-center justify-between gap-3",
+                            div {
+                                div { class: "flex items-center gap-2 font-semibold text-sm",
+                                    CalendarIcon { class: "w-4 h-4 text-blue-500".to_string() }
+                                    span { "Import from .ics File" }
+                                }
+                                p { class: "text-xs text-muted-foreground mt-0.5",
+                                    "Pre-fill title, time, timezone, location, and map coordinates from an iCalendar file."
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-full transition cursor-pointer",
+                                onclick: move |_| ics_picker.pick(ICS_FILE_SPEC, on_ics_picked_btn),
+                                "Choose .ics File"
+                            }
+                        }
+                    }
+
+                    // ICS Event Selector Modal
                     if *show_ics_selector.read() && !ics_events.read().is_empty() {
                         Modal {
-                            open: open,
+                            open: modal_open,
                             size: ModalSize::Lg,
                             class: "bg-background mx-4 max-h-[80vh] overflow-hidden".to_string(),
                             on_close: Some(EventHandler::new(move |_| {
@@ -677,27 +1591,35 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             div { class: "p-4 border-b border-border flex items-center justify-between",
                                 DialogTitle { class: "font-bold text-lg", "Select Event to Import" }
                                 button {
-                                    class: "p-1 hover:bg-muted rounded",
+                                    r#type: "button",
+                                    aria_label: "Close",
+                                    class: "p-1.5 hover:bg-muted rounded-full transition cursor-pointer",
                                     onclick: move |_| show_ics_selector.set(false),
-                                    "✕"
+                                    XIcon { class: "w-4 h-4".to_string() }
                                 }
                             }
-                            div { class: "p-4 overflow-y-auto max-h-[60vh]",
-                                for (idx , evt) in ics_events.read().iter().enumerate() {
+                            div { class: "p-4 overflow-y-auto scrollbar-styled max-h-[60vh] space-y-2",
+                                for (idx, evt) in ics_events.read().iter().enumerate() {
                                     {
                                         let evt_clone = evt.clone();
-                                        let key_str = format!("{}-{}", idx, evt.title);
+                                        let key_str = format!("{idx}-{}", evt.title);
                                         rsx! {
                                             button {
                                                 key: "{key_str}",
-                                                class: "w-full p-3 mb-2 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
+                                                r#type: "button",
+                                                class: "w-full p-3 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
                                                 onclick: move |_| apply_ics_event(&evt_clone),
-                                                div { class: "font-medium", "{evt.title}" }
+                                                div { class: "font-medium text-sm", "{evt.title}" }
                                                 if let Some(ref start) = evt.start {
-                                                    div { class: "text-sm text-muted-foreground", {format_ics_datetime(start)} }
+                                                    div { class: "text-xs text-muted-foreground mt-0.5",
+                                                        {format_ics_datetime_display(start, use_24h)}
+                                                    }
                                                 }
                                                 if !evt.location.is_empty() {
-                                                    div { class: "text-sm text-muted-foreground", "📍 {evt.location}" }
+                                                    div { class: "text-xs text-muted-foreground flex items-center gap-1 mt-0.5",
+                                                        MapPinIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                        span { "{evt.location}" }
+                                                    }
                                                 }
                                             }
                                         }
@@ -706,27 +1628,179 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             }
                         }
                     }
-                    div { class: "mb-6",
+
+                    // Destination Selector (Create mode only)
+                    if !*is_edit_mode.read() {
+                        div { class: "space-y-2",
+                            label { class: "block text-sm font-medium", "Destination" }
+                            div { class: "grid grid-cols-1 sm:grid-cols-3 gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: if matches!(*destination.read(), PublishDestination::Public) {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-primary text-primary-foreground text-left transition"
+                                    } else {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-muted hover:bg-accent text-left transition"
+                                    },
+                                    onclick: move |_| destination.set(PublishDestination::Public),
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        GlobeIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "Public Relays"
+                                    }
+                                    div { class: "text-[11px] opacity-80 font-normal", "Discoverable on Nostr" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if matches!(*destination.read(), PublishDestination::Nip29 { .. }) {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-primary text-primary-foreground text-left transition"
+                                    } else {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-muted hover:bg-accent text-left transition disabled:opacity-50"
+                                    },
+                                    disabled: my_nip29_groups.read().is_empty(),
+                                    onclick: move |_| {
+                                        if let Some(first) = my_nip29_groups.read().first() {
+                                            destination.set(PublishDestination::Nip29 {
+                                                relay_url: first.relay_url.clone(),
+                                                group_id: first.id.clone(),
+                                            });
+                                        }
+                                    },
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        UsersIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "NIP-29 Group"
+                                    }
+                                    div { class: "text-[11px] opacity-80 font-normal",
+                                        if my_nip29_groups.read().is_empty() {
+                                            "No joined groups"
+                                        } else {
+                                            "Relay-scoped group"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if is_marmot_dest {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-primary text-primary-foreground text-left transition"
+                                    } else {
+                                        "px-3 py-2 text-xs font-medium rounded-lg bg-muted hover:bg-accent text-left transition disabled:opacity-50"
+                                    },
+                                    disabled: marmot_groups.is_empty(),
+                                    onclick: move |_| {
+                                        if let Some(first) = marmot_groups.first() {
+                                            destination.set(PublishDestination::Marmot {
+                                                mls_group_id: first.mls_group_id_hex.clone(),
+                                            });
+                                        }
+                                    },
+                                    div { class: "inline-flex items-center gap-1.5",
+                                        LockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                        "Marmot MLS Group"
+                                    }
+                                    div { class: "text-[11px] opacity-80 font-normal",
+                                        if marmot_groups.is_empty() {
+                                            "No MLS groups yet"
+                                        } else {
+                                            "End-to-end encrypted"
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let PublishDestination::Nip29 {
+                                ref relay_url,
+                                ref group_id,
+                            } = *destination.read()
+                            {
+                                {
+                                    let current_key = format!("{relay_url}|{group_id}");
+                                    rsx! {
+                                        select {
+                                            class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                            value: "{current_key}",
+                                            onchange: move |e| {
+                                                let val = e.value();
+                                                if let Some((r, g)) = val.split_once('|') {
+                                                    destination.set(PublishDestination::Nip29 {
+                                                        relay_url: r.to_string(),
+                                                        group_id: g.to_string(),
+                                                    });
+                                                }
+                                            },
+                                            for grp in my_nip29_groups.read().iter() {
+                                                {
+                                                    let val = format!("{}|{}", grp.relay_url, grp.id);
+                                                    let label = grp.name.as_deref().unwrap_or(&grp.id);
+                                                    rsx! {
+                                                        option { key: "{val}", value: "{val}", "{label} ({grp.relay_url})" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let PublishDestination::Marmot { ref mls_group_id } = *destination.read() {
+                                div { class: "space-y-1.5",
+                                    select {
+                                        class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                        value: "{mls_group_id}",
+                                        onchange: move |e| {
+                                            destination.set(PublishDestination::Marmot {
+                                                mls_group_id: e.value(),
+                                            });
+                                        },
+                                        for grp in marmot_groups.iter() {
+                                            option {
+                                                key: "{grp.mls_group_id_hex}",
+                                                value: "{grp.mls_group_id_hex}",
+                                                "[Encrypted] {grp.name} ({grp.members.len()} members)"
+                                            }
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Encrypted with MLS (RFC 9420). Only group members can read or RSVP to this event — it is never published to public relays."
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Event Type (Time-based vs All-Day)
+                    div {
                         label { class: "block text-sm font-medium mb-2", "Event Type" }
                         div { class: "flex gap-2",
                             button {
-                                class: if *event_type.read() == EventType::TimeBased { "flex-1 py-2 px-4 bg-primary text-primary-foreground rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed" } else { "flex-1 py-2 px-4 bg-muted hover:bg-accent rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed" },
+                                r#type: "button",
+                                class: if *event_type.read() == EventType::TimeBased {
+                                    "flex-1 py-2 px-4 bg-primary text-primary-foreground rounded-lg font-medium disabled:opacity-50"
+                                } else {
+                                    "flex-1 py-2 px-4 bg-muted hover:bg-accent rounded-lg font-medium transition disabled:opacity-50"
+                                },
                                 disabled: *is_edit_mode.read(),
                                 onclick: move |_| event_type.set(EventType::TimeBased),
-                                "Specific Time"
+                                "Specific Time (31923)"
                             }
                             button {
-                                class: if *event_type.read() == EventType::DateBased { "flex-1 py-2 px-4 bg-primary text-primary-foreground rounded-lg font-medium disabled:opacity-50 disabled:cursor-not-allowed" } else { "flex-1 py-2 px-4 bg-muted hover:bg-accent rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed" },
+                                r#type: "button",
+                                class: if *event_type.read() == EventType::DateBased {
+                                    "flex-1 py-2 px-4 bg-primary text-primary-foreground rounded-lg font-medium disabled:opacity-50"
+                                } else {
+                                    "flex-1 py-2 px-4 bg-muted hover:bg-accent rounded-lg font-medium transition disabled:opacity-50"
+                                },
                                 disabled: *is_edit_mode.read(),
                                 onclick: move |_| event_type.set(EventType::DateBased),
-                                "All Day"
+                                "All Day / Multi-Day (31922)"
                             }
                         }
                         if *is_edit_mode.read() {
-                            p { class: "text-xs text-muted-foreground mt-1", "Event type cannot be changed when editing" }
+                            p { class: "text-xs text-muted-foreground mt-1",
+                                "Event kind cannot be changed when editing an existing event."
+                            }
                         }
                     }
-                    div { class: "mb-4",
+
+                    // Title
+                    div {
                         label { class: "block text-sm font-medium mb-2", "Event Title *" }
                         input {
                             r#type: "text",
@@ -736,100 +1810,272 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             oninput: move |e| title.set(e.value()),
                         }
                     }
-                    div { class: "mb-4 grid grid-cols-1 sm:grid-cols-2 gap-4",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Start Date" }
-                            input {
-                                r#type: "date",
-                                class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                value: "{start_date}",
-                                oninput: move |e| start_date.set(e.value()),
-                            }
-                        }
-                        if *event_type.read() == EventType::TimeBased {
+
+                    // Schedule (Start/End Dates & Times + Searchable IANA Timezone)
+                    div { class: "space-y-3 p-4 rounded-xl border border-border bg-card/50",
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                             div {
-                                label { class: "block text-sm font-medium mb-2", "Start Time" }
+                                label { class: "block text-xs font-medium text-muted-foreground mb-1", "Start Date" }
                                 input {
-                                    r#type: "time",
-                                    class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                    value: "{start_time}",
-                                    oninput: move |e| start_time.set(e.value()),
+                                    r#type: "date",
+                                    class: "w-full px-3 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                    value: "{start_date}",
+                                    oninput: move |e| start_date.set(e.value()),
                                 }
                             }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "End Date" }
-                            input {
-                                r#type: "date",
-                                class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                value: "{end_date}",
-                                oninput: move |e| {
-                                    end_manually_set.set(true);
-                                    end_date.set(e.value());
-                                },
+                            if *event_type.read() == EventType::TimeBased {
+                                div {
+                                    label { class: "block text-xs font-medium text-muted-foreground mb-1", "Start Time" }
+                                    input {
+                                        r#type: "time",
+                                        class: "w-full px-3 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                        value: "{start_time}",
+                                        oninput: move |e| start_time.set(e.value()),
+                                    }
+                                }
                             }
-                        }
-                        if *event_type.read() == EventType::TimeBased {
                             div {
-                                label { class: "block text-sm font-medium mb-2", "End Time" }
+                                label { class: "block text-xs font-medium text-muted-foreground mb-1",
+                                    if *event_type.read() == EventType::DateBased {
+                                        "End Date (inclusive)"
+                                    } else {
+                                        "End Date"
+                                    }
+                                }
                                 input {
-                                    r#type: "time",
-                                    class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                    value: "{end_time}",
+                                    r#type: "date",
+                                    class: "w-full px-3 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                    value: "{end_date}",
                                     oninput: move |e| {
                                         end_manually_set.set(true);
-                                        end_time.set(e.value());
+                                        end_date.set(e.value());
                                     },
                                 }
                             }
+                            if *event_type.read() == EventType::TimeBased {
+                                div {
+                                    label { class: "block text-xs font-medium text-muted-foreground mb-1", "End Time" }
+                                    input {
+                                        r#type: "time",
+                                        class: "w-full px-3 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                        value: "{end_time}",
+                                        oninput: move |e| {
+                                            end_manually_set.set(true);
+                                            end_time.set(e.value());
+                                        },
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if *event_type.read() == EventType::TimeBased {
-                        div { class: "mb-4",
-                            label { class: "block text-sm font-medium mb-2", "Timezone" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                placeholder: "e.g., America/New_York",
-                                value: "{timezone}",
-                                oninput: move |e| timezone.set(e.value()),
+
+                        // Searchable IANA Timezone Picker
+                        if *event_type.read() == EventType::TimeBased {
+                            div { class: "space-y-2 pt-1",
+                                div { class: "flex items-center justify-between",
+                                    label { class: "text-xs font-medium text-muted-foreground", "Timezone (IANA)" }
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs text-primary hover:underline",
+                                        onclick: move |_| {
+                                            let next = !*show_end_tz.read();
+                                            show_end_tz.set(next);
+                                            if !next {
+                                                end_timezone.set(String::new());
+                                            }
+                                        },
+                                        if *show_end_tz.read() {
+                                            "Same end timezone"
+                                        } else {
+                                            "+ Different end timezone"
+                                        }
+                                    }
+                                }
+                                div { class: "relative",
+                                    input {
+                                        r#type: "text",
+                                        class: "w-full px-3 py-2 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                        placeholder: "Search timezone (e.g., America/New_York, Europe/Berlin)",
+                                        value: "{timezone}",
+                                        onfocus: move |_| show_tz_dropdown.set(true),
+                                        oninput: move |e| {
+                                            let v = e.value();
+                                            timezone.set(v.clone());
+                                            tz_search.set(v);
+                                            show_tz_dropdown.set(true);
+                                        },
+                                        onfocusout: move |_| {
+                                            spawn(async move {
+                                                crate::platform::timer::sleep_ms(180).await;
+                                                show_tz_dropdown.set(false);
+                                            });
+                                        },
+                                    }
+                                    if *show_tz_dropdown.read() && !tz_matches.is_empty() {
+                                        div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto scrollbar-styled",
+                                            for tz_name in tz_matches {
+                                                button {
+                                                    key: "tz-{tz_name}",
+                                                    r#type: "button",
+                                                    class: "w-full text-left px-3 py-2 text-xs hover:bg-accent border-b border-border/50 last:border-b-0",
+                                                    onmousedown: move |e| e.prevent_default(),
+                                                    onclick: move |_| {
+                                                        timezone.set(tz_name.to_string());
+                                                        tz_search.set(String::new());
+                                                        show_tz_dropdown.set(false);
+                                                    },
+                                                    "{tz_name}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if *show_end_tz.read() {
+                                    div { class: "relative",
+                                        label { class: "block text-xs font-medium text-muted-foreground mb-1", "End Timezone (end_tzid)" }
+                                        input {
+                                            r#type: "text",
+                                            class: "w-full px-3 py-2 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                            placeholder: "e.g., Europe/London",
+                                            value: "{end_timezone}",
+                                            onfocus: move |_| show_end_tz_dropdown.set(true),
+                                            oninput: move |e| {
+                                                let v = e.value();
+                                                end_timezone.set(v.clone());
+                                                end_tz_search.set(v);
+                                                show_end_tz_dropdown.set(true);
+                                            },
+                                            onfocusout: move |_| {
+                                                spawn(async move {
+                                                    crate::platform::timer::sleep_ms(180).await;
+                                                    show_end_tz_dropdown.set(false);
+                                                });
+                                            },
+                                        }
+                                        if *show_end_tz_dropdown.read() && !end_tz_matches.is_empty() {
+                                            div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto scrollbar-styled",
+                                                for tz_name in end_tz_matches {
+                                                    button {
+                                                        key: "etz-{tz_name}",
+                                                        r#type: "button",
+                                                        class: "w-full text-left px-3 py-2 text-xs hover:bg-accent border-b border-border/50 last:border-b-0",
+                                                        onmousedown: move |e| e.prevent_default(),
+                                                        onclick: move |_| {
+                                                            end_timezone.set(tz_name.to_string());
+                                                            end_tz_search.set(String::new());
+                                                            show_end_tz_dropdown.set(false);
+                                                        },
+                                                        "{tz_name}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ref preview) = *time_preview.read() {
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Your local time preview: "
+                                        span { class: "font-medium text-foreground", "{preview}" }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Optional Repeat Series (Create mode only)
+                        if !*is_edit_mode.read() {
+                            div { class: "pt-2 border-t border-border/60 flex flex-wrap items-center gap-3",
+                                label { class: "text-xs font-medium text-muted-foreground", "Repeat series" }
+                                select {
+                                    class: "px-2.5 py-1.5 text-xs bg-muted rounded-lg border border-border",
+                                    value: "{repeat_freq.read().as_str()}",
+                                    onchange: move |e| repeat_freq.set(RepeatFrequency::from_str(&e.value())),
+                                    option { value: "none", "Does not repeat" }
+                                    option { value: "daily", "Daily" }
+                                    option { value: "weekly", "Weekly" }
+                                    option { value: "monthly", "Monthly" }
+                                }
+                                if *repeat_freq.read() != RepeatFrequency::None {
+                                    div { class: "flex items-center gap-1.5 text-xs",
+                                        span { class: "text-muted-foreground", "Occurrences:" }
+                                        input {
+                                            r#type: "number",
+                                            min: "2",
+                                            max: "12",
+                                            class: "w-16 px-2 py-1 text-xs bg-muted rounded-lg border border-border",
+                                            value: "{repeat_count}",
+                                            oninput: move |e| {
+                                                if let Ok(v) = e.value().parse::<u32>() {
+                                                    repeat_count.set(v.clamp(2, 12));
+                                                }
+                                            },
+                                        }
+                                        span { class: "text-[11px] text-muted-foreground", "(max 12)" }
+                                    }
+                                }
                             }
                         }
                     }
-                    div { class: "mb-4",
-                        label { class: "block text-sm font-medium mb-2", "Location" }
+
+                    // Location + Interactive MapCanvas Pin Picker
+                    div { class: "space-y-3",
+                        div { class: "flex items-center justify-between",
+                            label { class: "block text-sm font-medium", "Location" }
+                            button {
+                                r#type: "button",
+                                class: "text-xs text-primary hover:underline",
+                                onclick: move |_| {
+                                    let next = !*show_map_picker.read();
+                                    show_map_picker.set(next);
+                                },
+                                if *show_map_picker.read() {
+                                    "Hide Map Pin"
+                                } else if selected_point.read().is_some() {
+                                    "Edit Map Pin"
+                                } else {
+                                    span { class: "inline-flex items-center gap-1",
+                                        MapPinIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Pin on Map"
+                                    }
+                                }
+                            }
+                        }
                         div { class: "relative",
                             div { class: "flex gap-2",
                                 input {
                                     r#type: "text",
                                     class: "flex-1 px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                    placeholder: "Search address or enter online link",
+                                    placeholder: "Address, venue, or online meeting link",
                                     value: "{location}",
                                     oninput: move |e| {
                                         let val = e.value();
                                         location.set(val.clone());
-                                        if val.trim().len() >= 3 {
+                                        if val.trim().len() >= 3
+                                            && !val.trim().starts_with("http")
+                                            && !crate::platform::http::is_full_proxy_active()
+                                        {
                                             show_location_dropdown.set(true);
-                                            let current_id = location_debounce.peek().wrapping_add(1);
-                                            location_debounce.set(current_id);
+                                            let stamp = loc_guard.bump();
                                             let query = val.trim().to_string();
                                             spawn(async move {
                                                 crate::platform::timer::sleep_ms(300).await;
-                                                if *location_debounce.peek() != current_id { return; }
-                                                if let Ok(results) = geocoding::geocode_suggestions(&query, 10).await {
-                                                    if *location_debounce.peek() != current_id { return; }
-                                                    location_suggestions.set(results);
-                                                } else {
-                                                    location_suggestions.set(Vec::new());
+                                                if loc_guard.is_stale(stamp) {
+                                                    return;
+                                                }
+                                                match geocoding::geocode_suggestions(&query, 8).await {
+                                                    Ok(results) if !loc_guard.is_stale(stamp) => {
+                                                        location_suggestions.set(results);
+                                                    }
+                                                    _ if !loc_guard.is_stale(stamp) => {
+                                                        location_suggestions.set(Vec::new());
+                                                    }
+                                                    _ => {}
                                                 }
                                             });
                                         } else {
                                             show_location_dropdown.set(false);
-                                            location_suggestions.set(vec![]);
+                                            location_suggestions.set(Vec::new());
                                         }
                                     },
                                     onfocusout: move |_| {
-                                        // Delay hiding to allow click on suggestion
                                         spawn(async move {
                                             crate::platform::timer::sleep_ms(200).await;
                                             show_location_dropdown.set(false);
@@ -837,27 +2083,35 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                     },
                                 }
                                 button {
-                                    class: "px-4 py-3 bg-muted hover:bg-accent rounded-lg transition",
+                                    r#type: "button",
+                                    class: "px-4 py-3 bg-muted hover:bg-accent rounded-lg transition font-medium",
+                                    title: "Add another location",
                                     onclick: add_location,
                                     "+"
                                 }
                             }
                             if *show_location_dropdown.read() && !location_suggestions.read().is_empty() {
-                                div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                                div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto scrollbar-styled",
                                     for (idx, suggestion) in location_suggestions.read().iter().enumerate() {
                                         {
                                             let display = suggestion.display_name.clone();
+                                            let point = Point::new(suggestion.lat, suggestion.lon);
                                             rsx! {
                                                 button {
                                                     key: "{idx}-{display}",
-                                                    class: "w-full text-left px-4 py-3 hover:bg-accent transition text-sm border-b border-border last:border-b-0",
+                                                    r#type: "button",
+                                                    class: "w-full text-left px-4 py-2.5 hover:bg-accent transition text-sm border-b border-border last:border-b-0",
                                                     onmousedown: move |e| e.prevent_default(),
                                                     onclick: {
                                                         let display = display.clone();
                                                         move |_| {
+                                                            if let Some(pt) = point {
+                                                                selected_point.set(Some(pt));
+                                                                map_handle.set_pin(Some(pt));
+                                                            }
                                                             location.set(display.clone());
                                                             show_location_dropdown.set(false);
-                                                            location_suggestions.set(vec![]);
+                                                            location_suggestions.set(Vec::new());
                                                         }
                                                     },
                                                     "{display}"
@@ -868,14 +2122,16 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                 }
                             }
                         }
+
                         if !locations.read().is_empty() {
-                            div { class: "mt-2 flex flex-wrap gap-2",
-                                for (idx , loc) in locations.read().iter().enumerate() {
+                            div { class: "flex flex-wrap gap-2",
+                                for (idx, loc) in locations.read().iter().enumerate() {
                                     div {
-                                        key: "{loc}",
-                                        class: "flex items-center gap-2 px-3 py-1 bg-muted rounded-full text-sm",
+                                        key: "{idx}-{loc}",
+                                        class: "flex items-center gap-2 px-3 py-1 bg-muted rounded-full text-xs",
                                         span { "{loc}" }
                                         button {
+                                            r#type: "button",
                                             class: "hover:text-red-500 transition",
                                             onclick: move |_| remove_location(idx),
                                             "×"
@@ -884,18 +2140,105 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                 }
                             }
                         }
+
+                        // Selected coordinate badge & quick actions
+                        if let Some(pt) = *selected_point.read() {
+                            div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                                span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-muted font-mono",
+                                    MapPinIcon { class: "w-3 h-3 text-primary".to_string() }
+                                    "{pt.lat:.5}, {pt.lon:.5}"
+                                }
+                                if !crate::platform::http::is_full_proxy_active() {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-primary hover:underline disabled:opacity-50",
+                                        disabled: *reverse_geo_busy.read(),
+                                        onclick: move |_| {
+                                            reverse_geo_busy.set(true);
+                                            spawn(async move {
+                                                if let Ok(Some(addr)) =
+                                                    geocoding::reverse_geocode_city(pt.lat, pt.lon).await
+                                                {
+                                                    let label = [addr.city, addr.state, addr.country]
+                                                        .into_iter()
+                                                        .flatten()
+                                                        .filter(|s| !s.is_empty())
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
+                                                    if !label.is_empty() {
+                                                        location.set(label);
+                                                    }
+                                                }
+                                                reverse_geo_busy.set(false);
+                                            });
+                                        },
+                                        if *reverse_geo_busy.read() {
+                                            "Looking up…"
+                                        } else {
+                                            "Fill city from pin"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "text-destructive hover:underline",
+                                    onclick: move |_| {
+                                        selected_point.set(None);
+                                        map_handle.set_pin(None);
+                                    },
+                                    "Clear pin"
+                                }
+                            }
+                        }
+
+                        // Interactive MapCanvas Click-to-Pin Picker
+                        if *show_map_picker.read() {
+                            {
+                                let center = selected_point
+                                    .read()
+                                    .unwrap_or_else(|| Point::new(20.0, 0.0).unwrap());
+                                let zoom = if selected_point.read().is_some() { 14 } else { 2 };
+                                rsx! {
+                                    div { class: "space-y-1.5",
+                                        p { class: "text-xs text-muted-foreground",
+                                            "Click anywhere on the map to set the event's geographic pin (NIP-52 geohash tags)."
+                                        }
+                                        div { class: "relative isolate h-56 rounded-xl overflow-hidden border border-border",
+                                            MapCanvas {
+                                                handle: map_handle,
+                                                center,
+                                                zoom,
+                                                interactive: true,
+                                                on_event: move |e| match e {
+                                                    MapJsEvent::Ready { .. } => {
+                                                        map_handle.set_pin(*selected_point.peek());
+                                                    }
+                                                    MapJsEvent::Click(pt) => {
+                                                        selected_point.set(Some(pt));
+                                                        map_handle.set_pin(Some(pt));
+                                                    }
+                                                    _ => {}
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    div { class: "mb-4",
+
+                    // Summary & Details
+                    div {
                         label { class: "block text-sm font-medium mb-2", "Summary" }
                         textarea {
                             class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition resize-none",
                             rows: "2",
-                            placeholder: "Brief description of the event",
+                            placeholder: "Short tagline shown on event cards",
                             value: "{summary}",
                             oninput: move |e| summary.set(e.value()),
                         }
                     }
-                    div { class: "mb-4",
+                    div {
                         label { class: "block text-sm font-medium mb-2", "Details" }
                         textarea {
                             class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition resize-none",
@@ -905,124 +2248,233 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                             oninput: move |e| content.set(e.value()),
                         }
                     }
-                    div { class: "mb-4",
-                        label { class: "block text-sm font-medium mb-2", "Cover Image" }
-                        MediaUploader {
-                            accept: "image/*",
-                            on_upload: move |url: String| {
-                                image_url.set(url);
-                            },
-                            button_label: "Upload Event Image".to_string(),
-                            show_server_selector: true,
-                        }
-                        if !image_url.read().is_empty() {
-                            div { class: "mt-3 relative",
-                                img {
-                                    src: "{image_url}",
-                                    alt: "Event cover",
-                                    class: "max-h-40 rounded-lg object-cover",
-                                }
-                                button {
-                                    class: "absolute top-2 right-2 px-2 py-1 bg-red-500/80 text-white text-xs rounded hover:bg-red-600 transition",
-                                    onclick: move |_| image_url.set(String::new()),
-                                    "Remove"
+
+                    // Cover Image (Public & NIP-29 events)
+                    if !is_marmot_dest {
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Cover Image" }
+                            MediaUploader {
+                                accept: "image/*",
+                                on_upload: move |url: String| {
+                                    image_url.set(url);
+                                },
+                                button_label: "Upload Event Image".to_string(),
+                                show_server_selector: true,
+                            }
+                            if !image_url.read().is_empty() {
+                                div { class: "mt-3 relative inline-block",
+                                    img {
+                                        src: "{image_url}",
+                                        alt: "Event cover",
+                                        class: "max-h-40 rounded-lg object-cover",
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "absolute top-2 right-2 px-2 py-1 bg-red-500/80 text-white text-xs rounded hover:bg-red-600 transition",
+                                        onclick: move |_| image_url.set(String::new()),
+                                        "Remove"
+                                    }
                                 }
                             }
                         }
-                    }
-                    div { class: "mb-4",
-                        label { class: "block text-sm font-medium mb-2", "Participants" }
-                        p { class: "text-xs text-muted-foreground mb-2",
-                            "Search by name or paste npub"
-                        }
-                        div { class: "relative mb-2",
-                            div { class: "flex gap-2",
-                                input {
-                                    r#type: "text",
-                                    class: "flex-1 px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                                    placeholder: "Search by name or paste npub",
-                                    value: "{participant_input}",
-                                    oninput: move |e| {
-                                        let val = e.value();
-                                        participant_input.set(val.clone());
-                                        let q = val.trim().to_string();
-                                        if q.chars().count() >= 2 {
-                                            show_participant_dropdown.set(true);
-                                        } else {
-                                            show_participant_dropdown.set(false);
-                                        }
-                                    },
-                                    onkeydown: move |e| {
-                                        if e.key() == Key::Enter {
-                                            e.prevent_default();
-                                            show_participant_dropdown.set(false);
-                                            do_add_participant();
-                                        }
-                                    },
-                                    onfocusout: move |_| {
-                                        spawn(async move {
-                                            crate::platform::timer::sleep_ms(200).await;
-                                            show_participant_dropdown.set(false);
-                                        });
-                                    },
+
+                        // Participants
+                        div {
+                            label { class: "block text-sm font-medium mb-1", "Participants & Speakers" }
+                            p { class: "text-xs text-muted-foreground mb-2",
+                                "Tag co-hosts, speakers, or invited guests — they'll see an invite in their Notifications."
+                            }
+                            div { class: "relative mb-2",
+                                div { class: "flex gap-2",
+                                    input {
+                                        r#type: "text",
+                                        class: "flex-1 px-4 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition text-sm",
+                                        placeholder: "Search by name or paste npub",
+                                        value: "{participant_input}",
+                                        oninput: move |e| {
+                                            let val = e.value();
+                                            participant_input.set(val.clone());
+                                            show_participant_dropdown.set(val.trim().chars().count() >= 2);
+                                        },
+                                        onkeydown: move |e| {
+                                            if e.key() == Key::Enter {
+                                                e.prevent_default();
+                                                show_participant_dropdown.set(false);
+                                                do_add_participant();
+                                            }
+                                        },
+                                        onfocusout: move |_| {
+                                            spawn(async move {
+                                                crate::platform::timer::sleep_ms(200).await;
+                                                show_participant_dropdown.set(false);
+                                            });
+                                        },
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-2 bg-accent hover:bg-accent/80 rounded-lg text-sm font-medium transition",
+                                        onclick: add_participant,
+                                        "Add"
+                                    }
                                 }
-                                button {
-                                    class: "px-4 py-2 bg-accent hover:bg-accent/80 rounded-lg font-medium transition",
-                                    r#type: "button",
-                                    onclick: add_participant,
-                                    "Add"
+                                if *show_participant_dropdown.read() && !participant_results.is_empty() {
+                                    div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto scrollbar-styled",
+                                        for result in participant_results.iter() {
+                                            {
+                                                let pubkey_hex = result.pubkey.to_hex();
+                                                let display = result.get_display_name();
+                                                let username = result.get_username();
+                                                let picture = result.picture.clone();
+                                                let is_contact = result.is_contact;
+                                                let initial = display
+                                                    .chars()
+                                                    .next()
+                                                    .unwrap_or('?')
+                                                    .to_uppercase()
+                                                    .to_string();
+                                                rsx! {
+                                                    button {
+                                                        key: "{pubkey_hex}",
+                                                        r#type: "button",
+                                                        class: "w-full text-left px-4 py-2 hover:bg-accent transition flex items-center gap-3 border-b border-border last:border-b-0",
+                                                        onmousedown: move |e| e.prevent_default(),
+                                                        onclick: {
+                                                            let pubkey_hex = pubkey_hex.clone();
+                                                            let display = display.clone();
+                                                            move |_| {
+                                                                let mut parts = participants.read().clone();
+                                                                if parts.iter().any(|(pk, _, _)| pk == &pubkey_hex) {
+                                                                    error_message.set(Some("Participant already added".to_string()));
+                                                                } else {
+                                                                    parts.push((pubkey_hex.clone(), display.clone(), "participant".to_string()));
+                                                                    participants.set(parts);
+                                                                    error_message.set(None);
+                                                                }
+                                                                participant_input.set(String::new());
+                                                                show_participant_dropdown.set(false);
+                                                            }
+                                                        },
+                                                        if let Some(ref pic) = picture.as_ref().filter(|u| is_valid_http_url(u)) {
+                                                            img {
+                                                                src: "{pic}",
+                                                                alt: "{display}",
+                                                                class: "w-8 h-8 rounded-full object-cover",
+                                                            }
+                                                        } else {
+                                                            div { class: "w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-sm font-medium",
+                                                                "{initial}"
+                                                            }
+                                                        }
+                                                        div { class: "flex-1 min-w-0",
+                                                            div { class: "text-sm font-medium truncate", "{display}" }
+                                                            if let Some(ref uname) = username {
+                                                                div { class: "text-xs text-muted-foreground truncate", "@{uname}" }
+                                                            }
+                                                        }
+                                                        if is_contact {
+                                                            span { class: "text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full", "Following" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            if *show_participant_dropdown.read() && !participant_results.is_empty() {
-                                div { class: "absolute left-0 right-0 top-full mt-1 z-50 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
-                                    for result in participant_results.iter() {
+                            if !participants.read().is_empty() {
+                                div { class: "space-y-2",
+                                    for (pubkey, display, role) in participants.read().iter() {
+                                        div {
+                                            class: "flex items-center gap-2 p-2 bg-muted/50 rounded-lg",
+                                            key: "{pubkey}",
+                                            div { class: "flex-1 min-w-0",
+                                                div { class: "text-sm font-medium truncate", "{display}" }
+                                                div { class: "text-xs text-muted-foreground", "{role}" }
+                                            }
+                                            select {
+                                                class: "px-2 py-1 text-xs bg-background border border-border rounded",
+                                                value: "{role}",
+                                                onchange: {
+                                                    let pubkey = pubkey.clone();
+                                                    move |e: Event<FormData>| {
+                                                        let new_role = e.value();
+                                                        if !VALID_ROLES.contains(&new_role.as_str()) {
+                                                            return;
+                                                        }
+                                                        let mut parts = participants.read().clone();
+                                                        if let Some(p) = parts.iter_mut().find(|(pk, _, _)| pk == &pubkey) {
+                                                            p.2 = new_role;
+                                                        }
+                                                        participants.set(parts);
+                                                    }
+                                                },
+                                                option { value: "participant", "Participant" }
+                                                option { value: "speaker", "Speaker" }
+                                                option { value: "organizer", "Organizer" }
+                                                option { value: "moderator", "Moderator" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-1 text-red-500 hover:text-red-600 inline-flex items-center justify-center",
+                                                aria_label: "Remove participant",
+                                                onclick: {
+                                                    let pubkey_for_remove = pubkey.clone();
+                                                    move |_| remove_participant(pubkey_for_remove.clone())
+                                                },
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hashtags
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Hashtags" }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-4 py-2.5 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden text-sm",
+                                placeholder: "conference, meetup, bitcoin (comma or space separated)",
+                                value: "{hashtags_input}",
+                                oninput: move |e| hashtags_input.set(e.value()),
+                            }
+                        }
+
+                        // Add to My 31924 Calendars (when user owns calendars)
+                        if !my_calendars.read().is_empty() && !*is_edit_mode.read() {
+                            div { class: "space-y-2",
+                                label { class: "block text-sm font-medium", "Add to Calendar Collections (31924)" }
+                                div { class: "flex flex-wrap gap-2",
+                                    for cal in my_calendars.read().iter() {
                                         {
-                                            let pubkey_hex = result.pubkey.to_hex();
-                                            let display = result.get_display_name();
-                                            let username = result.get_username();
-                                            let picture = result.picture.clone();
-                                            let is_contact = result.is_contact;
-                                            let initial = display.chars().next().unwrap_or('?').to_uppercase().to_string();
+                                            let d_tag = cal.d_tag.clone();
+                                            let checked = selected_calendar_d_tags.read().contains(&d_tag);
                                             rsx! {
                                                 button {
-                                                    key: "{pubkey_hex}",
-                                                    class: "w-full text-left px-4 py-2 hover:bg-accent transition flex items-center gap-3 border-b border-border last:border-b-0",
-                                                    onmousedown: move |e| e.prevent_default(),
-                                                    onclick: {
-                                                        let pubkey_hex = pubkey_hex.clone();
-                                                        let display = display.clone();
-                                                        move |_| {
-                                                            let mut parts = participants.read().clone();
-                                                            if parts.iter().any(|(pk, _, _)| pk == &pubkey_hex) {
-                                                                error_message.set(Some("Participant already added".to_string()));
-                                                            } else {
-                                                                parts.push((pubkey_hex.clone(), display.clone(), "participant".to_string()));
-                                                                participants.set(parts);
-                                                                error_message.set(None);
-                                                            }
-                                                            participant_input.set(String::new());
-                                                            show_participant_dropdown.set(false);
-                                                        }
+                                                    key: "mycal-{d_tag}",
+                                                    r#type: "button",
+                                                    class: if checked {
+                                                        "px-3 py-1.5 text-xs rounded-full bg-primary text-primary-foreground font-medium"
+                                                    } else {
+                                                        "px-3 py-1.5 text-xs rounded-full bg-muted hover:bg-accent text-foreground"
                                                     },
-                                                    if let Some(ref pic) = picture.as_ref().filter(|u| is_valid_http_url(u)) {
-                                                        img {
-                                                            src: "{pic}",
-                                                            alt: "{display}",
-                                                            class: "w-8 h-8 rounded-full object-cover",
+                                                    onclick: move |_| {
+                                                        let mut cur = selected_calendar_d_tags.read().clone();
+                                                        if let Some(pos) = cur.iter().position(|x| x == &d_tag) {
+                                                            cur.remove(pos);
+                                                        } else {
+                                                            cur.push(d_tag.clone());
+                                                        }
+                                                        selected_calendar_d_tags.set(cur);
+                                                    },
+                                                    if checked {
+                                                        span { class: "inline-flex items-center gap-1",
+                                                            CheckIcon { class: "w-3 h-3".to_string() }
+                                                            "{cal.title}"
                                                         }
                                                     } else {
-                                                        div { class: "w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-sm font-medium",
-                                                            "{initial}"
-                                                        }
-                                                    }
-                                                    div { class: "flex-1 min-w-0",
-                                                        div { class: "text-sm font-medium truncate", "{display}" }
-                                                        if let Some(ref uname) = username {
-                                                            div { class: "text-xs text-muted-foreground truncate", "@{uname}" }
-                                                        }
-                                                    }
-                                                    if is_contact {
-                                                        span { class: "text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full", "Following" }
+                                                        "+ {cal.title}"
                                                     }
                                                 }
                                             }
@@ -1031,386 +2483,189 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                 }
                             }
                         }
-                        if !participants.read().is_empty() {
-                            div { class: "space-y-2",
-                                for (_idx , (pubkey , display , role)) in participants.read().iter().enumerate() {
+
+                        // Collapsible Advanced & Ecosystem Links
+                        div { class: "rounded-2xl border border-border bg-card overflow-hidden",
+                            button {
+                                r#type: "button",
+                                class: "w-full px-4 py-3.5 flex items-center justify-between text-sm font-semibold hover:bg-accent/50 transition cursor-pointer",
+                                onclick: move |_| {
+                                    let next = !*show_advanced.read();
+                                    show_advanced.set(next);
+                                },
+                                span { "Venue Details, Capacity & Ecosystem Links" }
+                                if *show_advanced.read() {
+                                    ChevronUpIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                } else {
+                                    ChevronDownIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                }
+                            }
+                            if *show_advanced.read() {
+                                div { class: "p-4 pt-2 border-t border-border space-y-4",
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                                        div {
+                                            label { class: "block text-xs font-medium text-muted-foreground mb-1", "Venue Name" }
+                                            input {
+                                                r#type: "text",
+                                                class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                                placeholder: "e.g., Bitcoin Park",
+                                                value: "{venue_name}",
+                                                oninput: move |e| venue_name.set(e.value()),
+                                            }
+                                        }
+                                        div {
+                                            label { class: "block text-xs font-medium text-muted-foreground mb-1", "Attendee Capacity (rsvp_limit)" }
+                                            input {
+                                                r#type: "number",
+                                                min: "1",
+                                                class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                                placeholder: "Unlimited",
+                                                value: "{rsvp_limit_input}",
+                                                oninput: move |e| rsvp_limit_input.set(e.value()),
+                                            }
+                                        }
+                                    }
                                     div {
-                                        class: "flex items-center gap-2 p-2 bg-muted/50 rounded-lg",
-                                        key: "{pubkey}",
-                                        div { class: "flex-1",
-                                            div { class: "text-sm font-medium", "{display}" }
-                                            div { class: "text-xs text-muted-foreground",
-                                                "{role}"
+                                        label { class: "block text-xs font-medium text-muted-foreground mb-1", "Location Notes / Access Info" }
+                                        input {
+                                            r#type: "text",
+                                            class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                            placeholder: "e.g., Ring bell #4, 2nd floor studio",
+                                            value: "{location_clarification}",
+                                            oninput: move |e| location_clarification.set(e.value()),
+                                        }
+                                    }
+                                    div {
+                                        label { class: "block text-xs font-medium text-muted-foreground mb-1", "External Website / Registration URL" }
+                                        input {
+                                            r#type: "url",
+                                            class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                            placeholder: "https://...",
+                                            value: "{external_url}",
+                                            oninput: move |e| external_url.set(e.value()),
+                                        }
+                                    }
+                                    div {
+                                        label { class: "block text-xs font-medium text-muted-foreground mb-1", "Reference Links (r tags, one per line)" }
+                                        textarea {
+                                            class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border resize-none",
+                                            rows: "2",
+                                            placeholder: "https://slides.example.com\nhttps://schedule.example.com",
+                                            value: "{references_input}",
+                                            oninput: move |e| references_input.set(e.value()),
+                                        }
+                                    }
+
+                                    // Place (37515) link — only surfaced when `places` feature is enabled
+                                    {
+                                        #[cfg(feature = "places")]
+                                        {
+                                            rsx! {
+                                                div { class: "space-y-1.5",
+                                                    label { class: "block text-xs font-medium text-muted-foreground", "Link a Nostr Place (Kind 37515)" }
+                                                    input {
+                                                        r#type: "text",
+                                                        class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                                        placeholder: "Paste naddr1... or 37515:<pubkey>:<d-tag>",
+                                                        value: "{place_ref_input}",
+                                                        oninput: move |e| place_ref_input.set(e.value()),
+                                                    }
+                                                    if !nearby_places.read().is_empty() {
+                                                        div { class: "flex flex-wrap gap-1.5 pt-1",
+                                                            span { class: "text-[11px] text-muted-foreground self-center", "Nearby:" }
+                                                            for pl in nearby_places.read().iter() {
+                                                                {
+                                                                    let coord = format!("37515:{}:{}", pl.pubkey, pl.d_tag);
+                                                                    let pl_name = pl.name.clone();
+                                                                    let pt = pl.point();
+                                                                    rsx! {
+                                                                        button {
+                                                                            key: "npl-{pl.id}",
+                                                                            r#type: "button",
+                                                                            class: "px-2 py-0.5 text-[11px] rounded-full bg-muted hover:bg-accent border border-border",
+                                                                            onclick: move |_| {
+                                                                                place_ref_input.set(coord.clone());
+                                                                                if venue_name.peek().is_empty() {
+                                                                                    venue_name.set(pl_name.clone());
+                                                                                }
+                                                                                selected_point.set(Some(pt));
+                                                                            },
+                                                                            span { class: "inline-flex items-center gap-1",
+                                                                                MapPinIcon { class: "w-3 h-3 text-primary".to_string() }
+                                                                                "{pl.name}"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                        select {
-                                            class: "px-2 py-1 text-xs bg-background border border-border rounded",
-                                            value: "{role}",
-                                            onchange: {
-                                                let pubkey = pubkey.clone();
-                                                move |e: Event<FormData>| {
-                                                    let new_role = e.value();
-                                                    if !VALID_ROLES.contains(&new_role.as_str()) {
-                                                        log::warn!("Invalid role value received: {}", new_role);
-                                                        return;
-                                                    }
-                                                    let mut parts = participants.read().clone();
-                                                    if let Some(p) = parts.iter_mut().find(|(pk, _, _)| pk == &pubkey) {
-                                                        p.2 = new_role;
-                                                    }
-                                                    participants.set(parts);
-                                                }
-                                            },
-                                            option { value: "participant", "Participant" }
-                                            option { value: "speaker", "Speaker" }
-                                            option { value: "organizer", "Organizer" }
-                                            option { value: "moderator", "Moderator" }
+                                        #[cfg(not(feature = "places"))]
+                                        {
+                                            rsx! {}
                                         }
-                                        button {
-                                            class: "p-1 text-red-500 hover:text-red-600",
-                                            onclick: {
-                                                let pubkey_for_remove = pubkey.clone();
-                                                move |_| remove_participant(pubkey_for_remove.clone())
-                                            },
-                                            "✕"
+                                    }
+
+                                    // Live Nest / Meeting Space (30312/30313) — only surfaced when `nests` feature is enabled
+                                    {
+                                        #[cfg(feature = "nests")]
+                                        {
+                                            rsx! {
+                                                div {
+                                                    label { class: "block text-xs font-medium text-muted-foreground mb-1", "Link a Live Nest / Meeting (30312 / 30313)" }
+                                                    input {
+                                                        r#type: "text",
+                                                        class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                                        placeholder: "Paste naddr1... or 30312:<pubkey>:<d-tag>",
+                                                        value: "{live_ref_input}",
+                                                        oninput: move |e| live_ref_input.set(e.value()),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(feature = "nests"))]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
+
+                                    // NIP-75 Zap Goal
+                                    div {
+                                        label { class: "block text-xs font-medium text-muted-foreground mb-1", "Link a NIP-75 Zap Goal (event ID or coordinate)" }
+                                        input {
+                                            r#type: "text",
+                                            class: "w-full px-3 py-2 text-sm bg-muted rounded-lg border border-border",
+                                            placeholder: "Optional Zap Goal event ID",
+                                            value: "{zap_goal_input}",
+                                            oninput: move |e| zap_goal_input.set(e.value()),
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    div { class: "mb-4",
-                        label { class: "block text-sm font-medium mb-2", "Hashtags" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-3 bg-muted rounded-lg border border-border focus:border-primary focus:outline-hidden transition",
-                            placeholder: "conference, meetup, bitcoin (comma or space separated)",
-                            value: "{hashtags_input}",
-                            oninput: move |e| hashtags_input.set(e.value()),
-                        }
+            }
+        }
+        if *show_discard.read() {
+            DraftDiscardModal {
+                on_save: move |_| {
+                    show_discard.set(false);
+                    nav.go_back();
+                },
+                on_discard: move |_| {
+                    if let Some(pk) = auth_store::get_pubkey() {
+                        calendar_draft_store::clear_calendar_draft(&pk);
                     }
-                }
+                    show_discard.set(false);
+                    nav.go_back();
+                },
+                on_continue: move |_| {
+                    show_discard.set(false);
+                },
             }
         }
     }
-}
-#[cfg(feature = "web")]
-fn get_local_timezone() -> String {
-    let formatter =
-        js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new());
-    let resolved = formatter.resolved_options();
-    js_sys::Reflect::get(&resolved, &"timeZone".into())
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_else(|| "UTC".to_string())
-}
-
-#[cfg(not(feature = "web"))]
-fn get_local_timezone() -> String {
-    "UTC".to_string()
-}
-#[cfg(feature = "web")]
-fn parse_datetime_to_timestamp(date: &str, time: &str) -> u64 {
-    let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() != 3 {
-        return 0;
-    }
-    let year: i32 = match parts[0].parse().ok() {
-        Some(y) => y,
-        None => return 0,
-    };
-    let month: i32 = match parts[1].parse().ok() {
-        Some(m) if (1..=12).contains(&m) => m - 1,
-        _ => return 0,
-    };
-    let day: i32 = match parts[2].parse().ok() {
-        Some(d) if (1..=31).contains(&d) => d,
-        _ => return 0,
-    };
-    let time_parts: Vec<&str> = time.split(':').collect();
-    let hours: u32 = match time_parts.first().and_then(|s| s.parse().ok()) {
-        Some(h) if (0..=23).contains(&h) => h,
-        _ => return 0,
-    };
-    let minutes: u32 = match time_parts.get(1).and_then(|s| s.parse().ok()) {
-        Some(m) if (0..=59).contains(&m) => m,
-        _ => return 0,
-    };
-    let js_date = js_sys::Date::new_with_year_month_day(year as u32, month, day);
-    js_date.set_hours(hours);
-    js_date.set_minutes(minutes);
-    (js_date.get_time() / 1000.0) as u64
-}
-
-#[cfg(not(feature = "web"))]
-fn parse_datetime_to_timestamp(date: &str, time: &str) -> u64 {
-    let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() != 3 {
-        return 0;
-    }
-    let year: i64 = parts[0].parse().unwrap_or(0);
-    let month: i64 = parts[1].parse::<i64>().unwrap_or(0);
-    let day: i64 = parts[2].parse().unwrap_or(0);
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return 0;
-    }
-    let time_parts: Vec<&str> = time.split(':').collect();
-    if time_parts.len() != 2 {
-        return 0;
-    }
-    let hours: i64 = match time_parts.first().and_then(|s| s.parse().ok()) {
-        Some(h) if (0..=23).contains(&h) => h,
-        _ => return 0,
-    };
-    let minutes: i64 = match time_parts.get(1).and_then(|s| s.parse().ok()) {
-        Some(m) if (0..=59).contains(&m) => m,
-        _ => return 0,
-    };
-    let days = i64::from(crate::utils::date_helpers::unix_days_from_civil(
-        year as i32,
-        month as i32,
-        day as i32,
-    ));
-    let total_secs = days * 86400 + hours * 3600 + minutes * 60;
-    if total_secs < 0 {
-        0u64
-    } else {
-        total_secs as u64
-    }
-}
-/// Convert Unix timestamp to date (YYYY-MM-DD) and time (HH:MM) strings in local time
-#[cfg(feature = "web")]
-fn timestamp_to_date_time(ts: u64) -> (String, String) {
-    let date = js_sys::Date::new(&(ts as f64 * 1000.0).into());
-    let year = date.get_full_year();
-    let month = date.get_month() + 1;
-    let day = date.get_date();
-    let hours = date.get_hours();
-    let minutes = date.get_minutes();
-    let date_str = format!("{:04}-{:02}-{:02}", year, month, day);
-    let time_str = format!("{:02}:{:02}", hours, minutes);
-    (date_str, time_str)
-}
-
-/// Convert Unix timestamp to date (YYYY-MM-DD) and time (HH:MM) strings (UTC fallback)
-#[cfg(not(feature = "web"))]
-fn timestamp_to_date_time(ts: u64) -> (String, String) {
-    let secs = ts.min(253_402_300_799); // Cap at 9999-12-31T23:59:59Z (matches nostr SDK's Timestamp bound)
-    let days = secs / 86400;
-    let remaining = secs % 86400;
-    let hours = remaining / 3600;
-    let minutes = (remaining % 3600) / 60;
-    // Approximate date from days since epoch
-    let mut y = 1970i32;
-    let mut d = days as i32;
-    loop {
-        let days_in_year = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-            366
-        } else {
-            365
-        };
-        if d < days_in_year {
-            break;
-        }
-        d -= days_in_year;
-        y += 1;
-    }
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days_in_months = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut m = 0u32;
-    for dim in &days_in_months {
-        if d < *dim {
-            break;
-        }
-        d -= dim;
-        m += 1;
-    }
-    (
-        format!("{:04}-{:02}-{:02}", y, m + 1, d + 1),
-        format!("{:02}:{:02}", hours, minutes),
-    )
-}
-/// Convert Unix timestamp to date (YYYY-MM-DD) and time (HH:MM) strings in a specific timezone
-/// Uses JavaScript's Intl.DateTimeFormat for proper timezone handling
-#[cfg(feature = "web")]
-fn timestamp_to_date_time_in_tz(ts: u64, tz: &str) -> (String, String) {
-    use wasm_bindgen::JsValue;
-    if tz.is_empty()
-        || tz.len() > 64
-        || !tz
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '+')
-    {
-        log::debug!(
-            "Invalid timezone format: {}, falling back to local time",
-            tz
-        );
-        return timestamp_to_date_time(ts);
-    }
-    let date = js_sys::Date::new(&(ts as f64 * 1000.0).into());
-    let options = js_sys::Object::new();
-    js_sys::Reflect::set(&options, &"timeZone".into(), &JsValue::from_str(tz)).ok();
-    js_sys::Reflect::set(&options, &"year".into(), &"numeric".into()).ok();
-    js_sys::Reflect::set(&options, &"month".into(), &"2-digit".into()).ok();
-    js_sys::Reflect::set(&options, &"day".into(), &"2-digit".into()).ok();
-    js_sys::Reflect::set(&options, &"hour".into(), &"2-digit".into()).ok();
-    js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into()).ok();
-    js_sys::Reflect::set(&options, &"hour12".into(), &JsValue::FALSE).ok();
-    let formatter = {
-        use wasm_bindgen::JsCast;
-        let try_create_formatter = js_sys::Function::new_with_args(
-            "options",
-            "try { return new Intl.DateTimeFormat([], options); } catch(e) { return null; }",
-        );
-        match try_create_formatter.call1(&JsValue::NULL, &options) {
-            Ok(result) if !result.is_null() => {
-                match result.dyn_into::<js_sys::Intl::DateTimeFormat>() {
-                    Ok(f) => f,
-                    Err(_) => {
-                        log::debug!("Failed to cast DateTimeFormat for tz: {}", tz);
-                        return timestamp_to_date_time(ts);
-                    }
-                }
-            }
-            _ => {
-                log::debug!(
-                    "Invalid timezone rejected by browser: {}, falling back to local time",
-                    tz
-                );
-                return timestamp_to_date_time(ts);
-            }
-        }
-    };
-    let parts = formatter.format_to_parts(&date);
-    let mut year = String::new();
-    let mut month = String::new();
-    let mut day = String::new();
-    let mut hour = String::new();
-    let mut minute = String::new();
-    for i in 0..parts.length() {
-        if let Some(part) = parts.get(i).dyn_ref::<js_sys::Object>() {
-            let part_type = js_sys::Reflect::get(part, &"type".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_default();
-            let part_value = js_sys::Reflect::get(part, &"value".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_default();
-            match part_type.as_str() {
-                "year" => year = part_value,
-                "month" => month = part_value,
-                "day" => day = part_value,
-                "hour" => hour = part_value,
-                "minute" => minute = part_value,
-                _ => {}
-            }
-        }
-    }
-    if !year.is_empty() && !month.is_empty() && !day.is_empty() {
-        return (
-            format!("{}-{}-{}", year, month, day),
-            format!("{}:{}", hour, minute),
-        );
-    }
-    timestamp_to_date_time(ts)
-}
-
-#[cfg(not(feature = "web"))]
-fn timestamp_to_date_time_in_tz(ts: u64, tz: &str) -> (String, String) {
-    log::debug!(
-        "Timezone '{}' ignored on native, using UTC for ts={}",
-        tz,
-        ts
-    );
-    timestamp_to_date_time(ts)
-}
-
-/// Format ICS datetime for display
-#[cfg(feature = "web")]
-fn format_ics_datetime(dt: &IcsDateTime) -> String {
-    match dt {
-        IcsDateTime::Date(d) => d.clone(),
-        IcsDateTime::DateTime(ts) | IcsDateTime::DateTimeWithTz { timestamp: ts, .. } => {
-            let date = js_sys::Date::new(&(*ts as f64 * 1000.0).into());
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}",
-                date.get_full_year(),
-                date.get_month() + 1,
-                date.get_date(),
-                date.get_hours(),
-                date.get_minutes(),
-            )
-        }
-    }
-}
-
-#[cfg(not(feature = "web"))]
-fn format_ics_datetime(dt: &IcsDateTime) -> String {
-    match dt {
-        IcsDateTime::Date(d) => d.clone(),
-        IcsDateTime::DateTime(ts) | IcsDateTime::DateTimeWithTz { timestamp: ts, .. } => {
-            let (date_str, time_str) = timestamp_to_date_time(*ts);
-            format!("{} {} UTC", date_str, time_str)
-        }
-    }
-}
-
-/// Read ICS file content from file input
-#[cfg(feature = "web")]
-async fn read_ics_file_content(element_id: &str) -> Result<String, String> {
-    use wasm_bindgen_futures::JsFuture;
-    use web_sys::window;
-    let window = window().ok_or("No window")?;
-    let document = window.document().ok_or("No document")?;
-    let input = document
-        .get_element_by_id(element_id)
-        .ok_or("Input not found")?
-        .dyn_into::<HtmlInputElement>()
-        .map_err(|_| "Not an input element")?;
-    let file_list = input.files().ok_or("No files")?;
-    let file = file_list.get(0).ok_or("No file selected")?;
-    let promise = file.text();
-    let result = JsFuture::from(promise)
-        .await
-        .map_err(|_| "Failed to read file")?;
-    result
-        .as_string()
-        .ok_or("Could not convert to string".to_string())
-}
-/// Clear file input value to allow re-selecting the same file
-#[cfg(feature = "web")]
-fn clear_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(input_id) {
-                if let Ok(input) = element.dyn_into::<HtmlInputElement>() {
-                    input.set_value("");
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-fn clear_file_input(_input_id: &str) {}
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-async fn read_ics_file_content(_element_id: &str) -> Result<String, String> {
-    Err("ICS file reading requires web platform".to_string())
 }

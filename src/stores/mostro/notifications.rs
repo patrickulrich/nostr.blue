@@ -111,20 +111,31 @@ pub fn map_action_to_notification(
             format!("An admin settled order {short_id}. Payout is in progress."),
         ),
         A::PaymentFailed => {
-            // Bug #7 fix: include the retry schedule from the payload so
-            // the user knows how many attempts remain and when the next
-            // retry will happen.
-            let retry_info = match payload {
-                Some(P::PaymentFailed(info)) => format!(
-                    " Attempt {}, daemon retries in {}s.",
-                    info.payment_attempts, info.payment_retries_interval
-                ),
-                _ => String::new(),
+            let (reason_hint, retry_info) = match payload {
+                Some(P::PaymentFailed(info)) => {
+                    let hint = match info.reason {
+                        Some(mostro_core::prelude::PaymentFailedReason::PayeeUnreachable) => {
+                            " Wallet unreachable — open your wallet and keep it online."
+                        }
+                        Some(mostro_core::prelude::PaymentFailedReason::NoRoute) => {
+                            " No route found — try an invoice from another wallet."
+                        }
+                        _ => "",
+                    };
+                    (
+                        hint,
+                        format!(
+                            " Attempt {}, daemon retries in {}s.",
+                            info.payment_attempts, info.payment_retries_interval
+                        ),
+                    )
+                }
+                _ => ("", String::new()),
             };
             (
                 "Payment failed".into(),
                 format!(
-                    "The payout for order {short_id} failed. A new invoice may be needed.{retry_info}"
+                    "The payout for order {short_id} failed.{reason_hint} A new invoice may be needed.{retry_info}"
                 ),
             )
         }
@@ -176,9 +187,46 @@ pub fn map_action_to_notification(
             "New message".into(),
             format!("New chat message on order {short_id}"),
         ),
-        A::TradePubkey => (
-            "Counterparty revealed".into(),
-            format!("The counterparty's trade pubkey was disclosed ({short_id})"),
+        A::TradePubkey => {
+            if matches!(payload, Some(P::Peer(_))) {
+                (
+                    "Counterparty revealed".into(),
+                    format!("The counterparty's trade pubkey was disclosed ({short_id})"),
+                )
+            } else {
+                (
+                    "Trade key rotated".into(),
+                    format!("Your maker trade pubkey was rotated ({short_id})"),
+                )
+            }
+        }
+        A::PayerDeclared => (
+            "Payer account declared".into(),
+            if trade.is_buyer() {
+                format!("Your fiat payer commitment was recorded ({short_id})")
+            } else {
+                format!("Buyer declared their fiat payer account ({short_id})")
+            },
+        ),
+        A::PaymentHistory => (
+            "Payer history received".into(),
+            format!("Mostro delivered fiat payer history for order {short_id}"),
+        ),
+        A::ReputationExported => (
+            "Reputation exported".into(),
+            "Signed portable reputation attestation received from daemon".into(),
+        ),
+        A::ReputationImported => (
+            "Reputation imported".into(),
+            "Portable reputation attestation merged on daemon".into(),
+        ),
+        A::CashuEscrowLocked => (
+            "Cashu escrow locked".into(),
+            format!("2-of-3 Cashu escrow locked for order {short_id}"),
+        ),
+        A::CashuPmSignature => (
+            "Cashu escrow signature".into(),
+            format!("Daemon delivered Cashu escrow signature ({short_id})"),
         ),
         // Actions that don't warrant a notification:
         A::NewOrder
@@ -205,10 +253,13 @@ pub fn map_action_to_notification(
 
 /// Truncate an order ID to a readable short form.
 fn trade_short_id(order_id: &str) -> String {
-    if order_id.len() <= 12 {
+    let char_count = order_id.chars().count();
+    if char_count <= 12 {
         order_id.to_string()
     } else {
-        format!("{}…{}", &order_id[..8], &order_id[order_id.len() - 4..])
+        let prefix: String = order_id.chars().take(8).collect();
+        let suffix: String = order_id.chars().skip(char_count - 4).collect();
+        format!("{prefix}…{suffix}")
     }
 }
 
@@ -219,25 +270,23 @@ fn trade_short_id(order_id: &str) -> String {
 ///
 /// Returns `None` for actions that don't warrant a persisted notification
 /// (same allow-list as `map_action_to_notification`).
-#[allow(dead_code)]
-pub fn build_notification(
+/// Build a structured [`MostroNotification`] for the given action using an
+/// optional authoritative Nostr event timestamp (`event_created_at`) so
+/// duplicate deliveries across live subscription + backfill collapse to the
+/// exact same stable dedup `id`.
+pub fn build_notification_at(
     action: mostro_core::prelude::Action,
     trade: &Trade,
     payload: Option<&mostro_core::prelude::Payload>,
+    event_created_at: Option<i64>,
 ) -> Option<super::notification_store::MostroNotification> {
     let action_str = format!("{action:?}");
     let (title, body) = map_action_to_notification(action, trade, payload)?;
-    // Normalize the Debug form to kebab-case to match mostro-core convention
-    // (e.g. "PayInvoice" -> "pay-invoice"). Mirrors mostro-core's
-    // `#[serde(rename_all = "kebab-case")]` on Action.
     let action_str = to_kebab_case(&action_str);
 
     let dispute_id = trade.dispute_id.clone();
-    let now = crate::platform::timestamp::now_secs() as i64;
-    // Stable id: action + order_id + created_at-second so multiple distinct
-    // events on the same trade get distinct notifications, but a duplicate
-    // delivery (e.g. backfill + live sub) collapses to the same id.
-    let id = format!("{action_str}-{}-{now}", trade.order_id);
+    let ts = event_created_at.unwrap_or_else(|| crate::platform::timestamp::now_secs() as i64);
+    let id = format!("{action_str}-{}-{ts}", trade.order_id);
     Some(super::notification_store::MostroNotification {
         id,
         order_id: Some(trade.order_id.clone()),
@@ -246,56 +295,9 @@ pub fn build_notification(
         action_str,
         title,
         body,
-        created_at: now,
+        created_at: ts,
         read_at: None,
     })
-}
-
-/// Build a chat-message notification (P2P or dispute). Used by the chat
-/// receive handlers when the chat panel isn't focused.
-#[allow(dead_code)]
-pub fn build_chat_notification(
-    is_dispute: bool,
-    order_id: &str,
-    dispute_id: Option<&str>,
-    daemon_pubkey: &str,
-    preview: &str,
-) -> super::notification_store::MostroNotification {
-    let action_str = if is_dispute {
-        "dispute-chat-message"
-    } else {
-        "chat-message"
-    };
-    let title = if is_dispute {
-        "Dispute message".to_string()
-    } else {
-        "Trade chat message".to_string()
-    };
-    let body = if preview.is_empty() {
-        format!("New message on order {}", trade_short_id(order_id))
-    } else {
-        // Truncate preview to keep notifications list scannable.
-        let max = 120;
-        let preview = if preview.chars().count() > max {
-            let cutoff: String = preview.chars().take(max).collect();
-            format!("{cutoff}…")
-        } else {
-            preview.to_string()
-        };
-        format!("{}: {}", trade_short_id(order_id), preview)
-    };
-    let now = crate::platform::timestamp::now_secs() as i64;
-    super::notification_store::MostroNotification {
-        id: format!("{action_str}-{order_id}-{now}"),
-        order_id: Some(order_id.to_string()),
-        dispute_id: dispute_id.map(|s| s.to_string()),
-        daemon_pubkey: daemon_pubkey.to_string(),
-        action_str: action_str.to_string(),
-        title,
-        body,
-        created_at: now,
-        read_at: None,
-    }
 }
 
 /// Convert a PascalCase / Debug enum name to kebab-case.
@@ -310,139 +312,45 @@ fn to_kebab_case(s: &str) -> String {
     out
 }
 
-/// Dispatch a local notification. Platform-specific:
+/// Dispatch a local notification via the shared platform notification bridge.
 ///
-/// - **Web**: uses `web_sys::Notification` (Web Notifications API).
-///   Requires `Notification.permission == "granted"`.
-/// - **Desktop**: uses `notify_rust` for native desktop notifications.
-/// - **Mobile**: not implemented; trade events still queue via
-///   `MOSTRO_BACKGROUND_TOASTS` and surface on app resume.
+/// Honors `MOSTRO_SETTINGS.hide_notification_previews` so sensitive fiat amounts,
+/// payment methods, and order IDs are never leaked on lock screens when enabled.
 pub fn show_notification(title: &str, body: &str) {
-    #[cfg(feature = "web")]
-    {
-        show_notification_web(title, body);
-    }
-    #[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-    {
-        show_notification_desktop(title, body);
-    }
-    #[cfg(feature = "mobile_platform")]
-    {
-        // Mobile local notifications are not yet implemented. Trade
-        // events still queue via `MOSTRO_BACKGROUND_TOASTS` and are
-        // drained by `mostro_toast_drainer` when the app returns to
-        // the foreground. Tracked separately from this module.
-        log::info!("Mostro notification (mobile, queued off): {title} — {body}");
-    }
-}
-
-#[cfg(feature = "web")]
-fn show_notification_web(title: &str, body: &str) {
-    use wasm_bindgen::JsCast;
-    let window = match web_sys::window() {
-        Some(w) => w,
-        None => return,
+    let (os_title, os_body) = if crate::stores::ui::p2p_settings::hide_notification_previews() {
+        (
+            "Mostro Trade Update",
+            "Open nostr.blue to view your trade activity.",
+        )
+    } else {
+        (title, body)
     };
-
-    // Access the global Notification constructor via Reflect.
-    let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-        Ok(n) if !n.is_undefined() => n,
-        _ => return,
-    };
-
-    // Check permission via the static Notification.permission property.
-    let permission = js_sys::Reflect::get(&notification_ctor, &"permission".into())
-        .ok()
-        .and_then(|p| p.as_string());
-    if permission.as_deref() != Some("granted") {
-        return;
-    }
-
-    // Build options object { body: "..." }.
-    let opts = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&opts, &"body".into(), &wasm_bindgen::JsValue::from_str(body));
-
-    // Call `new Notification(title, opts)` via Reflect::construct.
-    let ctor_fn = match notification_ctor.dyn_into::<js_sys::Function>() {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let title_val = wasm_bindgen::JsValue::from_str(title);
-    let args = js_sys::Array::new();
-    args.push(&title_val);
-    args.push(&opts);
-    let _ = js_sys::Reflect::construct(&ctor_fn, &args);
-}
-
-#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-fn show_notification_desktop(title: &str, body: &str) {
-    // notify-rust is feature-gated to the `desktop` feature. The
-    // `cfg` on this function guarantees the dependency is present
-    // whenever this code compiles. If the desktop feature isn't
-    // enabled (e.g. mobile-only build), this function is absent and
-    // the caller in `show_notification` falls through to the mobile
-    // or web arm.
-    use notify_rust::Notification;
-    if let Err(e) = Notification::new()
-        .appname("nostr.blue")
-        .summary(title)
-        .body(body)
-        .show()
-    {
-        log::warn!("Mostro desktop notification failed: {e}");
-    }
+    let now_ts = crate::platform::timestamp::now_secs();
+    crate::stores::ui::notifications::dispatch_category_os_alert(
+        nostrblue_protocol::notification_policy::AlertCategory::Trade,
+        crate::platform::os_notify::NotifyKind::Trade,
+        &format!("mostro-{now_ts}"),
+        None,
+        Some("mostro"),
+        now_ts,
+        None,
+        os_title,
+        os_body,
+        Some("/mostro"),
+        true,
+        true,
+        false,
+    );
 }
 
 /// Phase 9.7: request notification permission from the user.
-///
-/// On web: calls `Notification.requestPermission()` via JS interop.
-/// On desktop/mobile: no permission needed (or handled by OS).
 pub fn request_permission() {
-    #[cfg(feature = "web")]
-    {
-        use wasm_bindgen::JsCast;
-        let window = match web_sys::window() {
-            Some(w) => w,
-            None => return,
-        };
-        let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-            Ok(n) if !n.is_undefined() => n,
-            _ => return,
-        };
-        let request_fn = js_sys::Reflect::get(&notification_ctor, &"requestPermission".into())
-            .ok()
-            .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-        if let Some(req) = request_fn {
-            let _ = req.call0(&notification_ctor);
-        }
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        // No permission needed on desktop/mobile.
-    }
+    crate::platform::os_notify::request_permission();
 }
 
 /// Phase 9.7: check whether notification permission is granted.
 pub fn has_notification_permission() -> bool {
-    #[cfg(feature = "web")]
-    {
-        let window = match web_sys::window() {
-            Some(w) => w,
-            None => return false,
-        };
-        let notification_ctor = match js_sys::Reflect::get(&window, &"Notification".into()) {
-            Ok(n) if !n.is_undefined() => n,
-            _ => return false,
-        };
-        let permission = js_sys::Reflect::get(&notification_ctor, &"permission".into())
-            .ok()
-            .and_then(|p| p.as_string());
-        permission.as_deref() == Some("granted")
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        true // Always allowed on desktop/mobile
-    }
+    crate::platform::os_notify::has_permission()
 }
 
 #[cfg(test)]
@@ -517,10 +425,7 @@ mod tests {
     #[test]
     fn test_payment_failed_includes_retry_schedule() {
         let trade = default_test_trade(crate::stores::mostro::trade_store::TradeStatus::Settled);
-        let info = mostro_core::prelude::PaymentFailedInfo {
-            payment_attempts: 3,
-            payment_retries_interval: 120,
-        };
+        let info = mostro_core::prelude::PaymentFailedInfo::new(3, 120);
         let payload = mostro_core::prelude::Payload::PaymentFailed(info);
         let result = map_action_to_notification(
             mostro_core::prelude::Action::PaymentFailed,

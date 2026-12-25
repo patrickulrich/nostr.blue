@@ -3,20 +3,12 @@ use super::commands::NdbRequest;
 
 pub enum SubKey {
     FollowingFeed,
-    Notifications,
-    Profile { pubkey: [u8; 32] },
-    Thread { root_id: [u8; 32] },
-    DmInbox,
 }
 
 impl SubKey {
     pub fn as_str(&self) -> String {
         match self {
             Self::FollowingFeed => "following-feed".into(),
-            Self::Notifications => "notifications".into(),
-            Self::Profile { pubkey } => format!("profile-{}", hex::encode(pubkey)),
-            Self::Thread { root_id } => format!("thread-{}", hex::encode(root_id)),
-            Self::DmInbox => "dm-inbox".into(),
         }
     }
 }

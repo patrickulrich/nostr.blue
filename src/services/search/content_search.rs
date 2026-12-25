@@ -1,19 +1,20 @@
+use super::brainstorm_observer;
 use super::engagement_fetch::{self, EngagementData};
 use super::local_search;
-use super::query_parser::{self, ParsedSearchQuery, SearchType};
+use super::query_parser::{self, ParsedSearchQuery, SearchRelayDialect, SearchType, WotSort};
 use super::search_relays::get_connected_search_relays;
-use crate::stores::nostr_client::stream_events_from;
-use crate::stores::subscription_manager::SubTarget;
-use crate::stores::nostr_client::{
-    ensure_relays_ready, fetch_with_client, FetchProfile, FetchTarget, NOSTR_CLIENT,
-};
+use crate::stores::nostr_client::{ensure_relays_ready, stream_events_from, NOSTR_CLIENT};
 use crate::stores::profiles::PROFILE_CACHE;
+use crate::stores::relay::{self, nip11_info};
+use crate::stores::subscription_manager::SubTarget;
 use crate::utils::debounced_collector::DebouncedCollector;
 use crate::utils::video_kinds::all_video_kinds;
 use dioxus::prelude::ReadableExt;
+use nostr::filter::MatchEventOptions;
 use nostr_sdk::prelude::*;
+use nostrblue_protocol::anti_spam::DuplicateSpamWindow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -22,6 +23,10 @@ pub struct ContentSearchResult {
     pub event: Event,
     pub is_from_contact: bool,
     pub relevance: u32,
+    /// 0-based arrival position from a Web-of-Trust search relay (e.g. Brainstorm).
+    pub server_rank: Option<usize>,
+    /// True when this hit was returned (or confirmed) by a WoT search relay.
+    pub source_is_wot: bool,
     pub engagement: Option<EngagementData>,
 }
 
@@ -32,18 +37,44 @@ impl PartialEq for ContentSearchResult {
 }
 impl Eq for ContentSearchResult {}
 
+/// Options controlling NIP-50 Web-of-Trust search behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentSearchOptions {
+    pub sort: WotSort,
+    pub include_spam: bool,
+}
+
+impl Default for ContentSearchOptions {
+    fn default() -> Self {
+        Self {
+            sort: WotSort::Rank,
+            include_spam: false,
+        }
+    }
+}
+
 /// Sentinel error: no NIP-50 search relays are reachable and the query
 /// requires full-text search (hashtag `#t` queries do not — they fall back to
 /// the general pool). The route renders this as an actionable banner.
 pub const ERR_SEARCH_RELAYS_UNREACHABLE: &str = "__search_relays_unreachable__";
 
-/// Resolve `from:name` author references against `PROFILE_CACHE`
-/// (name/display_name, case-insensitive substring).
-///
-/// Returns (resolved pubkeys, unresolved names) — the latter feeds the
-/// "unknown author" query chip.
-/// Where a search filter is streamed from: the connected search relays when
-/// there are any, the pool otherwise.
+/// Monotonically decreasing relevance bonus for 0-based WoT relay rank positions.
+fn wot_content_bonus(rank: usize) -> u32 {
+    5_000u32
+        .saturating_sub((rank as u32).saturating_mul(25))
+        .max(100)
+}
+
+/// Structural filter check compensating for `verify_subscriptions(false)` on
+/// search relays: validates `kinds`, `authors`, `since`, `until`, and `#t`
+/// tags while relaxing NIP-50 `search` text matching so relay-side stemming,
+/// synonyms, and Brainstorm extensions (`observer:`, `sort:`, etc.) pass.
+fn matches_filter_structurally(filter: &Filter, event: &Event) -> bool {
+    filter.match_event(event, MatchEventOptions::new().nip50(false))
+}
+
+/// Where a search filter is streamed from: targeted relays when any are
+/// provided, otherwise pool-auto (used for `#t` / structured fallback).
 fn search_stream_target(search_urls: &[String], filter: Filter) -> SubTarget {
     if search_urls.is_empty() {
         SubTarget::Auto(filter)
@@ -58,10 +89,15 @@ fn search_stream_target(search_urls: &[String], filter: Filter) -> SubTarget {
     }
 }
 
+/// Resolve `from:name` author references against `PROFILE_CACHE`
+/// (name/display_name, case-insensitive substring).
+///
+/// Returns (resolved pubkeys, unresolved names) — the latter feeds the
+/// "unknown author" query chip.
 pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
-    let cache = PROFILE_CACHE.read();
+    let cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for name in names {
         let needle = name.to_lowercase();
         let mut hit: Option<PublicKey> = None;
@@ -76,11 +112,11 @@ pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
                 .as_ref()
                 .map(|d| d.to_lowercase().contains(&needle))
                 .unwrap_or(false);
-            if name_match || display_match {
-                if let Ok(pk) = PublicKey::from_hex(pubkey_str) {
-                    hit = Some(pk);
-                    break;
-                }
+            if (name_match || display_match)
+                && let Ok(pk) = PublicKey::from_hex(pubkey_str)
+            {
+                hit = Some(pk);
+                break;
             }
         }
         match hit {
@@ -95,25 +131,37 @@ pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
 pub fn tab_default_kinds(tab: &str) -> Vec<Kind> {
     match tab {
         "articles" => vec![Kind::LongFormTextNote],
+        "events" => vec![
+            Kind::Custom(nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT),
+            Kind::Custom(nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT),
+            Kind::Custom(nostrblue_protocol::nip52::KIND_CALENDAR),
+        ],
         "photos" => vec![Kind::Custom(20), Kind::Custom(21), Kind::Custom(22)],
         "videos" => all_video_kinds(),
         _ => vec![Kind::TextNote],
     }
 }
 
-/// What a search has found so far: everything is deduplicated by event id,
-/// and lives behind `Rc<RefCell<…>>` because the collector flushes from
-/// spawned tasks.
+/// What a search has found so far: deduplicated by event id with WoT rank
+/// upgrade support (if a local hit or faster generic relay emits an event
+/// first, a subsequent WoT relay hit upgrades its `server_rank` &
+/// `source_is_wot`), and a single hoisted `DuplicateSpamWindow` across the
+/// entire search batch so cross-event duplicate spam is caught.
+#[derive(Clone)]
 struct Accumulator {
-    seen_ids: Rc<RefCell<HashSet<EventId>>>,
+    index_by_id: Rc<RefCell<HashMap<EventId, usize>>>,
     results: Rc<RefCell<Vec<ContentSearchResult>>>,
+    spam_window: Rc<RefCell<DuplicateSpamWindow>>,
+    wot_rank_counter: Rc<RefCell<usize>>,
 }
 
 impl Accumulator {
     fn new() -> Self {
         Self {
-            seen_ids: Rc::new(RefCell::new(HashSet::new())),
+            index_by_id: Rc::new(RefCell::new(HashMap::new())),
             results: Rc::new(RefCell::new(Vec::new())),
+            spam_window: Rc::new(RefCell::new(DuplicateSpamWindow::new(16))),
+            wot_rank_counter: Rc::new(RefCell::new(0)),
         }
     }
 
@@ -121,10 +169,15 @@ impl Accumulator {
     fn add_local(&self, local: Vec<ContentSearchResult>, on_batch: OnBatch<'static>) {
         {
             let mut all = self.results.borrow_mut();
-            let mut seen = self.seen_ids.borrow_mut();
+            let mut index = self.index_by_id.borrow_mut();
             for result in local {
-                seen.insert(result.event.id);
-                all.push(result);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    index.entry(result.event.id)
+                {
+                    let pos = all.len();
+                    entry.insert(pos);
+                    all.push(result);
+                }
             }
         }
         if !self.results.borrow().is_empty() {
@@ -132,47 +185,117 @@ impl Accumulator {
         }
     }
 
-    /// Stream every filter — from the connected search relays when there
-    /// are any, and from the pool otherwise — scoring what comes against
-    /// `text`, and emitting each batch as it arrives.
-    async fn stream(
+    fn ingest_batch(
+        &self,
+        events: &[Event],
+        is_wot: bool,
+        contact_pubkeys: &[PublicKey],
+        text_query: &str,
+    ) -> Vec<ContentSearchResult> {
+        let mut newly_added = Vec::new();
+        let mut all = self.results.borrow_mut();
+        let mut index = self.index_by_id.borrow_mut();
+        let mut spam = self.spam_window.borrow_mut();
+        let mut rank_counter = self.wot_rank_counter.borrow_mut();
+
+        for event in events {
+            if let Some(&pos) = index.get(&event.id) {
+                if is_wot
+                    && let Some(existing) = all.get_mut(pos)
+                    && existing.server_rank.is_none()
+                {
+                    let rank = *rank_counter;
+                    *rank_counter = rank_counter.saturating_add(1);
+                    existing.server_rank = Some(rank);
+                    existing.source_is_wot = true;
+                    existing.relevance =
+                        existing.relevance.saturating_add(wot_content_bonus(rank));
+                }
+                continue;
+            }
+            let is_from_contact = contact_pubkeys.contains(&event.pubkey);
+            let server_rank = if is_wot {
+                let rank = *rank_counter;
+                *rank_counter = rank_counter.saturating_add(1);
+                Some(rank)
+            } else {
+                None
+            };
+            let base = calculate_relevance(event, text_query, is_from_contact, &mut spam);
+            let relevance = match server_rank {
+                Some(rank) => base.saturating_add(wot_content_bonus(rank)),
+                None => base,
+            };
+            let item = ContentSearchResult {
+                event: event.clone(),
+                is_from_contact,
+                relevance,
+                server_rank,
+                source_is_wot: is_wot,
+                engagement: None,
+            };
+            let pos = all.len();
+            index.insert(event.id, pos);
+            all.push(item.clone());
+            newly_added.push(item);
+        }
+        newly_added
+    }
+
+    /// Stream every filter in `filters` from `relay_urls`, structurally
+    /// validating events against each filter and capping admitted events to
+    /// `limit` per filter. Returns total admitted events.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_group(
         &self,
         client: &Client,
-        search_urls: &[String],
+        relay_urls: &[String],
         filters: &[Filter],
+        is_wot: bool,
         text: &str,
         contact_pubkeys: &[PublicKey],
+        limit: usize,
         on_batch: OnBatch<'static>,
-    ) {
+    ) -> usize {
+        let mut admitted_total = 0usize;
         for filter in filters {
-            // From the connected search relays when there are any, and
-            // from the pool otherwise.
-            let target = search_stream_target(search_urls, filter.clone());
+            let target = search_stream_target(relay_urls, filter.clone());
             let collector = DebouncedCollector::<Event>::new(120);
             let contacts = contact_pubkeys.to_vec();
-            let text = text.to_string();
-            let streamed = stream_events_from(client, target, Duration::from_secs(5), |_, event| {
-                let seen = self.seen_ids.clone();
-                let all = self.results.clone();
-                let batch_cb = on_batch.clone();
-                let contacts = contacts.clone();
-                let text = text.clone();
-                collector.extend([event], move |batch: Vec<Event>| {
-                    let converted = convert_events(&batch, &seen, &contacts, &text);
-                    if !converted.is_empty() {
-                        all.borrow_mut().extend(converted.iter().cloned());
-                        (batch_cb.borrow_mut())(converted);
+            let text_owned = text.to_string();
+            let filter_check = filter.clone();
+            let filter_admitted = Rc::new(RefCell::new(0usize));
+            let filter_admitted_cb = filter_admitted.clone();
+
+            let streamed =
+                stream_events_from(client, target, Duration::from_secs(5), |_, event| {
+                    if *filter_admitted_cb.borrow() >= limit {
+                        return;
                     }
-                });
-            })
-            .await;
+                    if !matches_filter_structurally(&filter_check, &event) {
+                        return;
+                    }
+                    *filter_admitted_cb.borrow_mut() += 1;
+
+                    let acc = self.clone();
+                    let batch_cb = on_batch.clone();
+                    let contacts = contacts.clone();
+                    let text_s = text_owned.clone();
+                    collector.extend([event], move |batch: Vec<Event>| {
+                        let converted = acc.ingest_batch(&batch, is_wot, &contacts, &text_s);
+                        if !converted.is_empty() {
+                            (batch_cb.borrow_mut())(converted);
+                        }
+                    });
+                })
+                .await;
+
+            admitted_total += *filter_admitted.borrow();
             match streamed {
                 Ok(_) => {
-                    // Tail: events buffered after the last debounce window.
                     let tail = collector.drain();
-                    let converted = convert_events(&tail, &self.seen_ids, contact_pubkeys, &text);
+                    let converted = self.ingest_batch(&tail, is_wot, contact_pubkeys, text);
                     if !converted.is_empty() {
-                        self.results.borrow_mut().extend(converted.iter().cloned());
                         (on_batch.borrow_mut())(converted);
                     }
                 }
@@ -181,6 +304,7 @@ impl Accumulator {
                 }
             }
         }
+        admitted_total
     }
 
     fn finish(&self) -> Vec<ContentSearchResult> {
@@ -191,33 +315,213 @@ impl Accumulator {
 /// Where a search's batches go as they arrive.
 type OnBatch<'a> = Rc<RefCell<dyn FnMut(Vec<ContentSearchResult>) + 'a>>;
 
+/// Partition connected search relays into WoT observer-capable relays and
+/// standard NIP-50 relays while preserving order.
+fn split_search_relays(search_urls: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut wot = Vec::new();
+    let mut generic = Vec::new();
+    for url in search_urls {
+        if nip11_info::supports_wot_observer(url) {
+            wot.push(url.clone());
+        } else {
+            generic.push(url.clone());
+        }
+    }
+    (wot, generic)
+}
+
+/// Execute the relay leg for a parsed search query across connected search
+/// relays using per-relay NIP-50 dialects:
+/// - **Default search relays** (`!is_search_relays_user_configured()`): query
+///   WoT relay(s) first when Brainstorm WoT is enabled; fall back to standard
+///   search relays automatically if WoT yields 0 hits or is disabled.
+/// - **User-configured search relays** (`is_search_relays_user_configured()`):
+///   query strictly the user's configured relays concurrently, pairing WoT
+///   dialect filters only with WoT-capable relays and clean NIP-50 filters with
+///   standard relays, upgrading `server_rank` whenever a WoT relay confirms a hit.
+#[allow(clippy::too_many_arguments)]
+async fn run_dialect_search_stream(
+    found: &Accumulator,
+    client: &Client,
+    parsed: &ParsedSearchQuery,
+    tab_kinds: &[Kind],
+    limit: usize,
+    options: ContentSearchOptions,
+    search_urls: &[String],
+    allow_pool_fallback: bool,
+    contact_pubkeys: &[PublicKey],
+    on_batch: OnBatch<'static>,
+) {
+    let (wot_urls, generic_urls) = split_search_relays(search_urls);
+    let user_configured = relay::is_search_relays_user_configured();
+    let brainstorm_enabled = brainstorm_observer::is_brainstorm_wot_enabled();
+
+    let need_wot = !wot_urls.is_empty() && (brainstorm_enabled || user_configured);
+    let wot_filters = if need_wot {
+        let obs = brainstorm_observer::resolve_effective_observer(true).await;
+        let dialect = SearchRelayDialect::BrainstormWot {
+            observer_hex: Some(obs.observer_hex().to_string()),
+            sort: options.sort,
+            min_rank: None,
+            include_spam: options.include_spam,
+        };
+        query_parser::build_search_filters_for_dialect(
+            parsed,
+            limit,
+            Some(tab_kinds.to_vec()),
+            &dialect,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let std_filters = query_parser::build_search_filters_for_dialect(
+        parsed,
+        limit,
+        Some(tab_kinds.to_vec()),
+        &SearchRelayDialect::StandardNip50,
+    );
+
+    if user_configured {
+        match (
+            !wot_urls.is_empty() && !wot_filters.is_empty(),
+            !generic_urls.is_empty() && !std_filters.is_empty(),
+        ) {
+            (true, true) => {
+                futures::future::join(
+                    found.stream_group(
+                        client,
+                        &wot_urls,
+                        &wot_filters,
+                        true,
+                        &parsed.text,
+                        contact_pubkeys,
+                        limit,
+                        on_batch.clone(),
+                    ),
+                    found.stream_group(
+                        client,
+                        &generic_urls,
+                        &std_filters,
+                        false,
+                        &parsed.text,
+                        contact_pubkeys,
+                        limit,
+                        on_batch,
+                    ),
+                )
+                .await;
+            }
+            (true, false) => {
+                found
+                    .stream_group(
+                        client,
+                        &wot_urls,
+                        &wot_filters,
+                        true,
+                        &parsed.text,
+                        contact_pubkeys,
+                        limit,
+                        on_batch,
+                    )
+                    .await;
+            }
+            (false, true) => {
+                found
+                    .stream_group(
+                        client,
+                        &generic_urls,
+                        &std_filters,
+                        false,
+                        &parsed.text,
+                        contact_pubkeys,
+                        limit,
+                        on_batch,
+                    )
+                    .await;
+            }
+            (false, false) if allow_pool_fallback && !std_filters.is_empty() => {
+                found
+                    .stream_group(
+                        client,
+                        &[],
+                        &std_filters,
+                        false,
+                        &parsed.text,
+                        contact_pubkeys,
+                        limit,
+                        on_batch,
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Default relay strategy: WoT relay primary, fallback to generic search
+    // relays if WoT is disabled, disconnected, or returns 0 hits.
+    let mut wot_hits = 0usize;
+    if brainstorm_enabled && !wot_urls.is_empty() && !wot_filters.is_empty() {
+        wot_hits = found
+            .stream_group(
+                client,
+                &wot_urls,
+                &wot_filters,
+                true,
+                &parsed.text,
+                contact_pubkeys,
+                limit,
+                on_batch.clone(),
+            )
+            .await;
+    }
+    if wot_hits == 0 {
+        if !generic_urls.is_empty() && !std_filters.is_empty() {
+            found
+                .stream_group(
+                    client,
+                    &generic_urls,
+                    &std_filters,
+                    false,
+                    &parsed.text,
+                    contact_pubkeys,
+                    limit,
+                    on_batch,
+                )
+                .await;
+        } else if allow_pool_fallback && !std_filters.is_empty() {
+            found
+                .stream_group(
+                    client,
+                    &[],
+                    &std_filters,
+                    false,
+                    &parsed.text,
+                    contact_pubkeys,
+                    limit,
+                    on_batch,
+                )
+                .await;
+        }
+    }
+}
+
 /// Streaming content search: emits progressive batches through `on_batch`
 /// as relays respond (first local-database hits, then streamed relay hits),
 /// and returns the complete enriched result list plus the detected
 /// `SearchType` when the stream closes.
-///
-/// Pipeline:
-/// 1. **Local-first**: instant matches from the SDK database via the
-///    tokenized matcher (`local_search`).
-/// 2. **Relay leg**: operator-aware filters (`build_search_filters`) streamed
-///    from the NIP-50 search relays. Hashtag queries fall back to the general
-///    READ pool when search relays are unreachable (`#t` filters work
-///    everywhere); full-text queries surface [`ERR_SEARCH_RELAYS_UNREACHABLE`]
-///    instead of silently scanning the general pool (which ignores NIP-50 and
-///    returns nothing useful).
-/// 3. `-exclude` terms are applied client-side to the final list.
-pub async fn search_content_streaming(
+pub async fn search_content_streaming_with_options(
     query: &str,
     limit: usize,
     tab: &str,
     contact_pubkeys: &[PublicKey],
+    options: ContentSearchOptions,
     on_batch: impl FnMut(Vec<ContentSearchResult>) + 'static,
 ) -> std::result::Result<(Vec<ContentSearchResult>, SearchType), String> {
-    // `FnMut` (signal writes take `&mut self`), shared with the debounced
-    // flush closures behind an `Rc<RefCell<…>>`.
     let on_batch: OnBatch<'static> = Rc::new(RefCell::new(on_batch));
     if query.is_empty() {
-        return Ok((Vec::new(), SearchType::FullText(ParsedSearchQuery::default())));
+        return Ok((Vec::new(), SearchType::FullText(Box::default())));
     }
 
     let search_type = query_parser::detect_search_type(query);
@@ -225,8 +529,7 @@ pub async fn search_content_streaming(
 
     match &search_type {
         SearchType::FullText(parsed) => {
-            // Resolve `from:name` references into real pubkeys.
-            let mut parsed = parsed.clone();
+            let mut parsed = (**parsed).clone();
             if !parsed.author_names.is_empty() {
                 let (resolved, _) = resolve_author_names(&parsed.author_names);
                 for pk in resolved {
@@ -236,9 +539,9 @@ pub async fn search_content_streaming(
                 }
             }
 
-            let filters =
+            let probe_filters =
                 query_parser::build_search_filters(&parsed, limit, Some(tab_kinds.clone()));
-            if filters.is_empty() {
+            if probe_filters.is_empty() {
                 return Ok((Vec::new(), search_type));
             }
 
@@ -251,25 +554,31 @@ pub async fn search_content_streaming(
 
             let found = Accumulator::new();
             found.add_local(
-                local_search::search_local_content(&parsed, &tab_kinds, limit, contact_pubkeys).await,
+                local_search::search_local_content(&parsed, &tab_kinds, limit, contact_pubkeys)
+                    .await,
                 on_batch.clone(),
             );
 
-            // 2. Relay leg. Only queries carrying a `search` field need
-            // NIP-50; pure structured filters (kind:/from:/since:/…) work on
-            // any relay.
-            let needs_nip50 = filters.iter().any(|f| f.search.is_some());
+            let needs_nip50 = probe_filters.iter().any(|f| f.search.is_some());
             let search_urls = get_connected_search_relays(&client).await;
             if search_urls.is_empty() && needs_nip50 {
-                // Surface the failure — local results were already emitted,
-                // so the route can render them alongside the banner.
                 return Err(ERR_SEARCH_RELAYS_UNREACHABLE.to_string());
             }
-            found
-                .stream(&client, &search_urls, &filters, &parsed.text, contact_pubkeys, on_batch.clone())
-                .await;
 
-            // 3. Client-side `-exclude` terms on the final list.
+            run_dialect_search_stream(
+                &found,
+                &client,
+                &parsed,
+                &tab_kinds,
+                limit,
+                options,
+                &search_urls,
+                !needs_nip50,
+                contact_pubkeys,
+                on_batch.clone(),
+            )
+            .await;
+
             let mut final_results = apply_client_side_filters(found.finish(), &parsed);
             enrich_with_engagement(&mut final_results).await;
             log::debug!(
@@ -288,62 +597,44 @@ pub async fn search_content_streaming(
             ensure_relays_ready(&client).await;
 
             let found = Accumulator::new();
-            // Local-first hashtag matches (`#t` is a structured filter the
-            // local database handles natively).
             let local_parsed = ParsedSearchQuery {
                 raw: format!("#{tag}"),
                 hashtags: vec![tag.clone()],
                 ..Default::default()
             };
             found.add_local(
-                local_search::search_local_content(&local_parsed, &tab_kinds, limit, contact_pubkeys)
-                    .await,
+                local_search::search_local_content(
+                    &local_parsed,
+                    &tab_kinds,
+                    limit,
+                    contact_pubkeys,
+                )
+                .await,
                 on_batch.clone(),
             );
 
-            // `#t` filters are supported by every relay — no NIP-50 needed,
-            // so the general pool is a valid fallback here.
-            let filter = Filter::new()
-                .kinds(tab_kinds)
-                .hashtag(tag.as_str())
-                .limit(limit);
             let search_urls = get_connected_search_relays(&client).await;
-            found
-                .stream(&client, &search_urls, &[filter], tag, contact_pubkeys, on_batch)
-                .await;
+            run_dialect_search_stream(
+                &found,
+                &client,
+                &local_parsed,
+                &tab_kinds,
+                limit,
+                options,
+                &search_urls,
+                true,
+                contact_pubkeys,
+                on_batch,
+            )
+            .await;
 
             let mut final_results = found.finish();
             final_results.sort_by_key(|b| std::cmp::Reverse(b.relevance));
             enrich_with_engagement(&mut final_results).await;
             Ok((final_results, search_type))
         }
-        // NIP-19 / hex lookups are redirected to their viewers by the route
-        // before reaching the search pipeline.
         _ => Ok((Vec::new(), search_type)),
     }
-}
-
-/// Convert deduped raw events into scored search results.
-fn convert_events(
-    events: &[Event],
-    seen_ids: &Rc<RefCell<HashSet<EventId>>>,
-    contact_pubkeys: &[PublicKey],
-    text_query: &str,
-) -> Vec<ContentSearchResult> {
-    let mut converted = Vec::new();
-    for event in events {
-        if seen_ids.borrow_mut().insert(event.id) {
-            let is_from_contact = contact_pubkeys.contains(&event.pubkey);
-            let relevance = calculate_relevance(event, text_query, is_from_contact);
-            converted.push(ContentSearchResult {
-                event: event.clone(),
-                is_from_contact,
-                relevance,
-                engagement: None,
-            });
-        }
-    }
-    converted
 }
 
 async fn enrich_with_engagement(results: &mut [ContentSearchResult]) {
@@ -377,14 +668,16 @@ fn apply_client_side_filters(
         .collect()
 }
 
-/// Search raw text notes (no operator parsing). Used by the mention dialog
-/// and AI tools, which need raw-string full-text behavior.
-pub async fn search_text_notes(
+/// Rank-preserving single-kind NIP-50 search used by the mention dialog and AI tools.
+async fn search_kind_ranked(
     query: &str,
+    kind: Kind,
     limit: usize,
     contact_pubkeys: &[PublicKey],
+    with_engagement: bool,
 ) -> std::result::Result<Vec<ContentSearchResult>, String> {
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     let client_opt = (*NOSTR_CLIENT.read()).clone();
@@ -392,31 +685,55 @@ pub async fn search_text_notes(
         Some(c) => c,
         None => return Err("Nostr client not initialized".to_string()),
     };
-    log::debug!("Searching for text notes matching: {}", query);
     ensure_relays_ready(&client).await;
-    let filter = Filter::new()
-        .kind(Kind::TextNote)
-        .search(query)
-        .limit(limit);
+
+    let parsed = ParsedSearchQuery {
+        raw: trimmed.to_string(),
+        text: trimmed.to_string(),
+        ..Default::default()
+    };
     let search_urls = get_connected_search_relays(&client).await;
-    let fetch_result = fetch_with_client(
+    let found = Accumulator::new();
+    let noop: OnBatch<'static> = Rc::new(RefCell::new(|_| {}));
+
+    run_dialect_search_stream(
+        &found,
         &client,
-        search_target(search_urls, filter),
-        FetchProfile::Search,
+        &parsed,
+        &[kind],
+        limit,
+        ContentSearchOptions::default(),
+        &search_urls,
+        search_urls.is_empty(),
+        contact_pubkeys,
+        noop,
     )
-    .await
-    .map(|events| events.into_iter().collect::<std::collections::BTreeSet<Event>>());
-    let mut results = process_events(fetch_result, query, contact_pubkeys);
+    .await;
 
-    let event_ids: Vec<EventId> = results.iter().map(|r| r.event.id).collect();
-    let engagement_map = engagement_fetch::fetch_engagement(&event_ids).await.unwrap_or_default();
-    for result in &mut results {
-        if let Some(data) = engagement_map.get(&result.event.id) {
-            result.engagement = Some(data.clone());
-        }
+    let mut results = found.finish();
+    results.sort_by(|a, b| match (a.server_rank, b.server_rank) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.relevance.cmp(&a.relevance),
+    });
+    results.truncate(limit);
+
+    if with_engagement {
+        enrich_with_engagement(&mut results).await;
     }
-
     Ok(results)
+}
+
+/// Search raw text notes (no operator parsing). Used by the mention dialog
+/// and AI tools, which need raw-string full-text behavior.
+pub async fn search_text_notes(
+    query: &str,
+    limit: usize,
+    contact_pubkeys: &[PublicKey],
+) -> std::result::Result<Vec<ContentSearchResult>, String> {
+    log::debug!("Searching for text notes matching: {}", query);
+    search_kind_ranked(query, Kind::TextNote, limit, contact_pubkeys, true).await
 }
 
 /// Search raw articles (no operator parsing). Used by the mention dialog.
@@ -425,132 +742,39 @@ pub async fn search_articles(
     limit: usize,
     contact_pubkeys: &[PublicKey],
 ) -> std::result::Result<Vec<ContentSearchResult>, String> {
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let client_opt = (*NOSTR_CLIENT.read()).clone();
-    let client = match client_opt {
-        Some(c) => c,
-        None => return Err("Nostr client not initialized".to_string()),
-    };
     log::debug!("Searching for articles matching: {}", query);
-    ensure_relays_ready(&client).await;
-    let filter = Filter::new()
-        .kind(Kind::LongFormTextNote)
-        .search(query)
-        .limit(limit);
-    let search_urls = get_connected_search_relays(&client).await;
-    let fetch_result = fetch_with_client(
-        &client,
-        search_target(search_urls, filter),
-        FetchProfile::Search,
-    )
-    .await
-    .map(|events| events.into_iter().collect::<std::collections::BTreeSet<Event>>());
-    Ok(process_events(fetch_result, query, contact_pubkeys))
+    search_kind_ranked(query, Kind::LongFormTextNote, limit, contact_pubkeys, false).await
 }
 
-/// Build the facade target for a search REQ: targeted at the connected NIP-50
-/// search relays when any exist, otherwise pool-auto. (Filter moves into the
-/// target — the search tier's nip50 relaxation is derived from it.)
-fn search_target(search_urls: Vec<String>, filter: Filter) -> FetchTarget {
-    if search_urls.is_empty() {
-        FetchTarget::Auto(vec![filter])
-    } else {
-        let targets: Vec<_> = search_urls
-            .into_iter()
-            .filter_map(|u| nostr::types::url::RelayUrl::parse(&u).ok())
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        FetchTarget::Targeted(targets)
-    }
-}
-
-fn process_events<E: std::fmt::Display>(
-    fetch_result: std::result::Result<std::collections::BTreeSet<Event>, E>,
-    query: &str,
-    contact_pubkeys: &[PublicKey],
-) -> Vec<ContentSearchResult> {
-    match fetch_result {
-        Ok(events) => {
-            let mut results: Vec<ContentSearchResult> = events
-                .into_iter()
-                .map(|event| {
-                    let is_from_contact = contact_pubkeys.contains(&event.pubkey);
-                    let relevance = calculate_relevance(&event, query, is_from_contact);
-                    ContentSearchResult {
-                        event,
-                        is_from_contact,
-                        relevance,
-                        engagement: None,
-                    }
-                })
-                .collect();
-            results.sort_by_key(|b| std::cmp::Reverse(b.relevance));
-            results
-        }
-        Err(e) => {
-            log::error!("Search failed: {}", e);
-            Vec::new()
-        }
-    }
-}
-
+/// Reuse the DB-first contact pubkey loader from `profile_search` so `/search`
+/// mount never makes redundant kind-3 network fetches.
 pub async fn get_contact_pubkeys() -> Vec<PublicKey> {
-    let client_opt = (*NOSTR_CLIENT.read()).clone();
-    let client = match client_opt {
-        Some(c) => c,
-        None => {
-            log::warn!("Nostr client not initialized");
-            return Vec::new();
-        }
-    };
-    // 0.45 removed `Client::get_contact_list_public_keys` — fetch the own
-    // kind 3 contact list and extract the p-tag pubkeys inline.
-    let Some(pubkey_str) = crate::stores::auth_store::get_pubkey() else {
-        return Vec::new();
-    };
-    let Ok(pk) = PublicKey::from_hex(&pubkey_str) else {
-        return Vec::new();
-    };
-    let filter = Filter::new()
-        .author(pk)
-        .kind(Kind::ContactList)
-        .limit(1);
-    match crate::stores::nostr_client::fetch_with_client(
-        &client,
-        crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-        crate::stores::nostr_client::FetchProfile::Ui,
-    )
-    .await
-    {
-        Ok(events) => {
-            let pubkeys: Vec<PublicKey> = events
-                .into_iter()
-                .flat_map(|e| e.tags.public_keys().collect::<Vec<_>>())
-                .collect();
-            log::debug!("Found {} contacts", pubkeys.len());
-            pubkeys
-        }
-        Err(e) => {
-            log::warn!("Failed to fetch contact list: {}", e);
-            Vec::new()
-        }
-    }
+    super::profile_search::get_contact_pubkeys().await
 }
 
-fn calculate_relevance(event: &Event, query: &str, is_from_contact: bool) -> u32 {
+fn calculate_relevance(
+    event: &Event,
+    query: &str,
+    is_from_contact: bool,
+    spam_window: &mut DuplicateSpamWindow,
+) -> u32 {
     let query_lower = query.to_lowercase();
     let content_lower = event.content.to_lowercase();
+    let pubkey_hex = event.pubkey.to_hex();
+    let wot = crate::stores::social::wot_store::wot_score(&pubkey_hex);
     let mut relevance = 0u32;
     if is_from_contact {
         relevance += 10000;
+    } else if wot > 0 {
+        relevance += u32::from(wot) * 25;
     }
-    if content_lower.contains(&query_lower) {
-        relevance += 500;
-    }
-    if content_lower.starts_with(&query_lower) {
-        relevance += 300;
+    if !query_lower.is_empty() {
+        if content_lower.contains(&query_lower) {
+            relevance += 500;
+        }
+        if content_lower.starts_with(&query_lower) {
+            relevance += 300;
+        }
     }
     let now = Timestamp::now();
     let age_seconds = now.as_secs().saturating_sub(event.created_at.as_secs());
@@ -562,5 +786,57 @@ fn calculate_relevance(event: &Event, query: &str, is_from_contact: bool) -> u32
     } else if age_days < 30 {
         relevance += 50;
     }
+    let is_trusted = is_from_contact || wot >= 25;
+    if nostrblue_protocol::anti_spam::classify_spam(event, is_trusted, spam_window).is_spam() {
+        relevance = relevance.saturating_sub(2000);
+    }
     relevance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn wot_content_bonus_is_strictly_monotonically_decreasing() {
+        assert!(wot_content_bonus(0) > wot_content_bonus(1));
+        assert!(wot_content_bonus(1) > wot_content_bonus(5));
+        assert!(wot_content_bonus(5) > wot_content_bonus(20));
+    }
+
+    #[test]
+    fn hoisted_spam_window_penalizes_cross_event_duplicates() {
+        let mut window = DuplicateSpamWindow::new(16);
+        let text = "Buy cheap followers now at spam.example.com for instant growth!";
+        let mut scores = Vec::new();
+        for _ in 0..4 {
+            let keys = Keys::generate();
+            let ev = EventBuilder::new(Kind::TextNote, text)
+                .finalize(&keys)
+                .unwrap();
+            scores.push(calculate_relevance(&ev, "followers", false, &mut window));
+        }
+        assert!(
+            scores[0] > *scores.last().unwrap(),
+            "hoisted DuplicateSpamWindow must penalize repeated cross-event spam: {scores:?}"
+        );
+    }
+
+    #[test]
+    fn structural_filter_validation_drops_wrong_kind_context_events() {
+        let keys = Keys::generate();
+        let note = EventBuilder::new(Kind::TextNote, "hello world")
+            .finalize(&keys)
+            .unwrap();
+        let metadata = EventBuilder::new(Kind::Metadata, r#"{"name":"alice"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let filter = Filter::new()
+            .kind(Kind::TextNote)
+            .search("hello observer:be7bf5de068c1d842ed34a7c270507ec940f5ea51671cfd062a95e9d09420d0a sort:rank")
+            .limit(10);
+        assert!(matches_filter_structurally(&filter, &note));
+        assert!(!matches_filter_structurally(&filter, &metadata));
+    }
 }

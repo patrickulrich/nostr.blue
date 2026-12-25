@@ -3,7 +3,7 @@
 //! Shows tabbed clone instructions for SSH, HTTP(S), and Nostr protocols.
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -156,7 +156,7 @@ pub fn CloneHelpModal(
                     "nostr" => rsx! {
                         CloneUrlRow { url: nostr_url.clone() }
                         p { class: "text-xs text-muted-foreground mt-2",
-                            "Use a Nostr-aware Git client like ngit to clone via the Nostr network."
+                            "Use a NIP-34 compatible Git remote helper to clone via Nostr relays."
                         }
                     },
                     _ => rsx! {

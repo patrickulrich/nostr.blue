@@ -20,8 +20,7 @@ use super::types::{WalletState, WalletStatus};
 use super::utils::normalize_mint_url;
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
-use rand::RngCore;
-use nostr::prelude::{Event, Filter, Kind, PublicKey, SecretKey, Url};
+use nostr::prelude::{Event, Filter, Kind, PublicKey, Url};
 /// The NIP-60 wallet event payload: `[["privkey", hex], ["mint", url]…]`,
 /// plus an optional `["seed", hex]` — the 64-byte seed the local wallet
 /// database is encrypted with.
@@ -94,6 +93,9 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
     if let Err(e) = init_multi_mint_wallet(&wallet_data.mints).await {
         log::error!("Failed to initialize WalletRepository: {}", e);
     }
+    if let Err(e) = load_pending_events().await {
+        log::warn!("Failed to load pending events after localstore init: {}", e);
+    }
     if let Err(e) = fetch_tokens().await {
         log::error!("Failed to fetch tokens: {}", e);
     }
@@ -112,28 +114,13 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
     super::offline_receive::start_offline_redemption_watcher();
     publish_queue::start_processor();
     *WALLET_STATUS.write() = WalletStatus::Recovering;
-    spawn(async move {
+    let recovery_session_gen = auth_store::session_generation();
+    crate::platform::spawn::spawn_forever_catch_unwind("cashu_wallet_recovery", async move {
         crate::platform::timer::sleep_ms(500).await;
-        super::signals::cleanup_expired_pending_secrets().await;
-        match super::recovery::sync_orphaned_cdk_proofs_to_nostr().await {
-            Ok(result) => {
-                if result.proofs_recovered > 0 {
-                    log::info!(
-                        "Orphan sync: recovered {} proofs ({} sats) from CDK to NIP-60",
-                        result.proofs_recovered,
-                        result.sats_recovered
-                    );
-                }
-                if !result.errors.is_empty() {
-                    for err in result.errors {
-                        log::warn!("Orphan sync error: {}", err);
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!("Orphan sync failed: {}", e);
-            }
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
         }
+        super::signals::cleanup_expired_pending_secrets().await;
         log::info!("Starting CDK saga recovery...");
         let saga_result = recover_cdk_sagas().await;
         if saga_result.recovered > 0 || saga_result.compensated > 0 || saga_result.failed > 0 {
@@ -203,6 +190,33 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
             );
             let _ = cashu_cdk_bridge::sync_wallet_state().await;
         }
+        // Run orphan sync AFTER all CDK saga/melt/proof/quote recovery stages so
+        // any newly compensated or minted proofs are swept into NIP-60.
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
+        match super::recovery::sync_orphaned_cdk_proofs_to_nostr().await {
+            Ok(result) => {
+                if result.proofs_recovered > 0 {
+                    log::info!(
+                        "Orphan sync: recovered {} proofs ({} sats) from CDK to NIP-60",
+                        result.proofs_recovered,
+                        result.sats_recovered
+                    );
+                }
+                if !result.errors.is_empty() {
+                    for err in result.errors {
+                        log::warn!("Orphan sync error: {}", err);
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("Orphan sync failed: {}", e);
+            }
+        }
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         super::proof_recovery::recalculate_balance();
         log::debug!("Final balance recalculation complete");
         log::info!("Wallet recovery complete");
@@ -231,6 +245,10 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
 /// did not settle it, the standalone `nostr.blue/cashu/terms` event, which
 /// is no longer written.
 pub async fn check_terms_accepted() -> Result<bool, String> {
+    if crate::stores::onboarding::has_accepted_app_terms() {
+        *TERMS_ACCEPTED.write() = Some(true);
+        return Ok(true);
+    }
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let cache_key = format!("cashu_terms_accepted/{pubkey_str}");
     // Instant UI: whatever the cache knows is on the signal before the
@@ -345,7 +363,9 @@ pub async fn init_wallet() -> Result<(), String> {
         .author(pubkey)
         .kind(Kind::from(17375))
         .limit(1);
-    if let Err(e) = load_pending_events().await {
+    if super::signals::SHARED_LOCALSTORE.peek().is_some()
+        && let Err(e) = load_pending_events().await
+    {
         log::warn!("Failed to load pending events: {}", e);
     }
     let pending_wallet_event = latest_pending_wallet_snapshot_event();
@@ -447,7 +467,75 @@ pub async fn init_wallet() -> Result<(), String> {
         }
     }
 }
-/// Create a new wallet with generated P2PK key
+/// Build and sign an encrypted NIP-60 wallet snapshot event (`kind 17375`)
+/// carrying `privkey`, optional 64-byte `seed`, and `mints`.
+///
+/// Derives the encryption/signing pubkey directly from the active signer so a
+/// stale cached pubkey can never encrypt the wallet snapshot to the wrong key.
+pub(crate) async fn build_wallet_snapshot_event(
+    wallet_privkey: &str,
+    seed_hex: Option<&str>,
+    mints: &[String],
+) -> Result<(Event, Vec<Url>), String> {
+    let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
+    let signer = signer_type.as_nostr_signer();
+    let pubkey = signer
+        .get_public_key()
+        .await
+        .map_err(|e| format!("Failed to get signer pubkey: {}", e))?;
+    let mut mint_urls = Vec::new();
+    let mut invalid_mints = Vec::new();
+    for m in mints {
+        match Url::parse(m) {
+            Ok(url) => mint_urls.push(url),
+            Err(e) => invalid_mints.push(format!("{}: {}", m, e)),
+        }
+    }
+    if !invalid_mints.is_empty() {
+        return Err(format!("Invalid mint URLs: {}", invalid_mints.join(", ")));
+    }
+    let wallet_event = WalletEvent::new(
+        wallet_privkey.to_string(),
+        mint_urls.clone(),
+        seed_hex.map(str::to_string),
+    );
+    let json_content = wallet_event_content(&wallet_event)?;
+    let encrypted_content = signer
+        .nip44_encrypt(&pubkey, &json_content)
+        .await
+        .map_err(|e| format!("Failed to encrypt wallet data: {}", e))?;
+    let builder = nostr::event::EventBuilder::new(Kind::CashuWallet, encrypted_content);
+    let event = sign_event_builder_with_signer(builder, signer_type).await?;
+    Ok((event, mint_urls))
+}
+
+/// Publish (or replace) the encrypted NIP-60 wallet snapshot event (`kind 17375`).
+pub(crate) async fn publish_wallet_snapshot_event(
+    wallet_privkey: &str,
+    seed_hex: &str,
+    mints: &[String],
+) -> Result<Vec<Url>, String> {
+    let (event, mint_urls) =
+        build_wallet_snapshot_event(wallet_privkey, Some(seed_hex), mints).await?;
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Cashu,
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await
+    .map_err(|e| format!("Failed to publish wallet event: {}", e))?;
+    Ok(mint_urls)
+}
+
+/// Create a new wallet backed by the unified BIP-39 Funds Recovery Phrase.
+///
+/// If a Funds Recovery Phrase is already stored (from Step 3 Welcome or Mostro
+/// promotion), derives both the NUT-13 64-byte wallet seed (`mnemonic.to_seed("")`)
+/// and the deterministic NIP-60/61 P2PK key (`m/44'/1237'/17375'/0/0`) from it.
+/// If none exists yet, generates a fresh 12-word BIP-39 phrase, persists it in
+/// per-account `secure_storage`, and backs it up inside the NIP-44 encrypted
+/// `UserPrefsBlob` so every new wallet is recoverably v2 from day one.
 pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     if is_wallet_initialized() {
         return Err("Wallet already exists. Cannot overwrite existing wallet.".to_string());
@@ -460,52 +548,39 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let signer = signer_type.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let wallet_secret = SecretKey::generate();
-    let wallet_privkey = wallet_secret.to_secret_hex();
-    // A fresh random seed, persisted in the (NIP-44-encrypted) wallet event so
-    // every later session derives the same database key and backup phrase.
-    let mut seed = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut seed);
-    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-    log::info!("Creating new wallet with {} mints", mints.len());
-    let mut mint_urls = Vec::new();
-    let mut invalid_mints = Vec::new();
-    for m in &mints {
-        match Url::parse(m) {
-            Ok(url) => mint_urls.push(url),
-            Err(e) => invalid_mints.push(format!("{}: {}", m, e)),
+    let funds_mnemonic = match crate::stores::onboarding::load_funds_mnemonic() {
+        Some(existing) => existing,
+        None => {
+            let generated = crate::stores::onboarding::generate_funds_mnemonic()?;
+            crate::stores::onboarding::store_funds_mnemonic(&generated)?;
+            crate::platform::secure_storage::flush_web_vault()
+                .await
+                .map_err(|e| format!("Failed to commit funds recovery phrase to web vault: {e}"))?;
+            generated
         }
-    }
-    if !invalid_mints.is_empty() {
-        return Err(format!("Invalid mint URLs: {}", invalid_mints.join(", ")));
-    }
-    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls, Some(seed_hex.clone()));
-    let json_content = wallet_event_content(&wallet_event)?;
-    let encrypted_content = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt wallet data: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWallet, encrypted_content);
-    let event = sign_event_builder_with_signer(builder, signer_type).await?;
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map_err(|e| format!("Failed to publish wallet event: {}", e))?;
+    };
+    let seed = crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic)?;
+    let wallet_privkey = crate::stores::onboarding::derive_cashu_p2pk_privkey_hex(&funds_mnemonic)?;
+    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    log::info!("Creating new unified BIP-39 wallet with {} mints", mints.len());
+    let mint_urls = publish_wallet_snapshot_event(&wallet_privkey, &seed_hex, &mints).await?;
     log::info!("Wallet creation published to relays");
+    crate::stores::onboarding::set_funds_schema_version(
+        crate::stores::onboarding::schema_version_for_phrase(&funds_mnemonic),
+    );
     super::internal::remember_wallet_seed(&seed);
+    init_multi_mint_wallet(&mint_urls).await?;
+    publish_queue::start_processor();
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+        log::warn!("Failed initial wallet state sync after creation: {}", e);
+    }
     *WALLET_STATE.write() = Some(WalletState {
         privkey: Some(wallet_privkey),
         mints: mints.clone(),
         initialized: true,
     });
+    // Sync encrypted UserPrefsBlob with the new unified funds phrase & schema v2.
+    let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
     *WALLET_STATUS.write() = WalletStatus::Ready;
     Ok(())
 }

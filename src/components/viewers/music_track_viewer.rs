@@ -12,8 +12,9 @@
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
 use crate::components::viewers::ViewerHeader;
-use crate::components::{icons};
+use crate::components::{icons, PinSaveButton};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
+use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake::WavlakeAPI};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music, profiles};
@@ -103,9 +104,28 @@ struct TrackDetailContentProps {
 /// Main track detail content
 #[component]
 fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
-    let track = props.track.clone();
+    let mut track = props.track.clone();
+    let nostr_artist_pubkey = match &track.source {
+        nostr_music::TrackSource::Nostr { pubkey, .. } => pubkey.clone(),
+        _ => String::new(),
+    };
+    let artist_meta = use_author_metadata(nostr_artist_pubkey);
+    if let Some(meta_name) = artist_meta
+        .read()
+        .as_ref()
+        .and_then(crate::stores::profiles::display_name_or_name)
+    {
+        track.artist = meta_name;
+    }
     let store = music_player::MUSIC_PLAYER.resolve();
     let mut show_share_modal = use_signal(|| false);
+    let mut show_playlist_sheet = use_signal(|| false);
+    let mut voted = use_signal(|| false);
+
+    let library_key = crate::stores::music_library::track_key(&track);
+    let is_saved = crate::stores::music_library::is_saved(&library_key);
+    let can_add_to_playlist = matches!(track.source, nostr_music::TrackSource::Nostr { .. })
+        && *nostr_client::HAS_SIGNER.read();
 
     let current_track = store.current_track().cloned();
     let is_current_track = current_track
@@ -118,7 +138,8 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
         .album_art_url
         .clone()
         .or(track.artist_art_url.clone())
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/shapes/svg?seed={}", track.id));
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url(&track.id.to_string()));
+    let safe_bg = nostrblue_protocol::css_safe_url(&image_url);
 
     let duration_str = track
         .duration
@@ -131,11 +152,16 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
     let share_url = track.share_url();
 
     rsx! {
-        div {
-            // Hero section with gradient background
-            div { class: "relative",
-                div { class: "absolute inset-0 h-64 bg-gradient-to-b from-primary/20 to-background" }
-                div { class: "relative p-6",
+        div { class: "pb-mobile-shell sm:pb-safe-player",
+            // Hero section with ambient blurred cover-art wash
+            div { class: "nb-audio-ambient-halo border-b border-border/60 bg-card/50",
+                if let Some(bg_url) = safe_bg {
+                    div {
+                        class: "nb-audio-ambient-halo-bg",
+                        style: "background-image: url('{bg_url}');",
+                    }
+                }
+                div { class: "relative z-10 max-w-5xl mx-auto p-6",
                     div { class: "flex flex-col md:flex-row gap-6 items-start",
                         // Album artwork
                         div { class: "w-full md:w-64 shrink-0",
@@ -218,16 +244,10 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                         }
                                     },
                                     if is_playing {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PAUSE,
-                                        }
+                                        icons::PauseIcon { class: "w-5 h-5" }
                                         "Pause"
                                     } else {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PLAY,
-                                        }
+                                        icons::PlayIcon { class: "w-5 h-5" }
                                         "Play"
                                     }
                                 }
@@ -239,24 +259,118 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                         button {
                                             class: "flex items-center gap-2 px-4 py-3 rounded-full border border-border hover:bg-muted transition",
                                             onclick: move |_| music_player::show_zap_dialog_for_track(Some(zap_track.clone())),
-                                            span {
-                                                class: "w-5 h-5",
-                                                dangerous_inner_html: icons::ZAP,
-                                            }
+                                            icons::ZapIcon { class: "w-5 h-5" }
                                             "Zap"
+                                        }
+                                    }
+                                }
+
+                                // Save to Library button
+                                {
+                                    let save_track = track.clone();
+                                    let save_key = library_key.clone();
+                                    let has_signer = *nostr_client::HAS_SIGNER.read();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: if is_saved {
+                                                "flex items-center gap-2 px-4 py-3 rounded-full border border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition text-sm font-medium disabled:opacity-50"
+                                            } else {
+                                                "flex items-center gap-2 px-4 py-3 rounded-full border border-border hover:bg-muted transition text-sm font-medium disabled:opacity-50"
+                                            },
+                                            disabled: !has_signer,
+                                            title: if !has_signer {
+                                                "Sign in to save tracks"
+                                            } else if is_saved {
+                                                "Remove from Library"
+                                            } else {
+                                                "Save to Library"
+                                            },
+                                            onclick: move |_| {
+                                                let t = save_track.clone();
+                                                let k = save_key.clone();
+                                                let remove = is_saved;
+                                                spawn(async move {
+                                                    let _ = if remove {
+                                                        crate::stores::music_library::remove_track(&k).await
+                                                    } else {
+                                                        crate::stores::music_library::add_track(&t).await
+                                                    };
+                                                });
+                                            },
+                                            if is_saved {
+                                                icons::CheckIcon { class: "w-4 h-4" }
+                                                "Saved"
+                                            } else {
+                                                icons::PlusIcon { class: "w-4 h-4" }
+                                                "Save"
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Add to Playlist & Mixtape Board (Nostr tracks)
+                                if can_add_to_playlist {
+                                    button {
+                                        r#type: "button",
+                                        class: "flex items-center gap-2 px-4 py-3 rounded-full border border-border hover:bg-muted transition text-sm font-medium",
+                                        onclick: move |_| show_playlist_sheet.set(true),
+                                        icons::MusicIcon { class: "w-4 h-4" }
+                                        "Playlist"
+                                    }
+                                    if let nostr_music::TrackSource::Nostr { ref coordinate, .. } = track.source {
+                                        PinSaveButton {
+                                            content_type: crate::stores::pin_boards_store::PinContentType::Music,
+                                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
+                                                address: coordinate.clone(),
+                                                relay_hint: None,
+                                            },
+                                            title: Some(track.title.clone()),
+                                            image: track.album_art_url.clone(),
+                                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Mixtape),
+                                            label: Some("Mixtape".to_string()),
+                                        }
+                                    }
+                                }
+
+                                // Vote button
+                                {
+                                    let vote_track = track.clone();
+                                    let has_signer = *nostr_client::HAS_SIGNER.read();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: if *voted.read() {
+                                                "p-3 rounded-full bg-red-500/15 text-red-500 transition disabled:opacity-50"
+                                            } else {
+                                                "p-3 hover:bg-muted rounded-full transition disabled:opacity-50"
+                                            },
+                                            disabled: !has_signer,
+                                            title: if has_signer { "Vote for this track" } else { "Sign in to vote" },
+                                            onclick: move |_| {
+                                                let t = vote_track.clone();
+                                                voted.set(true);
+                                                spawn(async move {
+                                                    if let Err(e) = music_player::vote_for_music(&t).await {
+                                                        log::error!("Vote failed: {}", e);
+                                                    }
+                                                });
+                                            },
+                                            icons::HeartIcon { class: "w-5 h-5", filled: *voted.read() }
                                         }
                                     }
                                 }
 
                                 // Share button
                                 button {
+                                    r#type: "button",
                                     class: "p-3 hover:bg-muted rounded-full transition",
                                     title: "Share",
                                     onclick: move |_| show_share_modal.set(true),
-                                    dangerous_inner_html: icons::SHARE,
+                                    icons::ShareIcon { class: "w-5 h-5" }
                                 }
 
-                                // Offline download button (native only)
+                                // Offline download button (native + web OPFS)
                                 if !track.is_live_stream {
                                     crate::components::downloads::DownloadButton {
                                         track: track.clone(),
@@ -266,6 +380,13 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                             }
                         }
                     }
+                }
+            }
+
+            if *show_playlist_sheet.read() {
+                crate::components::music::AddToPlaylistSheet {
+                    open: show_playlist_sheet,
+                    track: track.clone(),
                 }
             }
 
@@ -297,8 +418,12 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
 /// More tracks from the same album (Wavlake only)
 #[component]
 fn MoreFromAlbum(album_id: String, current_track_id: String) -> Element {
+    let mut album_id_sig = use_signal(|| album_id.clone());
+    if *album_id_sig.read() != album_id {
+        album_id_sig.set(album_id.clone());
+    }
     let album_data = use_resource(move || {
-        let id = album_id.clone();
+        let id = album_id_sig.read().clone();
         async move { WavlakeAPI::new().get_album(&id).await }
     });
 
@@ -377,10 +502,7 @@ fn MoreFromAlbum(album_id: String, current_track_id: String) -> Element {
                                                 {format_duration(track.duration)}
                                             }
                                             div { class: "opacity-0 group-hover:opacity-100 transition",
-                                                span {
-                                                    class: "w-5 h-5 text-primary",
-                                                    dangerous_inner_html: icons::PLAY,
-                                                }
+                                                icons::PlayIcon { class: "w-5 h-5 text-primary" }
                                             }
                                         }
                                     }
@@ -432,15 +554,17 @@ pub(crate) async fn fetch_track(id: &str) -> Result<music_player::MusicTrack, St
             .await?
             .ok_or("Track not found")?;
 
-        // Fetch artist profile for name
+        // Seed artist name from cache immediately; `use_author_metadata` hydrates live without blocking paint.
         let mut track: music_player::MusicTrack = nostr_track.into();
-        if let Ok(profile) =
-            profiles::fetch_profile(track.artist_npub.clone().unwrap_or_default()).await
-        {
-            track.artist = profile
-                .display_name
-                .or(profile.name)
-                .unwrap_or_else(|| "Unknown Artist".to_string());
+        if let Some(ref artist_pk) = track.artist_npub {
+            if let Some(profile) = profiles::get_cached_profile(artist_pk) {
+                track.artist = profile
+                    .display_name
+                    .or(profile.name)
+                    .unwrap_or_else(|| "Unknown Artist".to_string());
+            } else {
+                profiles::queue_profile_request(artist_pk.clone());
+            }
         }
         Ok(track)
     } else if let Some(rest) = id.strip_prefix("rss:") {
@@ -452,8 +576,11 @@ pub(crate) async fn fetch_track(id: &str) -> Result<music_player::MusicTrack, St
         let feed_id: u64 = parts[0].parse().map_err(|_| "Invalid feed ID")?;
         let episode_id: u64 = parts[1].parse().map_err(|_| "Invalid episode ID")?;
 
-        let feed = podcast_index::get_podcast_by_id(feed_id).await?;
-        let episodes = podcast_index::get_episodes_by_feed_id(feed_id, Some(100), None).await?;
+        let (feed, episodes) = futures::future::try_join(
+            podcast_index::get_podcast_by_id(feed_id),
+            podcast_index::get_episodes_by_feed_id(feed_id, Some(100), None),
+        )
+        .await?;
         let episode = episodes
             .iter()
             .find(|e| e.id == episode_id)

@@ -221,7 +221,8 @@ pub async fn fetch_tokens() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let sync_state = if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
+    let localstore = SHARED_LOCALSTORE.read().clone();
+    let sync_state = if let Some(ref localstore) = localstore {
         match localstore.load_sync_state().await {
             Ok(Some(state)) => {
                 *SYNC_STATE.write() = Some(state.clone());
@@ -229,7 +230,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
             }
             Ok(None) => SYNC_STATE.read().clone(),
             Err(e) => {
-                log::warn!("Failed to load sync state from IndexedDB: {}", e);
+                log::warn!("Failed to load sync state from localstore: {}", e);
                 SYNC_STATE.read().clone()
             }
         }
@@ -237,7 +238,16 @@ pub async fn fetch_tokens() -> Result<(), String> {
         SYNC_STATE.read().clone()
     };
     let last_sync_ts = sync_state.as_ref().map(|s| s.last_token_sync).unwrap_or(0);
-    let is_incremental = last_sync_ts > 0;
+    // Cold-start safety: if in-memory WALLET_TOKENS is empty (or has no real
+    // NIP-60 event IDs yet), force a full kind-7375 sync so prior token event
+    // IDs are never lost across reloads.
+    let has_synced_nip60_tokens = WALLET_TOKENS
+        .resolve()
+        .data()
+        .read()
+        .iter()
+        .any(|t| !t.event_id.is_empty());
+    let is_incremental = last_sync_ts > 0 && has_synced_nip60_tokens;
     if is_incremental {
         log::info!("Fetching token events (incremental since {})", last_sync_ts);
     } else {
@@ -334,9 +344,14 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 .union(&deleted_via_del_field)
                 .cloned()
                 .collect();
+            let mut events_sorted: Vec<_> = events.iter().collect();
+            // Process newest events first so proof-secret deduplication keeps
+            // the latest NIP-60 token event owning any duplicate proof secret.
+            events_sorted.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+            let mut seen_proof_secrets: HashSet<String> = HashSet::new();
             let mut tokens = Vec::new();
             let mut total_balance = 0u64;
-            for event in &events {
+            for event in events_sorted {
                 let event_id_hex = event.id.to_hex();
                 if all_deleted_events.contains(&event_id_hex) {
                     log::debug!("Skipping deleted token event: {}", event_id_hex);
@@ -351,6 +366,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                         let proofs: Vec<ProofData> = token_event
                             .proofs
                             .iter()
+                            .filter(|p| seen_proof_secrets.insert(p.secret.clone()))
                             .map(|p| ProofData {
                                 id: if p.id.is_empty() {
                                     format!("{}_{}", p.secret, p.amount)
@@ -362,6 +378,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                                 c: p.c.clone(),
                                 witness: p.witness.clone(),
                                 dleq: p.dleq.clone(),
+                                p2pk_e: p.p2pk_e.clone(),
                                 state: ProofState::Unspent,
                                 transaction_id: None,
                                 state_set_at: None,
@@ -399,18 +416,76 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     }
                 }
             }
+            // Snapshot local non-unspent proof states (Reserved/Pending/PendingSpent)
+            // from `SHARED_LOCALSTORE` so relay sync never resets active saga proofs
+            // back to `ProofState::Unspent`.
+            let mut local_proof_states: std::collections::HashMap<String, ProofState> =
+                std::collections::HashMap::new();
+            if let Some(ref ls) = localstore {
+                use cdk::nuts::State;
+                use cdk_common::database::WalletDatabase;
+                if let Ok(non_unspent) = ls
+                    .get_proofs(
+                        None,
+                        None,
+                        Some(vec![State::Reserved, State::Pending, State::PendingSpent]),
+                        None,
+                    )
+                    .await
+                {
+                    for pi in non_unspent {
+                        let st = match pi.state {
+                            State::Reserved => ProofState::Reserved,
+                            State::Pending => ProofState::Pending,
+                            State::PendingSpent => ProofState::PendingSpent,
+                            State::Unspent | State::Spent => continue,
+                        };
+                        local_proof_states.insert(pi.proof.secret.to_string(), st);
+                    }
+                }
+            }
+            let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
+            // Mints currently holding an operation lock must not be overwritten by a
+            // concurrent relay sync.
+            let locked_mints: HashSet<String> = existing_tokens
+                .iter()
+                .map(|t| normalize_mint_url(&t.mint))
+                .filter(|m| super::signals::is_mint_locked(m))
+                .collect();
+            for t in &mut tokens {
+                for p in &mut t.proofs {
+                    if let Some(&st) = local_proof_states.get(&p.secret) {
+                        p.state = st;
+                    }
+                }
+            }
             if is_incremental {
                 let new_token_count = tokens.len();
-                let existing_tokens = WALLET_TOKENS.read().data().read().clone();
                 let existing_event_ids: HashSet<String> =
                     existing_tokens.iter().map(|t| t.event_id.clone()).collect();
                 let mut merged_tokens: Vec<TokenData> = existing_tokens
                     .into_iter()
-                    .filter(|t| !all_deleted_events.contains(&t.event_id))
+                    .filter(|t| {
+                        let mint_norm = normalize_mint_url(&t.mint);
+                        locked_mints.contains(&mint_norm)
+                            || t.event_id.starts_with("pending_")
+                            || !all_deleted_events.contains(&t.event_id)
+                    })
                     .collect();
-                for token in tokens {
+                let mut existing_secrets: HashSet<String> = merged_tokens
+                    .iter()
+                    .flat_map(|t| t.proofs.iter().map(|p| p.secret.clone()))
+                    .collect();
+                for mut token in tokens {
+                    let mint_norm = normalize_mint_url(&token.mint);
+                    if locked_mints.contains(&mint_norm) || super::signals::is_mint_locked(&mint_norm) {
+                        continue;
+                    }
                     if !existing_event_ids.contains(&token.event_id) {
-                        merged_tokens.push(token);
+                        token.proofs.retain(|p| existing_secrets.insert(p.secret.clone()));
+                        if !token.proofs.is_empty() {
+                            merged_tokens.push(token);
+                        }
                     }
                 }
                 total_balance = merged_tokens
@@ -425,19 +500,70 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     total_balance,
                     new_token_count
                 );
-                *WALLET_TOKENS.read().data().write() = merged_tokens;
+                *WALLET_TOKENS.resolve().data().write() = merged_tokens;
             } else {
+                // Full sync: preserve entries for locked mints and any local `pending_*`
+                // entries whose proofs are not yet superseded by a confirmed relay event.
+                let mut final_tokens: Vec<TokenData> = Vec::new();
+                let mut final_secrets: HashSet<String> = HashSet::new();
+                for existing in &existing_tokens {
+                    let mint_norm = normalize_mint_url(&existing.mint);
+                    if locked_mints.contains(&mint_norm) {
+                        for p in &existing.proofs {
+                            final_secrets.insert(p.secret.clone());
+                        }
+                        final_tokens.push(existing.clone());
+                    }
+                }
+                for mut token in tokens {
+                    let mint_norm = normalize_mint_url(&token.mint);
+                    if locked_mints.contains(&mint_norm) || super::signals::is_mint_locked(&mint_norm) {
+                        continue;
+                    }
+                    token.proofs.retain(|p| final_secrets.insert(p.secret.clone()));
+                    if !token.proofs.is_empty() {
+                        final_tokens.push(token);
+                    }
+                }
+                for existing in &existing_tokens {
+                    let mint_norm = normalize_mint_url(&existing.mint);
+                    if locked_mints.contains(&mint_norm) || !existing.event_id.starts_with("pending_") {
+                        continue;
+                    }
+                    let unconfirmed: Vec<ProofData> = existing
+                        .proofs
+                        .iter()
+                        .filter(|p| final_secrets.insert(p.secret.clone()))
+                        .cloned()
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        final_tokens.push(TokenData {
+                            event_id: existing.event_id.clone(),
+                            mint: existing.mint.clone(),
+                            unit: existing.unit.clone(),
+                            proofs: unconfirmed,
+                            created_at: existing.created_at,
+                        });
+                    }
+                }
+                total_balance = final_tokens
+                    .iter()
+                    .flat_map(|t| &t.proofs)
+                    .map(|p| p.amount)
+                    .try_fold(0u64, |acc, amount| acc.checked_add(amount))
+                    .ok_or("Balance calculation overflow in full sync")?;
                 log::info!(
                     "Full sync: {} token events with {} sats",
-                    tokens.len(),
+                    final_tokens.len(),
                     total_balance
                 );
-                *WALLET_TOKENS.read().data().write() = tokens;
+                *WALLET_TOKENS.resolve().data().write() = final_tokens;
             }
+            super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
-            let new_sync_ts = Timestamp::now().as_secs().saturating_sub(300);
+            let new_sync_ts = crate::platform::timestamp::now_secs().saturating_sub(300);
             let known_ids: HashSet<String> = WALLET_TOKENS
-                .read()
+                .resolve()
                 .data()
                 .read()
                 .iter()
@@ -456,11 +582,11 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 known_token_event_ids: known_ids,
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
-            if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
-                if let Err(e) = localstore.save_sync_state(&new_sync_state).await {
+            let save_localstore = SHARED_LOCALSTORE.read().clone();
+            if let Some(ref localstore) = save_localstore
+                && let Err(e) = localstore.save_sync_state(&new_sync_state).await {
                     log::warn!("Failed to persist sync state to IndexedDB: {}", e);
                 }
-            }
             rebuild_proof_event_map();
             Ok(())
         }
@@ -600,23 +726,44 @@ pub(crate) fn update_token_event_id(pending_id: &str, real_event_id: &str) {
     }
     rebuild_proof_event_map();
 }
+/// Whether `event_id` is a published NIP-60 Nostr event ID (valid 64-char hex),
+/// as opposed to an empty string (`""`) or local placeholder (`pending_*`, `local-*`).
+pub(crate) fn is_published_nip60_event_id(id: &str) -> bool {
+    EventId::from_hex(id).is_ok()
+}
+
+/// Remove `new_token`'s proof secrets from any existing unpublished token
+/// entries (`!is_published_nip60_event_id`) for `normalized_mint`, drop emptied
+/// placeholder entries, and append `new_token` without double-counting balances.
+fn dedup_and_insert_published_orphan_token(
+    tokens: &mut Vec<TokenData>,
+    normalized_mint: &str,
+    new_token: TokenData,
+) {
+    let new_secrets: std::collections::HashSet<&str> = new_token
+        .proofs
+        .iter()
+        .map(|p| p.secret.as_str())
+        .collect();
+    for existing in tokens.iter_mut() {
+        if super::utils::mint_matches(&existing.mint, normalized_mint)
+            && !is_published_nip60_event_id(&existing.event_id)
+        {
+            existing
+                .proofs
+                .retain(|p| !new_secrets.contains(p.secret.as_str()));
+        }
+    }
+    tokens.retain(|t| !t.proofs.is_empty());
+    tokens.push(new_token);
+}
+
 /// Publish a token event for orphaned proofs discovered in CDK
 ///
-/// This follows the same pattern as publish_send_events but without deletion events.
-/// Used by `sync_orphaned_cdk_proofs_to_nostr()` to publish proofs that exist in CDK
-/// but are not in WALLET_TOKENS (e.g., from crashed send/melt operations).
-///
-/// CRASH SAFETY (CDK Saga Pattern): Persists state BEFORE external operations.
-/// 1. Generate pending_id BEFORE any network operation
-/// 2. Insert TokenData into WALLET_TOKENS first
-/// 3. Attempt publish
-/// 4. On success: update pending_id to real event_id
-/// 5. On failure: proofs remain accessible via pending_id for retry
-///
-/// # Arguments
-/// * `mint_url` - The mint URL for these proofs
-/// * `proofs` - The proof data to publish
-/// * `unit` - The unit for these proofs (CDK pattern: unit passed explicitly, not deduced from proofs)
+/// Signs the NIP-60 kind-`7375` event up front so its real 64-hex Nostr
+/// `event.id` is stored immediately, strips matching secrets from any existing
+/// unpublished (`""` / `pending_*`) placeholder entries for that mint to prevent
+/// double-counted balances, and queues delivery via the persistent publish queue.
 pub async fn publish_orphaned_proofs_event(
     mint_url: &str,
     proofs: &[ProofData],
@@ -626,24 +773,97 @@ pub async fn publish_orphaned_proofs_event(
         return Err("No proofs to publish".to_string());
     }
     let event = sign_token_event(mint_url, unit, proofs, vec![]).await?;
-    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+    let event_id = event.id.to_hex();
     let normalized_mint = normalize_mint_url(mint_url);
     let token_data = TokenData {
-        event_id: pending_id.clone(),
+        event_id: event_id.clone(),
         mint: normalized_mint.clone(),
         unit: unit.to_string(),
         proofs: proofs.to_vec(),
-        created_at: chrono::Utc::now().timestamp() as u64,
+        created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = super::signals::atomic_token_update(|tokens| {
-        tokens.push(token_data);
+        dedup_and_insert_published_orphan_token(tokens, &normalized_mint, token_data);
         Ok(())
     }) {
         log::warn!("Failed to pre-persist orphaned proofs token: {}", e);
     } else {
-        super::proofs::register_proofs_in_event_map(&pending_id, proofs);
+        super::proofs::register_proofs_in_event_map(&event_id, proofs);
+        super::signals::update_wallet_balances();
     }
-    enqueue_signed_cashu_event(event, Some(pending_id.clone()), Some(mint_url.to_string())).await;
-    log::info!("Queued orphaned proofs token event: {}", pending_id);
-    Ok(pending_id)
+    enqueue_signed_cashu_event(event, Some(event_id.clone()), Some(mint_url.to_string())).await;
+    log::info!("Queued orphaned proofs token event: {}", event_id);
+    Ok(event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proof(secret: &str, amount: u64) -> ProofData {
+        ProofData {
+            id: "00ad268c4d1f5826".to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: "02".to_string(),
+            witness: None,
+            dleq: None,
+            state: super::super::types::ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+            p2pk_e: None,
+        }
+    }
+
+    #[test]
+    fn published_nip60_event_id_distinguishes_real_hex_from_placeholders() {
+        let real_id = "aa".repeat(32);
+        assert!(is_published_nip60_event_id(&real_id));
+        assert!(!is_published_nip60_event_id(""));
+        assert!(!is_published_nip60_event_id("pending_1234"));
+        assert!(!is_published_nip60_event_id("local-1700000000"));
+        assert!(!is_published_nip60_event_id("not-hex"));
+    }
+
+    #[test]
+    fn dedup_orphan_token_strips_unpublished_placeholders_without_double_counting() {
+        let mint = "https://mint.example";
+        let real_id = "bb".repeat(32);
+        let mut tokens = vec![
+            TokenData {
+                event_id: String::new(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10), sample_proof("s2", 20)],
+                created_at: 1,
+            },
+            TokenData {
+                event_id: "pending_old".to_string(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10)],
+                created_at: 2,
+            },
+        ];
+        dedup_and_insert_published_orphan_token(
+            &mut tokens,
+            mint,
+            TokenData {
+                event_id: real_id.clone(),
+                mint: mint.to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![sample_proof("s1", 10)],
+                created_at: 3,
+            },
+        );
+        // `pending_old` was emptied and dropped; `""` keeps only `s2`; real_id holds `s1`.
+        assert_eq!(tokens.len(), 2);
+        let total: u64 = tokens
+            .iter()
+            .flat_map(|t| t.proofs.iter())
+            .map(|p| p.amount)
+            .sum();
+        assert_eq!(total, 30, "balance must not double-count s1");
+        assert!(tokens.iter().any(|t| t.event_id == real_id && t.proofs.len() == 1));
+    }
 }

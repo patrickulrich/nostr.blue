@@ -1,0 +1,179 @@
+# nostr.blue Architecture, Components & Hooks Guide
+
+Deep reference for the workspace crate layering, feature flags, routes, reusable UI building blocks, overlay primitives, hooks, and platform boundaries.
+
+For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and responsive navigation chrome, see [`docs/ui-design-system.md`](../ui-design-system.md).
+
+---
+
+## 1. Project Overview & Stack
+
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **11 workspace library crates** (plus the standalone lazy Web WASM STARK prover crate `crates/scruple-prover-wasm`).
+
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
+- **Static asset pipeline** (`npm run build:assets`):
+  1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
+  2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
+  3. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
+  4. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
+  5. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js` (lazy STARK prover `.wasm` built separately via `./scripts/build-scruple-prover.sh`)
+
+---
+
+## 2. Workspace Layout
+
+```text
+crates/                   # 11 workspace library crates + standalone lazy prover
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, Scruple tips 10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
+├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
+├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
+├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0)
+├── scruple/              # nostrblue-scruple: cross-platform Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (feature `scruple`; excluded from `playstore`)
+├── scruple-prover-wasm/  # standalone lazy Web WASM Winterfell STARK prover sidecar (`public/scruple-prover/`, excluded from main app WASM)
+├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)
+├── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP, NIP-50 query_parser, scripture, wavlake, podcast RSS, ppq, routstr, geocoding, btcmap, social_graph, mempool, cloud_backup, git_native)
+├── icons/                # nostrblue-icons: shared SVG icon components (re-exported as crate::components::icons)
+├── ui/                   # nostrblue-ui: shared overlay & UI primitives (Modal, Sheet, ConfirmModal, ActionMenu, PopoverBackdrop, FullScreenLoading, Toast, overlay stack, use_stale_guard)
+├── nests-audio/          # nostrblue-nests-audio: NIP-53 Nests MoQ audio engine (web/mobile JS interop, desktop moq-lite+cpal+opus, Android foreground JNI)
+└── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
+
+src/
+├── main.rs               # Entry point: feature gating, service init, Router<Route>, re-exports nostrblue_platform as platform
+├── error.rs              # NostrBlueError enum
+├── components/           # 440+ component files across 38 directories (icons & overlay primitives re-exported from crates/icons & crates/ui)
+├── routes/               # 230+ routes (route_enum.rs, layout.rs, sidebar.rs, app_directory.rs, home/, welcome/, code/, shop/, music/, video/, settings/, ...)
+├── stores/               # Global reactive state (GlobalStore / GlobalEntityStore / GlobalSignal, account_reset.rs, nostr_client/, relay/, user_prefs/, publish_queue/, cashu/, mostro/, social/, ui/, ...)
+├── services/             # Domain services (admission_policy, aggregation, ai_chat, ai_tools, git_hosting, nip05, search, sync, ...)
+├── hooks/                # Custom Dioxus hooks (use_paginated_feed, use_stale_guard, use_relay_subscription, use_nostr_resource, use_new_feed_items, use_comment_thread, ...)
+├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol)
+└── js/git-worker.js      # Isomorphic-git web worker source (built by esbuild)
+
+android/
+├── AndroidManifest.xml   # Base Android manifest with flavor merge markers
+├── MainActivity.kt       # Base Activity & JNI bridge (delegates to CloudAuthBridge & AutoMediaBridge)
+├── kotlin/               # Shared Android Kotlin (MediaPlaybackService, NativeAudioBridge, HealthConnectBridge, NotificationRelayService)
+├── flavors/mobile/       # FOSS APK overlay (com.nostr.blue.foss, zero GMS, Browser PKCE OAuth, payment URI queries)
+├── flavors/playstore/    # Play Store AAB overlay (com.nostr.blue, GMS CredentialManager, Android Auto, zero crypto URI queries)
+├── res/ & prebuilt/      # Shared launcher resources & 16 KB-aligned OpenSSL prebuilts
+└── proguard-rules.pro
+```
+
+---
+
+## 3. Feature Areas & Route Map
+
+| Feature | Route Prefix | Key Paths |
+|---|---|---|
+| Home Feed / Welcome | `/`, `/welcome` | `routes/home/`, `routes/welcome/`, `components/note_card.rs` |
+| Explore / Search / Trending | `/explore`, `/search`, `/trending` | `services/search/`, `crates/services-api/src/{brainstorm.rs,query_parser.rs}` |
+| Notifications | `/notifications` | `routes/notifications/`, `stores/ui/notifications.rs` |
+| DMs & MLS Groups (NIP-17 / NIP-EE) | `/dms` | `stores/social/dms/`, `stores/social/marmot_store.rs`, `crates/marmot/` |
+| Channels / Communities / Groups / Topics | `/chats`, `/communities`, `/groups`, `/topics` | `stores/social/{channel,community,group,topic}_store*` |
+| Notes / Articles / Publications | `/note/:id`, `/articles`, `/publications`, `/publications/new?:edit`, `/publications/search?:query` | `components/note_card.rs`, `routes/articles/`, `components/viewers/{publication,publication_section,directory}_viewer.rs`, `stores/content/publication_store.rs` |
+| Videos / Verts / Live Streams | `/videos` | `routes/video/`, `components/video_card.rs`, `components/live/` |
+| Music / Podcasts (`podcasts`) / Radio | `/music`, `/podcast`, `/radio` | `routes/{music,podcast,radio}/`, `stores/audio/` |
+| Nests (NIP-53, `nests`) | `/nests` | `routes/nests/`, `components/nests/`, `crates/nests-audio/` |
+| Code Hosting (NIP-34, `code_hosting`) | `/code` | `routes/code/`, `components/code/`, `services/git_hosting/` |
+| Marketplace (NIP-99, Event Markets, read-only NIP-15, `marketplace`) | `/marketplace`, `/marketplace/{merchants,store/:npub,events,collections,legacy}` | `routes/shop/`, `components/shop/`, `stores/shop_store/`, `crates/protocol/src/nips/{nip15,nip99_commerce}.rs` |
+| P2P Exchange (`mostro`) | `/mostro` | `routes/mostro/`, `components/mostro/`, `stores/mostro/`, `crates/mostro/` |
+| Wiki / Recipes / Pinboards / Events | `/wiki`, `/wiki/new?:edit&:fork&:topic`, `/recipes`, `/pinboards`, `/events`, `/calendar` | `routes/{wiki,recipes,pin,events}/`, `stores/content/wiki_store.rs` |
+| Photos / Stories / Voice / Polls / Workouts | `/photos`, `/story/new`, `/voicemessages`, `/polls`, `/workouts` | `components/{stories,voice,poll,workout}/` |
+| Games / Chess (`chess` only gates chess routes) | `/games`, `/games/view/:naddr`, `/games/submit`, `/games/chess` | `routes/games/`, `stores/games/`, `crates/protocol/src/games.rs`, `crates/chess/` |
+| NIP-5A Sites & NIP-5D Napplets | `/sites`, `/sites/new`, `/sites/open/:address` | `routes/sites/`, `stores/nsite/`, `services/nsite/`, `crates/protocol/src/nsite.rs`, `public/{sw,nsite-shim,nsite-host-bridge}.js` |
+| Blossom Media Storage (BUD-01–BUD-13 + Local Cache) | `/blossom` | `routes/blossom/`, `stores/media/blossom_store/`, `components/{blossom_server_manager,blossom_library_picker,blossom_payment_modal}.rs`, `routes/settings/settings_media.rs` |
+| Bible & Quran (`scripture`) | `/bible`, `/quran` | `routes/{bible,quran}/`, `stores/{bible,quran}_store.rs` |
+| Weather (`weather`) / Places & Maps (`places`) | `/weather`, `/places` | `crates/weather/`, `routes/places/`, `components/map/` |
+| AI Chat & MCP (`ai_chat`) | `/ai-chat` | `routes/ai_chat/`, `services/ai_chat.rs`, `services/ai_tools.rs` |
+| Attestations & Trusted Lists | `/attestations` | `routes/attestations.rs`, `components/attestations/`, `stores/social/attestation_store.rs` |
+| Payments & Wallets Portal / Cashu (`cashu`) / Scruple (`scruple`) | `/settings/payments`, `/cashuwallet`, `/scruplewallet` | `routes/settings/settings_payments.rs`, `services/payments/{asset,coordinator,rails/*}.rs`, `components/wallet_selector.rs`, `crates/protocol/src/wallet_keys.rs`, `routes/{cashu_wallet,scruple_wallet}.rs`, `stores/{cashu,scruple}/` |
+| Badges / Packs / Citations / Highlights / Zap Goals / Bookmarks | `/badges`, `/packs`, `/citations`, `/highlights`, `/zapgoals`, `/webbookmarks` | `routes/`, `stores/` |
+| Profile / Settings / NIPs Browser | `/profile/:pubkey`, `/settings`, `/nips`, `/nips/new?:edit` | `components/viewers/profile/`, `routes/settings/`, `routes/nips/` |
+
+---
+
+## 4. Cargo Feature & Capability Flags
+
+Defined in root `Cargo.toml` and propagated to workspace crates:
+
+| Feature | Enables | Purpose |
+|---|---|---|
+| `web` (default, with `full`) | `dioxus/web`, `nostr-sqlite`, WASM crates, `external_payment_uris`, `cashu`, `scruple` | Browser WASM build (STARK prover lazy-loaded in Worker) |
+| `desktop` | `full`, `dioxus/desktop`, `native`, `native_audio`, `cashu_native`, `scruple_native` | Linux desktop AppImage |
+| `mobile` | `full`, `dioxus/mobile`, `native`, `mobile_platform`, `cashu`, `cashu_native`, `scruple`, `scruple_native` | FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`, **zero Play Services**) |
+| `playstore` | `playstore_verticals`, `dioxus/mobile`, `native`, `mobile_platform`, `play_services`, `android_auto` | Google Play AAB (`com.nostr.blue`, **no Cashu, no Scruple, no Mostro, no in-app digital top-ups, no crypto URI intents**) |
+| `playstore_verticals` | `marketplace`, `code_hosting`, `scripture`, `ai_chat`, `chess`, `weather`, `places`, `podcasts`, `nests` | Play-Store-compliant vertical set |
+| `full` | `playstore_verticals`, `mostro`, `scruple`, `direct_digital_payments`, `external_payment_uris` | Complete vertical + direct-payment bundle |
+| `play_services` / `android_auto` | Capability flags on `nostrblue-platform` / `nostrblue-services-api` | Gate Google Play Services & Android Auto hooks |
+| `direct_digital_payments` | Capability flag | Gates in-app AI credit top-ups (PPQ/Routstr Lightning & Cashu); OFF on `playstore` (BYOK-only) |
+| `external_payment_uris` | Capability flag on `nostrblue-platform` | Gates `lightning:` / `bitcoin:` / `cashu:` / `payto:` / `scruple:` / `scash:` OS URI handoff; OFF on `playstore` (NWC + QR/copy) |
+| `cashu` / `cashu_native` | `cdk 0.18.8`, `cdk-common 0.18.8`, (+ `cdk-redb` on native) | Cashu ecash wallet (`cdk-sqlite` is never used due to `links = "sqlite3"` conflict with `rusqlite 0.38`) |
+| `scruple` / `scruple_native` | `nostrblue-scruple` (+ native Winterfell STARK prover on `scruple_native`) | Opt-in Scruple dual-layer wallet (SIP-0002 eCash + SQIsign L1); **OFF** on `playstore` |
+| `native` | `nostr-ndb`, `rusqlite`, `nostr-gossip-sqlite`, `tokio` MT, `rustls` | Shared native backend |
+| `e2e` | `?e2e_relay=ws://127.0.0.1:<port>` override | E2E harness only — **never** enabled in production builds |
+
+> **Rule**: Never gate shared Android code on `#[cfg(feature = "mobile")]` — always use `#[cfg(feature = "mobile_platform")]` (shared Android) or a capability flag (`play_services`, `android_auto`, `cashu`, `mostro`, `direct_digital_payments`, `external_payment_uris`). Enforced by `tests/source_hygiene.rs` (`no_direct_mobile_feature_cfg`).
+
+---
+
+## 5. Key UI, State & Hook Patterns
+
+### Reusable Cards, Menus & Viewers
+
+| You need… | Use | Note |
+|---|---|---|
+| Author avatar | `UserAvatar { picture, name, class, disc_class }` | Only http(s) URLs load; fallback disc with initial |
+| Card author row | `AuthorHeader { pubkey, name, picture, subtitle?, .. }` | `children` is the right-hand slot |
+| NIP-36 media warning | `SensitiveGuard { reason, children }` | Single implementation |
+| Hide muted/blocked post | `use_content_filter` + `HiddenPostBanner` | Uses `use_mute_block_cache` first |
+| 3-dot action menu | `ActionMenuTrigger` / `ActionMenuPanel`, `use_follow_action` | ARIA roles; Escape + outside click close |
+| Music/Podcast cards | `TrackCard`, `ExploreTrackCard`, `AlbumCard { layout }`, `ArtistCard { layout }` | Unified layout enum |
+| Viewer header / shell | `ViewerHeader`, `ViewerShell`, `ADDRESS_CUSTOM_HEADER_ACTIVE` | Client gate, spinner, error, not-found handled; `AddressViewer` suppresses duplicate mobile headers for routed viewers (incl. standalone `30041` sections & `30045` directories) |
+| Shared Reader Kit | `ArticleDisplayModal` (`show_reading_flow`), `ArticleTocList`, `ArticleSelectionToolbar`, `RenderedArticle` | Unified Djot/AsciiDoc/Markdown reader settings, outline rail, NIP-84 highlights, and NBIP-03 synced `PublicationReadingFlow` |
+| Crash-safe Composer Drafts | `LocalDraftStore` + `nip37_drafts` (`kind 31234`) | Synchronous local autosave + opt-in NIP-44 encrypted cloud drafts across `/nips/new`, `/wiki/new`, `/publications/new`, and `/articles/new` |
+| Event comments | `use_comment_thread` + `CommentThreadSection` | Live subscription + count |
+| Click inside card button | `platform::dom::target_matches(event, CONTROL_IN_CARD_SELECTOR)` | Card root carries `data-card-root` |
+| Icons | `crate::components::icons::*` (`crates/icons/`) | SVG components only; avoid raw emojis in shell chrome |
+
+### Overlays (`Modal`, `Sheet`, `PopoverBackdrop`)
+
+All blocking dialogs and non-modal click-catchers live in `crates/ui/` (re-exported via `crate::components`) — **never** hand-roll a raw `fixed inset-0` overlay (`tests/source_hygiene.rs: no_raw_fixed_inset_overlay`):
+
+- **`Modal`**: Centered dialog (`size: ModalSize::*`, optional `anchor: ModalAnchor::Top`). A modal never closes itself — `Escape`, backdrop, and header close invoke `on_close`, where the caller unmounts or sets `open` to `false`. Always provide `DialogTitle`, `title:`, or `label:`. Never pass a `z-*` class (stacking is automatic).
+- **`Sheet`**: Edge-sliding drawer (`SheetContent { side: SheetSide::Bottom/Left/Right, … }`, `SheetTitle`, `SheetDescription`).
+- **`PopoverBackdrop`**: Click-outside + `Escape` scrim for non-modal popovers (`All Apps`, create launcher, emoji/reaction pickers).
+- **`FullScreenLoading`**: Full-viewport loading screen.
+
+### Routes
+
+Every route belongs to exactly one `Section` in `Route::section()` (`src/routes/route_enum.rs`) with no wildcard catch-all. `is_wide_layout()`, `fallback_route()`, `NavLink` active highlighting, and the global `+` context-aware keystone all derive from `Route::section()`. Pure redirects (`/:address`) live in `src/routes/redirects.rs`.
+
+### Reactive State
+
+- **Local**: `use_signal(|| value)`
+- **Global scalar / small struct**: `GlobalSignal<T>` or `GlobalStore<T>` (`#[derive(Store)]`, e.g., `SETTINGS`, `RELAY_POOL`, `PUBLISH_QUEUE`) for fine-grained field lenses.
+- **Global entity maps (O(1) per-key)**: **NEVER** put a `HashMap`, `BTreeMap`, or `LruCache` inside a `GlobalSignal` (every write broadcasts to all mounted cards). Use `GlobalEntityStore<K, V>` (`stores/entity_store.rs`, e.g., `PROFILE_REGISTRY`, `ATTESTATIONS_BY_TARGET`, `EDIT_REGISTRY`, `event_cache::NOTES`) for reactive lookups and `LazyLock<Mutex<LruCache<K, V>>>` for non-reactive caches.
+
+### Hooks (`use_stale_guard`, `use_paginated_feed`)
+
+- **`use_stale_guard()`**: Whenever an async fetch can settle after a newer request (route param change, modal load, search debounce), bump `let stamp = stale.bump();` and bail if `stale.is_stale(stamp)`. Never declare hand-rolled `request_gen`/`fetch_generation` signals (enforced by `source_hygiene.rs: a_stale_guard_is_use_stale_guard`).
+- **`use_paginated_feed` / `use_paginated_feed_with_mode`**: Canonical chronological feed hook owning the readiness triple-gate, account & `client_generation()` reloads, `FeedPage::keep_painted` offline fallback, stale guard, dedup append, infinite-scroll sentinel (`PagingMode::Manual` for button paging), and `LoadMoreNotice` retries.
+- **Home feed teardown**: Uses `Live::take` (`routes/home/mod.rs`) with `Keep::EPOCH`, `Keep::REKEY`, or `Keep::NOTHING`.
+
+### Platform Abstraction & Clocks
+
+`crates/platform/src/` (re-exported as `crate::platform`) owns all platform backends and routes outbound HTTP through native SOCKS5/Tor proxy when active (`platform::http::http_client()`, failing closed when `is_full_proxy_active()`).
+- **Clock**: Always use `platform::timestamp::{now_secs, now_millis}` or `universal_time::Instant` — never `std::time` / `chrono::Utc::now` / `Timestamp::now` (panics on `wasm32`, enforced by `no_std_clock_outside_the_sanctioned_sites`).
+- **Timers**: Always use `platform::timer::{sleep, sleep_ms}`.
+- **Storage**: Always use `platform::storage::{get, get_string, set, set_string, delete}`.
+- **Detached tasks / `use_drop`**: Never call scope-bound `spawn` inside `use_drop` — use `platform::spawn::spawn_forever_catch_unwind`.
+- **Target vs feature**: Gate on `target_arch = "wasm32"` when the difference is the compilation target rather than the Cargo feature.
+
+### Zaps & Invoices
+
+- **Zap totals**: Always come from `services::aggregation` (which verifies every kind-9735 receipt via `utils::nips::nip57_verify::verify_zap_receipt`). Never parse satoshis directly out of a receipt's `description` JSON (`zap_receipts_are_matched_only_by_the_verifier`).
+- **BOLT11 invoices**: Always validate via `utils::bolt11::validate_invoice(pr, InvoiceExpectation)` (`for_sats` / `for_zap`) before displaying or paying.
+
+### Nests (NIP-53 Audio) & Feed Caching
+
+- **Nests**: MoQ audio engine in `crates/nests-audio/` (`nests` feature): Web (`public/moq-nest.js` WebTransport), Android (WebView + `android.rs` JNI foreground service), Desktop (`moq-lite` + `cpal` + `opus` under `native_audio`).
+- **Feed caching**: `stores/feed_cache.rs` + `stores/feed_cache_db.rs` provide IndexedDB-backed feed caching with optimistic inserts, network merge, and LRU eviction (5000 items).

@@ -1,6 +1,5 @@
 #[cfg(feature = "web")]
 use crate::stores::nostr_client::get_client;
-use crate::utils::truncate_pubkey;
 #[cfg(feature = "web")]
 use nostr_sdk::prelude::{EventId, Filter, Kind};
 
@@ -57,8 +56,6 @@ struct NostrWineTrendingItem {
     replies: u32,
     reactions: u32,
     reposts: u32,
-    #[allow(dead_code)]
-    zap_amount: u64,
     zap_count: u32,
 }
 /// Fetch trending notes from nostr.wine API
@@ -88,7 +85,10 @@ pub async fn get_trending_notes(limit: Option<usize>) -> Result<Vec<TrendingNote
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("nostr.wine trending fetch error: {:?}", e);
+            "Network error reaching nostr.wine".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;
@@ -190,19 +190,6 @@ pub async fn get_trending_notes(_limit: Option<usize>) -> Result<Vec<TrendingNot
     Err("Trending notes not yet supported on native".to_string())
 }
 
-/// Get display name for a trending note author
-#[allow(dead_code)]
-pub fn get_display_name(note: &TrendingNote) -> String {
-    if let Some(profile) = &note.profile {
-        if let Some(display_name) = &profile.display_name {
-            return display_name.clone();
-        }
-        if let Some(name) = &profile.name {
-            return name.clone();
-        }
-    }
-    truncate_pubkey(&note.event.pubkey)
-}
 /// Truncate content to a maximum length
 pub fn truncate_content(content: &str, max_length: usize) -> String {
     if content.len() <= max_length {

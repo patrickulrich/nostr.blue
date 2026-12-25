@@ -1,11 +1,11 @@
 //! Markdown Formatting Toolbar Component
 //!
 //! A toolbar with buttons for common markdown formatting operations.
-//! Uses dioxus-primitives Toolbar for accessibility (keyboard navigation, roving focus).
+//! Uses nostrblue-ui Toolbar for accessibility (keyboard navigation, roving focus).
 #[cfg(feature = "web")]
 use crate::utils::text::utf16_to_utf8_index;
 use dioxus::prelude::*;
-use dioxus_primitives::toolbar::{Toolbar, ToolbarButton, ToolbarSeparator};
+use nostrblue_ui::toolbar::{Toolbar, ToolbarButton, ToolbarSeparator};
 /// Type of markdown formatting to apply
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MarkdownFormat {
@@ -573,26 +573,20 @@ pub fn apply_markdown_format(
 pub fn set_textarea_cursor(textarea_id: &str, position: usize, content: &str) {
     crate::platform::editor_dom::place_caret_sync(textarea_id, content, position);
 }
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-pub fn set_textarea_cursor(_textarea_id: &str, _position: usize, _content: &str) {}
 /// Get the current UTF-8 cursor/selection range for a textarea when the platform exposes it.
 #[cfg(feature = "web")]
 pub fn get_textarea_cursor(textarea_id: &str, content: &str) -> Option<(usize, usize)> {
     use wasm_bindgen::JsCast;
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(textarea_id) {
-                if let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
+    if let Some(window) = web_sys::window()
+        && let Some(document) = window.document()
+            && let Some(element) = document.get_element_by_id(textarea_id)
+                && let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
                     let start = textarea.selection_start().ok().flatten()? as usize;
                     let end = textarea.selection_end().ok().flatten()? as usize;
                     let start_utf8 = utf16_to_utf8_index(content, start);
                     let end_utf8 = utf16_to_utf8_index(content, end);
                     return Some((start_utf8, end_utf8));
                 }
-            }
-        }
-    }
     None
 }
 #[cfg(not(feature = "web"))]

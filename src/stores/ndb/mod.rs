@@ -1,22 +1,23 @@
+#![cfg_attr(feature = "native", allow(dead_code))] // Native nostrdb worker API surface
+
 #[cfg(feature = "native")]
-#[allow(dead_code, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub mod commands;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
+pub mod policy_db;
+#[cfg(feature = "native")]
 pub mod queries;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub mod subscriptions;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub mod unknown_ids;
 #[cfg(feature = "native")]
-#[allow(dead_code, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub mod worker;
 
 #[cfg(feature = "native")]
 #[allow(unused_imports)]
-pub use worker::{start_ndb_worker, stop_ndb_worker, take_event_receiver};
+pub use worker::{start_ndb_worker, take_event_receiver};
 
 use nostr_ndb::NdbDatabase;
 use std::sync::OnceLock;
@@ -65,36 +66,43 @@ pub fn start_ndb_event_processor() {
     };
 
     spawn_forever(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            while let Ok(event) = receiver.try_recv() {
-                match event {
-                    NdbEvent::SubscriptionUpdated { key, new_notes } => {
-                        let mut new_events = Vec::new();
-                        for note_data in new_notes {
-                            match crate::stores::ndb::queries::note_data_to_event(&note_data) {
-                                Ok(e) => {
-                                    log::debug!(
-                                        "NDB live event for subscription '{}': kind={}",
-                                        key,
-                                        note_data.kind
-                                    );
-                                    new_events.push(e);
+        let process_event = |event: NdbEvent, out: &mut Vec<nostr::event::Event>| {
+            match event {
+                NdbEvent::SubscriptionUpdated { key, new_notes } => {
+                    for note_data in new_notes {
+                        match crate::stores::ndb::queries::note_data_to_event(&note_data) {
+                            Ok(e) => {
+                                if crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&e) {
+                                    continue;
                                 }
-                                Err(e) => {
-                                    log::warn!("Failed to convert NDB note to event: {}", e);
-                                }
+                                log::debug!(
+                                    "NDB live event for subscription '{}': kind={}",
+                                    key,
+                                    note_data.kind
+                                );
+                                out.push(e);
                             }
-                        }
-                        if !new_events.is_empty() {
-                            let mut live = NDB_LIVE_EVENTS.write();
-                            live.extend(new_events);
-                            if live.len() > 200 {
-                                let excess = live.len() - 200;
-                                live.drain(..excess);
+                            Err(e) => {
+                                log::warn!("Failed to convert NDB note to event: {}", e);
                             }
                         }
                     }
+                }
+            }
+        };
+
+        while let Some(first) = receiver.recv().await {
+            let mut new_events = Vec::new();
+            process_event(first, &mut new_events);
+            while let Ok(next) = receiver.try_recv() {
+                process_event(next, &mut new_events);
+            }
+            if !new_events.is_empty() {
+                let mut live = NDB_LIVE_EVENTS.write();
+                live.extend(new_events);
+                if live.len() > 200 {
+                    let excess = live.len() - 200;
+                    live.drain(..excess);
                 }
             }
         }
@@ -102,7 +110,6 @@ pub fn start_ndb_event_processor() {
 }
 
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub fn drain_ndb_live_events() -> Vec<nostr::event::Event> {
     let mut live = NDB_LIVE_EVENTS.write();
     std::mem::take(&mut *live)
@@ -125,7 +132,7 @@ static EVENT_BRIDGE_CACHE: std::sync::LazyLock<std::sync::Mutex<BridgeCache>> =
 
 #[cfg(feature = "native")]
 fn index_etag_targets(event: &nostr::event::Event) -> Vec<[u8; 32]> {
-    event
+    let mut targets: Vec<[u8; 32]> = event
         .tags
         .iter()
         .filter(|tag| tag.kind() == "e")
@@ -134,34 +141,55 @@ fn index_etag_targets(event: &nostr::event::Event) -> Vec<[u8; 32]> {
             let id = EventId::from_hex(hex).ok()?;
             Some(id.to_bytes())
         })
-        .collect()
+        .collect();
+    // E10: Deduplicate `e` targets so duplicate tags on one event cannot bloat `reply_index`.
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+#[cfg(feature = "native")]
+fn insert_bridge_event(guard: &mut BridgeCache, event: &nostr::event::Event) {
+    let targets = index_etag_targets(event);
+    let event_id = event.id.to_bytes();
+    let already_present = guard.lru.contains(&event_id);
+    if let Some((evicted_id, evicted_event)) = guard.lru.push(event_id, event.clone())
+        && evicted_id != event_id
+    {
+        let evicted_targets = index_etag_targets(&evicted_event);
+        for target in &evicted_targets {
+            if let Some(list) = guard.reply_index.get_mut(target) {
+                list.retain(|id| id != &evicted_id);
+                if list.is_empty() {
+                    guard.reply_index.remove(target);
+                }
+            }
+        }
+    }
+    if !already_present {
+        for target in targets {
+            let list = guard.reply_index.entry(target).or_default();
+            if !list.contains(&event_id) {
+                list.push(event_id);
+            }
+        }
+    }
+}
+
+/// Clear `EVENT_BRIDGE_CACHE` on logout or database wipe so private/deleted
+/// events never linger across sessions (`E10`).
+#[cfg(feature = "native")]
+pub fn clear_bridge_cache() {
+    if let Ok(mut guard) = EVENT_BRIDGE_CACHE.lock() {
+        guard.lru.clear();
+        guard.reply_index.clear();
+    }
 }
 
 #[cfg(feature = "native")]
 pub fn cache_event(event: &nostr::event::Event) {
     if let Ok(mut guard) = EVENT_BRIDGE_CACHE.lock() {
-        let targets = index_etag_targets(event);
-        let event_id = event.id.to_bytes();
-        if let Some((evicted_id, evicted_event)) =
-            guard.lru.push(event_id, event.clone())
-        {
-            let evicted_targets = index_etag_targets(&evicted_event);
-            for target in &evicted_targets {
-                if let Some(list) = guard.reply_index.get_mut(target) {
-                    list.retain(|id| id != &evicted_id);
-                    if list.is_empty() {
-                        guard.reply_index.remove(target);
-                    }
-                }
-            }
-        }
-        for target in targets {
-            guard
-                .reply_index
-                .entry(target)
-                .or_default()
-                .push(event_id);
-        }
+        insert_bridge_event(&mut guard, event);
     }
 }
 
@@ -179,37 +207,20 @@ pub fn cache_events_batch(events: &[nostr::event::Event]) {
         return;
     };
     for event in events {
-        let targets = index_etag_targets(event);
-        let event_id = event.id.to_bytes();
-        if let Some((evicted_id, evicted_event)) =
-            guard.lru.push(event_id, event.clone())
-        {
-            let evicted_targets = index_etag_targets(&evicted_event);
-            for target in &evicted_targets {
-                if let Some(list) = guard.reply_index.get_mut(target) {
-                    list.retain(|id| id != &evicted_id);
-                    if list.is_empty() {
-                        guard.reply_index.remove(target);
-                    }
-                }
-            }
-        }
-        for target in targets {
-            guard
-                .reply_index
-                .entry(target)
-                .or_default()
-                .push(event_id);
-        }
+        insert_bridge_event(&mut guard, event);
     }
 }
 
 #[cfg(feature = "native")]
 pub fn get_cached_event(id: &[u8; 32]) -> Option<nostr::event::Event> {
-    EVENT_BRIDGE_CACHE
+    let ev = EVENT_BRIDGE_CACHE
         .lock()
         .ok()
-        .and_then(|mut guard| guard.lru.get(id).cloned())
+        .and_then(|mut guard| guard.lru.get(id).cloned())?;
+    if policy_db::is_event_suppressed_by_policy(&ev) {
+        return None;
+    }
+    Some(ev)
 }
 
 #[cfg(feature = "native")]
@@ -225,6 +236,9 @@ pub fn get_cached_replies(event_id: &EventId, kinds: &[Kind]) -> Vec<nostr::even
         .into_iter()
         .filter_map(|id| {
             let event = guard.lru.get(&id).cloned()?;
+            if policy_db::is_event_suppressed_by_policy(&event) {
+                return None;
+            }
             if !kinds.is_empty() && !kinds.contains(&event.kind) {
                 return None;
             }

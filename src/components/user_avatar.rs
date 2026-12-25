@@ -1,5 +1,6 @@
 //! An author's picture.
 
+use crate::components::ResilientImage;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 
@@ -13,7 +14,8 @@ pub fn author_initial(name: &str) -> String {
 }
 
 /// An author's picture — only an http(s) URL is loaded — or, when there
-/// is none, a disc with the first letter of the name.
+/// is none (or all Blossom/HTTP failover candidates fail), a disc with the
+/// first letter of the name.
 ///
 /// `class` is the disc's size and shape. `disc_class` is how the disc
 /// without a picture looks; by default a blue-to-purple gradient with a
@@ -29,18 +31,33 @@ pub fn UserAvatar(
     disc_class: String,
     #[props(default = "Avatar".to_string())]
     alt: String,
+    #[props(default)]
+    author_pubkey: Option<String>,
 ) -> Element {
     let picture = picture.filter(|url| !url.trim().is_empty() && is_valid_http_url(url));
+    let mut img_failed = use_signal(|| false);
+    let mut prev_pic = use_signal(|| picture.clone());
+    let pic_key = picture.clone();
+    use_effect(use_reactive!(|pic_key| {
+        if *prev_pic.peek() != pic_key {
+            prev_pic.set(pic_key);
+            img_failed.set(false);
+        }
+    }));
+
     match picture {
-        Some(url) => rsx! {
-            img {
-                class: "{class} object-cover",
-                src: "{url}",
+        Some(url) if !*img_failed.read() => rsx! {
+            ResilientImage {
+                url,
                 alt,
-                loading: "lazy",
+                container_class: format!("{class} shrink-0"),
+                class: "w-full h-full object-cover".to_string(),
+                author_pubkey,
+                reserve_aspect: false,
+                on_all_failed: move |_| img_failed.set(true),
             }
         },
-        None => rsx! {
+        _ => rsx! {
             div {
                 class: "{class} flex items-center justify-center {disc_class}",
                 "{author_initial(&name)}"

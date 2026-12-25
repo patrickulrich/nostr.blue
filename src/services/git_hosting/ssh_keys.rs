@@ -2,13 +2,13 @@
 //!
 //! Manages SSH public keys stored as Kind 52 events on Nostr.
 //! Used for git authentication operations.
-#![allow(dead_code)]
-use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
-use dioxus::signals::ReadableExt;
+use crate::services::git_hosting::relay_routing::{
+    fetch_code_events_with_db_merge, publish_code_event,
+};
+use crate::stores::nostr_client::FetchProfile;
+use crate::stores::publish_queue::types::QueueEventType;
 use nostr_sdk::prelude::*;
-use std::time::Duration;
-/// Default timeout for fetching events
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// SSH public key stored as Kind 52 event
 #[derive(Debug, Clone, PartialEq)]
 pub struct SshKey {
@@ -18,6 +18,7 @@ pub struct SshKey {
     pub event_id: String,
     pub created_at: u64,
 }
+
 impl SshKey {
     pub fn from_event(event: &Event) -> Option<Self> {
         if event.kind != Kind::Custom(52) {
@@ -56,52 +57,37 @@ impl SshKey {
         })
     }
 }
+
 /// Fetch SSH keys for a pubkey
 pub async fn fetch_ssh_keys(pubkey: &PublicKey) -> Result<Vec<SshKey>, String> {
     let filter = Filter::new()
         .kind(Kind::Custom(52))
         .author(*pubkey)
         .limit(50);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
         .await
-        .map_err(|e| format!("Failed to fetch SSH keys: {}", e))?;
+        .map_err(|e| format!("Failed to fetch SSH keys: {e}"))?;
     let mut keys: Vec<SshKey> = events.iter().filter_map(SshKey::from_event).collect();
     keys.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(keys)
 }
-/// Publish a new SSH key
+
+/// Publish a new SSH public key (Kind 52) with NIP-31 `alt` tag.
 pub async fn publish_ssh_key(title: &str, public_key: &str) -> Result<EventId, String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".into());
-    }
-    // Reject private keys — only public keys should be submitted
     if public_key.contains("PRIVATE KEY") {
         return Err("Private keys must not be uploaded. Please provide a public key only.".into());
     }
-    // Compute SSH key fingerprint from OpenSSH public key format
     let fingerprint = compute_ssh_fingerprint(public_key)
         .ok_or_else(|| "Invalid SSH public key format".to_string())?;
-    let builder = EventBuilder::new(Kind::Custom(52), public_key)
-        .tag(Tag::custom("title",
-            vec![title.to_string()],
-        ))
-        .tag(Tag::custom("fingerprint",
-            vec![fingerprint],
-        ));
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    Ok(event_id)
+    let builder = EventBuilder::new(Kind::Custom(52), public_key.trim())
+        .tag(Tag::custom("title", [title.trim()]))
+        .tag(Tag::custom("fingerprint", [fingerprint]))
+        .tag(Tag::custom("alt", [format!("SSH public key: {}", title.trim())]));
+    let event = publish_code_event(builder, &[], QueueEventType::GitHosting).await?;
+    Ok(event.id)
 }
+
 /// Compute an SSH fingerprint from an OpenSSH public key string.
-///
-/// Expects format: `ssh-rsa AAAA... comment`
-/// Returns `Some("SHA256:<base64hash>")` or `None` if parsing fails.
 fn compute_ssh_fingerprint(public_key: &str) -> Option<String> {
     use base64::Engine;
     use sha2::Digest;
@@ -114,24 +100,18 @@ fn compute_ssh_fingerprint(public_key: &str) -> Option<String> {
         .ok()?;
     let hash = sha2::Sha256::digest(&key_data);
     let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash);
-    Some(format!("SHA256:{}", encoded))
+    Some(format!("SHA256:{encoded}"))
 }
-/// Delete an SSH key by publishing a deletion event
+
+/// Delete an SSH key by publishing a NIP-09 deletion event (`e` + `k = 52`)
 pub async fn delete_ssh_key(event_id: EventId) -> Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".into());
-    }
     use nostr::nips::nip09::EventDeletionRequest;
     let request = EventDeletionRequest::new()
         .id(event_id)
         .reason("SSH key deleted");
-    let builder = request.into_event_builder();
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let builder = request
+        .into_event_builder()
+        .tag(Tag::custom("k", ["52"]));
+    publish_code_event(builder, &[], QueueEventType::GitHosting).await?;
     Ok(())
 }

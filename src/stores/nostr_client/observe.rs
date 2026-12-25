@@ -16,9 +16,7 @@
 //! Status: primitive landed, first consumer wiring (plan: video_card
 //! interaction counts / notification badge) is the Phase 6 follow-up and
 //! needs live `dx serve` validation of the live-refresh path.
-#![allow(dead_code)] // plan phase 6: first consumer wiring pending
 use std::sync::Arc;
-use std::time::Duration;
 
 use nostr::filter::Filter;
 use nostr_sdk::client::Client;
@@ -34,13 +32,24 @@ const REQUERY_DEBOUNCE_MS: u64 = 200;
 /// Guard for an observation: holds the live subscription that drives
 /// re-queries. Drop (or `shutdown`) to stop observing; the DB data stays.
 pub struct ObserveGuard {
-    sub: SpawnedSubscription,
+    sub: Option<SpawnedSubscription>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ObserveGuard {
-    #[allow(dead_code)] // first consumer wiring is plan phase 6 follow-up
-    pub async fn shutdown(self) {
-        self.sub.shutdown().await;
+    pub async fn shutdown(mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(sub) = self.sub.take() {
+            sub.shutdown().await;
+        }
+    }
+}
+
+impl Drop for ObserveGuard {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -93,66 +102,88 @@ pub async fn observe_with_client(
     // are app-lifetime: one standing REQ, relay load bounded by the
     // single-subscription footprint, the DB keeps whatever arrives.
     let db_client = client.clone();
-    // Trailing-edge debounce state: a shared "signal pending" flag
-    // collapses bursts — without it every matching event spawned its own
-    // task and its own full DB re-query (a negentropy sync delivering N
-    // events meant N simultaneous main-thread queries).
-    #[allow(clippy::arc_with_non_send_sync)] // dispatcher-safe callback shape
-    let requery_pending: Arc<std::sync::atomic::AtomicBool> =
-        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Separate `running`, `dirty`, and `cancelled` flags:
+    // - `dirty` marks that at least one matching event arrived since the last DB read
+    // - `running` guarantees at most ONE debounce loop executes at any time
+    // - `cancelled` stops in-flight tasks immediately when `ObserveGuard` drops/shuts down
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[allow(clippy::arc_with_non_send_sync)] // dispatcher-safe callback shape
     let on_event: OnEvent = {
         let db_client = db_client.clone();
-        let requery_pending = requery_pending.clone();
+        let running = running.clone();
+        let dirty = dirty.clone();
+        let cancelled = cancelled.clone();
         Arc::new(std::sync::Mutex::new(Box::new(
             move |_event: &nostr::event::Event| {
                 use std::sync::atomic::Ordering;
-                // Record the signal; ensure exactly ONE debounce task is in
-                // flight per guard (bursts collapse into one re-query).
-                if !requery_pending.swap(true, Ordering::AcqRel) {
-                    let db_client = db_client.clone();
-                    let on_events = on_events.clone();
-                    let make_query = make_query.clone();
-                    let pending = requery_pending.clone();
-                    dioxus::prelude::spawn(async move {
-                        loop {
-                            crate::platform::timer::sleep_ms(
-                                REQUERY_DEBOUNCE_MS as u32,
-                            )
-                            .await;
-                            if !pending.load(std::sync::atomic::Ordering::Acquire) {
-                                // No signal since the last query — quiescent.
-                                break;
-                            }
-                            // Consume this round's signals; anything that
-                            // arrives during the query restarts the window
-                            // on the next iteration.
-                            pending.store(false, std::sync::atomic::Ordering::Release);
-                            let filter = make_query();
-                            match db_client.database().query(filter).await {
-                                Ok(events) => on_events(events.into_iter().collect()),
-                                Err(e) => log::debug!("observe: re-query failed: {e}"),
-                            }
-                        }
-                    });
+                if cancelled.load(Ordering::Acquire) {
+                    return;
                 }
+                dirty.store(true, Ordering::Release);
+                if running.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let db_client = db_client.clone();
+                let on_events = on_events.clone();
+                let make_query = make_query.clone();
+                let running = running.clone();
+                let dirty = dirty.clone();
+                let cancelled = cancelled.clone();
+                dioxus::prelude::spawn(async move {
+                    loop {
+                        crate::platform::timer::sleep_ms(REQUERY_DEBOUNCE_MS as u32).await;
+                        if cancelled.load(Ordering::Acquire) {
+                            running.store(false, Ordering::Release);
+                            break;
+                        }
+                        if !dirty.swap(false, Ordering::AcqRel) {
+                            running.store(false, Ordering::Release);
+                            // Re-check `dirty` after clearing `running` to close
+                            // the race where an event arrived between swap(false)
+                            // and running.store(false).
+                            if dirty.load(Ordering::Acquire)
+                                && !cancelled.load(Ordering::Acquire)
+                                && !running.swap(true, Ordering::AcqRel)
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        let filter = make_query();
+                        match db_client.database().query(filter).await {
+                            Ok(events) => {
+                                if !cancelled.load(Ordering::Acquire) {
+                                    on_events(events.into_iter().collect());
+                                }
+                            }
+                            Err(e) => log::debug!("observe: re-query failed: {e}"),
+                        }
+                    }
+                });
             },
         )))
     };
 
+    let cancelled_for_sub = cancelled.clone();
     let sub = spawn_subscription_forever(
         client,
         SubTarget::Auto(sub_filter),
         // None: no auto-close (see above).
         None,
-        // Lifecycle is the guard's; no per-event stale check.
         #[allow(clippy::arc_with_non_send_sync)]
-        Arc::new(std::sync::Mutex::new(Box::new(|| false))),
+        Arc::new(std::sync::Mutex::new(Box::new(move || {
+            cancelled_for_sub.load(std::sync::atomic::Ordering::Acquire)
+        }))),
         on_event,
     )
     .await?;
 
-    Ok(ObserveGuard { sub })
+    Ok(ObserveGuard {
+        sub: Some(sub),
+        cancelled,
+    })
 }
 
 #[cfg(test)]
@@ -164,6 +195,7 @@ mod tests {
     async fn observe_initial_read_emits_db_results() {
         use nostr::event::{EventBuilder, FinalizeEvent, Kind};
         use nostr::key::Keys;
+        use std::time::Duration;
 
         let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
@@ -213,7 +245,6 @@ mod tests {
         );
     }
 
-    #[allow(dead_code)] // live-refresh path doc: requires the app Dioxus runtime
     async fn _observe_full_path_needs_app_runtime() {
         // The full observe_with_client (live subscription + debounced
         // re-queries) requires the app's Dioxus runtime for

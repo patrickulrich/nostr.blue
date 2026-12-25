@@ -30,24 +30,24 @@ static REACTIONS: &[(&str, &str)] = &[
 pub fn NestReactions(props: NestReactionsProps) -> Element {
     let floating_reactions = use_signal(Vec::<(String, f64, u32)>::new);
     let reaction_counter = use_signal(|| 0u32);
-    let seen_reaction_ids = use_hook(std::collections::HashSet::<nostr::event::EventId>::new);
+    let mut seen_reaction_ids =
+        use_signal(std::collections::HashSet::<nostr::event::EventId>::new);
 
     // Incoming reactions (kind 7 tagged with the room's `a` coordinate) from
     // other users. Our own sends already render an optimistic local float,
     // so self-echo from relays is skipped; events are deduped by id (multiple
     // relays echo the same reaction). The `since` bound is pinned once per
-    // mount so the filter stays PartialEq-stable across re-renders — the
-    // parent re-renders on every 100ms level tick and a fresh `Timestamp::now()`
-    // would trigger constant resubscription.
+    // mount so the filter stays PartialEq-stable across re-renders.
     {
         let coordinate = props.room_coordinate.clone();
         let relay_urls = props.relay_urls.clone();
         let mut floats = floating_reactions;
         let mut counter = reaction_counter;
-        let mut seen = seen_reaction_ids;
         let my_pk = crate::stores::auth_store::get_pubkey().unwrap_or_default();
-        let since_ts = use_hook(nostr::types::time::Timestamp::now);
-        let reaction_filter = if coordinate.is_empty() {
+        let since_ts = crate::hooks::use_pinned_since(coordinate.clone());
+        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let reaction_filter = if coordinate.is_empty() || (has_signer && !relays_applied) {
             None
         } else {
             Some(
@@ -69,10 +69,10 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
                 if event.kind.as_u16() != 7 {
                     return;
                 }
-                if !my_pk.is_empty() && event.pubkey.to_hex() == my_pk {
+                if !my_pk.is_empty() && event.pubkey.to_hex().eq_ignore_ascii_case(&my_pk) {
                     return;
                 }
-                if !seen.insert(event.id) {
+                if !seen_reaction_ids.write().insert(event.id) {
                     return;
                 }
                 let emoji: String =
@@ -108,6 +108,7 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
     }
 
     let coord = props.room_coordinate.clone();
+    let relays_for_send = props.relay_urls.clone();
 
     rsx! {
         div { class: "relative",
@@ -116,6 +117,7 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
                     {
                         let emoji = emoji.to_string();
                         let coord = coord.clone();
+                        let relays = relays_for_send.clone();
                         rsx! {
                             button {
                                 class: "w-10 h-10 rounded-full bg-muted hover:bg-accent flex items-center justify-center text-lg transition active:scale-90",
@@ -123,10 +125,11 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
                                     let emoji_for_send = emoji.clone();
                                     let emoji_for_float = emoji.clone();
                                     let coord = coord.clone();
+                                    let relays = relays.clone();
                                     let mut counter = reaction_counter;
                                     let mut floats = floating_reactions;
                                     spawn(async move {
-                                        let _ = send_reaction(&coord, &emoji_for_send).await;
+                                        let _ = send_reaction(&coord, &emoji_for_send, &relays).await;
                                     });
                                     let id = *counter.read();
                                     counter.set(id + 1);
@@ -154,18 +157,22 @@ pub fn NestReactions(props: NestReactionsProps) -> Element {
     }
 }
 
-async fn send_reaction(room_coordinate: &str, emoji: &str) -> Result<(), String> {
+async fn send_reaction(
+    room_coordinate: &str,
+    emoji: &str,
+    relay_urls: &[String],
+) -> Result<(), String> {
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in required to react".to_string());
+    }
     let _pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let tags = vec![
-        nostr::event::Tag::custom("a",
-            [room_coordinate],
-        ),
-    ];
+    let tags = vec![nostr::event::Tag::custom("a", [room_coordinate])];
     let builder =
         nostr::event::EventBuilder::new(nostr::event::Kind::Reaction, emoji).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
+    crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("nest-reaction".to_string()),
+        relay_urls,
     )
     .await?;
     Ok(())

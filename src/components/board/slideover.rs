@@ -6,7 +6,7 @@ use super::item_card::PinCard;
 use super::item_selector::PinToBoardModal;
 use super::pin_menu::PinToBoardRequest;
 use crate::components::icons::PinIcon;
-use crate::components::{ConfirmModal, ZapModal};
+use crate::components::{ConfirmModal, Sheet, SheetContent, SheetSide, SheetTitle, ZapModal};
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::stores::auth_store;
@@ -32,6 +32,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
     let author_pubkey = board.pubkey.clone();
     let board_for_delete = board.clone();
     let board_a_tag = board.a_tag.clone();
+    let board_a_tag_for_pins = board.a_tag.clone();
     let mut pins = use_signal(Vec::<Pin>::new);
     let mut pins_loading = use_signal(|| true);
     let mut pins_error = use_signal(|| None::<String>);
@@ -191,41 +192,25 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
     }
     let pin_count = pins.read().len();
     rsx! {
-        div {
-            class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm transition-opacity duration-200",
-            onclick: move |_| on_close.call(()),
-        }
-        div {
-            class: "fixed inset-y-0 right-0 z-50 w-full max-w-5xl bg-background shadow-2xl
-                    transform transition-transform duration-500 ease-in-out overflow-hidden",
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-labelledby": "slideover-title",
-            tabindex: "-1",
-            onclick: move |e| e.stop_propagation(),
-            onmounted: move |evt| {
-                #[cfg(feature = "web")]
-                {
-                    if let Some(element) = evt.data().downcast::<web_sys::Element>() {
-                        crate::platform::dom::focus_element(element);
-                    }
-                }
-                #[cfg(not(feature = "web"))]
-                let _ = evt;
-            },
-            onkeydown: move |evt: KeyboardEvent| {
-                if evt.key() == Key::Escape {
+        Sheet {
+            open: true,
+            on_open_change: move |next: bool| {
+                if !next {
                     on_close.call(());
                 }
             },
-            div { class: "h-full overflow-y-auto",
-                div { class: "sticky top-0 z-10 bg-background/95 backdrop-blur-sm border-b border-border",
-                    div { class: "px-4 py-3 flex items-center justify-between",
-                        h2 {
-                            id: "slideover-title",
-                            class: "text-lg font-bold truncate",
-                            "{title}"
-                        }
+            SheetContent {
+                side: SheetSide::Right,
+                class: "p-0 overflow-hidden bg-background shadow-2xl border-l border-border".to_string(),
+                style: "width: min(64rem, 100vw); gap: 0;",
+                div { class: "h-full overflow-y-auto scrollbar-minimal",
+                    div { class: "sticky top-0 z-10 bg-background/95 backdrop-blur-sm border-b border-border",
+                        div { class: "px-4 py-3 flex items-center justify-between",
+                            SheetTitle {
+                                id: "slideover-title",
+                                class: "text-lg font-bold truncate",
+                                "{title}"
+                            }
                         div { class: "flex items-center gap-2",
                             button {
                                 class: "p-2 rounded-lg hover:bg-muted transition",
@@ -380,6 +365,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                             key: "{pin.event_id}",
                                             pin: pin.clone(),
                                             is_owner: pin_is_owner,
+                                            current_board_a_tag: Some(board_a_tag_for_pins.clone()),
                                             on_delete: handle_pin_deleted,
                                             on_pin_to_board: move |req: PinToBoardRequest| {
                                                 pin_to_board_request.set(Some(req));
@@ -388,6 +374,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -435,6 +422,9 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                 reference: req.reference.clone(),
                 content_type: req.content_type.clone(),
                 title: req.title.clone(),
+                image: req.image.clone(),
+                geo: req.geo,
+                domain_preset: req.domain_preset,
                 on_close: move |_| pin_to_board_request.set(None),
             }
         }

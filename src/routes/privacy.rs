@@ -1,9 +1,27 @@
+use crate::components::icons::ArrowLeftIcon;
+use crate::components::PublishQueueIndicator;
+use crate::routes::Route;
 use dioxus::prelude::*;
 #[component]
 pub fn Privacy() -> Element {
     rsx! {
-        div { class: "max-w-4xl mx-auto px-6 py-12",
-            h1 { class: "text-4xl font-bold mb-8", "Privacy Policy" }
+        div { class: "min-h-screen",
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-xl border-b border-border",
+                div { class: "max-w-4xl mx-auto px-4 sm:px-6 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        Link {
+                            to: Route::About {},
+                            aria_label: "Back to About",
+                            class: "p-2 -ml-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                        }
+                        span { class: "text-base sm:text-lg font-bold text-foreground truncate", "Privacy Policy" }
+                    }
+                    PublishQueueIndicator {}
+                }
+            }
+            div { class: "max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-10",
+                h1 { class: "text-3xl sm:text-4xl font-bold mb-6", "Privacy Policy" }
             div { class: "prose dark:prose-invert max-w-none space-y-6",
                 p { class: "text-lg text-muted-foreground", "Last updated: May 18, 2026" }
                 section { class: "space-y-4",
@@ -222,8 +240,8 @@ pub fn Privacy() -> Element {
                             "PPQ (api.ppq.ai) or any custom OpenAI-compatible or Anthropic-compatible provider you configure. Your chat messages, conversation history, and any data fetched by AI tools (such as Nostr events from your relays) are sent to the AI provider you select. PPQ account credentials (a created account key, an imported Credit ID, or a managed API key) are stored locally and synced only through your encrypted Nostr preferences. If you enable NWC auto-topup with PPQ, your NWC wallet connection URI is shared with PPQ's servers."
                         }
                         li {
-                            strong { "Geocoding Services (Web Only): " }
-                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address."
+                            strong { "Maps and location services: " }
+                            "Location search queries are sent to Photon (komoot.io) and Nominatim (openstreetmap.org) when you use location features. Results are cached locally. These services receive your search terms and IP address. OpenFreeMap, OpenStreetMap or your chosen map server receives tile requests for the visible area. Offline .pmtiles map packs you import or download are stored locally on your device and rendered with zero network tile requests when selected as your basemap. Directions send the start and destination to Valhalla, OSRM or your chosen server. Sharing a location sends it to the app you select. Place searches send approximate map areas to Nostr relays. The Places directory sends nearby areas and categories to Overpass and searches to Nominatim. BTCMap or your configured provider receives area and merchant searches, requests for details, nearby communities, comments and images. Bitcoin pins are cached on this device. Connecting to BTCMap shares your public key and a signed NIP-98 request. Your session is stored in secure storage and cleared on logout. If you contribute, BTCMap receives the saves, reports, photos, listings, comments or boost orders you submit. Public place guides, reviews and tips can reveal locations to relay readers. Camera searches send the visible area to Overpass unless you configure a mirror. Radar requests tiles from Iowa Environmental Mesonet, RainViewer or your chosen provider."
                         }
                         li {
                             strong { "Wavlake: " }
@@ -249,7 +267,7 @@ pub fn Privacy() -> Element {
                         li { "The Android app uses Google Play Services (CredentialManager and AuthorizationClient) for Google Sign-In when you use the cloud backup feature" }
                     }
                     p {
-                        "Based on the current Android manifest, nostr.blue does not request location, contacts, camera, or microphone permissions on Android."
+                        "Android may request approximate or precise location for location features, camera access for scanning, and microphone access for recording. You can search or set a starting point on the map without granting location access."
                     }
                 }
                 section { class: "space-y-4",
@@ -341,6 +359,7 @@ pub fn Privacy() -> Element {
                     }
                 }
             }
+        }
         }
     }
 }

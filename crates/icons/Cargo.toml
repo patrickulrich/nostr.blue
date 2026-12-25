@@ -1,0 +1,11 @@
+[package]
+name = "nostrblue-icons"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Reusable SVG icon components for nostr.blue"
+license = "MIT"
+
+[dependencies]
+dioxus = { workspace = true, features = ["lib"] }

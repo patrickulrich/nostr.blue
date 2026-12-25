@@ -2,17 +2,20 @@
 //!
 //! Functions for transferring tokens between mints via Lightning.
 use super::internal::{create_ephemeral_wallet, get_or_create_wallet};
-use super::mint_mgmt::get_mint_balance;
+use super::lightning::{melt_outcome, MeltOutcome};
+use super::mint_mgmt::get_mint_spendable_balance;
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
 };
-use super::signals::{try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS};
+use super::signals::{
+    add_in_flight_melt_request, persist_in_flight_melt_requests, persist_single_in_flight_request,
+    remove_in_flight_melt_request, try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS,
+};
 use super::types::{
-    ProofData, TokenData, TransferProgress, TransferResult,
-    WalletTokensStoreStoreExt,
+    InFlightMeltRequest, PendingMintQuotesStoreStoreExt, ProofData, TokenData, TransferProgress,
+    TransferResult, WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
-use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
 /// Transfer tokens from one mint to another via Lightning
@@ -46,10 +49,10 @@ pub async fn transfer_between_mints(
         });
         return Err("Amount must be greater than 0".to_string());
     }
-    let source_balance = get_mint_balance(&source_mint);
+    let source_balance = get_mint_spendable_balance(&source_mint);
     if source_balance < amount {
         let error = format!(
-            "Insufficient balance at source mint. Have: {} sats, need: {} sats",
+            "Insufficient spendable balance at source mint. Have: {} sats, need: {} sats",
             source_balance, amount,
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
@@ -57,21 +60,22 @@ pub async fn transfer_between_mints(
         });
         return Err(error);
     }
-    let _source_lock = try_acquire_mint_lock(&source_mint).ok_or_else(|| {
-        let error = format!(
-            "Another operation is in progress for source mint: {}",
-            source_mint,
-        );
+    // Acquire per-mint locks in canonical sorted order so concurrent
+    // opposite-direction transfers do not fail spuriously.
+    let (first_mint, second_mint) = if source_mint < target_mint {
+        (&source_mint, &target_mint)
+    } else {
+        (&target_mint, &source_mint)
+    };
+    let _first_lock = try_acquire_mint_lock(first_mint).ok_or_else(|| {
+        let error = format!("Another operation is in progress for mint: {}", first_mint);
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
         error
     })?;
-    let _target_lock = try_acquire_mint_lock(&target_mint).ok_or_else(|| {
-        let error = format!(
-            "Another operation is in progress for target mint: {}",
-            target_mint,
-        );
+    let _second_lock = try_acquire_mint_lock(second_mint).ok_or_else(|| {
+        let error = format!("Another operation is in progress for mint: {}", second_mint);
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
@@ -90,7 +94,37 @@ pub async fn transfer_between_mints(
             });
             error
         })?;
+    let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)
+        .inspect_err(|e| {
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed { error: e.clone() });
+        })?;
+    if let Err(e) =
+        crate::utils::bolt11::validate_invoice(&mint_quote.request, invoice_expectation)
+    {
+        let error = format!("Target mint returned invalid invoice: {}", e);
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
     log::info!("Mint quote created: {}", mint_quote.id);
+    // Register target mint quote immediately so recovery can claim paid quotes
+    // if polling times out or the app crashes after source melt settles.
+    let pending_mint_quote = super::types::MintQuoteInfo::from_cdk(&mint_quote, target_mint.clone());
+    super::signals::PENDING_MINT_QUOTES
+        .resolve()
+        .data()
+        .write()
+        .push(pending_mint_quote);
+    if let Err(e) = super::events::publish_quote_event(
+        &mint_quote.id,
+        &target_mint,
+        14,
+    )
+    .await
+    {
+        log::warn!("Failed to publish NIP-60 kind-7374 for transfer target quote: {}", e);
+    }
     log::info!("Creating melt quote at source mint");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMeltQuote);
     let source_wallet = get_or_create_wallet(&source_mint).await?;
@@ -104,8 +138,25 @@ pub async fn transfer_between_mints(
             });
             error
         })?;
+    if u64::from(melt_quote.amount) != amount {
+        let error = format!(
+            "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
+            amount,
+            u64::from(melt_quote.amount)
+        );
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
     let fee_estimate = u64::from(melt_quote.fee_reserve);
-    let total_needed = amount + fee_estimate;
+    let total_needed = amount.checked_add(fee_estimate).ok_or_else(|| {
+        let error = "Transfer amount + fee overflow".to_string();
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        error
+    })?;
     log::info!(
         "Melt quote created: {}, fee reserve: {} sats",
         melt_quote.id,
@@ -131,10 +182,13 @@ pub async fn transfer_between_mints(
     log::info!("Preparing proofs for melt");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Melting);
     let (all_proofs, event_ids_to_delete) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
-        let mint_tokens: Vec<_> = tokens.iter().filter(|t| t.mint == source_mint).collect();
+        let mint_tokens: Vec<_> = tokens
+            .iter()
+            .filter(|t| super::utils::mint_matches(&t.mint, &source_mint))
+            .collect();
         let mut all_proofs = Vec::new();
         let mut event_ids = Vec::new();
         for token in &mint_tokens {
@@ -145,25 +199,64 @@ pub async fn transfer_between_mints(
         }
         (all_proofs, event_ids)
     };
+    // Persist crash-recovery record BEFORE `prepare_melt` reserves proofs.
+    let tx_id = format!("transfer_melt_{}", uuid::Uuid::new_v4());
+    let in_flight = InFlightMeltRequest {
+        transaction_id: tx_id.clone(),
+        mint_url: source_mint.clone(),
+        quote_id: melt_quote.id.clone(),
+        proofs_used: all_proofs.iter().map(cdk_proof_to_proof_data).collect(),
+        amount,
+        fee_reserve: fee_estimate,
+        created_at: crate::platform::timestamp::now_secs(),
+    };
+    if let Err(e) = persist_single_in_flight_request(&in_flight).await {
+        let error = format!("Cannot proceed with transfer: failed to persist recovery data: {}", e);
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
+    add_in_flight_melt_request(in_flight);
+
     let wallet_with_proofs = create_ephemeral_wallet(&source_mint, all_proofs).await?;
-    let prepared = wallet_with_proofs.prepare_melt(&melt_quote.id, std::collections::HashMap::new()).await.map_err(|e| {
-        let error = format!("Transfer melt prepare failed: {}", e);
-        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: error.clone(),
-        });
-        error
-    })?;
-    let finalized = prepared.confirm().await.map_err(|e| {
-        let error = format!("Transfer melt confirm failed: {}", e);
-        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: error.clone(),
-        });
-        error
-    })?;
+    let prepared = match wallet_with_proofs
+        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            remove_in_flight_melt_request(&tx_id);
+            let _ = persist_in_flight_melt_requests().await;
+            let error = format!("Transfer melt prepare failed: {}", e);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+    };
+    let finalized = match prepared.confirm().await {
+        Ok(f) => f,
+        Err(e) => {
+            if melt_outcome(&source_mint, &melt_quote.id).await == MeltOutcome::Settled {
+                remove_in_flight_melt_request(&tx_id);
+                let _ = persist_in_flight_melt_requests().await;
+            }
+            let error = format!("Transfer melt confirm failed: {}", e);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+    };
     let paid = finalized.state() == cdk::nuts::MeltQuoteState::Paid;
     let fee_paid = u64::from(finalized.fee_paid());
     log::info!("Melt result: paid={}, fee_paid={} sats", paid, fee_paid);
     if !paid {
+        if melt_outcome(&source_mint, &melt_quote.id).await == MeltOutcome::Settled {
+            remove_in_flight_melt_request(&tx_id);
+            let _ = persist_in_flight_melt_requests().await;
+        }
         let error = "Lightning payment failed".to_string();
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
@@ -174,6 +267,85 @@ pub async fn transfer_between_mints(
         .get_unspent_proofs()
         .await
         .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
+    // Immediately reconcile source mint state (local + NIP-60) right after the
+    // source melt confirms, BEFORE polling target mint, so a polling timeout or
+    // transient error at the target never strands source change proofs or leaves
+    // spent source token events undeleted.
+    let mut source_new_event_id: Option<String> = None;
+    if !source_keep_proofs.is_empty() {
+        let proof_data: Vec<ProofData> = source_keep_proofs
+            .iter()
+            .map(cdk_proof_to_proof_data)
+            .collect();
+        match super::events::publish_token_event(
+            &source_mint,
+            "sat",
+            &proof_data,
+            event_ids_to_delete.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(event_id) => {
+                source_new_event_id = Some(event_id);
+                log::info!("Queued source token event: {:?}", source_new_event_id);
+            }
+            Err(e) => {
+                log::warn!("Failed to publish source change token event after melt: {}", e);
+            }
+        }
+    }
+    // Never delete prior NIP-60 token events from relays unless either no change
+    // proofs remain OR the replacement token event was published cleanly.
+    if !event_ids_to_delete.is_empty()
+        && (source_new_event_id.is_some() || source_keep_proofs.is_empty())
+    {
+        let deleted: Vec<EventId> = event_ids_to_delete
+            .iter()
+            .filter_map(|id| EventId::parse(id).ok())
+            .collect();
+        if !deleted.is_empty()
+            && let Err(queue_err) = super::events::publish_deletion_request(&deleted, "").await {
+                log::warn!("Failed to queue transfer source deletion event: {}", queue_err);
+            }
+    }
+    // Source melt reconciled; clear in-flight recovery record.
+    remove_in_flight_melt_request(&tx_id);
+    if let Err(persist_err) = persist_in_flight_melt_requests().await {
+        log::warn!(
+            "Failed to persist transfer in-flight melt cleanup for tx_id={}: {}",
+            tx_id,
+            persist_err
+        );
+    }
+    {
+        let store = WALLET_TOKENS.resolve();
+        let mut data = store.data();
+        let mut tokens = data.write();
+        tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
+        if !source_keep_proofs.is_empty() {
+            let proof_data: Vec<ProofData> = source_keep_proofs
+                .iter()
+                .map(cdk_proof_to_proof_data)
+                .collect();
+            let event_id = source_new_event_id.clone().unwrap_or_else(|| {
+                format!(
+                    "pending_{}",
+                    uuid::Uuid::new_v4(),
+                )
+            });
+            tokens.push(TokenData {
+                event_id: event_id.clone(),
+                mint: source_mint.clone(),
+                unit: "sat".to_string(),
+                proofs: proof_data.clone(),
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+            register_proofs_in_event_map(&event_id, &proof_data);
+        }
+    }
+    super::proofs::rebuild_proof_event_map();
+    super::signals::update_wallet_balances();
     log::info!("Payment sent, waiting for mint quote to be paid");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::WaitingForPayment);
     let max_attempts = 60;
@@ -226,84 +398,45 @@ pub async fn transfer_between_mints(
         amount_received,
         target_proofs.len()
     );
-    super::events::wallet_signer().await?;
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    let mut source_new_event_id: Option<String> = None;
-    if !source_keep_proofs.is_empty() {
-        let proof_data: Vec<ProofData> = source_keep_proofs
-            .iter()
-            .map(cdk_proof_to_proof_data)
-            .collect();
-        let event_id = super::events::publish_token_event(
-            &source_mint,
-            "sat",
-            &proof_data,
-            event_ids_to_delete.clone(),
-            None,
-        )
-        .await?;
-        source_new_event_id = Some(event_id.clone());
-        log::info!("Queued source token event: {:?}", source_new_event_id);
-    } else if !event_ids_to_delete.is_empty() {
-        let deleted: Vec<EventId> = event_ids_to_delete
-            .iter()
-            .filter_map(|id| EventId::parse(id).ok())
-            .collect();
-        super::events::publish_deletion_request(&deleted, "").await.map_err(|queue_err| {
-            format!("Failed to queue transfer deletion event for retry: {}", queue_err)
-        })?;
-    }
-    let target_new_event_id: String = {
-        let proof_data: Vec<ProofData> =
-            target_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        let event_id =
-            super::events::publish_token_event(&target_mint, "sat", &proof_data, vec![], None)
-                .await?;
-        log::info!("Queued target token event: {}", event_id);
-        event_id
-    };
+    let target_proof_data: Vec<ProofData> =
+        target_proofs.iter().map(cdk_proof_to_proof_data).collect();
+    // Never abort after target proofs are minted; fall back to a `pending_*`
+    // placeholder so `WALLET_TOKENS` reflects the funds and orphan sync retries NIP-60.
+    let target_event_id: String =
+        match super::events::publish_token_event(&target_mint, "sat", &target_proof_data, vec![], None)
+            .await
+        {
+            Ok(event_id) => {
+                log::info!("Queued target token event: {}", event_id);
+                event_id
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to publish NIP-60 target token event after transfer mint ({} sats): {}. Recording pending placeholder for orphan sync.",
+                    amount_received,
+                    e
+                );
+                format!("pending_{}", uuid::Uuid::new_v4())
+            }
+        };
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
-        tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
-        if !source_keep_proofs.is_empty() {
-            let proof_data: Vec<ProofData> = source_keep_proofs
-                .iter()
-                .map(cdk_proof_to_proof_data)
-                .collect();
-            let event_id = source_new_event_id.unwrap_or_else(|| {
-                format!(
-                    "local-{}-src-{:08x}",
-                    chrono::Utc::now().timestamp_millis(),
-                    rand::random::<u32>(),
-                )
-            });
-            tokens.push(TokenData {
-                event_id: event_id.clone(),
-                mint: source_mint.clone(),
-                unit: "sat".to_string(),
-                proofs: proof_data.clone(),
-                created_at: chrono::Utc::now().timestamp() as u64,
-            });
-            register_proofs_in_event_map(&event_id, &proof_data);
-        }
-        let target_proof_data: Vec<ProofData> =
-            target_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        let target_event_id = target_new_event_id.clone();
         tokens.push(TokenData {
             event_id: target_event_id.clone(),
             mint: target_mint.clone(),
             unit: "sat".to_string(),
             proofs: target_proof_data.clone(),
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         });
         register_proofs_in_event_map(&target_event_id, &target_proof_data);
     }
+    super::signals::PENDING_MINT_QUOTES
+        .resolve()
+        .data()
+        .write()
+        .retain(|q| q.quote_id != mint_quote.id);
     super::signals::update_wallet_balances();
     let amount_sent = amount + fee_paid;
     let result = TransferResult {
@@ -352,13 +485,25 @@ pub async fn estimate_transfer_fees(
         .mint_quote(cdk::nuts::PaymentMethod::BOLT11, Some(Amount::from(amount)), None, None)
         .await
         .map_err(|e| format!("Failed to create mint quote: {}", e))?;
+    let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)?;
+    crate::utils::bolt11::validate_invoice(&mint_quote.request, invoice_expectation)
+        .map_err(|e| format!("Target mint returned invalid invoice: {}", e))?;
     let source_wallet = get_or_create_wallet(&source_mint).await?;
     let melt_quote = source_wallet
         .melt_quote(cdk::nuts::PaymentMethod::BOLT11, mint_quote.request.clone(), None, None)
         .await
         .map_err(|e| format!("Failed to create melt quote: {}", e))?;
+    if u64::from(melt_quote.amount) != amount {
+        return Err(format!(
+            "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
+            amount,
+            u64::from(melt_quote.amount)
+        ));
+    }
     let fee_estimate = u64::from(melt_quote.fee_reserve);
-    let total_needed = amount + fee_estimate;
+    let total_needed = amount
+        .checked_add(fee_estimate)
+        .ok_or_else(|| "Transfer fee estimate overflow".to_string())?;
     log::info!(
         "Transfer fee estimate: {} sats (total needed: {} sats)",
         fee_estimate,

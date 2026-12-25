@@ -1,322 +1,168 @@
-//! Shop Search - Search marketplace products
+//! Marketplace Search (`/marketplace/search?:q`).
+//!
+//! Combines NIP-50 search relays + local catalog fallback with dynamic
+//! facets, Geohash proximity filtering, Web of Trust toggle, and Product Family cards.
+
+use super::header::{ShopHeader, ShopHubTab};
+use crate::components::icons::SearchIcon;
 use crate::components::shop::{ProductCard, ProductCardSkeleton};
-use crate::routes::Route;
-use crate::stores::shop_store::{
-    filter_products, search_products, sort_products, ProductSortBy, ShopFilterState, CART_ITEMS,
-};
-use crate::utils::nip99::{Product, ProductFormat};
+use crate::hooks::use_stale_guard;
+use crate::stores::social::wot_store::{self, TrustVerdict};
+use crate::stores::{nostr_client, profiles, shop_store};
+use crate::utils::nip99::Product;
 use dioxus::prelude::*;
-/// Product search page
+
+fn is_wot_trusted(pk: &str) -> bool {
+    if !wot_store::is_wot_active() {
+        return true;
+    }
+    let v = wot_store::get_trust_snapshot(pk).verdict(wot_store::configured_min_score());
+    matches!(
+        v,
+        TrustVerdict::SelfUser
+            | TrustVerdict::DirectFollow { .. }
+            | TrustVerdict::SecondHop { .. }
+            | TrustVerdict::Nip85Trusted { .. }
+    )
+}
+
 #[component]
 pub fn ShopSearch(q: String) -> Element {
-    let mut query = use_signal(|| q.clone());
-    let mut products = use_signal(Vec::<Product>::new);
-    let mut loading = use_signal(|| false);
-    let mut has_searched = use_signal(|| !q.is_empty());
-    let mut search_error = use_signal(|| None::<String>);
-    let mut min_price = use_signal(|| None::<u64>);
-    let mut max_price = use_signal(|| None::<u64>);
-    let mut category_filter = use_signal(String::new);
-    let mut digital_only = use_signal(|| false);
-    let mut physical_only = use_signal(|| false);
-    let mut show_filters = use_signal(|| false);
-    let mut sort_by = use_signal(|| ProductSortBy::Newest);
-    let initial_query = q.clone();
-    use_effect(move || {
-        if !initial_query.is_empty() {
-            let q = initial_query.clone();
-            spawn(async move {
-                loading.set(true);
-                search_error.set(None);
-                match search_products(&q, 50).await {
-                    Ok(p) => products.set(p),
-                    Err(e) => {
-                        log::error!("Search failed: {}", e);
-                        search_error.set(Some(format!("Search failed: {}", e)));
-                    }
-                }
-                loading.set(false);
+    let mut query = use_signal(move || q);
+    let mut results = use_signal(Vec::<Product>::new);
+    let mut loading = use_signal(|| true);
+    let mut wot_only = use_signal(|| false);
+    let mut geohash_filter = use_signal(|| Option::<(String, String)>::None);
+    let mut sort_by = use_signal(|| shop_store::ProductSortBy::FreshDiverse);
+    let load_guard = use_stale_guard();
+
+    let active_q = query.read().clone();
+    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+    use_effect(use_reactive((&client_ready, &active_q), move |(ready, q_str): (bool, String)| {
+        if !ready {
+            return;
+        }
+        let stamp = load_guard.bump();
+        loading.set(true);
+        spawn(async move {
+            spawn(async {
+                crate::services::btc_price::ensure_prices_fresh().await;
             });
-        }
-    });
-    let filter_state = {
-        let cat = category_filter.read();
-        let digital = *digital_only.read();
-        let physical = *physical_only.read();
-        ShopFilterState {
-            min_price_sats: *min_price.read(),
-            max_price_sats: *max_price.read(),
-            category: if cat.is_empty() {
-                None
+            let trimmed = q_str.trim().to_string();
+            let fetched = if trimmed.is_empty() {
+                shop_store::fetch_all_products().await
             } else {
-                Some(cat.clone())
-            },
-            format: if digital {
-                Some(ProductFormat::Digital)
-            } else if physical {
-                Some(ProductFormat::Physical)
-            } else {
-                None
-            },
-            ..Default::default()
-        }
-    };
-    let filtered_products = {
-        let prods = products.read();
-        let sort = *sort_by.read();
-        let mut filtered = filter_products(&prods, &filter_state);
-        sort_products(&mut filtered, sort);
-        filtered
-    };
-    let cart_count = CART_ITEMS.read().len();
-    rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1", "Search" }
-                    button {
-                        class: if *show_filters.read() { "p-2 bg-blue-500 text-white rounded-full transition" } else { "p-2 hover:bg-accent rounded-full transition" },
-                        onclick: move |_| {
-                            let current = *show_filters.read();
-                            show_filters.set(!current);
-                        },
-                        crate::components::icons::FilterIcon { class: "w-5 h-5" }
-                    }
-                    Link {
-                        to: Route::ShopCart {},
-                        class: "relative p-2 hover:bg-accent rounded-full transition",
-                        crate::components::icons::ShoppingCartIcon { class: "w-5 h-5" }
-                        if cart_count > 0 {
-                            span { class: "absolute -top-1 -right-1 bg-blue-500 text-white text-xs rounded-full w-5 h-5 flex items-center justify-center",
-                                "{cart_count}"
-                            }
-                        }
-                    }
-                }
-                div { class: "px-4 pb-4",
-                    form {
-                        class: "relative",
-                        onsubmit: move |evt| {
-                            evt.prevent_default();
-                            let q = query.read().clone();
-                            if !q.is_empty() {
-                                has_searched.set(true);
-                                let query_val = q;
-                                spawn(async move {
-                                    loading.set(true);
-                                    search_error.set(None);
-                                    match search_products(&query_val, 50).await {
-                                        Ok(p) => products.set(p),
-                                        Err(e) => {
-                                            log::error!("Search failed: {}", e);
-                                            search_error.set(Some(format!("Search failed: {}", e)));
-                                        }
-                                    }
-                                    loading.set(false);
-                                });
-                            }
-                        },
-                        input {
-                            class: "w-full pl-10 pr-4 py-3 bg-muted rounded-lg outline-hidden focus:ring-2 focus:ring-blue-500",
-                            placeholder: "Search products...",
-                            r#type: "text",
-                            value: "{query}",
-                            oninput: move |e| query.set(e.value()),
-                        }
-                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            crate::components::icons::SearchIcon { class: "w-5 h-5" }
-                        }
-                        button {
-                            r#type: "submit",
-                            class: "absolute right-2 top-1/2 -translate-y-1/2 px-4 py-1 bg-blue-500 hover:bg-blue-600 text-white rounded-full text-sm font-medium transition",
-                            "Search"
-                        }
-                    }
-                }
-                if *show_filters.read() {
-                    div { class: "px-4 pb-4 border-t border-border pt-4 space-y-4",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Sort By" }
-                            div { class: "flex gap-2 flex-wrap",
-                                for option in [
-                                    ProductSortBy::Newest,
-                                    ProductSortBy::Oldest,
-                                    ProductSortBy::PriceLow,
-                                    ProductSortBy::PriceHigh,
-                                    ProductSortBy::Rating,
-                                    ProductSortBy::Title,
-                                ]
-                                {
-                                    button {
-                                        key: "{option.label()}",
-                                        class: if *sort_by.read() == option { "px-3 py-1 text-sm bg-blue-500 text-white rounded-full" } else { "px-3 py-1 text-sm bg-muted hover:bg-accent rounded-full transition" },
-                                        onclick: move |_| sort_by.set(option),
-                                        "{option.label()}"
-                                    }
-                                }
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Price Range (sats)" }
-                            div { class: "flex items-center gap-2",
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm",
-                                    placeholder: "Min",
-                                    value: if let Some(v) = *min_price.read() { v.to_string() } else { String::new() },
-                                    oninput: move |e| {
-                                        min_price.set(e.value().parse().ok());
-                                    },
-                                }
-                                span { class: "text-muted-foreground", "-" }
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm",
-                                    placeholder: "Max",
-                                    value: if let Some(v) = *max_price.read() { v.to_string() } else { String::new() },
-                                    oninput: move |e| {
-                                        max_price.set(e.value().parse().ok());
-                                    },
-                                }
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Category" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted rounded-lg text-sm",
-                                placeholder: "e.g., electronics, art",
-                                value: "{category_filter}",
-                                oninput: move |e| category_filter.set(e.value()),
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Product Type" }
-                            div { class: "flex gap-4",
-                                label { class: "flex items-center gap-2 cursor-pointer",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "rounded",
-                                        checked: *digital_only.read(),
-                                        onchange: move |e| {
-                                            digital_only.set(e.checked());
-                                            if e.checked() {
-                                                physical_only.set(false);
-                                            }
-                                        },
-                                    }
-                                    span { class: "text-sm", "Digital only" }
-                                }
-                                label { class: "flex items-center gap-2 cursor-pointer",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "rounded",
-                                        checked: *physical_only.read(),
-                                        onchange: move |e| {
-                                            physical_only.set(e.checked());
-                                            if e.checked() {
-                                                digital_only.set(false);
-                                            }
-                                        },
-                                    }
-                                    span { class: "text-sm", "Physical only" }
-                                }
-                            }
-                        }
-                        if min_price.read().is_some() || max_price.read().is_some()
-                            || !category_filter.read().is_empty() || *digital_only.read()
-                            || *physical_only.read()
-                        {
-                            button {
-                                class: "w-full py-2 text-sm text-blue-500 hover:underline",
-                                onclick: move |_| {
-                                    min_price.set(None);
-                                    max_price.set(None);
-                                    category_filter.set(String::new());
-                                    digital_only.set(false);
-                                    physical_only.set(false);
-                                },
-                                "Clear all filters"
-                            }
-                        }
-                    }
-                }
+                shop_store::search_products(&trimmed, 120).await
+            };
+            if load_guard.current() != stamp {
+                return;
             }
-            div { class: "p-4",
-                if *loading.read() {
-                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                        for i in 0..8 {
-                            ProductCardSkeleton { key: "{i}" }
+            if let Ok(list) = fetched {
+                let pks: Vec<String> = list.iter().map(|p| p.pubkey.clone()).take(32).collect();
+                spawn(async move {
+                    let _ = profiles::fetch_profiles_batch(pks).await;
+                });
+                results.set(list);
+            }
+            loading.set(false);
+        });
+    }));
+
+    let families = {
+        let filter_state = shop_store::ShopFilterState {
+            search_query: {
+                let t = query.read().trim().to_string();
+                (!t.is_empty()).then_some(t)
+            },
+            geohash_prefix: geohash_filter.read().as_ref().map(|(g, _)| g.clone()),
+            geohash_precision: 4,
+            wot_only: *wot_only.read(),
+            ..Default::default()
+        };
+        let mut list = shop_store::filter_products_with_wot(
+            &results.read(),
+            &filter_state,
+            Some(is_wot_trusted),
+        );
+        shop_store::sort_products(&mut list, *sort_by.read());
+        shop_store::group_products_into_families(list)
+    };
+
+    rsx! {
+        div { class: "min-h-screen bg-background pb-24",
+            ShopHeader {
+                active_tab: ShopHubTab::Discover,
+                wot_only: Some(*wot_only.read()),
+                on_toggle_wot: Some(EventHandler::new(move |_| wot_only.with_mut(|v| *v = !*v))),
+                around_me_label: geohash_filter.read().as_ref().map(|(_, l)| l.clone()),
+                on_select_geohash: Some(EventHandler::new(move |val| geohash_filter.set(val))),
+                initial_search: query.read().clone(),
+                on_search_change: Some(EventHandler::new(move |val| query.set(val))),
+            }
+
+            div { class: "max-w-6xl mx-auto px-4 py-6 space-y-5",
+                // Mobile search box
+                div { class: "md:hidden relative",
+                    SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" }
+                    input {
+                        r#type: "search",
+                        class: "w-full pl-9 pr-3 py-2.5 rounded-xl border border-border bg-card text-sm",
+                        placeholder: "Search products, stores, tags...",
+                        value: "{query}",
+                        oninput: move |evt| query.set(evt.value()),
+                    }
+                }
+
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    h1 { class: "text-lg font-bold text-foreground",
+                        if query.read().trim().is_empty() {
+                            "Browse Marketplace"
+                        } else {
+                            "Results for \"{query.read().trim()}\""
                         }
                     }
-                } else if let Some(ref err) = *search_error.read() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "⚠️" }
-                        h2 { class: "text-xl font-semibold mb-2 text-destructive",
-                            "Search Failed"
-                        }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: {
-                                let q = query.read().clone();
-                                move |_| {
-                                    let q = q.clone();
-                                    spawn(async move {
-                                        loading.set(true);
-                                        search_error.set(None);
-                                        match search_products(&q, 50).await {
-                                            Ok(p) => products.set(p),
-                                            Err(e) => {
-                                                log::error!("Search failed: {}", e);
-                                                search_error.set(Some(format!("Search failed: {}", e)));
-                                            }
-                                        }
-                                        loading.set(false);
-                                    });
-                                }
+                    div { class: "flex items-center gap-2",
+                        span { class: "text-xs text-muted-foreground", "{families.len()} listings" }
+                        select {
+                            class: "px-2.5 py-1 rounded-lg border border-border bg-card text-xs",
+                            onchange: move |evt| {
+                                let next = match evt.value().as_str() {
+                                    "newest" => shop_store::ProductSortBy::Newest,
+                                    "price_low" => shop_store::ProductSortBy::PriceLow,
+                                    "price_high" => shop_store::ProductSortBy::PriceHigh,
+                                    _ => shop_store::ProductSortBy::FreshDiverse,
+                                };
+                                sort_by.set(next);
                             },
-                            "Try Again"
+                            option { value: "fresh", "Fresh & Diverse" }
+                            option { value: "newest", "Newest" }
+                            option { value: "price_low", "Price: Low → High" }
+                            option { value: "price_high", "Price: High → Low" }
                         }
                     }
-                } else if !*has_searched.read() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "🔍" }
-                        h2 { class: "text-xl font-semibold mb-2", "Search Products" }
-                        p { class: "text-muted-foreground", "Enter a search term to find products" }
-                    }
-                } else if filtered_products.is_empty() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "📭" }
-                        h2 { class: "text-xl font-semibold mb-2", "No Results" }
-                        p { class: "text-muted-foreground mb-4", "No products found for \"{query}\"" }
-                        if min_price.read().is_some() || max_price.read().is_some()
-                            || !category_filter.read().is_empty() || *digital_only.read()
-                            || *physical_only.read()
-                        {
-                            p { class: "text-sm text-muted-foreground", "Try removing some filters" }
+                }
+
+                if *loading.read() && families.is_empty() {
+                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                        for i in 0..8 {
+                            ProductCardSkeleton { key: "sr-skel-{i}" }
                         }
+                    }
+                } else if families.is_empty() {
+                    div { class: "rounded-2xl border border-border bg-card p-12 text-center space-y-2",
+                        SearchIcon { class: "w-9 h-9 text-muted-foreground/50 mx-auto" }
+                        p { class: "text-sm font-semibold text-foreground", "No matching listings found" }
+                        p { class: "text-xs text-muted-foreground", "Try different keywords or relax active location/WoT filters." }
                     }
                 } else {
-                    div { class: "flex items-center justify-between mb-4",
-                        p { class: "text-muted-foreground text-sm",
-                            "{filtered_products.len()} products found"
-                        }
-                    }
-                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                        for product in filtered_products.iter() {
+                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                        for family in families.iter() {
                             ProductCard {
-                                key: "{product.naddr}",
-                                product: product.clone(),
-                                show_add_to_cart: true,
+                                key: "{family.family_key}",
+                                product: family.lowest_price_variant().clone(),
+                                show_merchant: true,
+                                variant_count: family.variant_count(),
+                                from_price_prefix: family.has_price_range(),
                             }
                         }
                     }

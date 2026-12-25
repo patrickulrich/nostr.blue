@@ -5,18 +5,25 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.util.Base64InputStream
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.app.PendingIntent
@@ -27,7 +34,19 @@ import android.util.Rational
 
 import java.util.Locale
 import java.util.UUID
+import java.net.URLDecoder
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import org.json.JSONArray
 import com.nostr.blue.R
+import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -114,21 +133,70 @@ class MainActivity : WryActivity() {
                             pendingOperationEvent = null
                             pendingOperationPackage = null
                             pendingOperationRejected = null
+                            pendingOperationNonce = null
                             intentError = "Signer operation returned mismatched package"
                             Log.e(
                                 TAG,
                                 "Signer operation package mismatch: launched=$launchedSignerPackage returned=$returnedPackage"
                             )
                         } else {
-                            pendingOperationResult = result.data?.getStringExtra("result")
-                            pendingOperationEvent = result.data?.getStringExtra("event")
+                            val rawResultsJson = result.data?.getStringExtra("results")
+                            var matchedResult: String? = null
+                            var matchedEvent: String? = null
+                            var matchedRejected: Boolean? = null
+                            var matchedId: String? = null
+                            if (!rawResultsJson.isNullOrBlank()) {
+                                try {
+                                    val arr = JSONArray(rawResultsJson)
+                                    for (i in 0 until arr.length()) {
+                                        val obj = arr.optJSONObject(i) ?: continue
+                                        val itemId = obj.optString("id", "").takeIf { it.isNotEmpty() }
+                                        if (launchedOperationNonce == null || itemId == launchedOperationNonce) {
+                                            matchedId = itemId
+                                            matchedResult = obj.optString("result", "").takeIf { it.isNotEmpty() }
+                                            matchedEvent = obj.optString("event", "").takeIf { it.isNotEmpty() }
+                                            if (obj.has("rejected")) {
+                                                matchedRejected = obj.optBoolean("rejected", false)
+                                            }
+                                            break
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Failed to parse NIP-55 batched results JSON: ${e.message}")
+                                }
+                            }
+                            val unmatchedBatch = !rawResultsJson.isNullOrBlank()
+                                && launchedOperationNonce != null
+                                && matchedId == null
+                            val echoedNonce = matchedId
+                                ?: result.data?.getStringExtra("nb_nonce")?.takeIf { it.isNotEmpty() }
+                                ?: result.data?.getStringExtra("id")?.takeIf { it.isNotEmpty() }
+                            pendingOperationResult = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedResult ?: result.data?.getStringExtra("result")
+                            }
+                            pendingOperationEvent = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedEvent ?: result.data?.getStringExtra("event")
+                            }
                             pendingOperationPackage = returnedPackage
-                            pendingOperationRejected = if (result.data?.extras?.containsKey("rejected") == true) {
-                                result.data?.getBooleanExtra("rejected", false)
+                            pendingOperationRejected = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedRejected ?: if (result.data?.extras?.containsKey("rejected") == true) {
+                                    result.data?.getBooleanExtra("rejected", false)
+                                } else {
+                                    null
+                                }
+                            }
+                            pendingOperationNonce = if (unmatchedBatch) null else echoedNonce
+                            intentError = if (unmatchedBatch) {
+                                "NIP-55 batched response did not contain matching request id"
                             } else {
                                 null
                             }
-                            intentError = null
                             Log.d(
                                 TAG,
                                 "Signer operation completed: request=$requestType package=${pendingOperationPackage} hasEvent=${pendingOperationEvent != null} hasResult=${pendingOperationResult != null} rejected=$pendingOperationRejected"
@@ -144,10 +212,12 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
                     intentError = errorMsg
                 }
             } finally {
                 activeSignerRequest = null
+                launchedOperationNonce = null
                 intentInFlight = false
             }
         }
@@ -207,6 +277,17 @@ class MainActivity : WryActivity() {
         }
     }
 
+    // Google Drive OAuth consent resolution launcher - registered before STARTED
+    // Used by the `playstore` flavor CloudAuthBridge; harmless no-op on `mobile`.
+    private val driveAuthLauncher: ActivityResultLauncher<IntentSenderRequest> =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            CloudAuthBridge.onAuthIntentResult(result)
+        }
+
+    internal fun launchDriveConsentIntent(request: IntentSenderRequest) {
+        driveAuthLauncher.launch(request)
+    }
+
     // Note: `instance` can be briefly null during Activity recreation (e.g., config
     // changes). Callers like launchGetPublicKey() return "no_instance" so Rust callers
     // should retry or handle gracefully.
@@ -224,20 +305,128 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        handleNotificationIntent(intent)
+        registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val route = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE)?.trim()
+        val token = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE_TOKEN)
+        intent?.removeExtra(EXTRA_INTERNAL_ROUTE)
+        intent?.removeExtra(EXTRA_INTERNAL_ROUTE_TOKEN)
+        if (route.isNullOrEmpty() || token.isNullOrEmpty()) {
+            return
+        }
+        val tokenValid = MessageDigest.isEqual(
+            token.toByteArray(Charsets.UTF_8),
+            internalRouteToken.toByteArray(Charsets.UTF_8)
+        )
+        if (!tokenValid || !isSafeInternalRoute(route)) {
+            Log.w(TAG, "Rejected unauthenticated or invalid internal route intent")
+            return
+        }
+        synchronized(lock) {
+            pendingNotificationRoute = route
+        }
+        try {
+            notifyNotificationRoute(route)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    override fun onStart() {
+        super.onStart()
+        try {
+            notifyAppForegroundChanged(true)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    override fun onStop() {
+        try {
+            notifyAppForegroundChanged(false)
+        } catch (_: UnsatisfiedLinkError) {}
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            notifyTrimMemory(level)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
     override fun onDestroy() {
+        unregisterNetworkCallback()
         synchronized(lock) {
             if (instance === this) {
                 instance = null
             }
         }
+        CloudAuthBridge.onDestroy()
         try {
             unregisterReceiver(pipReceiver)
         } catch (_: Exception) {}
         Log.d(TAG, "MainActivity destroyed, instance cleared")
         super.onDestroy()
+    }
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun pushNetworkSnapshot(cm: ConnectivityManager, network: Network?) {
+        val caps = if (network != null) cm.getNetworkCapabilities(network) else null
+        val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val metered = caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val handle = if (online && network != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            network.networkHandle
+        } else {
+            0L
+        }
+        try {
+            notifyNetworkStateChanged(online, handle, metered)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    private fun registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            pushNetworkSnapshot(cm, cm.activeNetwork)
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    pushNetworkSnapshot(cm, network)
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    pushNetworkSnapshot(cm, network)
+                }
+                override fun onLost(network: Network) {
+                    pushNetworkSnapshot(cm, cm.activeNetwork)
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register network callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        try {
+            val cm = connectivityManager
+            val cb = networkCallback
+            if (cm != null && cb != null) {
+                cm.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Exception) {}
+        networkCallback = null
+        connectivityManager = null
     }
 
     // region PIP (Picture-in-Picture) for Nests
@@ -269,10 +458,13 @@ class MainActivity : WryActivity() {
                 }
                 ACTION_PIP_LEAVE -> {
                     val activity = synchronized(lock) { instance }
-                    activity?.let {
-                        it.setNestActive(false)
-                        it.finish()
+                    activity?.setNestActive(false)
+                    try {
+                        context.stopService(Intent(context, NestForegroundService::class.java))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to stop NestForegroundService on leave", e)
                     }
+                    notifyPipLeaveRequested()
                 }
             }
         }
@@ -350,6 +542,32 @@ class MainActivity : WryActivity() {
         @JvmStatic
         external fun notifyPipMuteToggled()
 
+        @JvmStatic
+        external fun notifyPipLeaveRequested()
+
+        @JvmStatic
+        external fun notifyNetworkStateChanged(online: Boolean, networkHandle: Long, metered: Boolean)
+
+        @JvmStatic
+        external fun notifyAppForegroundChanged(inForeground: Boolean)
+
+        @JvmStatic
+        external fun notifyNotificationRoute(route: String)
+
+        @JvmStatic
+        external fun notifyTrimMemory(level: Int)
+
+        private var pendingNotificationRoute: String? = null
+
+        @JvmStatic
+        fun takePendingNotificationRoute(): String? {
+            synchronized(lock) {
+                val r = pendingNotificationRoute
+                pendingNotificationRoute = null
+                return r
+            }
+        }
+
         private const val TAG = "NIP55"
         private val lock = Any()
 
@@ -376,6 +594,12 @@ class MainActivity : WryActivity() {
 
         @Volatile
         private var pendingOperationRejected: Boolean? = null
+
+        @Volatile
+        private var pendingOperationNonce: String? = null
+
+        @Volatile
+        private var launchedOperationNonce: String? = null
 
         @Volatile
         private var intentError: String? = null
@@ -409,27 +633,30 @@ class MainActivity : WryActivity() {
         private const val REQUEST_NIP44_DECRYPT = "nip44_decrypt"
 
         // NIP-55 permissions requested up front for first-party publish flows.
-        // Anything still outside this set can be approved later through the
-        // same get_public_key intent flow when a sign_event call is rejected.
+        // Includes NIP-59 seal (13), NIP-62 vanish (62), NIP-51 lists
+        // (10001/03/04/06/07/12, 10086..10089), NIP-42 AUTH (22242),
+        // Blossom auth (24242), and NIP-98 HTTP auth (27235).
         private val NIP55_EVENT_KINDS = intArrayOf(
-            0, 1, 3, 5, 6, 7, 8, 14, 16, 17, 20,
-            30, 31, 32, 33, 52, 818,
-            1063, 1068, 1111, 1301, 1311,
+            0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
+            30, 31, 32, 33, 52, 62, 818,
+            1063, 1068, 1111, 1222, 1244, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
-            4550, 4551, 4552, 4553, 4554,
+            4312, 4550, 4551, 4552, 4553, 4554,
             5300, 6969, 7001,
             7374, 7375, 7376, 9321,
             9734, 9802, 9805, 9806, 9807,
-            10000, 10002, 10013, 10019, 10030, 10050, 10063, 10073, 10312,
-            30000, 30001, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
+            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10012, 10013, 10019,
+            10030, 10050, 10063, 10073, 10086, 10087, 10088, 10089, 10112, 10312,
+            22242, 24242, 27235,
+            30000, 30001, 30003, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
             30311, 30312, 30313,
             30402, 30405,
             30817, 30818, 30819,
             31234, 31237, 31555,
             31922, 31923, 31924, 31925, 31926, 31927,
-            33169, 34139, 34550, 34551, 36787, 38383, 39067
+            33169, 34139, 34550, 34551, 34552, 34553, 34554, 36787, 38383, 39067, 39701
         )
 
         private val NIP55_PERMISSIONS: String by lazy {
@@ -482,8 +709,36 @@ class MainActivity : WryActivity() {
             return activity.isInPipMode.toString()
         }
 
+        private const val EXTRA_INTERNAL_ROUTE = "nostr_blue_route"
+        private const val EXTRA_INTERNAL_ROUTE_TOKEN = "nostr_blue_route_token"
+
+        private val internalRouteToken: String by lazy {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun isSafeInternalRoute(route: String): Boolean {
+            if (!route.startsWith("/") || route.length > 512) return false
+            if (route.contains("..") || route.contains("://") || route.contains("\\")) return false
+            return route.none { it.isISOControl() || it.isWhitespace() }
+        }
+
+        fun createInternalRouteIntent(context: Context, route: String): Intent {
+            val safeRoute = if (isSafeInternalRoute(route)) route else "/"
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_INTERNAL_ROUTE, safeRoute)
+                putExtra(EXTRA_INTERNAL_ROUTE_TOKEN, internalRouteToken)
+            }
+        }
+
+        private fun isFossFlavor(): Boolean =
+            BuildConfig.APPLICATION_ID == "com.nostr.blue.foss"
+
         @JvmStatic
         fun openUri(@Suppress("UNUSED_PARAMETER") context: Context, uri: String): String {
+            val scheme = Uri.parse(uri).scheme?.lowercase(Locale.ROOT).orEmpty()
             return try {
                 val activity = synchronized(lock) { instance }
                 if (activity == null) {
@@ -491,8 +746,18 @@ class MainActivity : WryActivity() {
                     return "error:no_instance"
                 }
 
-                val paymentUri = Uri.parse(uri)
-                val intent = Intent(Intent.ACTION_VIEW, paymentUri).apply {
+                val allowedSchemes = if (isFossFlavor()) {
+                    setOf("https", "http", "mailto", "nostr", "bitcoin", "lightning", "cashu", "payto", "scruple", "scash")
+                } else {
+                    setOf("https", "http", "mailto", "nostr")
+                }
+                if (scheme !in allowedSchemes) {
+                    Log.w(TAG, "openUri: blocked disallowed scheme '$scheme'")
+                    return "error:disallowed_scheme"
+                }
+
+                val parsedUri = Uri.parse(uri)
+                val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                 }
 
@@ -507,24 +772,37 @@ class MainActivity : WryActivity() {
                 }.isNotEmpty()
 
                 if (!hasHandler) {
-                    Log.w(TAG, "openUri: no handler for $uri")
+                    Log.w(TAG, "openUri: no handler for scheme '$scheme'")
                     return "error:no_handler"
                 }
 
                 activity.runOnUiThread {
-                    val chooser = Intent.createChooser(intent, "Open payment")
-                    activity.startActivity(chooser)
+                    try {
+                        val chooser = Intent.createChooser(intent, "Open link")
+                        activity.startActivity(chooser)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "openUri UI launch failed for scheme '$scheme'", e)
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
-                Log.e(TAG, "openUri failed for $uri", e)
+                Log.e(TAG, "openUri failed for scheme '$scheme'", e)
                 "error:${e.message}"
             }
         }
 
         @JvmStatic
         fun openLightningUri(@Suppress("UNUSED_PARAMETER") context: Context, uri: String): String {
+            val scheme = Uri.parse(uri).scheme?.lowercase(Locale.ROOT).orEmpty()
             return try {
+                if (!isFossFlavor()) {
+                    Log.w(TAG, "openLightningUri: disabled in Play Store flavor")
+                    return "error:disabled"
+                }
+                if (scheme != "lightning") {
+                    Log.w(TAG, "openLightningUri: blocked non-lightning scheme '$scheme'")
+                    return "error:disallowed_scheme"
+                }
                 val activity = synchronized(lock) { instance }
                 if (activity == null) {
                     Log.e(TAG, "openLightningUri: no Activity instance")
@@ -547,17 +825,21 @@ class MainActivity : WryActivity() {
                 }.isNotEmpty()
 
                 if (!hasHandler) {
-                    Log.w(TAG, "openLightningUri: no handler for $uri")
+                    Log.w(TAG, "openLightningUri: no handler for scheme '$scheme'")
                     return "error:no_handler"
                 }
 
                 activity.runOnUiThread {
-                    val chooser = Intent.createChooser(intent, "Open Lightning payment")
-                    activity.startActivity(chooser)
+                    try {
+                        val chooser = Intent.createChooser(intent, "Open Lightning payment")
+                        activity.startActivity(chooser)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "openLightningUri UI launch failed for scheme '$scheme'", e)
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
-                Log.e(TAG, "openLightningUri failed for $uri", e)
+                Log.e(TAG, "openLightningUri failed for scheme '$scheme'", e)
                 "error:${e.message}"
             }
         }
@@ -663,13 +945,16 @@ class MainActivity : WryActivity() {
 
         private fun cleanupTempShareFiles(cacheDir: File, preserveDurationMillis: Long) {
             val cutoff = System.currentTimeMillis() - preserveDurationMillis
-            cacheDir.listFiles()?.forEach { file ->
-                if (file.name.startsWith(SHARE_TEMP_PREFIX)) {
-                    if (file.lastModified() >= cutoff) {
-                        return@forEach
-                    }
-                    if (!file.delete()) {
-                        Log.d(TAG, "Could not delete stale shared temp file: ${file.name}")
+            val dirs = listOf(File(cacheDir, "shared"), cacheDir)
+            for (dir in dirs) {
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.startsWith(SHARE_TEMP_PREFIX)) {
+                        if (file.lastModified() >= cutoff) {
+                            return@forEach
+                        }
+                        if (!file.delete()) {
+                            Log.d(TAG, "Could not delete stale shared temp file: ${file.name}")
+                        }
                     }
                 }
             }
@@ -975,6 +1260,8 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = null
                     intentError = null
                     launchedSignerPackage = null
                 }
@@ -986,7 +1273,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching get_public_key Intent")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchGetPublicKey UI launch failed", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1027,6 +1324,8 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = null
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1039,7 +1338,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching package-scoped get_public_key Intent for $signerPackage")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchGetPublicKeyForPackage UI launch failed for $signerPackage", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1081,6 +1390,9 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = extras["nb_nonce"]?.takeIf { it.isNotEmpty() }
+                        ?: extras["id"]?.takeIf { it.isNotEmpty() }
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1096,7 +1408,17 @@ class MainActivity : WryActivity() {
 
                 Log.d(TAG, "Launching signer operation request=$requestType for $signerPackage")
                 activity.runOnUiThread {
-                    activity.signerLauncher.launch(intent)
+                    try {
+                        activity.signerLauncher.launch(intent)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "launchSignerOperationIntent UI launch failed for $requestType/$signerPackage", e)
+                        synchronized(lock) {
+                            intentInFlight = false
+                            activeSignerRequest = null
+                            launchedOperationNonce = null
+                            intentError = e.message ?: "Failed to launch signer"
+                        }
+                    }
                 }
                 "launched"
             } catch (e: Exception) {
@@ -1104,6 +1426,7 @@ class MainActivity : WryActivity() {
                 synchronized(lock) {
                     intentInFlight = false
                     activeSignerRequest = null
+                    launchedOperationNonce = null
                     intentError = e.message ?: "Unknown error"
                 }
                 "error:${e.message}"
@@ -1125,6 +1448,21 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchSignEventIntent(
+            context: Context,
+            signerPackage: String,
+            eventJson: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_SIGN_EVENT,
+            eventJson,
+            mapOf("current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip04EncryptIntent(
             context: Context,
             signerPackage: String,
@@ -1137,6 +1475,22 @@ class MainActivity : WryActivity() {
             REQUEST_NIP04_ENCRYPT,
             plaintext,
             mapOf("pubKey" to pubkey, "current_user" to currentUser)
+        )
+
+        @JvmStatic
+        fun launchNip04EncryptIntent(
+            context: Context,
+            signerPackage: String,
+            plaintext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP04_ENCRYPT,
+            plaintext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
         )
 
         @JvmStatic
@@ -1155,6 +1509,22 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchNip04DecryptIntent(
+            context: Context,
+            signerPackage: String,
+            ciphertext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP04_DECRYPT,
+            ciphertext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip44EncryptIntent(
             context: Context,
             signerPackage: String,
@@ -1170,6 +1540,22 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchNip44EncryptIntent(
+            context: Context,
+            signerPackage: String,
+            plaintext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP44_ENCRYPT,
+            plaintext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip44DecryptIntent(
             context: Context,
             signerPackage: String,
@@ -1182,6 +1568,22 @@ class MainActivity : WryActivity() {
             REQUEST_NIP44_DECRYPT,
             ciphertext,
             mapOf("pubKey" to pubkey, "current_user" to currentUser)
+        )
+
+        @JvmStatic
+        fun launchNip44DecryptIntent(
+            context: Context,
+            signerPackage: String,
+            ciphertext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP44_DECRYPT,
+            ciphertext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
         )
 
         /**
@@ -1234,6 +1636,116 @@ class MainActivity : WryActivity() {
             return synchronized(lock) { pendingOperationRejected?.toString() }
         }
 
+        @JvmStatic
+        fun pollOperationNonce(@Suppress("UNUSED_PARAMETER") context: Context): String? {
+            return synchronized(lock) { pendingOperationNonce }
+        }
+
+        // region Android Keystore AES-256-GCM Secure Storage
+
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "nostr_blue_master_v1"
+        private const val SECURE_PREFS_NAME = "nostr_blue_secure_vault"
+        private val keystoreLock = Any()
+
+        private fun getOrCreateMasterKey(): SecretKey = synchronized(keystoreLock) {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+            val keyGenerator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                KEYSTORE_PROVIDER
+            )
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            keyGenerator.generateKey()
+        }
+
+        private const val KEYSTORE_AAD_FLAG = 0x80
+
+        @JvmStatic
+        fun secureStorageSet(context: Context, key: String, value: String): Boolean {
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+                cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+                val iv = cipher.iv
+                if (iv.size > 0x7F) {
+                    Log.e(TAG, "secureStorageSet unexpected IV length ${iv.size} for $key")
+                    return false
+                }
+                val ct = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+                val packed = ByteArray(1 + iv.size + ct.size)
+                packed[0] = (KEYSTORE_AAD_FLAG or iv.size).toByte()
+                System.arraycopy(iv, 0, packed, 1, iv.size)
+                System.arraycopy(ct, 0, packed, 1 + iv.size, ct.size)
+                val b64 = android.util.Base64.encodeToString(packed, android.util.Base64.NO_WRAP)
+                context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(key, b64)
+                    .commit()
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageSet failed for $key", e)
+                false
+            }
+        }
+
+        @JvmStatic
+        fun secureStorageLookup(context: Context, key: String): String {
+            return try {
+                val b64 = context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(key, null) ?: return "not_found"
+                val packed = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
+                if (packed.size < 14) return "error:corrupt packed payload"
+                val header = packed[0].toInt() and 0xFF
+                val hasAad = (header and KEYSTORE_AAD_FLAG) != 0
+                val ivLen = header and 0x7F
+                if (ivLen < 12 || 1 + ivLen >= packed.size) return "error:invalid iv length"
+                val iv = packed.copyOfRange(1, 1 + ivLen)
+                val ct = packed.copyOfRange(1 + ivLen, packed.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+                if (hasAad) {
+                    cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+                }
+                val plaintext = String(cipher.doFinal(ct), Charsets.UTF_8)
+                if (!hasAad) {
+                    // Transparently migrate legacy v1 entries to AAD-bound format.
+                    secureStorageSet(context, key, plaintext)
+                }
+                "ok:$plaintext"
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageLookup failed for $key", e)
+                "error:" + (e.message ?: e.javaClass.simpleName)
+            }
+        }
+
+        @JvmStatic
+        fun secureStorageGet(context: Context, key: String): String? {
+            val res = secureStorageLookup(context, key)
+            return if (res.startsWith("ok:")) res.substring(3) else null
+        }
+
+        @JvmStatic
+        fun secureStorageDelete(context: Context, key: String) {
+            try {
+                context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(key)
+                    .commit()
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageDelete failed for $key", e)
+            }
+        }
+
+        // endregion
+
         /**
          * Check if an Intent is currently in flight (user hasn't returned yet).
          *
@@ -1256,12 +1768,42 @@ class MainActivity : WryActivity() {
                 pendingOperationEvent = null
                 pendingOperationPackage = null
                 pendingOperationRejected = null
+                pendingOperationNonce = null
+                launchedOperationNonce = null
                 intentError = null
                 intentInFlight = false
                 activeSignerRequest = null
                 launchedSignerPackage = null
             }
             Log.d(TAG, "Cleared pending Intent state")
+        }
+
+        private fun locationChooser(context: Context, intent: Intent, title: String): String {
+            return try {
+                if (intent.resolveActivity(context.packageManager) == null) return "error:no_handler"
+                context.startActivity(Intent.createChooser(intent, title).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                "launched"
+            } catch (_: Exception) {
+                "error:unavailable"
+            }
+        }
+
+        @JvmStatic
+        fun openGeoUri(context: Context, uri: String): String {
+            val target = Uri.parse(uri)
+            if (target.scheme != "geo") return "error:invalid"
+            return locationChooser(context, Intent(Intent.ACTION_VIEW, target), "Open in GPS")
+        }
+
+        @JvmStatic
+        fun shareLocationText(context: Context, title: String, text: String): String {
+            return locationChooser(context, Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                putExtra(Intent.EXTRA_TEXT, text)
+            }, "Share location")
         }
 
         /**
@@ -1289,12 +1831,17 @@ class MainActivity : WryActivity() {
                     .trim()
                     .ifEmpty { "download" }
 
-                // Write to cache directory
-                val cacheDir = context.cacheDir
-                val file = File(cacheDir, "${SHARE_TEMP_PREFIX}${UUID.randomUUID()}_$safeName")
+                // Write exclusively to the scoped cache/shared directory exposed by FileProvider
+                val sharedDir = File(context.cacheDir, "shared")
+                if (!sharedDir.exists() && !sharedDir.mkdirs()) {
+                    Log.e(TAG, "downloadFile: could not create shared cache directory")
+                    return "error:Could not prepare share directory"
+                }
+                val file = File(sharedDir, "${SHARE_TEMP_PREFIX}${UUID.randomUUID()}_$safeName")
 
-                // Verify the canonical path is within cacheDir (defense in depth)
-                if (!file.canonicalPath.startsWith(cacheDir.canonicalPath)) {
+                // Verify the canonical path is strictly within sharedDir/ (defense in depth)
+                val canonicalRoot = sharedDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                if (!file.canonicalPath.startsWith(canonicalRoot)) {
                     Log.e(TAG, "downloadFile: path traversal attempt blocked: $filename")
                     return "error:Invalid file path"
                 }
@@ -1425,7 +1972,15 @@ class MainActivity : WryActivity() {
 
                 // Launch file picker with common file types
                 activity.runOnUiThread {
-                    activity.filePickerLauncher.launch(arrayOf("*/*"))
+                    try {
+                        activity.filePickerLauncher.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        Log.e(TAG, "pickFile UI launch failed", e)
+                        synchronized(lock) {
+                            filePickInFlight = false
+                            filePickError = e.message ?: "Failed to launch file picker"
+                        }
+                    }
                 }
                 "picking"
             } catch (e: Exception) {
@@ -1462,7 +2017,15 @@ class MainActivity : WryActivity() {
                 }
 
                 activity.runOnUiThread {
-                    activity.imagePickerLauncher.launch("image/*")
+                    try {
+                        activity.imagePickerLauncher.launch("image/*")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "pickImage UI launch failed", e)
+                        synchronized(lock) {
+                            filePickInFlight = false
+                            filePickError = e.message ?: "Failed to launch image picker"
+                        }
+                    }
                 }
                 "picking"
             } catch (e: Exception) {
@@ -1551,6 +2114,16 @@ class MainActivity : WryActivity() {
         }
 
         @JvmStatic
+        fun setNativeSkipSilence(context: Context, enabled: Boolean): String {
+            return NativeAudioBridge.setSkipSilence(context, enabled)
+        }
+
+        @JvmStatic
+        fun setNativeVoiceBoost(context: Context, enabled: Boolean): String {
+            return NativeAudioBridge.setVoiceBoost(context, enabled)
+        }
+
+        @JvmStatic
         fun setNativeVolume(context: Context, volume: Float): String {
             return NativeAudioBridge.setVolume(context, volume)
         }
@@ -1572,24 +2145,12 @@ class MainActivity : WryActivity() {
 
         @JvmStatic
         fun saveBrowseCache(context: Context, key: String, json: String): String {
-            return try {
-                BrowseCache.save(context, key, json)
-                "ok"
-            } catch (e: Exception) {
-                Log.e(TAG, "saveBrowseCache failed", e)
-                "error:${e.message}"
-            }
+            return AutoMediaBridge.saveBrowseCache(context, key, json)
         }
 
         @JvmStatic
         fun saveBrowsePosition(context: Context, mediaId: String, positionMs: Long): String {
-            return try {
-                BrowseCache.savePosition(context, mediaId, positionMs)
-                "ok"
-            } catch (e: Exception) {
-                Log.e(TAG, "saveBrowsePosition failed", e)
-                "error:${e.message}"
-            }
+            return AutoMediaBridge.saveBrowsePosition(context, mediaId, positionMs)
         }
 
         @JvmStatic
@@ -1629,117 +2190,398 @@ class MainActivity : WryActivity() {
         private const val BACKUP_PREFIX = "nostrblue_backup_"
         private const val BACKUP_SUFFIX = ".bin"
 
+        private const val GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+        private const val NEST_CHANNEL_ID = "nostr_blue_nests"
+        private const val NEST_NOTIFICATION_ID = 4102
+
+        @Volatile
+        private var driveHttpClient: okhttp3.OkHttpClient = buildDriveHttpClientForSpec(null)
+
         @JvmStatic
-        fun signInWithGoogle(context: Context): String {
-            return try {
-                // This is a synchronous stub that returns pending status.
-                // The actual sign-in flow is initiated via signInWithGoogleAsync below.
-                // For JNI compatibility we return a JSON error indicating async is needed.
-                kotlinx.coroutines.runBlocking {
-                    signInWithGoogleInternal(context)
+        fun getMediaHttpClient(): okhttp3.OkHttpClient = driveHttpClient
+
+        private class Socks5hSocket(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+            private val onionOnly: Boolean,
+            private val username: String? = null,
+            private val password: String? = null
+        ) : java.net.Socket() {
+            override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                val target = endpoint as? java.net.InetSocketAddress
+                    ?: throw IOException("Unsupported socket endpoint: $endpoint")
+                val targetHost = target.hostString
+                if (onionOnly && !targetHost.endsWith(".onion", ignoreCase = true)) {
+                    super.connect(target, timeout)
+                    return
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "signInWithGoogle failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+                if (hostBytes.isEmpty() || hostBytes.size > 255) {
+                    throw IOException("Invalid SOCKS5h target host length: ${hostBytes.size}")
+                }
+                val targetPort = target.port
+                super.connect(java.net.InetSocketAddress(proxyHost, proxyPort), timeout)
+                val handshakeTimeout = if (timeout > 0) timeout else 15_000
+                soTimeout = handshakeTimeout
+                try {
+                    val out = getOutputStream()
+                    val inp = java.io.DataInputStream(getInputStream())
+                    val hasAuth = username != null || password != null
+                    if (hasAuth) {
+                        val uBytes = (username ?: "").toByteArray(Charsets.UTF_8)
+                        val pBytes = (password ?: "").toByteArray(Charsets.UTF_8)
+                        if (uBytes.size > 255 || pBytes.size > 255) {
+                            throw IOException("SOCKS5h credentials exceed RFC 1929 255-byte limit")
+                        }
+                        // RFC 1928 method negotiation: VER=5, NMETHODS=1, USERNAME/PASSWORD(0x02)
+                        out.write(byteArrayOf(0x05, 0x01, 0x02))
+                        out.flush()
+                        val ver = inp.readUnsignedByte()
+                        val method = inp.readUnsignedByte()
+                        if (ver != 0x05 || method != 0x02) {
+                            throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                        }
+                        // RFC 1929 username/password subnegotiation
+                        val authReq = ByteArray(3 + uBytes.size + pBytes.size)
+                        authReq[0] = 0x01
+                        authReq[1] = uBytes.size.toByte()
+                        System.arraycopy(uBytes, 0, authReq, 2, uBytes.size)
+                        authReq[2 + uBytes.size] = pBytes.size.toByte()
+                        System.arraycopy(pBytes, 0, authReq, 3 + uBytes.size, pBytes.size)
+                        out.write(authReq)
+                        out.flush()
+                        val authVer = inp.readUnsignedByte()
+                        val authStatus = inp.readUnsignedByte()
+                        if (authVer != 0x01 || authStatus != 0x00) {
+                            throw IOException("SOCKS5h authentication rejected: ver=$authVer status=$authStatus")
+                        }
+                    } else {
+                        // RFC 1928 method negotiation: VER=5, NMETHODS=1, NO AUTH(0x00)
+                        out.write(byteArrayOf(0x05, 0x01, 0x00))
+                        out.flush()
+                        val ver = inp.readUnsignedByte()
+                        val method = inp.readUnsignedByte()
+                        if (ver != 0x05 || method != 0x00) {
+                            throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                        }
+                    }
+                    // RFC 1928 CONNECT request with ATYP=0x03 (DOMAINNAME) so DNS resolves at proxy
+                    val req = ByteArray(7 + hostBytes.size)
+                    req[0] = 0x05
+                    req[1] = 0x01 // CONNECT
+                    req[2] = 0x00 // RSV
+                    req[3] = 0x03 // DOMAINNAME
+                    req[4] = hostBytes.size.toByte()
+                    System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
+                    req[5 + hostBytes.size] = ((targetPort shr 8) and 0xFF).toByte()
+                    req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                    out.write(req)
+                    out.flush()
+                    val repVer = inp.readUnsignedByte()
+                    val repCode = inp.readUnsignedByte()
+                    inp.readUnsignedByte() // RSV
+                    val atyp = inp.readUnsignedByte()
+                    if (repVer != 0x05 || repCode != 0x00) {
+                        throw IOException("SOCKS5h connect failed: ver=$repVer rep=$repCode")
+                    }
+                    val drainLen = when (atyp) {
+                        0x01 -> 4 + 2
+                        0x04 -> 16 + 2
+                        0x03 -> inp.readUnsignedByte() + 2
+                        else -> throw IOException("SOCKS5h unknown ATYP=$atyp")
+                    }
+                    inp.readFully(ByteArray(drainLen))
+                } finally {
+                    soTimeout = 0
+                }
             }
         }
 
-        private suspend fun signInWithGoogleInternal(context: Context): String {
-            return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                try {
-                    // Step 1: Get sub via CredentialManager
-                    val credentialManager = androidx.credentials.CredentialManager.create(context)
+        private class Socks5hSocketFactory(
+            private val proxyHost: String,
+            private val proxyPort: Int,
+            private val onionOnly: Boolean,
+            private val username: String? = null,
+            private val password: String? = null
+        ) : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password)
 
-                    // We need an Activity for CredentialManager — use the static instance
-                    val activity = instance
-                        ?: return@withContext """{"error":"No active MainActivity"}"""
-
-                    val googleIdOption = com.google.android.libraries.identity.googleid.GetGoogleIdOption.Builder()
-                        .setServerClientId(GOOGLE_WEB_CLIENT_ID)
-                        .setFilterByAuthorizedAccounts(false)
-                        .setAutoSelectEnabled(false)
-                        .build()
-
-                    val response = try {
-                        val request = androidx.credentials.GetCredentialRequest.Builder()
-                            .addCredentialOption(googleIdOption)
-                            .build()
-                        credentialManager.getCredential(activity, request)
-                    } catch (e: androidx.credentials.exceptions.NoCredentialException) {
-                        val signInOption = com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption.Builder(GOOGLE_WEB_CLIENT_ID)
-                            .build()
-                        val fallbackRequest = androidx.credentials.GetCredentialRequest.Builder()
-                            .addCredentialOption(signInOption)
-                            .build()
-                        credentialManager.getCredential(activity, fallbackRequest)
-                    }
-                    val credential = response.credential
-                    if (credential !is androidx.credentials.CustomCredential ||
-                        credential.type != com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-                    ) {
-                        return@withContext """{"error":"Unexpected credential type"}"""
-                    }
-
-                    val parsed = com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-                        .createFrom(credential.data)
-                    val idToken = parsed.idToken
-                    val payloadB64 = idToken.split(".")[1]
-                    val decoded = android.util.Base64.decode(
-                        payloadB64,
-                        android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
-                    )
-                    val jwtJson = org.json.JSONObject(String(decoded, Charsets.UTF_8))
-                    val sub = jwtJson.getString("sub")
-
-                    // Step 2: Get Drive access token via AuthorizationClient
-                    val authClient = com.google.android.gms.auth.api.identity.Identity
-                        .getAuthorizationClient(activity)
-                    val authRequest = com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder()
-                        .setRequestedScopes(listOf(com.google.android.gms.common.api.Scope(DRIVE_APPDATA_SCOPE)))
-                        .build()
-
-                    val authResult = com.google.android.gms.tasks.Tasks.await(authClient.authorize(authRequest))
-                    val accessToken = authResult.accessToken
-                        ?: return@withContext """{"error":"No access token returned"}"""
-
-                    """{"sub":"$sub","accessToken":"$accessToken"}"""
-                } catch (e: Exception) {
-                    Log.e(TAG, "signInWithGoogleInternal failed", e)
-                    """{"error":"${e.message?.replace("\"", "\\\"")?.replace("\n", " ")}"}"""
+            override fun createSocket(host: String, port: Int): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password).apply {
+                    connect(java.net.InetSocketAddress.createUnresolved(host, port), 15_000)
                 }
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: java.net.InetAddress,
+                localPort: Int
+            ): java.net.Socket = createSocket(host, port)
+
+            override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket =
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password).apply {
+                    connect(java.net.InetSocketAddress(host, port), 15_000)
+                }
+
+            override fun createSocket(
+                address: java.net.InetAddress,
+                port: Int,
+                localAddress: java.net.InetAddress,
+                localPort: Int
+            ): java.net.Socket = createSocket(address, port)
+        }
+
+        private class RemoteOnlyDns(private val onionOnly: Boolean) : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                if (onionOnly && !hostname.endsWith(".onion", ignoreCase = true)) {
+                    return okhttp3.Dns.SYSTEM.lookup(hostname)
+                }
+                return listOf(java.net.InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
             }
+        }
+
+        private data class ProxyEndpoint(
+            val host: String,
+            val port: Int,
+            val username: String?,
+            val password: String?
+        )
+
+        private fun parseProxyEndpoint(authority: String): ProxyEndpoint? {
+            val clean = authority.trim().trimEnd('/')
+            if (clean.isEmpty() || clean.contains('/') || clean.any { it.isWhitespace() || it.isISOControl() }) {
+                return null
+            }
+            var username: String? = null
+            var password: String? = null
+            val hostPort = if (clean.contains('@')) {
+                val atIdx = clean.lastIndexOf('@')
+                val userInfo = clean.substring(0, atIdx)
+                val hostPart = clean.substring(atIdx + 1)
+                val sep = userInfo.indexOf(':')
+                val rawUser = if (sep >= 0) userInfo.substring(0, sep) else userInfo
+                val rawPass = if (sep >= 0) userInfo.substring(sep + 1) else ""
+                try {
+                    username = URLDecoder.decode(rawUser, "UTF-8")
+                    password = URLDecoder.decode(rawPass, "UTF-8")
+                } catch (_: Exception) {
+                    return null
+                }
+                if (username.isEmpty() && password.isEmpty()) return null
+                hostPart
+            } else {
+                clean
+            }
+            val colon = hostPort.lastIndexOf(':')
+            if (colon <= 0) return null
+            val host = hostPort.substring(0, colon).trim('[', ']')
+            val port = hostPort.substring(colon + 1).toIntOrNull() ?: return null
+            if (port !in 1..65535 || host.isEmpty() || host.contains('@')) return null
+            return ProxyEndpoint(host, port, username, password)
+        }
+
+        private fun buildDriveHttpClientForSpec(spec: String?): okhttp3.OkHttpClient {
+            val builder = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val trimmed = spec?.trim().orEmpty()
+            if (trimmed.isEmpty()) {
+                return builder.build()
+            }
+            return when {
+                trimmed.startsWith("http://") -> {
+                    val parsed = parseProxyEndpoint(trimmed.removePrefix("http://"))
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid HTTP proxy configuration")
+                    } else {
+                        builder.proxy(
+                            java.net.Proxy(
+                                java.net.Proxy.Type.HTTP,
+                                java.net.InetSocketAddress.createUnresolved(parsed.host, parsed.port)
+                            )
+                        )
+                        if (parsed.username != null || parsed.password != null) {
+                            val creds = Credentials.basic(parsed.username.orEmpty(), parsed.password.orEmpty())
+                            builder.proxyAuthenticator { _, response ->
+                                if (response.request.header("Proxy-Authorization") != null) {
+                                    null
+                                } else {
+                                    response.request.newBuilder()
+                                        .header("Proxy-Authorization", creds)
+                                        .build()
+                                }
+                            }
+                        }
+                        builder.build()
+                    }
+                }
+                trimmed.startsWith("onion://") -> {
+                    val parsed = parseProxyEndpoint(trimmed.removePrefix("onion://"))
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid onion proxy configuration")
+                    } else {
+                        builder
+                            .proxy(java.net.Proxy.NO_PROXY)
+                            .socketFactory(
+                                Socks5hSocketFactory(
+                                    parsed.host,
+                                    parsed.port,
+                                    onionOnly = true,
+                                    username = parsed.username,
+                                    password = parsed.password
+                                )
+                            )
+                            .dns(RemoteOnlyDns(onionOnly = true))
+                            .build()
+                    }
+                }
+                trimmed.startsWith("socks5h://") || trimmed.startsWith("socks5://") || !trimmed.contains("://") -> {
+                    val raw = trimmed
+                        .removePrefix("socks5h://")
+                        .removePrefix("socks5://")
+                    val parsed = parseProxyEndpoint(raw)
+                    if (parsed == null) {
+                        buildFailClosedClient("Invalid SOCKS5h proxy configuration")
+                    } else {
+                        builder
+                            .proxy(java.net.Proxy.NO_PROXY)
+                            .socketFactory(
+                                Socks5hSocketFactory(
+                                    parsed.host,
+                                    parsed.port,
+                                    onionOnly = false,
+                                    username = parsed.username,
+                                    password = parsed.password
+                                )
+                            )
+                            .dns(RemoteOnlyDns(onionOnly = false))
+                            .build()
+                    }
+                }
+                else -> buildFailClosedClient("Unsupported proxy scheme in configuration")
+            }
+        }
+
+        private fun buildFailClosedClient(reason: String): okhttp3.OkHttpClient {
+            Log.e(TAG, "Proxy configuration error (failing closed): $reason")
+            return okhttp3.OkHttpClient.Builder()
+                .addInterceptor { throw IOException("$reason — failing closed to protect privacy") }
+                .build()
+        }
+
+        @JvmStatic
+        fun setOkHttpProxy(spec: String?) {
+            val client = buildDriveHttpClientForSpec(spec)
+            driveHttpClient = client
+            AutoMediaBridge.setHttpClient(client)
+        }
+
+        private fun jsonError(msg: String?): String =
+            org.json.JSONObject().put("error", msg ?: "Unknown error").toString()
+
+        private fun isSafeDriveFileId(fileId: String): Boolean =
+            fileId.isNotEmpty() && fileId.length <= 256 && fileId.all { c ->
+                c.isLetterOrDigit() || c == '-' || c == '_'
+            }
+
+        @JvmStatic
+        fun signInWithGoogle(context: Context): String {
+            return try {
+                val activity = synchronized(lock) { instance }
+                    ?: return jsonError("No active MainActivity")
+                kotlinx.coroutines.runBlocking {
+                    CloudAuthBridge.signInWithGoogle(
+                        activity = activity,
+                        context = context,
+                        httpClient = driveHttpClient,
+                        webClientId = GOOGLE_WEB_CLIENT_ID,
+                        driveAppDataScope = DRIVE_APPDATA_SCOPE,
+                        tokenInfoUrl = GOOGLE_TOKENINFO_URL,
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "signInWithGoogle failed", e)
+                jsonError(e.message)
+            }
+        }
+
+        private val allowedDriveHosts = setOf("www.googleapis.com", "upload.googleapis.com")
+
+        private fun driveApiClient(): okhttp3.OkHttpClient {
+            return driveHttpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    if (response.isRedirect) {
+                        val loc = response.header("Location")
+                        val target = loc?.let { response.request.url.resolve(it) }
+                        val host = target?.host?.lowercase()
+                        if (target == null || !target.isHttps || host !in allowedDriveHosts) {
+                            response.close()
+                            throw IOException("Blocked Drive redirect to untrusted host")
+                        }
+                        response.close()
+                        val redirected = chain.request().newBuilder().url(target).build()
+                        return@addInterceptor chain.proceed(redirected)
+                    }
+                    response
+                }
+                .build()
         }
 
         @JvmStatic
         fun listDriveBackups(context: Context, accessToken: String): String {
             return try {
                 val query = java.net.URLEncoder.encode("name contains '$BACKUP_PREFIX'", "UTF-8")
-                val url = "$DRIVE_FILES_URL?spaces=appDataFolder&q=$query&fields=files(id,name,modifiedTime)&pageSize=100"
-                val client = okhttp3.OkHttpClient()
-                val request = okhttp3.Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $accessToken")
-                    .get()
-                    .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    return """{"error":"Drive list failed: ${response.code}"}"""
+                val entries = mutableListOf<org.json.JSONObject>()
+                val apiClient = driveApiClient()
+                var pageToken: String? = null
+                val maxPages = 20
+                for (page in 0 until maxPages) {
+                    val base = "$DRIVE_FILES_URL?spaces=appDataFolder&q=$query&orderBy=modifiedTime%20desc&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100"
+                    val url = if (pageToken.isNullOrBlank()) {
+                        base
+                    } else {
+                        "$base&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}"
+                    }
+                    val request = okhttp3.Request.Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $accessToken")
+                        .get()
+                        .build()
+                    var nextToken: String? = null
+                    apiClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            return jsonError("Drive list failed: ${response.code}")
+                        }
+                        val body = response.body?.string() ?: "{}"
+                        val json = org.json.JSONObject(body)
+                        val files = json.optJSONArray("files") ?: org.json.JSONArray()
+                        for (i in 0 until files.length()) {
+                            val file = files.getJSONObject(i)
+                            val entry = org.json.JSONObject()
+                            entry.put("fileId", file.getString("id"))
+                            entry.put("name", file.getString("name"))
+                            entry.put("modifiedTime", file.optString("modifiedTime", ""))
+                            entries.add(entry)
+                        }
+                        nextToken = json.optString("nextPageToken", "").ifBlank { null }
+                    }
+                    pageToken = nextToken
+                    if (pageToken == null) break
                 }
-                val body = response.body?.string() ?: return """[]"""
-                val json = org.json.JSONObject(body)
-                val files = json.optJSONArray("files") ?: org.json.JSONArray()
+                entries.sortByDescending { it.optString("modifiedTime", "") }
                 val result = org.json.JSONArray()
-                for (i in 0 until files.length()) {
-                    val file = files.getJSONObject(i)
-                    val entry = org.json.JSONObject()
-                    entry.put("fileId", file.getString("id"))
-                    entry.put("name", file.getString("name"))
+                for (entry in entries) {
                     result.put(entry)
                 }
                 result.toString()
             } catch (e: Exception) {
                 Log.e(TAG, "listDriveBackups failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
@@ -1765,79 +2607,208 @@ class MainActivity : WryActivity() {
                     Log.w(TAG, "Failed to list existing backups for cleanup", e)
                 }
 
-                val metadata = """{"name":"$filename","parents":["appDataFolder"]}"""
+                val metadata = org.json.JSONObject()
+                    .put("name", filename)
+                    .put("parents", JSONArray().put("appDataFolder"))
+                    .toString()
                 val multipartBody = okhttp3.MultipartBody.Builder()
                     .setType("multipart/related".toMediaType())
                     .addPart(metadata.toRequestBody("application/json; charset=UTF-8".toMediaType()))
                     .addPart(payload.toRequestBody("application/octet-stream".toMediaType()))
                     .build()
 
-                val client = okhttp3.OkHttpClient()
                 val request = okhttp3.Request.Builder()
                     .url("$DRIVE_UPLOAD_URL?uploadType=multipart")
                     .header("Authorization", "Bearer $accessToken")
                     .post(multipartBody)
                     .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    val errorBody = response.body?.string() ?: ""
-                    return """{"error":"Upload failed: ${response.code} $errorBody"}"""
-                }
-
-                for (oldId in oldFileIds) {
-                    try {
-                        deleteDriveBackup(context, accessToken, oldId)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to delete old backup $oldId", e)
+                driveApiClient().newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val errorBody = response.body?.string() ?: ""
+                        return jsonError("Upload failed: ${response.code} $errorBody")
                     }
                 }
 
-                """{"success":true}"""
+                val failedDeletes = mutableListOf<String>()
+                for (oldId in oldFileIds) {
+                    try {
+                        val delRes = deleteDriveBackup(context, accessToken, oldId)
+                        val parsed = org.json.JSONObject(delRes)
+                        if (parsed.has("error")) {
+                            failedDeletes.add("$oldId: ${parsed.optString("error")}")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to delete old backup $oldId", e)
+                        failedDeletes.add("$oldId: ${e.message}")
+                    }
+                }
+                if (failedDeletes.isNotEmpty()) {
+                    return jsonError(
+                        "New backup uploaded, but failed to delete ${failedDeletes.size} previous backup(s): ${failedDeletes.joinToString("; ")}"
+                    )
+                }
+
+                org.json.JSONObject().put("success", true).toString()
             } catch (e: Exception) {
                 Log.e(TAG, "uploadDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
         @JvmStatic
         fun downloadDriveBackup(context: Context, accessToken: String, fileId: String): String {
             return try {
-                val client = okhttp3.OkHttpClient()
+                if (!isSafeDriveFileId(fileId)) {
+                    return jsonError("Invalid Drive fileId")
+                }
+                val encodedId = java.net.URLEncoder.encode(fileId, "UTF-8")
                 val request = okhttp3.Request.Builder()
-                    .url("$DRIVE_FILES_URL/$fileId?alt=media")
+                    .url("$DRIVE_FILES_URL/$encodedId?alt=media")
                     .header("Authorization", "Bearer $accessToken")
                     .get()
                     .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    return """{"error":"Download failed: ${response.code}"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return jsonError("Download failed: ${response.code}")
+                    }
+                    val payload = response.body?.string() ?: ""
+                    org.json.JSONObject().put("payload", payload).toString()
                 }
-                val payload = response.body?.string() ?: ""
-                """{"payload":${org.json.JSONObject.quote(payload)}}"""
             } catch (e: Exception) {
                 Log.e(TAG, "downloadDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
         @JvmStatic
         fun deleteDriveBackup(context: Context, accessToken: String, fileId: String): String {
             return try {
-                val client = okhttp3.OkHttpClient()
+                if (!isSafeDriveFileId(fileId)) {
+                    return jsonError("Invalid Drive fileId")
+                }
+                val encodedId = java.net.URLEncoder.encode(fileId, "UTF-8")
                 val request = okhttp3.Request.Builder()
-                    .url("$DRIVE_FILES_URL/$fileId")
+                    .url("$DRIVE_FILES_URL/$encodedId")
                     .header("Authorization", "Bearer $accessToken")
                     .delete()
                     .build()
-                val response = client.newCall(request).execute()
-                response.close()
-                if (!response.isSuccessful) {
-                    return """{"error":"Delete failed: ${response.code}"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return jsonError("Delete failed: ${response.code}")
+                    }
+                    org.json.JSONObject().put("success", true).toString()
                 }
-                """{"success":true}"""
             } catch (e: Exception) {
                 Log.e(TAG, "deleteDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
+            }
+        }
+
+        @JvmStatic
+        fun startNestNotification(context: Context, payloadOrTitle: String): String {
+            return try {
+                var title = payloadOrTitle
+                var naddr: String? = null
+                var publishing = false
+                var muted = true
+                if (payloadOrTitle.trimStart().startsWith("{")) {
+                    try {
+                        val obj = org.json.JSONObject(payloadOrTitle)
+                        title = obj.optString("title", "Live Nest Audio")
+                        naddr = obj.optString("naddr", "").takeIf { it.isNotBlank() }
+                        publishing = obj.optBoolean("publishing", false)
+                        muted = obj.optBoolean("muted", true)
+                    } catch (_: Exception) {
+                        // Fall back to treating raw argument as title.
+                    }
+                }
+                val intent = Intent(context, NestForegroundService::class.java).apply {
+                    putExtra(NestForegroundService.EXTRA_TITLE, title.ifBlank { "Live Nest Audio" })
+                    if (naddr != null) {
+                        putExtra(NestForegroundService.EXTRA_NADDR, naddr)
+                    }
+                    putExtra(NestForegroundService.EXTRA_PUBLISHING, publishing)
+                    putExtra(NestForegroundService.EXTRA_MUTED, muted)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                "ok"
+            } catch (e: Exception) {
+                Log.w(TAG, "startNestNotification failed", e)
+                "error:${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+
+        @JvmStatic
+        fun stopNestNotification(context: Context): String {
+            return try {
+                context.stopService(Intent(context, NestForegroundService::class.java))
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NEST_NOTIFICATION_ID)
+                "ok"
+            } catch (e: Exception) {
+                Log.w(TAG, "stopNestNotification failed", e)
+                "error:${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+
+        @JvmStatic
+        fun showLocalNotification(
+            context: Context,
+            title: String,
+            body: String,
+            tag: String,
+            path: String
+        ) {
+            try {
+                NotificationRelayService.ensureChannels(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val launchIntent = createInternalRouteIntent(context, path)
+                val pi = PendingIntent.getActivity(
+                    context,
+                    tag.hashCode(),
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = androidx.core.app.NotificationCompat.Builder(
+                    context,
+                    NotificationRelayService.ALERT_CHANNEL_ID
+                )
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                nm.notify(tag, tag.hashCode(), notif)
+            } catch (e: Exception) {
+                Log.w(TAG, "showLocalNotification failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun startNotificationRelayService(context: Context) {
+            try {
+                val intent = Intent(context, NotificationRelayService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "startNotificationRelayService failed", e)
+            }
+        }
+
+        @JvmStatic
+        fun stopNotificationRelayService(context: Context) {
+            try {
+                context.stopService(Intent(context, NotificationRelayService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "stopNotificationRelayService failed", e)
             }
         }
     }

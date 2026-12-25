@@ -90,7 +90,7 @@ impl RailTileData {
             route: Some(Route::PodcastRssFeedDetail {
                 podcast_id: feed.id.to_string(),
             }),
-            glyph: "🎙",
+            glyph: "podcast",
         }
     }
 }
@@ -199,8 +199,12 @@ fn RailTile(props: RailTileProps) -> Element {
                 }
             } else {
                 div {
-                    class: "w-full h-full flex items-center justify-center text-2xl text-muted-foreground",
-                    "{tile.glyph}"
+                    class: "w-full h-full flex items-center justify-center text-muted-foreground",
+                    match tile.glyph {
+                        "zap" => rsx! { crate::components::icons::ZapIcon { class: "w-7 h-7 text-amber-500".to_string() } },
+                        "user" => rsx! { crate::components::icons::UserIcon { class: "w-7 h-7".to_string() } },
+                        _ => rsx! { crate::components::icons::PodcastIcon { class: "w-7 h-7".to_string() } },
+                    }
                 }
             }
             if let Some(rank) = tile.rank {
@@ -300,10 +304,7 @@ pub fn LockedRailCard(props: LockedRailCardProps) -> Element {
             div {
                 class: "absolute inset-0 flex items-center justify-center",
                 div { class: "flex items-center gap-3 bg-card border border-border rounded-xl p-3 pr-4 max-w-md shadow-sm",
-                    span {
-                        class: "shrink-0 text-muted-foreground",
-                        dangerous_inner_html: icons::LOCK,
-                    }
+                    icons::LockIcon { class: "w-5 h-5 shrink-0 text-muted-foreground" }
                     div { class: "min-w-0",
                         h4 { class: "font-semibold text-sm", "{props.title}" }
                         p { class: "text-xs text-muted-foreground mt-0.5", "{props.description}" }

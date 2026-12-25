@@ -96,6 +96,56 @@ pub async fn publish_reaction_tracked(
     log::info!("Reaction queued: {}", result.event_id);
     Ok(result)
 }
+/// Publish a reaction (kind 7 event) directly against a known [`Event`] so
+/// addressable events (e.g. NIP-71 kind 34235/34236) always carry their `a`,
+/// `e`, `p`, and `k` tags even before the target event lands in the local DB.
+pub async fn publish_reaction_for_event_tracked(
+    event: &Event,
+    content: String,
+    emoji_tag: Option<(String, String)>,
+) -> std::result::Result<PublishResult, String> {
+    let _client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    use nostr::event::Tag;
+    use nostr::nips::nip25::ReactionTarget;
+    use nostr::nips::nip30::Nip30Tag;
+    use nostr::types::url::Url;
+
+    let target = ReactionTarget::new(event, None);
+    let mut builder = nostr::nips::nip25::ReactionBuilder::new(target, content).into_event_builder();
+    if let Some((shortcode, url_str)) = emoji_tag {
+        if let Ok(parsed_url) = Url::parse(&url_str) {
+            match parsed_url.scheme() {
+                "http" | "https" => {
+                    builder = builder.tag(Tag::from(Nip30Tag::Emoji {
+                        shortcode,
+                        image_url: parsed_url,
+                        emoji_set: None,
+                    }));
+                }
+                scheme => {
+                    log::warn!(
+                        "Rejected emoji URL with invalid scheme '{}': {}",
+                        scheme,
+                        url_str
+                    );
+                }
+            }
+        } else {
+            log::warn!("Failed to parse custom emoji URL: {}", url_str);
+        }
+    }
+    let (queue_id, signed_event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Reaction,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reaction: {}", e))?;
+    Ok(PublishResult::queued(queue_id, signed_event.id.to_hex()))
+}
+
 /// Publish a reaction (kind 7 event) to another event
 /// For relay feedback, use publish_reaction_tracked instead
 pub async fn publish_reaction(

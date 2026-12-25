@@ -11,6 +11,10 @@ pub struct ReportModalProps {
     /// sent to the `/report` endpoint of every configured Blossom server.
     #[props(default)]
     pub blob_hashes: Vec<String>,
+    /// Optional NIP-72 community coordinate (`34550:<pubkey>:<d>`) attached as an `a` tag
+    /// so community moderators see the report in their Mod Center queue.
+    #[props(default)]
+    pub community_a_tag: Option<String>,
     pub on_close: EventHandler<()>,
 }
 #[component]
@@ -18,6 +22,7 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
     let open = use_signal(|| true);
     let mut selected_type = use_signal(|| "spam".to_string());
     let mut details = use_signal(String::new);
+    let mut also_block_user = use_signal(|| false);
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
@@ -30,16 +35,17 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
         ("profanity", "Hateful Speech"),
         ("illegal", "Illegal Content"),
         ("malware", "Malware / Virus"),
-        ("impersonation", "Impersonation"),
         ("other", "Other"),
     ];
     let handle_report = move |_| {
         let event_id = event_id.clone();
         let author_pubkey = author_pubkey.clone();
         let blob_hashes = props.blob_hashes.clone();
+        let community_a_tag = props.community_a_tag.clone();
         let on_close = on_close;
         let report_type = selected_type.read().clone();
         let report_details = details.read().clone();
+        let block_author = *also_block_user.read();
         loading.set(true);
         error_msg.set(None);
         spawn(async move {
@@ -48,16 +54,29 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
             } else {
                 Some(report_details)
             };
-            match nostr_client::report_post(
-                event_id,
-                author_pubkey,
+            let extra_tags = community_a_tag
+                .map(|a| vec![nostr::event::Tag::custom("a", vec![a])])
+                .unwrap_or_default();
+            match nostr_client::report_post_with_extra_tags(
+                event_id.clone(),
+                author_pubkey.clone(),
                 report_type,
                 details_opt,
                 blob_hashes,
+                extra_tags,
             )
             .await
             {
                 Ok(_) => {
+                    // Actually hide the reported post in the user's private mute list
+                    // (and optionally block its author) so the UI confirmation matches reality.
+                    if let Err(e) = nostr_client::mute_post(event_id).await {
+                        log::warn!("Reported post, but failed to add to mute list: {}", e);
+                    }
+                    if block_author
+                        && let Err(e) = nostr_client::block_user(author_pubkey).await {
+                            log::warn!("Reported post, but failed to block author: {}", e);
+                        }
                     log::info!("Post reported successfully");
                     success.set(true);
                     loading.set(false);
@@ -119,6 +138,15 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
                             value: "{details}",
                             oninput: move |e| details.set(e.value().clone()),
                         }
+                    }
+                    label { class: "flex items-center gap-2 text-sm text-muted-foreground cursor-pointer select-none",
+                        input {
+                            r#type: "checkbox",
+                            class: "rounded border-border",
+                            checked: *also_block_user.read(),
+                            onchange: move |e| also_block_user.set(e.checked()),
+                        }
+                        "Also block this author"
                     }
                     if let Some(err) = error_msg.read().as_ref() {
                         div { class: "text-red-500 text-sm", "{err}" }

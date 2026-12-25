@@ -1,7 +1,6 @@
 use crate::platform::storage;
 use crate::services::trending::{get_trending_notes, TrendingNote};
 use crate::stores::{nostr_client, profiles, relay};
-use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::{
     Event,
     Filter,
@@ -15,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
-#[allow(dead_code)]
+#[cfg(feature = "web")]
 const NOSTR_ARCHIVES_API: &str = "https://api.nostrarchives.com";
 pub const DITTO_RELAY_URL: &str = "wss://relay.ditto.pub/";
 const DITTO_STATS_PUBKEY: &str = "5f68e85ee174102ca8978eef302129f081f03456c884185d5ec1c1224ab633ea";
@@ -76,20 +75,12 @@ pub enum TrendSource {
 }
 
 impl TrendSource {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn from_query(source: &str) -> Option<Self> {
         match source {
             "ditto" => Some(Self::Ditto),
             "nostrarchives" => Some(Self::Nostrarchives),
             _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn query_value(self) -> &'static str {
-        match self {
-            Self::Ditto => "ditto",
-            Self::Nostrarchives => "nostrarchives",
         }
     }
 
@@ -225,7 +216,10 @@ pub async fn get_nostrarchives_trending_notes(
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("Nostrarchives fetch error: {:?}", e);
+            "Network error reaching Nostrarchives".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;
@@ -247,10 +241,10 @@ pub async fn get_nostrarchives_trending_notes(
         response.notes.len()
     );
 
-    let notes: Vec<NostrarchivesNote> = response
-        .notes
-        .into_iter()
-        .map(|n| NostrarchivesNote {
+    let mut verified_notes: Vec<NostrarchivesNote> = Vec::with_capacity(response.notes.len());
+    let mut verified_events: Vec<Event> = Vec::with_capacity(response.notes.len());
+    for n in response.notes {
+        let note = NostrarchivesNote {
             id: n.event.id,
             pubkey: n.event.pubkey,
             created_at: n.event.created_at,
@@ -258,15 +252,24 @@ pub async fn get_nostrarchives_trending_notes(
             content: n.event.content,
             sig: n.event.sig,
             tags: n.event.tags,
-        })
-        .collect();
+        };
+        if let Some(event) = reconstruct_nostrarchives_event(&note) {
+            verified_events.push(event);
+            verified_notes.push(note);
+        } else {
+            log::warn!(
+                "Hot posts: dropping unverified Nostrarchives event {}",
+                note.id
+            );
+        }
+    }
 
     // These events were fetched over HTTP, not the relay pool, so the SDK never
-    // auto-saves them. Persist them now so a subsequent click-to-open resolves
-    // instantly from the DB instead of reporting "Event not found".
-    persist_nostrarchives_notes(&notes).await;
+    // auto-saves them. Persist verified events now so a subsequent click-to-open
+    // resolves instantly from the DB instead of reporting "Event not found".
+    persist_nostrarchives_events(&verified_events).await;
 
-    Ok(notes)
+    Ok(verified_notes)
 }
 
 /// Reconstruct a Nostr `Event` from a `NostrarchivesNote`'s raw fields and
@@ -274,6 +277,9 @@ pub async fn get_nostrarchives_trending_notes(
 /// signature is invalid.
 #[cfg(any(feature = "web", test))]
 fn reconstruct_nostrarchives_event(note: &NostrarchivesNote) -> Option<Event> {
+    if note.created_at < 0 {
+        return None;
+    }
     let json = serde_json::json!({
         "id": note.id,
         "pubkey": note.pubkey,
@@ -288,25 +294,20 @@ fn reconstruct_nostrarchives_event(note: &NostrarchivesNote) -> Option<Event> {
     Some(event)
 }
 
-/// Best-effort reconstruct each Nostrarchives note into a verified Nostr
-/// `Event` and save it to the SDK database. Failures are logged and skipped;
-/// they never propagate to the caller.
+/// Best-effort save verified Nostrarchives events to the SDK database.
+/// Failures are logged and skipped; they never propagate to the caller.
 #[cfg(feature = "web")]
-async fn persist_nostrarchives_notes(notes: &[NostrarchivesNote]) {
+async fn persist_nostrarchives_events(events: &[Event]) {
     let Some(client) = nostr_client::get_client() else {
         return;
     };
     let db = client.database();
     let mut saved = 0;
-    for n in notes {
-        let Some(event) = reconstruct_nostrarchives_event(n) else {
-            log::warn!("Hot posts: failed to reconstruct/verify event {}", n.id);
-            continue;
-        };
-        match db.save_event(&event).await {
+    for event in events {
+        match db.save_event(event).await {
             Ok(status) if status.is_success() => saved += 1,
             Ok(_) => {}
-            Err(e) => log::warn!("Hot posts: save_event failed for {}: {}", n.id, e),
+            Err(e) => log::warn!("Hot posts: save_event failed for {}: {}", event.id, e),
         }
     }
     if saved > 0 {
@@ -348,7 +349,10 @@ pub async fn get_nostrarchives_trending_tags(
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("Nostrarchives fetch error: {:?}", e);
+            "Network error reaching Nostrarchives".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;
@@ -434,35 +438,39 @@ pub async fn get_ditto_tag_sparklines(
         .map(|tag| (tag.to_lowercase(), vec![0; 7]))
         .collect();
     let day_ranges = generate_sparkline_days(label_created_at);
+    let (Some(&(min_since, _)), Some(&(_, max_until))) = (day_ranges.first(), day_ranges.last())
+    else {
+        return Ok(series);
+    };
 
-    for (tag, slot_index, since, until) in tags.iter().flat_map(|tag| {
-        day_ranges
+    // Single batched REQ across all tags and the full 7-day window instead of `tags.len() * 7` serial REQs.
+    let tags_lower: Vec<String> = series.keys().cloned().collect();
+    let filter = Filter::new()
+        .kind(Kind::Custom(1985))
+        .author(stats_pubkey)
+        .custom_tag(SingleLetterTag::UPPERCASE_L, "pub.ditto.trends")
+        .custom_tag(SingleLetterTag::LOWERCASE_L, "#t")
+        .hashtags(tags_lower)
+        .since(min_since)
+        .until(max_until)
+        .limit(250);
+    let mut events = fetch_ditto_events(filter, Duration::from_secs(8)).await?;
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+
+    let mut filled: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    for event in &events {
+        let Some(slot_index) = day_ranges
             .iter()
-            .enumerate()
-            .map(move |(idx, (since, until))| (tag.to_lowercase(), idx, *since, *until))
-    }) {
-        let filter = Filter::new()
-            .kind(Kind::Custom(1985))
-            .author(stats_pubkey)
-            .custom_tag(
-                SingleLetterTag::UPPERCASE_L,
-                "pub.ditto.trends",
-            )
-            .custom_tag(SingleLetterTag::LOWERCASE_L, "#t")
-            .hashtag(tag.clone())
-            .since(since)
-            .until(until)
-            .limit(1);
-        let events = fetch_ditto_events(filter, Duration::from_secs(5)).await?;
-        let uses = events
-            .iter()
-            .flat_map(|event| event.tags.iter())
-            .filter_map(parse_trending_tag)
-            .find(|entry| entry.tag == tag)
-            .map(|entry| entry.uses)
-            .unwrap_or(0);
-        if let Some(bucket) = series.get_mut(&tag) {
-            bucket[slot_index] = uses;
+            .position(|(since, until)| event.created_at >= *since && event.created_at <= *until)
+        else {
+            continue;
+        };
+        for entry in event.tags.iter().filter_map(parse_trending_tag) {
+            if let Some(bucket) = series.get_mut(&entry.tag)
+                && filled.insert((entry.tag, slot_index))
+            {
+                bucket[slot_index] = entry.uses;
+            }
         }
     }
 
@@ -510,7 +518,10 @@ fn parse_trending_tag(tag: &nostr::event::Tag) -> Option<TrendingTagData> {
 
 fn generate_sparkline_days(label_created_at: u64) -> Vec<(Timestamp, Timestamp)> {
     let dt = chrono::DateTime::from_timestamp(label_created_at as i64, 0)
-        .unwrap_or_else(chrono::Utc::now);
+        .or_else(|| {
+            chrono::DateTime::from_timestamp(crate::platform::timestamp::now_secs() as i64, 0)
+        })
+        .unwrap_or_default();
     let midnight = dt.date_naive().and_hms_opt(0, 0, 0).unwrap();
     let mut days = Vec::with_capacity(7);
     for i in (0..7).rev() {
@@ -526,7 +537,8 @@ fn generate_sparkline_days(label_created_at: u64) -> Vec<(Timestamp, Timestamp)>
 
 pub fn profile_display_name(pubkey: &str) -> String {
     profiles::PROFILE_CACHE
-        .peek()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(pubkey)
         .map(|profile| profile.get_display_name())
         .unwrap_or_else(|| crate::utils::truncate_pubkey(pubkey))
@@ -534,10 +546,11 @@ pub fn profile_display_name(pubkey: &str) -> String {
 
 pub fn profile_avatar(pubkey: &str) -> String {
     profiles::PROFILE_CACHE
-        .peek()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .peek(pubkey)
         .map(|profile| profile.get_avatar_url())
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/identicon/svg?seed={pubkey}"))
+        .unwrap_or_else(|| nostrblue_protocol::identicon::identicon_data_url(pubkey))
 }
 
 #[cfg(feature = "web")]
@@ -550,14 +563,8 @@ mod nostrarchives_api_types {
     }
 
     #[derive(Debug, Clone, Deserialize)]
-    #[allow(dead_code)]
     pub struct NostrarchivesNoteResponse {
         pub event: NostrarchivesEventResponse,
-        pub score: i64,
-        pub zap_sats: i64,
-        pub reposts: i64,
-        pub replies: i64,
-        pub reactions: i64,
     }
 
     #[derive(Debug, Clone, Deserialize)]

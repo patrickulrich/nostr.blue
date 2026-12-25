@@ -94,7 +94,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                     class: "sr-only",
                     "A preview of the article, as it will be published."
                 }
-                div { class: "flex-1 overflow-y-auto p-4",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled p-4",
                         div { class: "border border-border rounded-lg overflow-hidden bg-card",
                             if !props.cover_image.is_empty() {
                                 img {

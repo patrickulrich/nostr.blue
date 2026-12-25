@@ -21,7 +21,7 @@ use crate::stores::nostr_client;
 use nostr::event::{Event, EventId};
 use nostr::filter::{Filter, SingleLetterTag};
 use nostr::prelude::{Kind, Tag, Timestamp};
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -99,13 +99,13 @@ pub struct BoosterRollup {
 }
 
 /// Scan cache shared by every boost rail (see module docs).
-static BOOST_CACHE: Mutex<Option<(instant::Instant, Vec<BoostRecord>)>> = Mutex::new(None);
+static BOOST_CACHE: Mutex<Option<(universal_time::Instant, Vec<BoostRecord>)>> = Mutex::new(None);
 
 /// Content sats fallbacks: a number next to "boost"/⚡ first, then any
 /// "<n> sats" figure. Numbers may carry thousands separators.
-static SATS_NEAR: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:boost\w*|⚡)[^\d]{0,6}([\d][\d,]{0,15})\s*sats").unwrap());
-static SATS_ANY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)([\d][\d,]{0,15})\s*sats\b").unwrap());
+static SATS_NEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:boost\w*|⚡)[^\d]{0,6}([\d][\d,]{0,15})\s*sats").unwrap());
+static SATS_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)([\d][\d,]{0,15})\s*sats\b").unwrap());
 
 fn tag_value(tag: &Tag, index: usize) -> Option<&str> {
     tag.as_slice().get(index).map(|s| s.as_str())
@@ -117,16 +117,13 @@ fn parse_content_sats(content: &str) -> Option<u64> {
         return None;
     }
     for rx in [&*SATS_NEAR, &*SATS_ANY] {
-        if let Some(m) = rx.captures(content) {
-            if let Some(v) = m
+        if let Some(m) = rx.captures(content)
+            && let Some(v) = m
                 .get(1)
                 .and_then(|d| d.as_str().replace(',', "").parse::<u64>().ok())
-            {
-                if v > 0 {
+                && v > 0 {
                     return Some(v);
                 }
-            }
-        }
     }
     None
 }
@@ -147,30 +144,27 @@ pub fn classify_boost(event: &Event) -> Option<BoostRecord> {
                         if !guid.is_empty() {
                             item_guid = Some(guid.to_string());
                         }
-                    } else if let Some(guid) = v.strip_prefix(I_TAG_FEED_PREFIX) {
-                        if !guid.is_empty() {
+                    } else if let Some(guid) = v.strip_prefix(I_TAG_FEED_PREFIX)
+                        && !guid.is_empty() {
                             podcast_guid = Some(guid.to_string());
                         }
-                    }
                 }
             }
             Some("t") => {
-                if let Some(v) = tag_value(tag, 1) {
-                    if BOOST_TOPIC_TAGS.contains(&v.to_lowercase().as_str()) {
+                if let Some(v) = tag_value(tag, 1)
+                    && BOOST_TOPIC_TAGS.contains(&v.to_lowercase().as_str()) {
                         topic_boost = true;
                     }
-                }
             }
             Some("amount") => {
                 if let Some(v) = tag_value(tag, 1) {
                     // Amount tags carry millisats as a bare integer; tolerate a
                     // trailing unit word by taking the leading digits.
                     let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if let Ok(msats) = digits.parse::<u64>() {
-                        if msats > 0 {
+                    if let Ok(msats) = digits.parse::<u64>()
+                        && msats > 0 {
                             amount_msats = Some(msats);
                         }
-                    }
                 }
             }
             _ => {}
@@ -191,11 +185,18 @@ pub fn classify_boost(event: &Event) -> Option<BoostRecord> {
         return None; // names a podcast but shows no payment evidence
     }
 
+    // Cap untrusted self-reported kind-1 boostagram amounts so a single
+    // spam note cannot overflow or hijack podcast boost leaderboards.
+    const MAX_SELF_REPORTED_BOOST_SATS: u64 = 10_000_000;
+    let capped_sats = sats
+        .or(content_sats)
+        .map(|s| s.min(MAX_SELF_REPORTED_BOOST_SATS));
+
     Some(BoostRecord {
         event_id: event.id.to_hex(),
         booster_pubkey: event.pubkey.to_hex(),
         created_at: event.created_at.as_secs(),
-        sats: sats.or(content_sats),
+        sats: capped_sats,
         podcast_guid,
         item_guid,
         message: if event.content.is_empty() {
@@ -214,7 +215,10 @@ fn scan_filter() -> Filter {
             SingleLetterTag::from_char('k').expect("valid single-letter tag"),
             [K_TAG_FEED, K_TAG_ITEM],
         )
-        .since(Timestamp::now() - Duration::from_secs(SCAN_WINDOW_SECS))
+        .since(
+            Timestamp::from(crate::platform::timestamp::now_secs())
+                - Duration::from_secs(SCAN_WINDOW_SECS),
+        )
         .limit(SCAN_LIMIT)
 }
 
@@ -287,11 +291,10 @@ static SCAN_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 pub async fn cached_boosts() -> Result<Vec<BoostRecord>, String> {
     {
         let guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, records)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
+        if let Some((at, records)) = guard.as_ref()
+            && at.elapsed() < CACHE_TTL {
                 return Ok(records.clone());
             }
-        }
     }
     let _scan_guard = SCAN_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
@@ -302,15 +305,14 @@ pub async fn cached_boosts() -> Result<Vec<BoostRecord>, String> {
         // have) refreshed the entry by the time we hold the lock — re-check
         // so exactly one scan runs per cold visit.
         let guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, records)) = guard.as_ref() {
-            if at.elapsed() < CACHE_TTL {
+        if let Some((at, records)) = guard.as_ref()
+            && at.elapsed() < CACHE_TTL {
                 return Ok(records.clone());
             }
-        }
     }
     let records = scan().await?;
     let mut guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((instant::Instant::now(), records.clone()));
+    *guard = Some((universal_time::Instant::now(), records.clone()));
     Ok(records)
 }
 
@@ -339,7 +341,7 @@ pub fn rollup_shows(records: &[BoostRecord], since: u64) -> Vec<ShowRollup> {
                 boosts: 0,
                 boosters: HashSet::new(),
             });
-        acc.sats += record.sats.unwrap_or(0);
+        acc.sats = acc.sats.saturating_add(record.sats.unwrap_or(0));
         acc.boosts += 1;
         acc.boosters.insert(record.booster_pubkey.clone());
     }
@@ -377,7 +379,7 @@ pub fn rollup_episodes(records: &[BoostRecord], since: u64) -> Vec<EpisodeRollup
                 boosts: 0,
                 boosters: HashSet::new(),
             });
-        acc.sats += record.sats.unwrap_or(0);
+        acc.sats = acc.sats.saturating_add(record.sats.unwrap_or(0));
         acc.boosts += 1;
         acc.boosters.insert(record.booster_pubkey.clone());
     }
@@ -402,7 +404,7 @@ pub fn rollup_boosters(records: &[BoostRecord], since: u64) -> Vec<BoosterRollup
         let acc = by_booster
             .entry(record.booster_pubkey.clone())
             .or_insert((0, 0));
-        acc.0 += record.sats.unwrap_or(0);
+        acc.0 = acc.0.saturating_add(record.sats.unwrap_or(0));
         acc.1 += 1;
     }
     let mut rollups: Vec<BoosterRollup> = by_booster

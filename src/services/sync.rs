@@ -16,12 +16,46 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FOLLOWING_SYNC_WINDOW_SECS: u64 = 86_400;
-const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const SYNC_IDLE_WATCHDOG: Duration = Duration::from_secs(60);
 const SYNC_INITIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_RELAY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+static SYNC_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+static MANUAL_SYNC_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Request an immediate background Negentropy sync cycle (used by Settings → Sync Now).
+pub fn trigger_manual_sync() {
+    MANUAL_SYNC_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+    SYNC_NOTIFY.notify_one();
+}
+
 pub fn use_sync_service() {
+    // Event-driven wake: whenever any readiness, auth, connection, or settings
+    // signal changes, poke SYNC_NOTIFY instead of waking every 1 second.
+    use_effect(move || {
+        let _ = *nostr_client::CLIENT_INITIALIZED.read();
+        let _ = auth_store::AUTH_STATE.read().is_authenticated;
+        let _ = *relay::RELAY_CONNECTED.read();
+        let _ = *nostr_client::HAS_SIGNER.read();
+        let _ = *relay::USER_RELAYS_APPLIED.read();
+        {
+            use crate::stores::settings_store::AppSettingsStoreExt;
+            let _ = *settings_store::SETTINGS
+                .resolve()
+                .enable_negentropy_sync()
+                .read();
+            let _ = *settings_store::SETTINGS
+                .resolve()
+                .negentropy_sync_interval_minutes()
+                .read();
+        }
+        SYNC_NOTIFY.notify_one();
+    });
+
     use_future(move || async move {
+        use futures::FutureExt;
         let mut last_connected = false;
         let mut startup_attempted_for_pubkey: Option<String> = None;
         let mut next_due_at: Option<u64> = None;
@@ -48,6 +82,9 @@ pub fn use_sync_service() {
                 next_due_at = None;
                 set_waiting_state("Disabled in settings", None);
                 None
+            } else if crate::stores::ui::online_status::is_background_paused() {
+                set_waiting_state("Paused in background", next_due_at);
+                None
             } else if !*nostr_client::HAS_SIGNER.peek() || !*relay::USER_RELAYS_APPLIED.peek() {
                 // Signer + relay readiness gate (canonical pattern, ref
                 // routes/dms.rs): `is_authenticated` reads localStorage (not a
@@ -63,6 +100,8 @@ pub fn use_sync_service() {
             } else if !connected {
                 set_waiting_state("Waiting for relay connection", next_due_at);
                 None
+            } else if MANUAL_SYNC_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                Some("manual")
             } else if startup_attempted_for_pubkey.as_ref() != current_pubkey.as_ref() {
                 startup_attempted_for_pubkey = current_pubkey.clone();
                 Some("startup")
@@ -71,9 +110,6 @@ pub fn use_sync_service() {
             } else if next_due_at.map(|due| now >= due).unwrap_or(true) {
                 Some("interval")
             } else {
-                // Between syncs the 1 s poll lands here on every tick. A
-                // signal write notifies every subscriber even when nothing
-                // changed, so edit a snapshot and write only on change.
                 let mut next = sync_store::SYNC_SERVICE_STATE.peek().clone();
                 if apply_between_syncs_tick(&mut next, next_due_at) {
                     *sync_store::SYNC_SERVICE_STATE.write() = next;
@@ -95,12 +131,26 @@ pub fn use_sync_service() {
             }
 
             last_connected = connected;
-            timer::sleep(SYNC_POLL_INTERVAL).await;
+            let wait_duration = match next_due_at {
+                Some(due) => {
+                    let remaining = due.saturating_sub(timestamp::now_secs()).max(1);
+                    Duration::from_secs(remaining).min(SYNC_IDLE_WATCHDOG)
+                }
+                None => SYNC_IDLE_WATCHDOG,
+            };
+            let notified = SYNC_NOTIFY.notified().fuse();
+            let sleep_fut = timer::sleep(wait_duration).fuse();
+            futures::pin_mut!(notified, sleep_fut);
+            futures::select! {
+                _ = notified => {}
+                _ = sleep_fut => {}
+            }
         }
     });
 }
 
 async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, String> {
+    let generation = crate::stores::auth_store::session_generation();
     let started_at = timestamp::now_secs();
     {
         let mut state = sync_store::SYNC_SERVICE_STATE.write();
@@ -114,127 +164,220 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
         state.next_scheduled_at = None;
     }
 
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let result: Result<(), String> = async {
         relay::wait_for_user_relays(USER_RELAY_WAIT_TIMEOUT, "negentropy sync").await;
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
+        // Re-read client AFTER waiting for user relays so a login/proxy rebuild
+        // during the wait cannot leave us syncing on a shut-down client.
+        let client = nostr_client::get_client().ok_or("Client not initialized")?;
         let relay_urls = resolve_sync_relays(&client).await?;
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
+        let mut errors: Vec<String> = Vec::new();
+        let mut any_success = false;
 
-        let authors = load_following_authors().await?;
+        let authors = load_following_authors().await.unwrap_or_else(|e| {
+            log::warn!("NIP-77 sync: failed to load following authors: {e}");
+            Vec::new()
+        });
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
         if authors.is_empty() {
             mark_target_skipped(SyncTarget::FollowingFeed);
         } else {
             let filter = build_following_sync_filter(authors.clone());
-            run_sync_target(
+            match run_sync_target(
                 client.clone(),
                 relay_urls.clone(),
                 SyncTarget::FollowingFeed,
                 filter,
                 "following feed",
+                generation,
             )
-            .await?;
+            .await
+            {
+                Ok(()) => any_success = true,
+                Err(e) => {
+                    log::warn!("NIP-77 sync target failed: {e}");
+                    errors.push(e);
+                }
+            }
+        }
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
         }
 
-        let pubkey = current_pubkey()?;
-        let relay_list_filter = Filter::new().author(pubkey).kind(Kind::RelayList).limit(1);
-        run_sync_target(
-            client.clone(),
-            relay_urls.clone(),
-            SyncTarget::RelayList,
-            relay_list_filter,
-            "relay list",
-        )
-        .await?;
+        if let Ok(pubkey) = current_pubkey() {
+            // NIP-77 NEG-OPEN has no `limit`; never set `.limit()` on sync
+            // filters or local DB truncation causes full-tail re-downloads.
+            let relay_list_filter = Filter::new().author(pubkey).kind(Kind::RelayList);
+            match run_sync_target(
+                client.clone(),
+                relay_urls.clone(),
+                SyncTarget::RelayList,
+                relay_list_filter,
+                "relay list",
+                generation,
+            )
+            .await
+            {
+                Ok(()) => any_success = true,
+                Err(e) => {
+                    log::warn!("NIP-77 sync target failed: {e}");
+                    errors.push(e);
+                }
+            }
+            if !crate::stores::auth_store::session_current(generation) {
+                return Err("Session changed during sync".to_string());
+            }
 
-        // Native-only extended sync: pre-populate nostrdb with more event types
-        #[cfg(feature = "native")]
-        {
-            let pk = current_pubkey()?;
+            // Native-only extended sync: pre-populate nostrdb with more event types
+            #[cfg(feature = "native")]
+            {
+                let pk = pubkey;
+                const EXTENDED_SYNC_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
+                let window_since =
+                    Timestamp::now() - Duration::from_secs(EXTENDED_SYNC_WINDOW_SECS);
 
-            let identity_filter = Filter::new()
-                .author(pk)
-                .kinds(vec![
+                // Exclude Kind::RelayList here since SyncTarget::RelayList already synced it.
+                let identity_filter = Filter::new().author(pk).kinds(vec![
                     Kind::Metadata,
                     Kind::ContactList,
-                    Kind::RelayList,
                     Kind::MuteList,
                     Kind::PinList,
                     Kind::Reporting,
-                ])
-                .limit(10);
-            run_sync_target(
-                client.clone(),
-                relay_urls.clone(),
-                SyncTarget::OwnIdentity,
-                identity_filter,
-                "own identity",
-            )
-            .await?;
-
-            let own_content_filter = Filter::new()
-                .author(pk)
-                .kinds(vec![
-                    Kind::TextNote,
-                    Kind::Repost,
-                    Kind::Reaction,
-                    Kind::Custom(20),
-                    Kind::LongFormTextNote,
-                    Kind::Custom(1010),
-                ])
-                .limit(200);
-            run_sync_target(
-                client.clone(),
-                relay_urls.clone(),
-                SyncTarget::OwnContent,
-                own_content_filter,
-                "own content",
-            )
-            .await?;
-
-            if !authors.is_empty() {
-                let profile_filter = Filter::new()
-                    .authors(authors.clone())
-                    .kind(Kind::Metadata)
-                    .limit(authors.len() as usize);
-                run_sync_target(
+                ]);
+                match run_sync_target(
                     client.clone(),
                     relay_urls.clone(),
-                    SyncTarget::FollowedProfiles,
-                    profile_filter,
-                    "followed profiles",
+                    SyncTarget::OwnIdentity,
+                    identity_filter,
+                    "own identity",
+                    generation,
                 )
-                .await?;
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
+                if !crate::stores::auth_store::session_current(generation) {
+                    return Err("Session changed during sync".to_string());
+                }
+
+                let own_content_filter = Filter::new()
+                    .author(pk)
+                    .kinds(vec![
+                        Kind::TextNote,
+                        Kind::Repost,
+                        Kind::GenericRepost,
+                        Kind::Reaction,
+                        Kind::Custom(20),
+                        Kind::LongFormTextNote,
+                        Kind::Custom(1010),
+                    ])
+                    .since(window_since);
+                match run_sync_target(
+                    client.clone(),
+                    relay_urls.clone(),
+                    SyncTarget::OwnContent,
+                    own_content_filter,
+                    "own content",
+                    generation,
+                )
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
+                if !crate::stores::auth_store::session_current(generation) {
+                    return Err("Session changed during sync".to_string());
+                }
+
+                if !authors.is_empty() {
+                    let profile_filter = Filter::new()
+                        .authors(authors.clone())
+                        .kind(Kind::Metadata);
+                    match run_sync_target(
+                        client.clone(),
+                        relay_urls.clone(),
+                        SyncTarget::FollowedProfiles,
+                        profile_filter,
+                        "followed profiles",
+                        generation,
+                    )
+                    .await
+                    {
+                        Ok(()) => any_success = true,
+                        Err(e) => {
+                            log::warn!("NIP-77 sync target failed: {e}");
+                            errors.push(e);
+                        }
+                    }
+                    if !crate::stores::auth_store::session_current(generation) {
+                        return Err("Session changed during sync".to_string());
+                    }
+                }
+
+                let notification_filter = Filter::new()
+                    .pubkey(pk)
+                    .kinds(vec![
+                        Kind::TextNote,
+                        Kind::Repost,
+                        Kind::GenericRepost,
+                        Kind::Reaction,
+                        Kind::ZapReceipt,
+                    ])
+                    .since(window_since);
+                match run_sync_target(
+                    client.clone(),
+                    relay_urls.clone(),
+                    SyncTarget::Notifications,
+                    notification_filter,
+                    "notifications",
+                    generation,
+                )
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
             }
 
-            let notification_filter = Filter::new()
-                .pubkey(pk)
-                .kinds(vec![
-                    Kind::TextNote,
-                    Kind::Repost,
-                    Kind::Reaction,
-                    Kind::ZapReceipt,
-                ])
-                .limit(200);
-            run_sync_target(
-                client,
-                relay_urls,
-                SyncTarget::Notifications,
-                notification_filter,
-                "notifications",
-            )
-            .await?;
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (client, relay_urls, pubkey, authors);
+            }
+        } else {
+            return Err("No current pubkey".to_string());
         }
 
-        #[cfg(not(feature = "native"))]
-        {
-            let _ = (client, relay_urls, pubkey, authors);
+        if any_success || errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
-
-        Ok(())
     }
     .await;
 
     let finished_at = timestamp::now_secs();
     let next_due_at = finished_at + u64::from(interval_minutes.max(1)) * 60;
+
+    if !crate::stores::auth_store::session_current(generation) {
+        return Ok(next_due_at);
+    }
 
     match result {
         Ok(()) => {
@@ -268,7 +411,11 @@ async fn run_sync_target(
     target: SyncTarget,
     filter: Filter,
     label: &str,
+    generation: u64,
 ) -> Result<(), String> {
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Session changed before sync target".to_string());
+    }
     let started_at = timestamp::now_secs();
     {
         let mut state = sync_store::SYNC_SERVICE_STATE.write();
@@ -283,6 +430,9 @@ async fn run_sync_target(
     let (progress_tx, mut progress_rx) = SyncProgress::channel();
     spawn(async move {
         while progress_rx.changed().await.is_ok() {
+            if !crate::stores::auth_store::session_current(generation) {
+                break;
+            }
             let progress = *progress_rx.borrow_and_update();
             let mut state = sync_store::SYNC_SERVICE_STATE.write();
             if state.phase != SyncPhase::Running || state.active_target != Some(target) {
@@ -295,6 +445,17 @@ async fn run_sync_target(
         }
     });
 
+    // Re-filter relays that an earlier target in the same cycle discovered to
+    // reject NIP-77 negentropy so we stop hammering them across remaining targets.
+    let active_relays: Vec<RelayUrl> = relay_urls
+        .into_iter()
+        .filter(|u| !crate::stores::relay::nip11_info::is_nip77_unsupported(u.as_str()))
+        .collect();
+    if active_relays.is_empty() {
+        mark_target_skipped(target);
+        return Ok(());
+    }
+
     let opts = SyncOptions::new()
         .direction(SyncDirection::Down)
         .initial_timeout(SYNC_INITIAL_TIMEOUT)
@@ -302,10 +463,28 @@ async fn run_sync_target(
 
     let output = client
         .sync(filter)
-        .with(relay_urls.iter().cloned())
+        .with(active_relays.iter().cloned())
         .opts(opts)
         .await
         .map_err(|e| format!("{} sync failed: {}", label, e))?;
+
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Session changed during sync target".to_string());
+    }
+
+    // Negative-cache relays that explicitly rejected NIP-77 negentropy so
+    // subsequent targets/cycles skip them until the TTL expires.
+    for (failed_url, err_msg) in &output.failed {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("negentropy")
+            || lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("neg-err")
+            || lower.contains("unknown message")
+        {
+            crate::stores::relay::nip11_info::mark_nip77_unsupported(failed_url.as_str());
+        }
+    }
 
     let summary = output.value;
     let finished_at = timestamp::now_secs();
@@ -340,8 +519,11 @@ async fn resolve_sync_relays(client: &Arc<Client>) -> Result<Vec<RelayUrl>, Stri
     // including them sends negentropy traffic to relays that can't answer.
     let connected_urls: Vec<RelayUrl> = relays
         .iter()
-        .filter(|(_, relay)| {
-            relay.status() == PoolRelayStatus::Connected && relay.capabilities().has_read()
+        .filter(|(url, relay)| {
+            relay.status() == PoolRelayStatus::Connected
+                && relay.capabilities().has_read()
+                && !crate::stores::relay::nip11_info::is_nip77_unsupported(url.as_str())
+                && crate::stores::relay::nip11_info::advertises_nip(url.as_str(), 77) != Some(false)
         })
         .filter_map(|(url, _)| RelayUrl::parse(url.as_str()).ok())
         .collect();
@@ -350,14 +532,20 @@ async fn resolve_sync_relays(client: &Arc<Client>) -> Result<Vec<RelayUrl>, Stri
         return Err("No connected relays available for negentropy sync".to_string());
     }
 
-    let preferred_read_relays: HashSet<String> = relay::get_read_relays().into_iter().collect();
+    let preferred_read_relays: HashSet<String> = relay::get_read_relays()
+        .into_iter()
+        .map(|u| crate::utils::relay::normalize_known_relay_url(&u))
+        .collect();
     if preferred_read_relays.is_empty() {
         return Ok(connected_urls);
     }
 
     let preferred: Vec<RelayUrl> = connected_urls
         .iter()
-        .filter(|url| preferred_read_relays.contains(url.to_string().as_str()))
+        .filter(|url| {
+            let norm = crate::utils::relay::normalize_known_relay_url(url.as_str());
+            preferred_read_relays.contains(&norm)
+        })
         .cloned()
         .collect();
 
@@ -383,11 +571,11 @@ fn build_following_sync_filter(authors: Vec<PublicKey>) -> Filter {
         .kinds(vec![
             Kind::TextNote,
             Kind::Repost,
+            Kind::GenericRepost,
             Kind::Comment,
         ])
         .authors(authors)
         .since(Timestamp::now() - Duration::from_secs(FOLLOWING_SYNC_WINDOW_SECS))
-        .limit(100)
 }
 
 fn current_pubkey() -> Result<PublicKey, String> {

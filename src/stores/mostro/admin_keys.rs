@@ -1,21 +1,28 @@
 //! Mostro admin/solver key management.
 //!
-//! Admin keys are used by solvers to take disputes, settle/cancel trades,
-//! and chat with both parties. They are distinct from MostroKeys:
+//! Admin keys are used by solvers to take disputes, query live order state
+//! (`Action::AdminOrderInfo`), settle/cancel trades, and chat with both
+//! parties. They are distinct from `MostroKeys`:
 //!
-//! - Admin keys sign BOTH layers of NIP-59 gift wraps (identity == trade key).
-//! - Admin keys don't rotate per-trade.
-//! - Admin messages use `Message::new_dispute(...)` with `trade_index: None`.
-//!
-//! Keys are stored via `platform::storage` (plaintext localStorage on web,
-//! native equivalent on desktop/mobile). This matches the pattern used for
-//! the Mostro trading mnemonic. For production solvers, consider using a
-//! dedicated hardware-backed secret store.
+//! - Admin keys sign both layers (`identity == sender`).
+//! - Admin keys do not rotate per trade.
+//! - Secret key material is never logged and input buffers are zeroized.
 
 use dioxus::prelude::*;
 use nostr::key::Keys;
+use zeroize::Zeroize;
 
 const ADMIN_NSEC_KEY: &str = "mostro_admin_nsec";
+
+fn scoped_admin_key() -> String {
+    match crate::stores::auth_store::get_pubkey()
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+    {
+        Some(pk) => format!("{ADMIN_NSEC_KEY}_{pk}"),
+        None => ADMIN_NSEC_KEY.to_string(),
+    }
+}
 
 /// Admin/solver key material.
 #[derive(Clone, Debug)]
@@ -26,43 +33,58 @@ pub struct AdminKeys {
 /// Global reactive state. `None` when no admin keys are loaded.
 pub static ADMIN_KEYS: GlobalSignal<Option<AdminKeys>> = Signal::global(|| None);
 
-#[allow(dead_code)]
 pub fn try_get() -> Option<AdminKeys> {
     ADMIN_KEYS.read().clone()
 }
 
-/// Load admin keys from a plaintext nsec string. Validates the nsec format
-/// and persists to `platform::storage`.
-#[allow(dead_code)]
-pub fn load_from_nsec(nsec: &str) -> Result<(), String> {
-    let trimmed = nsec.trim();
-    let keys = Keys::parse(trimmed).map_err(|e| format!("Invalid nsec: {e}"))?;
-    crate::platform::storage::set_string(ADMIN_NSEC_KEY, trimmed)
-        .map_err(|e| format!("Failed to persist admin keys: {e}"))?;
-    *ADMIN_KEYS.write() = Some(AdminKeys { keys });
-    Ok(())
-}
-
-/// Clear admin keys from storage and state.
-pub fn clear() {
-    let _ = crate::platform::storage::delete(ADMIN_NSEC_KEY);
-    *ADMIN_KEYS.write() = None;
-}
-
-/// Load from local cache at app startup.
-#[allow(dead_code)]
-pub fn init_from_cache() {
-    if let Some(nsec) = crate::platform::storage::get_string(ADMIN_NSEC_KEY) {
-        if !nsec.is_empty() {
-            if let Err(e) = load_from_nsec(&nsec) {
-                log::warn!("Failed to load cached admin keys: {e}");
-            }
+/// Load a persisted admin/solver key for the active account, if present.
+pub fn init() {
+    if ADMIN_KEYS.read().is_some() {
+        return;
+    }
+    let key_name = scoped_admin_key();
+    if let Some(mut raw) = crate::platform::secure_storage::get_or_migrate(&key_name) {
+        if let Ok(keys) = Keys::parse(raw.trim()) {
+            *ADMIN_KEYS.write() = Some(AdminKeys { keys });
         }
+        raw.zeroize();
     }
 }
 
-/// The admin's public key as hex (convenience accessor).
-#[allow(dead_code)]
-pub fn pubkey_hex() -> Option<String> {
-    ADMIN_KEYS.read().as_ref().map(|ak| ak.keys.public_key().to_hex())
+/// Import and activate an admin/solver key (`nsec1...` or 64-char hex).
+///
+/// When `persist` is true, stores the key in per-account secure storage;
+/// when false, keeps it in memory for the current session only.
+/// Never echoes the raw key in error messages or logs.
+pub fn set_from_secret(raw_secret: &str, persist: bool) -> Result<String, String> {
+    let mut trimmed = raw_secret.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Enter a solver nsec or 64-character hex private key.".to_string());
+    }
+    let parsed = Keys::parse(&trimmed).map_err(|_| {
+        trimmed.zeroize();
+        "Invalid private key format (expected nsec1... or 64-char hex).".to_string()
+    })?;
+    let pubkey_hex = parsed.public_key().to_hex();
+
+    if persist {
+        let key_name = scoped_admin_key();
+        if let Err(e) = crate::platform::secure_storage::set_secret(&key_name, &trimmed) {
+            trimmed.zeroize();
+            return Err(format!("Could not persist solver key in secure storage: {e}"));
+        }
+    }
+    trimmed.zeroize();
+
+    *ADMIN_KEYS.write() = Some(AdminKeys { keys: parsed });
+    Ok(pubkey_hex)
+}
+
+/// Clear admin keys from storage and memory.
+pub fn clear() {
+    let scoped = scoped_admin_key();
+    let _ = crate::platform::secure_storage::delete_secret(&scoped);
+    let _ = crate::platform::storage::delete(&scoped);
+    let _ = crate::platform::storage::delete(ADMIN_NSEC_KEY);
+    *ADMIN_KEYS.write() = None;
 }

@@ -197,12 +197,11 @@ pub fn MentionAutocomplete(props: MentionAutocompleteProps) -> Element {
     };
     let sync_cursor_position = move || {
         let text = props.content.read().clone();
-        if let Some(cursor_pos) = get_cursor_position(&textarea_id.read(), &text) {
-            if let Some(mut signal) = props.cursor_position {
+        if let Some(cursor_pos) = get_cursor_position(&textarea_id.read(), &text)
+            && let Some(mut signal) = props.cursor_position {
                 let cursor_utf8 = utf16_to_utf8_index(&text, cursor_pos);
                 signal.set(cursor_utf8);
             }
-        }
     };
     let handle_keyup = move |_| {
         sync_cursor_position();
@@ -382,11 +381,10 @@ fn insert_mention(
         };
 
         on_input.call(new_content.clone());
-        if let Some(mut ranges) = mention_ranges {
-            if let Some(range) = range {
+        if let Some(mut ranges) = mention_ranges
+            && let Some(range) = range {
                 ranges.write().push(range);
             }
-        }
         show_autocomplete.set(false);
         if let Some(mut signal) = external_cursor_position {
             signal.set(new_cursor_byte_pos);
@@ -401,19 +399,16 @@ fn insert_mention(
 fn get_cursor_position(textarea_id: &str, current_text: &str) -> Option<usize> {
     #[cfg(feature = "web")]
     {
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(element) = document.get_element_by_id(textarea_id) {
-                    if let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(element) = document.get_element_by_id(textarea_id)
+                    && let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
                         return textarea
                             .selection_start()
                             .ok()
                             .flatten()
                             .map(|pos| pos as usize);
                     }
-                }
-            }
-        }
         None
     }
     #[cfg(not(feature = "web"))]
@@ -450,9 +445,9 @@ fn update_dropdown_position(
         if !has_cursor_position {
             return;
         }
-        if let Some(window) = web_sys::window() {
-            if let Some(document) = window.document() {
-                if let Some(element) = document.get_element_by_id(textarea_id) {
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+                && let Some(element) = document.get_element_by_id(textarea_id) {
                     let rect = element.get_bounding_client_rect();
                     let viewport_width = window
                         .inner_width()
@@ -487,8 +482,6 @@ fn update_dropdown_position(
                     }
                     dropdown_left.set(rect.left());
                 }
-            }
-        }
     }
 }
 /// Render the autocomplete dropdown
@@ -517,9 +510,9 @@ fn render_dropdown(
             role: "listbox",
             aria_label: "Profile suggestions",
             class: if cfg!(feature = "web") {
-                "fixed bg-white dark:bg-gray-800 shadow-lg rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden z-50"
+                "fixed bg-card shadow-xl rounded-xl border border-border overflow-hidden z-50"
             } else {
-                "absolute top-full left-0 right-0 mt-1 bg-white dark:bg-gray-800 shadow-lg rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden z-50"
+                "absolute top-full left-0 right-0 mt-1 bg-card shadow-xl rounded-xl border border-border overflow-hidden z-50"
             },
             class: if cfg!(feature = "web") {
                 "w-[calc(100vw-2rem)] sm:w-[300px] max-h-[50vh] sm:max-h-[300px]"
@@ -535,18 +528,18 @@ fn render_dropdown(
                 {
                     let plural = if result_count == 1 { "" } else { "s" };
                     rsx! {
-                        div { class: "px-3 py-1.5 text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-750 border-b border-gray-200 dark:border-gray-700",
+                        div { class: "px-3 py-1.5 text-xs text-muted-foreground bg-muted/40 border-b border-border",
                             "{result_count} profile{plural} found"
                         }
                     }
                 }
             }
             if is_searching && results.is_empty() {
-                div { class: "px-4 py-3 text-sm text-gray-500 dark:text-gray-400", "Searching..." }
+                div { class: "px-4 py-3 text-sm text-muted-foreground", "Searching..." }
             } else if results.is_empty() {
-                div { class: "px-4 py-3 text-sm text-gray-500 dark:text-gray-400", "No profiles found" }
+                div { class: "px-4 py-3 text-sm text-muted-foreground", "No profiles found" }
             } else {
-                div { class: "overflow-y-auto max-h-[calc(50vh-6rem)] sm:max-h-[240px]",
+                div { class: "overflow-y-auto scrollbar-styled max-h-[calc(50vh-6rem)] sm:max-h-[240px]",
                     for (index , profile) in results.iter().enumerate() {
                         {
                             let profile_clone = profile.clone();
@@ -563,7 +556,7 @@ fn render_dropdown(
                                     onmousedown: move |e: MouseEvent| {
                                         e.prevent_default();
                                     },
-                                    class: if is_selected { "w-full px-4 py-2 flex items-center gap-3 hover:bg-blue-50 dark:hover:bg-blue-900 bg-blue-50 dark:bg-blue-900 cursor-pointer transition" } else { "w-full px-4 py-2 flex items-center gap-3 hover:bg-gray-100 dark:hover:bg-gray-700 cursor-pointer transition" },
+                                    class: if is_selected { "w-full px-3.5 py-2 flex items-center gap-3 bg-blue-500/12 cursor-pointer transition" } else { "w-full px-3.5 py-2 flex items-center gap-3 hover:bg-accent cursor-pointer transition" },
                                     onclick: {
                                         let textarea_id_clone = textarea_id_rc.clone();
                                         move |_| {
@@ -585,35 +578,35 @@ fn render_dropdown(
                                             if is_valid_http_url(picture) {
                                                 img {
                                                     src: "{picture}",
-                                                    class: "w-8 h-8 rounded-full",
+                                                    class: "w-8 h-8 rounded-full object-cover border border-border",
                                                     alt: "{profile.get_display_name()}",
                                                     loading: "lazy",
                                                 }
                                             } else {
-                                                div { class: "w-8 h-8 rounded-full bg-gray-300 dark:bg-gray-600 flex items-center justify-center text-xs font-bold",
+                                                div { class: "w-8 h-8 rounded-full bg-muted text-foreground flex items-center justify-center text-xs font-bold",
                                                     {profile.get_display_name().chars().next().unwrap_or('?').to_string()}
                                                 }
                                             }
                                         } else {
-                                            div { class: "w-8 h-8 rounded-full bg-gray-300 dark:bg-gray-600 flex items-center justify-center text-xs font-bold",
+                                            div { class: "w-8 h-8 rounded-full bg-muted text-foreground flex items-center justify-center text-xs font-bold",
                                                 {profile.get_display_name().chars().next().unwrap_or('?').to_string()}
                                             }
                                         }
                                     }
                                     div { class: "flex-1 text-left min-w-0",
-                                        div { class: "font-semibold text-sm text-gray-900 dark:text-gray-100 truncate",
+                                        div { class: "font-semibold text-sm text-foreground truncate",
                                             {profile.get_display_name()}
                                         }
                                         if let Some(username) = profile.get_username() {
-                                            div { class: "text-xs text-gray-500 dark:text-gray-400 truncate", "@{username}" }
+                                            div { class: "text-xs text-muted-foreground truncate", "@{username}" }
                                         }
                                     }
                                     if profile.is_thread_participant {
-                                        div { class: "shrink-0 text-xs px-2 py-1 bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300 rounded-full",
+                                        div { class: "shrink-0 text-[11px] font-medium px-2 py-0.5 bg-purple-500/12 text-purple-600 dark:text-purple-400 border border-purple-500/20 rounded-full",
                                             "Thread"
                                         }
                                     } else if profile.is_contact {
-                                        div { class: "shrink-0 text-xs px-2 py-1 bg-blue-100 dark:bg-blue-900 text-blue-700 dark:text-blue-300 rounded-full",
+                                        div { class: "shrink-0 text-[11px] font-medium px-2 py-0.5 bg-blue-500/12 text-blue-600 dark:text-blue-400 border border-blue-500/20 rounded-full",
                                             "Contact"
                                         }
                                     }
@@ -622,7 +615,7 @@ fn render_dropdown(
                         }
                     }
                 }
-                div { class: "px-3 py-1.5 text-xs text-gray-400 dark:text-gray-500 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-750",
+                div { class: "px-3 py-1.5 text-xs text-muted-foreground border-t border-border bg-muted/40",
                     "↑↓ navigate • Enter select • Esc close"
                 }
             }

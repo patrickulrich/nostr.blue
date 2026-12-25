@@ -20,84 +20,83 @@ pub static NWC_STATUS: GlobalSignal<ConnectionStatus> =
     Signal::global(|| ConnectionStatus::Disconnected);
 /// Cached wallet balance in millisatoshis
 pub static NWC_BALANCE: GlobalSignal<Option<u64>> = Signal::global(|| None);
-/// Save NWC URI to secure storage (file with restricted permissions on native, web storage on web)
-///
-/// On unix the file is created owner-only (`0o600`) from its first byte via
-/// [`crate::platform::storage::write_private_file`]. The previous write-then-chmod
-/// left the URI — which embeds the wallet's spending secret — world-readable
-/// for the window between the two calls. A pre-existing file (possibly with
-/// looser permissions from an older build) is recreated rather than
-/// truncated. Any failure removes the file so no partially-written or
-/// wrongly-permissioned secret is left behind.
-#[cfg(feature = "native")]
-pub(crate) fn save_nwc_uri_secure(uri: &str) -> std::result::Result<(), String> {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create storage directory: {}", e))?;
-    let path = dir.join("nwc_uri.secure");
-    if let Err(e) = crate::platform::storage::write_private_file(&path, uri.as_bytes()) {
-        let _ = fs::remove_file(&path);
-        return Err(format!("Failed to write secure file: {e}"));
-    }
-    #[cfg(windows)]
-    {
-        use std::process::Command;
+static NWC_STORAGE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static NWC_STORAGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-        let username = std::env::var("USERNAME").map_err(|e| {
-            format!(
-                "Failed to determine current Windows user for {:?}: {}",
-                path, e
-            )
-        })?;
-        let grant_arg = format!("{username}:F");
-        let status = Command::new("icacls")
-            .arg(&path)
-            .arg("/inheritance:r")
-            .arg("/grant:r")
-            .arg(&grant_arg)
-            .status()
-            .map_err(|e| {
-                let _ = fs::remove_file(&path);
-                format!("Failed to set permissions on {:?}: {}", path, e)
-            })?;
-        if !status.success() {
-            let _ = fs::remove_file(&path);
-            return Err(format!(
-                "Failed to set permissions on {:?}: icacls exited with {}",
-                path, status
-            ));
+fn load_nwc_uri_secure() -> Option<String> {
+    if let Some(val) = crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_NWC_URI) {
+        return Some(val);
+    }
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        if let Ok(legacy) = std::fs::read_to_string(&legacy_path) {
+            let trimmed = legacy.trim().to_string();
+            if !trimmed.is_empty() {
+                if crate::platform::secure_storage::set_secret(STORAGE_KEY_NWC_URI, &trimmed)
+                    .is_ok()
+                {
+                    let _ = std::fs::remove_file(&legacy_path);
+                }
+                return Some(trimmed);
+            }
         }
+    }
+    None
+}
+
+pub(crate) async fn save_nwc_uri_secure_async(uri: &str) -> std::result::Result<(), String> {
+    let _guard = NWC_STORAGE_LOCK.lock().await;
+    NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    crate::platform::secure_storage::set_secret_async(STORAGE_KEY_NWC_URI, uri).await?;
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        let _ = std::fs::remove_file(legacy_path);
     }
     Ok(())
 }
-#[cfg(feature = "native")]
-fn load_nwc_uri_secure() -> Option<String> {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    let path = dir.join("nwc_uri.secure");
-    fs::read_to_string(&path).ok()
+
+async fn load_nwc_uri_secure_async() -> Option<String> {
+    let _guard = NWC_STORAGE_LOCK.lock().await;
+    #[cfg(feature = "native")]
+    {
+        tokio::task::spawn_blocking(load_nwc_uri_secure)
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        load_nwc_uri_secure()
+    }
 }
-#[cfg(feature = "native")]
-fn delete_nwc_uri_secure() {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    let path = dir.join("nwc_uri.secure");
-    let _ = fs::remove_file(path);
+
+async fn delete_nwc_uri_secure_async() {
+    let _guard = NWC_STORAGE_LOCK.lock().await;
+    delete_nwc_uri();
+    let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_NWC_URI).await;
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        let _ = std::fs::remove_file(legacy_path);
+    }
 }
-/// Save NWC URI to storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-pub(crate) fn save_nwc_uri_secure(uri: &str) -> std::result::Result<(), String> {
-    crate::platform::storage::set_string(STORAGE_KEY_NWC_URI, uri)
-}
-/// Load NWC URI from storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-fn load_nwc_uri_secure() -> Option<String> {
-    crate::platform::storage::get_string(STORAGE_KEY_NWC_URI)
-}
-/// Delete NWC URI from storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-fn delete_nwc_uri_secure() {
-    let _ = crate::platform::storage::delete(STORAGE_KEY_NWC_URI);
+
+async fn delete_nwc_uri_secure_if_gen(expected_gen: u64) {
+    let _guard = NWC_STORAGE_LOCK.lock().await;
+    if NWC_STORAGE_GEN.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+        log::debug!("Skipping stale NWC secret delete superseded by a newer save");
+        return;
+    }
+    delete_nwc_uri();
+    let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_NWC_URI).await;
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        let _ = std::fs::remove_file(legacy_path);
+    }
 }
 /// Load NWC URI from persistent storage (legacy - for backward compatibility)
 fn load_nwc_uri() -> Option<String> {
@@ -112,6 +111,7 @@ fn delete_nwc_uri() {
 ///
 /// This is intended for features that need to reuse the user's configured
 /// wallet connection, such as PPQ auto-topup setup.
+#[cfg_attr(not(feature = "ai_chat"), allow(dead_code))]
 pub fn current_nwc_uri() -> Option<String> {
     load_nwc_uri_secure().or_else(load_nwc_uri)
 }
@@ -122,54 +122,134 @@ pub async fn connect_nwc(
     uri_string: &str,
     remember_wallet: bool,
 ) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     NWC_STATUS.write().clone_from(&ConnectionStatus::Connecting);
     let uri = NostrWalletConnectUri::from_str(uri_string.trim()).map_err(|e| {
         let error_msg = format!("Invalid NWC URI: {}", e);
         *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
         error_msg
     })?;
-    let nwc = NostrWalletConnect::new(uri);
-    match nwc.get_info().await {
+    // Use a 60-second NWC request timeout so multi-hop Lightning routes and
+    // Mostro hold invoices don't spuriously time out at the 10-second default.
+    // Route NWC relay traffic through the active native SOCKS5/Tor proxy when set.
+    let nwc = NostrWalletConnect::builder(uri)
+        .timeout(std::time::Duration::from_secs(60))
+        .relay(crate::stores::nostr_client::active_relay_options_with_proxy())
+        .build();
+    // Wrap `get_info()` in a bounded 20-second timeout because `nwc 0.45.3`'s
+    // internal `get_wallet_cipher()` relay fetch has no upper timeout.
+    let info_result = {
+        use futures::future::{select, Either};
+        let req = std::pin::pin!(async { nwc.get_info().await });
+        let timer = std::pin::pin!(crate::platform::timer::sleep_ms(20_000));
+        match select(req, timer).await {
+            Either::Left((res, _)) => res.map_err(|e| format!("Failed to connect to wallet: {}", e)),
+            Either::Right((_, _)) => {
+                Err("Timed out connecting to NWC wallet (20s)".to_string())
+            }
+        }
+    };
+    match info_result {
         Ok(info) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                nwc.shutdown().await;
+                return Err("Session changed while connecting NWC wallet".to_string());
+            }
             log::info!(
                 "Connected to NWC wallet: {}",
                 info.alias.as_deref().unwrap_or("Unknown")
             );
             if remember_wallet {
-                save_nwc_uri_secure(uri_string.trim())?;
+                save_nwc_uri_secure_async(uri_string.trim()).await?;
             } else {
-                delete_nwc_uri_secure();
-                delete_nwc_uri();
+                delete_nwc_uri_secure_async().await;
             }
-            *NWC_CLIENT.write() = Some(Arc::new(nwc));
+            if !crate::stores::auth_store::session_current(session_gen) {
+                nwc.shutdown().await;
+                return Err("Session changed while saving NWC wallet".to_string());
+            }
+            let prev = NWC_CLIENT.write().replace(Arc::new(nwc));
+            if let Some(old) = prev {
+                crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
+                    old.shutdown().await;
+                });
+            }
             *NWC_STATUS.write() = ConnectionStatus::Connected;
-            spawn(async {
+            crate::platform::spawn::spawn_forever_catch_unwind("nwc_refresh_balance", async {
                 let _ = refresh_balance().await;
             });
             Ok(())
         }
-        Err(e) => {
-            let error_msg = format!("Failed to connect to wallet: {}", e);
-            *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
+        Err(error_msg) => {
+            nwc.shutdown().await;
+            if crate::stores::auth_store::session_current(session_gen) {
+                *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
+            }
             Err(error_msg)
         }
     }
 }
-/// Disconnect from NWC
-/// If preserve_storage is true, the stored URI is kept for reconnection
-pub fn disconnect_nwc(preserve_storage: bool) {
-    *NWC_CLIENT.write() = None;
+/// Reconnect the active NWC wallet transport after a native SOCKS5/Tor proxy
+/// change so subsequent wallet RPCs use the updated proxy.
+pub async fn reapply_proxy() -> std::result::Result<(), String> {
+    if NWC_CLIENT.peek().is_none() {
+        return Ok(());
+    }
+    let Some(uri) = load_nwc_uri_secure_async().await.or_else(load_nwc_uri) else {
+        return Ok(());
+    };
+    connect_nwc(&uri, true).await
+}
+
+/// Disconnect from NWC asynchronously, awaiting secure-storage deletion so
+/// account switches cannot race a subsequent `save_nwc_uri_secure_async`.
+pub async fn disconnect_nwc_async(preserve_storage: bool) {
+    let prev = NWC_CLIENT.write().take();
+    if let Some(old) = prev {
+        crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
+            old.shutdown().await;
+        });
+    }
     *NWC_STATUS.write() = ConnectionStatus::Disconnected;
     *NWC_BALANCE.write() = None;
     if !preserve_storage {
-        delete_nwc_uri_secure();
+        NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        delete_nwc_uri_secure_async().await;
+    }
+    log::info!("Disconnected from NWC wallet");
+}
+
+/// Disconnect from NWC (synchronous UI entrypoint).
+/// If preserve_storage is true, the stored URI is kept for reconnection.
+pub fn disconnect_nwc(preserve_storage: bool) {
+    let prev = NWC_CLIENT.write().take();
+    if let Some(old) = prev {
+        crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
+            old.shutdown().await;
+        });
+    }
+    *NWC_STATUS.write() = ConnectionStatus::Disconnected;
+    *NWC_BALANCE.write() = None;
+    if !preserve_storage {
+        let gen_stamp = NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         delete_nwc_uri();
+        crate::platform::spawn::spawn_forever_catch_unwind("nwc_delete_secret", async move {
+            delete_nwc_uri_secure_if_gen(gen_stamp).await;
+        });
     }
     log::info!("Disconnected from NWC wallet");
 }
 /// Restore NWC connection from persistent storage
 pub async fn restore_connection() {
-    let secure_uri = load_nwc_uri_secure();
+    let session_gen = crate::stores::auth_store::session_generation();
+    if !crate::stores::auth_store::is_authenticated() {
+        log::debug!("Skipping NWC restore: no authenticated session");
+        return;
+    }
+    let secure_uri = load_nwc_uri_secure_async().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let legacy_uri = if secure_uri.is_none() {
         load_nwc_uri()
     } else {
@@ -186,7 +266,9 @@ pub async fn restore_connection() {
             }
             if let Err(e) = connect_nwc(&uri, true).await {
                 log::warn!("Failed to restore NWC connection: {}", e);
-                disconnect_nwc(true);
+                if crate::stores::auth_store::session_current(session_gen) {
+                    disconnect_nwc(true);
+                }
             } else if legacy_uri.is_some() {
                 delete_nwc_uri();
             }
@@ -218,47 +300,258 @@ pub async fn refresh_balance() -> std::result::Result<(), String> {
         }
     }
 }
-/// Pay a lightning invoice
-pub async fn pay_invoice(invoice: String) -> std::result::Result<PayInvoiceResponse, String> {
-    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
-    let request = PayInvoiceRequest::new(&invoice);
-    match client.pay_invoice(request).await {
-        Ok(response) => {
-            spawn(async {
-                let _ = refresh_balance().await;
-            });
-            Ok(response)
+/// Outcome of an NWC invoice payment with NIP-47 `lookup_invoice` verification
+/// on errors to prevent double-paying after transport timeouts/dropped responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NwcPayOutcome {
+    /// Wallet confirmed payment settled or accepted (including hold invoices).
+    Paid {
+        preimage: Option<String>,
+        fees_paid: Option<u64>,
+    },
+    /// Definitive non-payment (safe to fall back to WebLN/QR or retry).
+    Failed(String),
+    /// Payment may be in-flight or settled (pending, timeout/no-response, or
+    /// unverifiable lookup). Callers MUST NOT silently fall back to another wallet!
+    Ambiguous(String),
+}
+
+fn spawn_balance_refresh() {
+    crate::platform::spawn::spawn_forever_catch_unwind("nwc_refresh_balance", async {
+        let _ = refresh_balance().await;
+    });
+}
+
+fn non_empty_preimage(preimage: &Option<String>) -> Option<String> {
+    preimage
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
+/// Classify a NIP-47 `LookupInvoiceResponse` into a payment outcome, or `None`
+/// when the wallet returned no definitive settlement or failure indicator.
+///
+/// Checks `status.state` **first** so failed/pending responses that echo a
+/// sender-generated keysend preimage are never misclassified as `Paid`.
+fn classify_lookup_status(
+    status: &LookupInvoiceResponse,
+    is_keysend: bool,
+) -> Option<NwcPayOutcome> {
+    use nostr::nips::nip47::TransactionState;
+    let preimage = non_empty_preimage(&status.preimage);
+    match status.state {
+        Some(TransactionState::Settled | TransactionState::Accepted) => {
+            Some(NwcPayOutcome::Paid {
+                preimage,
+                fees_paid: Some(status.fees_paid),
+            })
         }
-        Err(e) => {
-            let error_msg = format_nwc_error(e);
-            Err(error_msg)
+        Some(TransactionState::Pending) => Some(NwcPayOutcome::Ambiguous(
+            "NWC payment is still pending at your wallet; check your wallet before retrying to prevent double payment.".to_string(),
+        )),
+        Some(TransactionState::Failed | TransactionState::Expired) => Some(NwcPayOutcome::Failed(
+            "Wallet reported invoice payment failed or expired".to_string(),
+        )),
+        None => {
+            if status.settled_at.is_some_and(|t| t.as_secs() > 0) {
+                return Some(NwcPayOutcome::Paid {
+                    preimage,
+                    fees_paid: Some(status.fees_paid),
+                });
+            }
+            if preimage.is_some() {
+                if !is_keysend {
+                    return Some(NwcPayOutcome::Paid {
+                        preimage,
+                        fees_paid: Some(status.fees_paid),
+                    });
+                }
+                // For keysend, the sender supplied the preimage upfront; without
+                // an explicit Settled state or non-zero `settled_at`, treat as Ambiguous.
+                return Some(NwcPayOutcome::Ambiguous(
+                    "Keysend lookup echoed preimage without a settled state or timestamp; check your wallet before retrying.".to_string(),
+                ));
+            }
+            None
         }
     }
 }
-/// Pay a keysend payment to a Lightning node
-pub async fn pay_keysend(
+
+fn is_ambiguous_nwc_error_kind(kind: nwc::error::ErrorKind) -> bool {
+    matches!(
+        kind,
+        nwc::error::ErrorKind::NoResponse
+            | nwc::error::ErrorKind::Sdk
+            | nwc::error::ErrorKind::UnrelatedResponse
+    )
+}
+
+/// Whether an NWC error may have left payment in-flight or settled at the wallet
+/// (covers transport/unrelated-response errors AND NIP-47 `INTERNAL`/`OTHER` codes).
+fn is_ambiguous_nwc_error(kind: nwc::error::ErrorKind, err_msg: &str) -> bool {
+    if is_ambiguous_nwc_error_kind(kind) {
+        return true;
+    }
+    kind == nwc::error::ErrorKind::Protocol
+        && (err_msg.contains("[Internal]") || err_msg.contains("[Other]"))
+}
+
+/// Verify an invoice's settlement state via `lookup_invoice` after a caller-side
+/// timeout (e.g. a `select` race that dropped `pay_invoice`).
+#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
+pub async fn verify_invoice_after_timeout(invoice: String, timeout_msg: String) -> NwcPayOutcome {
+    match lookup_invoice(Some(invoice), None).await {
+        Ok(status) => match classify_lookup_status(&status, false) {
+            Some(outcome @ NwcPayOutcome::Paid { .. }) => {
+                spawn_balance_refresh();
+                outcome
+            }
+            Some(outcome) => outcome,
+            None => NwcPayOutcome::Ambiguous(format!(
+                "{timeout_msg} and wallet status could not be confirmed. Check your wallet before retrying to avoid double payment."
+            )),
+        },
+        Err(_) => NwcPayOutcome::Ambiguous(format!(
+            "{timeout_msg} and wallet lookup failed. Check your wallet before retrying to avoid double payment."
+        )),
+    }
+}
+
+/// Pay a lightning invoice via NWC and verify any error against `lookup_invoice`
+/// before deciding whether fallback/retry is safe.
+pub async fn pay_invoice_verified(invoice: String) -> NwcPayOutcome {
+    let Some(client) = NWC_CLIENT.read().clone() else {
+        return NwcPayOutcome::Failed("NWC not connected".to_string());
+    };
+    let request = PayInvoiceRequest::new(&invoice);
+    match client.pay_invoice(request).await {
+        Ok(response) => {
+            spawn_balance_refresh();
+            NwcPayOutcome::Paid {
+                preimage: non_empty_preimage(&Some(response.preimage)),
+                fees_paid: response.fees_paid,
+            }
+        }
+        Err(err) => {
+            let err_kind = err.kind();
+            let err_msg = format_nwc_error(err);
+            let ambiguous_transport = is_ambiguous_nwc_error(err_kind, &err_msg);
+            log::warn!(
+                "NWC pay_invoice returned error (ambiguous_transport={ambiguous_transport}): {err_msg}; checking lookup_invoice"
+            );
+            match lookup_invoice(Some(invoice), None).await {
+                Ok(status) => match classify_lookup_status(&status, false) {
+                    Some(outcome @ NwcPayOutcome::Paid { .. }) => {
+                        log::info!("NWC lookup_invoice confirmed payment settled/accepted");
+                        spawn_balance_refresh();
+                        outcome
+                    }
+                    Some(NwcPayOutcome::Ambiguous(msg)) => NwcPayOutcome::Ambiguous(msg),
+                    Some(NwcPayOutcome::Failed(_)) => NwcPayOutcome::Failed(err_msg),
+                    None => {
+                        if ambiguous_transport {
+                            NwcPayOutcome::Ambiguous(format!(
+                                "NWC payment did not receive a response and status could not be confirmed ({err_msg}). Check your wallet before retrying to avoid double payment."
+                            ))
+                        } else {
+                            NwcPayOutcome::Failed(err_msg)
+                        }
+                    }
+                },
+                Err(lookup_err) => {
+                    log::debug!("NWC lookup_invoice after pay error also failed: {lookup_err}");
+                    if ambiguous_transport {
+                        NwcPayOutcome::Ambiguous(format!(
+                            "NWC payment did not receive a response and status could not be confirmed ({err_msg}). Check your wallet before retrying to avoid double payment."
+                        ))
+                    } else {
+                        NwcPayOutcome::Failed(err_msg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pay a keysend payment via NWC using a pre-generated 32-byte preimage and
+/// SHA-256 payment hash so ambiguous timeouts/errors can be verified via
+/// `lookup_invoice(None, Some(payment_hash))` before declaring failure.
+pub async fn pay_keysend_verified(
     pubkey: String,
     amount_msats: u64,
     tlv_records: Vec<KeysendTLVRecord>,
-) -> std::result::Result<PayKeysendResponse, String> {
-    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+) -> NwcPayOutcome {
+    use rand::RngCore;
+    use sha2::{Digest, Sha256};
+
+    let Some(client) = NWC_CLIENT.read().clone() else {
+        return NwcPayOutcome::Failed("NWC not connected".to_string());
+    };
+
+    let mut preimage_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut preimage_bytes);
+    let preimage_hex = hex::encode(preimage_bytes);
+    let payment_hash_hex = hex::encode(Sha256::digest(preimage_bytes));
+
     let request = PayKeysendRequest {
         id: None,
         amount: amount_msats,
         pubkey,
-        preimage: None,
+        preimage: Some(preimage_hex),
         tlv_records,
     };
+
     match client.pay_keysend(request).await {
         Ok(response) => {
-            spawn(async {
-                let _ = refresh_balance().await;
-            });
-            Ok(response)
+            spawn_balance_refresh();
+            NwcPayOutcome::Paid {
+                preimage: non_empty_preimage(&Some(response.preimage)),
+                fees_paid: response.fees_paid,
+            }
         }
-        Err(e) => Err(format_nwc_error(e)),
+        Err(err) => {
+            let err_kind = err.kind();
+            let err_msg = format_nwc_error(err);
+            let ambiguous_transport = is_ambiguous_nwc_error(err_kind, &err_msg);
+            log::warn!(
+                "NWC pay_keysend returned error (ambiguous_transport={ambiguous_transport}): {err_msg}; checking lookup_invoice by payment_hash"
+            );
+            match lookup_invoice(None, Some(payment_hash_hex)).await {
+                Ok(status) => match classify_lookup_status(&status, true) {
+                    Some(outcome @ NwcPayOutcome::Paid { .. }) => {
+                        log::info!("NWC lookup_invoice confirmed keysend payment settled");
+                        spawn_balance_refresh();
+                        outcome
+                    }
+                    Some(NwcPayOutcome::Ambiguous(msg)) => NwcPayOutcome::Ambiguous(msg),
+                    Some(NwcPayOutcome::Failed(_)) => NwcPayOutcome::Failed(err_msg),
+                    None => {
+                        if ambiguous_transport {
+                            NwcPayOutcome::Ambiguous(format!(
+                                "Keysend response timed out and settlement could not be confirmed ({err_msg}). Check your wallet before retrying."
+                            ))
+                        } else {
+                            NwcPayOutcome::Failed(err_msg)
+                        }
+                    }
+                },
+                Err(lookup_err) => {
+                    log::debug!("NWC lookup_invoice after keysend error also failed: {lookup_err}");
+                    if ambiguous_transport {
+                        NwcPayOutcome::Ambiguous(format!(
+                            "Keysend response timed out and settlement could not be confirmed ({err_msg}). Check your wallet before retrying."
+                        ))
+                    } else {
+                        NwcPayOutcome::Failed(err_msg)
+                    }
+                }
+            }
+        }
     }
 }
+
 /// Format NWC errors into user-friendly messages
 fn format_nwc_error(error: nwc::error::Error) -> String {
     format!("{}", error)
@@ -267,7 +560,45 @@ fn format_nwc_error(error: nwc::error::Error) -> String {
 pub fn is_connected() -> bool {
     NWC_CLIENT.read().is_some()
 }
+/// List recent NWC wallet transactions via NIP-47 `list_transactions`.
+pub async fn list_transactions(
+    limit: u64,
+    offset: u64,
+    unpaid: bool,
+) -> std::result::Result<Vec<LookupInvoiceResponse>, String> {
+    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+    let params = ListTransactionsRequest {
+        from: None,
+        until: None,
+        limit: Some(limit),
+        offset: Some(offset),
+        unpaid: Some(unpaid),
+        transaction_type: None,
+    };
+    client
+        .list_transactions(params)
+        .await
+        .map_err(format_nwc_error)
+}
+
+/// Look up a single Lightning invoice or payment hash via NIP-47 `lookup_invoice`.
+pub async fn lookup_invoice(
+    invoice: Option<String>,
+    payment_hash: Option<String>,
+) -> std::result::Result<LookupInvoiceResponse, String> {
+    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+    let request = LookupInvoiceRequest {
+        payment_hash,
+        invoice,
+    };
+    client
+        .lookup_invoice(request)
+        .await
+        .map_err(format_nwc_error)
+}
+
 /// Generate a Lightning invoice via NWC
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn make_invoice(
     amount_msats: u64,
     description: Option<String>,
@@ -282,11 +613,113 @@ pub async fn make_invoice(
     };
     match client.make_invoice(request).await {
         Ok(response) => {
-            spawn(async {
-                let _ = refresh_balance().await;
-            });
+            spawn_balance_refresh();
             Ok(response)
         }
         Err(e) => Err(format_nwc_error(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::nips::nip47::{TransactionState, TransactionType};
+    use nostr::types::Timestamp;
+
+    fn sample_lookup(
+        state: Option<TransactionState>,
+        preimage: Option<&str>,
+        settled_at: Option<u64>,
+    ) -> LookupInvoiceResponse {
+        LookupInvoiceResponse {
+            transaction_type: Some(TransactionType::Outgoing),
+            state,
+            invoice: None,
+            description: None,
+            description_hash: None,
+            preimage: preimage.map(str::to_string),
+            payment_hash: "00".repeat(32),
+            amount: 1000,
+            fees_paid: 10,
+            created_at: Timestamp::from(1_700_000_000),
+            expires_at: None,
+            settled_at: settled_at.map(Timestamp::from),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn classify_lookup_status_handles_all_wallet_representations() {
+        // Explicit Settled and Accepted (hold invoice) -> Paid.
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Settled), Some("abc"), None), false),
+            Some(NwcPayOutcome::Paid { preimage: Some(p), .. }) if p == "abc"
+        ));
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Accepted), None, None), false),
+            Some(NwcPayOutcome::Paid { preimage: None, .. })
+        ));
+        // Omitted state + non-zero settled_at or non-empty preimage (non-keysend) -> Paid.
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, None, Some(1_700_000_100)), false),
+            Some(NwcPayOutcome::Paid { .. })
+        ));
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), None), false),
+            Some(NwcPayOutcome::Paid { preimage: Some(p), .. }) if p == "deadbeef"
+        ));
+        // Keysend with omitted state and echoed preimage (no settled_at) MUST be Ambiguous, not Paid!
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), None), true),
+            Some(NwcPayOutcome::Ambiguous(_))
+        ));
+        // Keysend with explicit Failed state and echoed preimage MUST be Failed, not Paid!
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Failed), Some("deadbeef"), None), true),
+            Some(NwcPayOutcome::Failed(_))
+        ));
+        // Keysend with omitted state and positive settled_at -> Paid.
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), Some(1_700_000_100)), true),
+            Some(NwcPayOutcome::Paid { .. })
+        ));
+        // Empty string preimage with state: None must NOT count as Paid!
+        assert_eq!(
+            classify_lookup_status(&sample_lookup(None, Some(""), None), false),
+            None
+        );
+        // Pending -> Ambiguous; Failed/Expired -> Failed.
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Pending), None, None), false),
+            Some(NwcPayOutcome::Ambiguous(_))
+        ));
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Failed), None, None), false),
+            Some(NwcPayOutcome::Failed(_))
+        ));
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Expired), None, None), false),
+            Some(NwcPayOutcome::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn nwc_error_kind_classifies_no_response_sdk_unrelated_and_internal_as_ambiguous() {
+        assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::NoResponse));
+        assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::Sdk));
+        assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::UnrelatedResponse));
+        assert!(!is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::Protocol));
+        assert!(is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "wallet timeout [Internal]"
+        ));
+        assert!(is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "unknown failure [Other]"
+        ));
+        assert!(!is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "insufficient balance [InsufficientBalance]"
+        ));
     }
 }

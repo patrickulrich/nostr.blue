@@ -88,8 +88,6 @@ fn is_safe_image_url(url: &str) -> bool {
 /// Book selection result
 #[derive(Clone, Debug)]
 pub struct BookSelection {
-    /// The book reference
-    pub reference: BookReference,
     /// Generated markup to insert (e.g., "book::bible:genesis 2:4-9 | kjv")
     pub markup: String,
 }
@@ -328,7 +326,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
         }
         if let Some(reference) = book_reference.read().clone() {
             let markup = reference.raw.clone();
-            props.on_select.call(BookSelection { reference, markup });
+            props.on_select.call(BookSelection { markup });
             props.show.set(false);
         }
     };
@@ -412,7 +410,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
                 }
             }
             div { class: "flex-1 overflow-hidden flex flex-col md:flex-row",
-                div { class: "flex-1 overflow-y-auto p-4 border-b md:border-b-0 md:border-r border-border",
+                div { class: "flex-1 overflow-y-auto scrollbar-styled p-4 border-b md:border-b-0 md:border-r border-border",
                     if *loading.read() || *is_searching.read() {
                         div { class: "flex items-center justify-center py-8",
                             div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary" }

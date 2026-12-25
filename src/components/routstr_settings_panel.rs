@@ -1,12 +1,134 @@
+use crate::components::icons::{GlobeIcon, RefreshIcon, ShieldIcon};
+#[cfg(feature = "direct_digital_payments")]
+use crate::components::icons::KeyIcon;
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+use crate::components::icons::WalletIcon;
+#[cfg(feature = "direct_digital_payments")]
+use crate::components::LightningInvoicePanel;
+use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
+use crate::hooks::ProviderStateSync;
 use crate::platform;
 use crate::services::routstr::{
-    self, RoutstrBalance, RoutstrLightningInvoice, RoutstrRefundResult,
+    self, RoutstrBalance, RoutstrHistoryEntry, RoutstrNodeListing,
+    ROUTSTR_PROVIDER_ANNOUNCEMENT_KIND,
 };
-use crate::hooks::ProviderStateSync;
+#[cfg(feature = "direct_digital_payments")]
+use crate::services::routstr::{RoutstrLightningInvoice, RoutstrRefundResult};
+use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::use_stale_guard::StaleGuard;
-use crate::components::LightningInvoicePanel;
+use nostr_sdk::prelude::{Filter, Kind};
+#[cfg(feature = "direct_digital_payments")]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "direct_digital_payments")]
+const ROUTSTR_PENDING_REFUND_PREFIX: &str = "nostr_blue_routstr_pending_refund_";
+#[cfg(feature = "direct_digital_payments")]
+const ROUTSTR_PENDING_INVOICE_PREFIX: &str = "nostr_blue_routstr_pending_invoice_";
+#[cfg(feature = "direct_digital_payments")]
+const PENDING_INVOICE_MAX_AGE_MS: u64 = 2 * 60 * 60 * 1000;
+#[cfg(feature = "direct_digital_payments")]
+const PENDING_INVOICE_EXPIRY_GRACE_SECS: u64 = 300;
+
+#[cfg(feature = "direct_digital_payments")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PersistedRoutstrInvoice {
+    invoice: RoutstrLightningInvoice,
+    saved_at_ms: u64,
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn pending_refund_storage_key(account_key: &str) -> String {
+    format!("{ROUTSTR_PENDING_REFUND_PREFIX}{account_key}")
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn pending_invoice_storage_key(purpose: &str, account_key: &str) -> String {
+    format!("{ROUTSTR_PENDING_INVOICE_PREFIX}{purpose}_{account_key}")
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn load_pending_routstr_refund(account_key: &str) -> Option<RoutstrRefundResult> {
+    let raw = platform::secure_storage::get_secret(&pending_refund_storage_key(account_key))?;
+    let parsed: RoutstrRefundResult = serde_json::from_str(&raw).ok()?;
+    parsed.token.as_ref().filter(|t| !t.trim().is_empty())?;
+    Some(parsed)
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn save_pending_routstr_refund(account_key: &str, refund: &RoutstrRefundResult) {
+    if let Ok(json) = serde_json::to_string(refund)
+        && let Err(e) = platform::secure_storage::set_secret_async(
+            &pending_refund_storage_key(account_key),
+            &json,
+        )
+        .await
+    {
+        log::warn!("Failed to persist Routstr refund token: {e}");
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn clear_pending_routstr_refund(account_key: &str) {
+    if let Err(e) =
+        platform::secure_storage::delete_secret_async(&pending_refund_storage_key(account_key))
+            .await
+    {
+        log::warn!("Failed to clear persisted Routstr refund token: {e}");
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
+pub(crate) fn load_pending_routstr_invoice(
+    purpose: &str,
+    account_key: &str,
+) -> Option<RoutstrLightningInvoice> {
+    let raw =
+        platform::secure_storage::get_secret(&pending_invoice_storage_key(purpose, account_key))?;
+    let parsed: PersistedRoutstrInvoice = serde_json::from_str(&raw).ok()?;
+    let now_ms = platform::timestamp::now_millis();
+    let now_secs = now_ms / 1000;
+    let too_old = now_ms.saturating_sub(parsed.saved_at_ms) > PENDING_INVOICE_MAX_AGE_MS;
+    let expired_past_grace = parsed.invoice.expires_at.is_some_and(|exp| {
+        exp > 0 && now_secs > exp.saturating_add(PENDING_INVOICE_EXPIRY_GRACE_SECS)
+    });
+    if too_old || expired_past_grace {
+        return None;
+    }
+    Some(parsed.invoice)
+}
+
+#[cfg(feature = "direct_digital_payments")]
+pub(crate) async fn save_pending_routstr_invoice(
+    purpose: &str,
+    account_key: &str,
+    invoice: &RoutstrLightningInvoice,
+) {
+    let record = PersistedRoutstrInvoice {
+        invoice: invoice.clone(),
+        saved_at_ms: platform::timestamp::now_millis(),
+    };
+    if let Ok(json) = serde_json::to_string(&record)
+        && let Err(e) = platform::secure_storage::set_secret_async(
+            &pending_invoice_storage_key(purpose, account_key),
+            &json,
+        )
+        .await
+    {
+        log::warn!("Failed to persist pending Routstr invoice: {e}");
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
+pub(crate) async fn clear_pending_routstr_invoice(purpose: &str, account_key: &str) {
+    if let Err(e) = platform::secure_storage::delete_secret_async(&pending_invoice_storage_key(
+        purpose,
+        account_key,
+    ))
+    .await
+    {
+        log::warn!("Failed to clear pending Routstr invoice: {e}");
+    }
+}
 
 #[component]
 pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> Element {
@@ -14,35 +136,112 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
     let mut api_key_input = use_signal(String::new);
     let mut key_saving = use_signal(|| false);
     let mut key_error = use_signal(|| None::<String>);
+    let mut node_url_input = use_signal(String::new);
+    let mut node_url_error = use_signal(|| None::<String>);
+    let mut discovered_nodes = use_signal(Vec::<RoutstrNodeListing>::new);
+    let mut nodes_loading = use_signal(|| false);
+    let mut nodes_error = use_signal(|| None::<String>);
+    let mut show_directory = use_signal(|| false);
     let mut balance = use_signal(|| None::<RoutstrBalance>);
     let balance_loading = use_signal(|| false);
     let mut balance_error = use_signal(|| None::<String>);
+    let mut history_entries = use_signal(Vec::<RoutstrHistoryEntry>::new);
+    let mut history_loading = use_signal(|| false);
+    let mut history_error = use_signal(|| None::<String>);
+    let mut show_history = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_amount = use_signal(|| "1000".to_string());
-    let mut topup_invoice = use_signal(|| None::<RoutstrLightningInvoice>);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_invoice = use_signal(|| {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        load_pending_routstr_invoice("topup", &account_key)
+    });
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_poll_paused = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_checking = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut cashu_token_input = use_signal(String::new);
+    #[cfg(feature = "direct_digital_payments")]
     let mut cashu_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut cashu_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut cashu_success = use_signal(|| None::<String>);
-    let mut refund_result = use_signal(|| None::<RoutstrRefundResult>);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut wallet_fund_sats = use_signal(|| "1000".to_string());
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut wallet_selected_mint = use_signal(String::new);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut wallet_fund_loading = use_signal(|| false);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut wallet_claim_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut recover_hash_input = use_signal(String::new);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut recover_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut recover_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut recover_success = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut refund_result = use_signal(|| {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        load_pending_routstr_refund(&account_key)
+    });
+    #[cfg(feature = "direct_digital_payments")]
+    let mut refund_copied = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut refund_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut refund_error = use_signal(|| None::<String>);
-    let mut last_loaded_key = use_signal(|| None::<String>);
+    let mut last_loaded_pair = use_signal(|| (None::<String>, None::<String>));
     let request_generation = use_stale_guard();
 
     let current_api_key = state.read().routstr_api_key.clone();
+    let current_base_url = state.read().routstr_base_url.clone();
+    let effective_root = routstr::normalize_routstr_root(current_base_url.as_deref());
 
-    // Balance loader: re-fetch when api_key changes
+    // Keep node URL input synced when state loads
+    use_effect(move || {
+        let base = state.read().routstr_base_url.clone().unwrap_or_default();
+        if node_url_input.peek().is_empty() && !base.is_empty() {
+            node_url_input.set(base);
+        }
+    });
+
+    // Reload account-scoped persisted refund/invoice when the active Nostr account changes.
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        let mut last_account_key = use_signal(crate::stores::ai_chat_store::current_account_key);
+        use_effect(move || {
+            let account_key = crate::stores::ai_chat_store::current_account_key();
+            if *last_account_key.peek() != account_key {
+                last_account_key.set(account_key.clone());
+                topup_invoice.set(load_pending_routstr_invoice("topup", &account_key));
+                topup_poll_paused.set(false);
+                refund_result.set(load_pending_routstr_refund(&account_key));
+                refund_copied.set(false);
+            }
+        });
+    }
+
+    // Balance loader: re-fetch when api_key or custom node URL changes
     use_effect(move || {
         if !provider_state_ready {
             return;
         }
         let key = state.read().routstr_api_key.clone();
-        if last_loaded_key.read().as_ref() == key.as_ref() {
+        let base = state.read().routstr_base_url.clone();
+        let pair = (key.clone(), base.clone());
+        if *last_loaded_pair.read() == pair {
             return;
         }
-        last_loaded_key.set(key.clone());
+        last_loaded_pair.set(pair);
         balance.set(None);
         balance_error.set(None);
         let generation = request_generation.bump();
@@ -54,48 +253,91 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
             balance,
             balance_loading,
             balance_error,
+            base,
             key,
             Some((request_generation, generation)),
         );
     });
 
-    // Invoice payment polling loop (auto-cancels on unmount)
+    // Invoice payment polling loop
+    #[cfg(feature = "direct_digital_payments")]
     {
         use_future(move || async move {
             let mut attempts = 0u32;
+            let mut last_invoice_id: Option<String> = None;
             loop {
-                crate::platform::timer::sleep_ms(5000).await;
                 let invoice = topup_invoice.read().clone();
+                let paused = *topup_poll_paused.read();
                 let Some(invoice) = invoice else {
                     attempts = 0;
+                    last_invoice_id = None;
+                    platform::timer::sleep_ms(5000).await;
                     continue;
                 };
+                if paused {
+                    platform::timer::sleep_ms(2000).await;
+                    continue;
+                }
+                let is_fresh_invoice =
+                    last_invoice_id.as_deref() != Some(invoice.invoice_id.as_str());
+                if is_fresh_invoice {
+                    last_invoice_id = Some(invoice.invoice_id.clone());
+                    attempts = 0;
+                } else {
+                    platform::timer::sleep_ms(5000).await;
+                }
+                if topup_invoice
+                    .peek()
+                    .as_ref()
+                    .map(|inv| inv.invoice_id.as_str())
+                    != Some(invoice.invoice_id.as_str())
+                    || *topup_poll_paused.peek()
+                {
+                    continue;
+                }
                 attempts += 1;
                 if attempts > 60 {
-                    topup_error
-                        .set(Some("Payment polling timed out. Please check manually.".to_string()));
-                    topup_invoice.set(None);
+                    topup_error.set(Some(
+                        "Automatic payment polling paused. Click \"Check Payment Status\" if you already paid."
+                            .to_string(),
+                    ));
+                    topup_poll_paused.set(true);
                     attempts = 0;
                     continue;
                 }
-                if let Ok(status) = routstr::get_lightning_invoice_status(&invoice.invoice_id).await {
-                        if status.status.as_deref() == Some("paid") {
-                            topup_invoice.set(None);
-                            topup_error.set(None);
-                            attempts = 0;
-                            if let Some(key) = state.read().routstr_api_key.as_ref() {
-                                if let Ok(result) = routstr::get_balance(key).await {
-                                    balance.set(Some(result));
-                                }
-                            }
+                let account_key = crate::stores::ai_chat_store::current_account_key();
+                let base_url = state.peek().routstr_base_url.clone();
+                if let Ok(status) = routstr::get_lightning_invoice_status_with_base(
+                    base_url.as_deref(),
+                    &invoice.invoice_id,
+                )
+                .await
+                {
+                    if status.status.as_deref() == Some("paid") {
+                        clear_pending_routstr_invoice("topup", &account_key).await;
+                        topup_invoice.set(None);
+                        topup_poll_paused.set(false);
+                        topup_error.set(None);
+                        attempts = 0;
+                        last_invoice_id = None;
+                        let api_key = state.read().routstr_api_key.clone();
+                        if let Some(key) = api_key.as_deref()
+                            && let Ok(result) =
+                                routstr::get_balance_with_base(base_url.as_deref(), key).await
+                        {
+                            balance.set(Some(result));
                         }
-                        if status.status.as_deref() == Some("expired") {
-                            topup_error
-                                .set(Some("Invoice expired. Please try again.".to_string()));
-                            topup_invoice.set(None);
-                            attempts = 0;
-                        }
+                    } else if status.status.as_deref() == Some("expired") {
+                        clear_pending_routstr_invoice("topup", &account_key).await;
+                        topup_error.set(Some(
+                            "Invoice expired. Please create a new invoice.".to_string(),
+                        ));
+                        topup_invoice.set(None);
+                        topup_poll_paused.set(false);
+                        attempts = 0;
+                        last_invoice_id = None;
                     }
+                }
             }
         });
     }
@@ -115,84 +357,582 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
         .and_then(|b| b.total_requests)
         .unwrap_or(0);
 
+    #[cfg(feature = "direct_digital_payments")]
     let topup_invoice_display = topup_invoice.read().clone();
+    #[cfg(feature = "direct_digital_payments")]
     let refund_display = refund_result.read().clone();
+
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let available_mints: Vec<(String, u64)> = {
+        crate::stores::cashu::mint_mgmt::get_mints()
+            .into_iter()
+            .map(|m| {
+                let bal = crate::stores::cashu::mint_mgmt::get_mint_spendable_balance(&m);
+                (m, bal)
+            })
+            .filter(|(_, bal)| *bal > 0)
+            .collect()
+    };
 
     rsx! {
         div { class: "rounded-xl border border-border bg-card p-6 space-y-6",
-            div {
-                h3 { class: "text-lg font-semibold text-foreground", "Routstr" }
-                p { class: "mt-1 text-sm text-muted-foreground",
-                    "Decentralized AI inference marketplace powered by Bitcoin. Pay per request with Lightning or Cashu."
+            div { class: "flex items-start justify-between gap-4 flex-wrap",
+                div {
+                    h3 { class: "text-lg font-semibold text-foreground", "Routstr" }
+                    p { class: "mt-1 text-sm text-muted-foreground",
+                        if cfg!(feature = "direct_digital_payments") {
+                            "Decentralized AI inference marketplace powered by Bitcoin. Supports custom nodes, Tor .onion endpoints, Lightning, and Cashu."
+                        } else {
+                            "Connect your existing Routstr API key (BYOK) and optional custom node endpoint."
+                        }
+                    }
+                }
+                span { class: "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 text-xs font-mono text-muted-foreground",
+                    GlobeIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                    "{effective_root}"
+                }
+            }
+
+            // Custom Node URL + Kind 38421 Decentralized Provider Directory
+            div { class: "rounded-xl border border-border bg-background/50 p-4 space-y-3",
+                div { class: "flex items-center justify-between gap-2 flex-wrap",
+                    div {
+                        p { class: "text-sm font-medium text-foreground", "Routstr Node Endpoint" }
+                        p { class: "text-xs text-muted-foreground",
+                            "Use the default node or pick any decentralized Kind 38421 provider (including .onion over native Tor proxy)."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent transition cursor-pointer",
+                        disabled: *nodes_loading.read(),
+                        onclick: move |_| {
+                            let next_open = !*show_directory.read();
+                            show_directory.set(next_open);
+                            if next_open && discovered_nodes.read().is_empty() {
+                                nodes_loading.set(true);
+                                nodes_error.set(None);
+                                spawn(async move {
+                                    let filter = Filter::new()
+                                        .kind(Kind::Custom(ROUTSTR_PROVIDER_ANNOUNCEMENT_KIND))
+                                        .limit(40);
+                                    match nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await {
+                                        Ok(events) => {
+                                            let mut by_key = std::collections::BTreeMap::<(String, String), RoutstrNodeListing>::new();
+                                            for ev in events {
+                                                if let Some(listing) = routstr::parse_routstr_node_event(&ev) {
+                                                    let key = (listing.pubkey.clone(), listing.d_tag.clone());
+                                                    let replace = by_key
+                                                        .get(&key)
+                                                        .is_none_or(|prev| listing.created_at > prev.created_at);
+                                                    if replace {
+                                                        by_key.insert(key, listing);
+                                                    }
+                                                }
+                                            }
+                                            let mut list: Vec<RoutstrNodeListing> = by_key.into_values().collect();
+                                            list.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+                                            discovered_nodes.set(list);
+                                        }
+                                        Err(e) => nodes_error.set(Some(e.to_string())),
+                                    }
+                                    nodes_loading.set(false);
+                                });
+                            }
+                        },
+                        GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                        if *nodes_loading.read() { "Discovering..." } else { "Browse Nodes (Kind 38421)" }
+                    }
+                }
+                div { class: "flex flex-col sm:flex-row gap-2",
+                    input {
+                        r#type: "text",
+                        class: "flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
+                        placeholder: "https://api.routstr.com (or http://....onion)",
+                        value: "{node_url_input}",
+                        oninput: move |e| {
+                            node_url_input.set(e.value());
+                            node_url_error.set(None);
+                        },
+                    }
+                    button {
+                        r#type: "button",
+                        class: "rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            let raw = node_url_input.read().trim().to_string();
+                            if raw.is_empty() {
+                                let mut next = state.read().clone();
+                                next.routstr_base_url = None;
+                                save.call((next, None));
+                                node_url_error.set(None);
+                                return;
+                            }
+                            match routstr::validate_routstr_base_url(&raw) {
+                                Ok(normalized) => {
+                                    let mut next = state.read().clone();
+                                    next.routstr_base_url = Some(normalized.clone());
+                                    node_url_input.set(normalized);
+                                    node_url_error.set(None);
+                                    save.call((next, None));
+                                }
+                                Err(err) => node_url_error.set(Some(err)),
+                            }
+                        },
+                        "Save Node"
+                    }
+                    if current_base_url.is_some() {
+                        button {
+                            r#type: "button",
+                            class: "rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| {
+                                let mut next = state.read().clone();
+                                next.routstr_base_url = None;
+                                node_url_input.set(String::new());
+                                node_url_error.set(None);
+                                save.call((next, None));
+                            },
+                            "Reset Default"
+                        }
+                    }
+                }
+                if let Some(err) = node_url_error.read().as_ref() {
+                    p { class: "text-xs text-destructive", "{err}" }
+                }
+
+                if *show_directory.read() {
+                    div { class: "pt-2 border-t border-border/60 space-y-2",
+                        if let Some(err) = nodes_error.read().as_ref() {
+                            p { class: "text-xs text-destructive", "{err}" }
+                        } else if *nodes_loading.read() {
+                            p { class: "text-xs text-muted-foreground", "Querying Nostr relays for Kind 38421 Routstr providers..." }
+                        } else if discovered_nodes.read().is_empty() {
+                            p { class: "text-xs text-muted-foreground", "No Kind 38421 provider announcements found on connected relays." }
+                        } else {
+                            div { class: "max-h-64 overflow-y-auto scrollbar-styled space-y-2 pr-1",
+                                for node in discovered_nodes.read().iter() {
+                                    {
+                                        let prefer_onion = platform::http::is_proxy_active() && node.endpoints.is_empty();
+                                        let endpoint_opt = node.preferred_endpoint(prefer_onion);
+                                        let onion_opt = node.onion_endpoints.first().cloned();
+                                        let has_onion = !node.onion_endpoints.is_empty();
+                                        rsx! {
+                                            div {
+                                                key: "{node.event_id}",
+                                                class: "rounded-lg border border-border bg-card p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2",
+                                                div { class: "min-w-0 space-y-0.5",
+                                                    div { class: "flex items-center gap-1.5 flex-wrap",
+                                                        span { class: "text-xs font-semibold text-foreground", "{node.name}" }
+                                                        if has_onion {
+                                                            span { class: "inline-flex items-center gap-0.5 rounded-full bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-300",
+                                                                ShieldIcon { class: "w-2.5 h-2.5".to_string() }
+                                                                ".onion"
+                                                            }
+                                                        }
+                                                        if !node.mints.is_empty() {
+                                                            span { class: "text-[10px] text-muted-foreground", "{node.mints.len()} mint(s)" }
+                                                        }
+                                                        if !node.models.is_empty() {
+                                                            span { class: "text-[10px] text-muted-foreground", "· {node.models.len()} model(s)" }
+                                                        }
+                                                    }
+                                                    if !node.description.is_empty() {
+                                                        p { class: "text-[11px] text-muted-foreground line-clamp-1", "{node.description}" }
+                                                    }
+                                                    if let Some(ref ep) = endpoint_opt {
+                                                        p { class: "text-[11px] font-mono text-muted-foreground truncate", "{ep}" }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-1.5 shrink-0",
+                                                    if let Some(ep) = endpoint_opt {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded-lg border border-border px-2.5 py-1 text-xs font-medium hover:bg-accent transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                match routstr::validate_routstr_base_url(&ep) {
+                                                                    Ok(norm) => {
+                                                                        let mut next = state.read().clone();
+                                                                        next.routstr_base_url = Some(norm.clone());
+                                                                        node_url_input.set(norm);
+                                                                        node_url_error.set(None);
+                                                                        save.call((next, None));
+                                                                    }
+                                                                    Err(e) => node_url_error.set(Some(e)),
+                                                                }
+                                                            },
+                                                            "Use"
+                                                        }
+                                                    }
+                                                    if let Some(onion_ep) = onion_opt
+                                                        && !node.endpoints.is_empty()
+                                                        && platform::http::is_proxy_active()
+                                                    {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded-lg border border-purple-500/30 px-2.5 py-1 text-xs font-medium text-purple-600 dark:text-purple-300 hover:bg-purple-500/10 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                match routstr::validate_routstr_base_url(&onion_ep) {
+                                                                    Ok(norm) => {
+                                                                        let mut next = state.read().clone();
+                                                                        next.routstr_base_url = Some(norm.clone());
+                                                                        node_url_input.set(norm);
+                                                                        node_url_error.set(None);
+                                                                        save.call((next, None));
+                                                                    }
+                                                                    Err(e) => node_url_error.set(Some(e)),
+                                                                }
+                                                            },
+                                                            "Use .onion"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unclaimed Cashu Refund Banner (with 1-click Built-in Wallet Claim)
+            {
+                #[cfg(feature = "direct_digital_payments")]
+                {
+                    rsx! {
+                        if let Some(result) = refund_display.as_ref()
+                            && let Some(token) = result.token.as_ref()
+                        {
+                            div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 space-y-2",
+                                p { class: "text-sm font-semibold text-foreground",
+                                    "Unclaimed Routstr Cashu Refund Token"
+                                }
+                                p { class: "text-xs text-muted-foreground",
+                                    "Saved securely on this device until claimed or dismissed."
+                                }
+                                p { class: "break-all rounded border border-border bg-background p-2 font-mono text-xs text-foreground", "{token}" }
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    {
+                                        #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+                                        {
+                                            let token_for_claim = token.clone();
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *wallet_claim_loading.read(),
+                                                    class: "inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-60",
+                                                    onclick: move |_| {
+                                                        let tok = token_for_claim.clone();
+                                                        let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                        wallet_claim_loading.set(true);
+                                                        refund_error.set(None);
+                                                        spawn(async move {
+                                                            match crate::stores::cashu::receive::receive_tokens(tok).await {
+                                                                Ok(sats) => {
+                                                                    clear_pending_routstr_refund(&account_key).await;
+                                                                    refund_result.set(None);
+                                                                    cashu_success.set(Some(format!("Claimed {sats} sats into your built-in Cashu wallet.")));
+                                                                }
+                                                                Err(e) => refund_error.set(Some(format!("Wallet claim failed: {e}"))),
+                                                            }
+                                                            wallet_claim_loading.set(false);
+                                                        });
+                                                    },
+                                                    WalletIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    if *wallet_claim_loading.read() { "Claiming..." } else { "Claim to Wallet" }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(all(feature = "cashu", feature = "direct_digital_payments")))]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium transition hover:bg-accent cursor-pointer",
+                                        onclick: move |_| {
+                                            let token = refund_result
+                                                .read()
+                                                .as_ref()
+                                                .and_then(|r| r.token.clone())
+                                                .unwrap_or_default();
+                                            spawn(async move {
+                                                if platform::clipboard::copy_to_clipboard(&token).await.is_ok() {
+                                                    refund_copied.set(true);
+                                                }
+                                            });
+                                        },
+                                        if *refund_copied.read() { "Copied!" } else { "Copy Token" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-lg border border-destructive/30 px-3 py-1.5 text-xs text-destructive transition hover:bg-destructive/10 cursor-pointer",
+                                        onclick: move |_| {
+                                            let account_key = crate::stores::ai_chat_store::current_account_key();
+                                            refund_result.set(None);
+                                            refund_copied.set(false);
+                                            spawn(async move {
+                                                clear_pending_routstr_refund(&account_key).await;
+                                            });
+                                        },
+                                        "Dismiss (Saved)"
+                                    }
+                                    if let Some(sats) = result.sats.or_else(|| result.msats.map(|m| m / 1000)) {
+                                        span { class: "text-xs font-medium text-muted-foreground", "{sats} sats" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "direct_digital_payments"))]
+                {
+                    rsx! {}
                 }
             }
 
             if active_key.is_none() {
-                // API Key entry section
-                div { class: "space-y-3",
-                    label { class: "text-sm font-medium text-foreground", "API Key or Cashu Token" }
-                    input {
-                        r#type: "text",
-                        class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                        placeholder: "sk-... or cashuA...",
-                        value: "{api_key_input}",
-                        oninput: move |e| {
-                            api_key_input.set(e.value());
-                            key_error.set(None);
-                        },
-                    }
-                    if let Some(err) = key_error.read().as_ref() {
-                        p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                        disabled: *key_saving.read() || api_key_input.read().trim().is_empty(),
-                        onclick: move |_| {
-                            let input = api_key_input.read().trim().to_string();
-                            if input.is_empty() {
-                                key_error.set(Some("Please enter an API key or Cashu token".to_string()));
-                                return;
+                div { class: "space-y-4",
+                    div { class: "space-y-3",
+                        label { class: "text-sm font-medium text-foreground",
+                            if cfg!(feature = "direct_digital_payments") {
+                                "API Key or Cashu Token"
+                            } else {
+                                "Routstr API Key"
                             }
-                            key_saving.set(true);
-                            key_error.set(None);
-                            let input_clone = input.clone();
-                            spawn(async move {
-                                let final_key = if input_clone.starts_with("cashu") {
-                                    match routstr::create_key_from_cashu(&input_clone).await {
-                                        Ok(key) => key,
-                                        Err(err) => {
-                                            key_error.set(Some(err));
-                                            key_saving.set(false);
-                                            return;
+                        }
+                        input {
+                            r#type: "text",
+                            class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
+                            placeholder: if cfg!(feature = "direct_digital_payments") { "sk-... or cashuA..." } else { "sk-..." },
+                            value: "{api_key_input}",
+                            oninput: move |e| {
+                                api_key_input.set(e.value());
+                                key_error.set(None);
+                            },
+                        }
+                        if let Some(err) = key_error.read().as_ref() {
+                            p { class: "text-xs text-destructive", "{err}" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
+                            disabled: *key_saving.read() || api_key_input.read().trim().is_empty(),
+                            onclick: move |_| {
+                                let input = api_key_input.read().trim().to_string();
+                                if input.is_empty() {
+                                    key_error.set(Some(if cfg!(feature = "direct_digital_payments") {
+                                        "Please enter an API key or Cashu token".to_string()
+                                    } else {
+                                        "Please enter an API key".to_string()
+                                    }));
+                                    return;
+                                }
+                                key_saving.set(true);
+                                key_error.set(None);
+                                let base_url = state.read().routstr_base_url.clone();
+                                spawn(async move {
+                                    #[cfg(feature = "direct_digital_payments")]
+                                    let final_key = if input.starts_with("cashu") {
+                                        match routstr::create_key_from_cashu_with_base(
+                                            base_url.as_deref(),
+                                            &input,
+                                        )
+                                        .await
+                                        {
+                                            Ok(key) => key,
+                                            Err(err) => {
+                                                key_error.set(Some(err));
+                                                key_saving.set(false);
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        input
+                                    };
+                                    #[cfg(not(feature = "direct_digital_payments"))]
+                                    let final_key = {
+                                        let _ = base_url;
+                                        input
+                                    };
+                                    let mut next_state = state.read().clone();
+                                    next_state.routstr_api_key = Some(final_key);
+                                    save.call((next_state, None));
+                                    api_key_input.set(String::new());
+                                    key_saving.set(false);
+                                });
+                            },
+                            if *key_saving.read() { "Saving..." } else { "Save Key" }
+                        }
+                    }
+
+                    // 1-Click Create Key from Built-In Cashu Wallet
+                    {
+                        #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+                        {
+                            if !available_mints.is_empty() {
+                                let default_mint = if wallet_selected_mint.read().is_empty() {
+                                    available_mints[0].0.clone()
+                                } else {
+                                    wallet_selected_mint.read().clone()
+                                };
+                                rsx! {
+                                    div { class: "rounded-lg border border-border p-4 space-y-3",
+                                        div { class: "flex items-center gap-2",
+                                            WalletIcon { class: "w-4 h-4 text-primary".to_string() }
+                                            p { class: "text-sm font-medium text-foreground", "1-Click Create from Built-In Cashu Wallet" }
+                                        }
+                                        div { class: "flex flex-col sm:flex-row gap-2",
+                                            select {
+                                                class: "flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground",
+                                                value: "{default_mint}",
+                                                onchange: move |e| wallet_selected_mint.set(e.value()),
+                                                for (mint_url, bal) in available_mints.iter() {
+                                                    option {
+                                                        key: "{mint_url}",
+                                                        value: "{mint_url}",
+                                                        selected: *mint_url == default_mint,
+                                                        "{mint_url} ({bal} sats)"
+                                                    }
+                                                }
+                                            }
+                                            input {
+                                                r#type: "number",
+                                                class: "w-28 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground",
+                                                value: "{wallet_fund_sats}",
+                                                oninput: move |e| wallet_fund_sats.set(e.value()),
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: *wallet_fund_loading.read(),
+                                                class: "rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-60",
+                                                onclick: move |_| {
+                                                    let amount = match wallet_fund_sats.read().trim().parse::<u64>() {
+                                                        Ok(a) if a > 0 => a,
+                                                        _ => {
+                                                            key_error.set(Some("Enter a valid sats amount".to_string()));
+                                                            return;
+                                                        }
+                                                    };
+                                                    let mint = default_mint.clone();
+                                                    let base_url = state.read().routstr_base_url.clone();
+                                                    wallet_fund_loading.set(true);
+                                                    key_error.set(None);
+                                                    spawn(async move {
+                                                        match crate::stores::cashu::send::send_tokens(mint, amount).await {
+                                                            Ok(token) => {
+                                                                match routstr::create_key_from_cashu_with_base(
+                                                                    base_url.as_deref(),
+                                                                    &token,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(new_key) => {
+                                                                        let mut next = state.read().clone();
+                                                                        next.routstr_api_key = Some(new_key);
+                                                                        save.call((next, None));
+                                                                    }
+                                                                    Err(err) => {
+                                                                        key_error.set(Some(format!(
+                                                                            "Routstr rejected token ({err}). Copy this Cashu token to reclaim it: {token}"
+                                                                        )));
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(err) => key_error.set(Some(err)),
+                                                        }
+                                                        wallet_fund_loading.set(false);
+                                                    });
+                                                },
+                                                if *wallet_fund_loading.read() { "Funding..." } else { "Fund & Create Key" }
+                                            }
                                         }
                                     }
-                                } else {
-                                    input_clone
-                                };
-                                let mut next_state = state.read().clone();
-                                next_state.routstr_api_key = Some(final_key);
-                                save.call((next_state, None));
-                                api_key_input.set(String::new());
-                                key_saving.set(false);
-                            });
-                        },
-                        if *key_saving.read() { "Saving..." } else { "Save Key" }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        #[cfg(not(all(feature = "cashu", feature = "direct_digital_payments")))]
+                        {
+                            rsx! {}
+                        }
                     }
-                    a {
-                        href: "https://api.routstr.com",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "block text-xs text-primary hover:underline",
-                        "Create a key at routstr.com →"
+
+                    // Key Recovery via POST /lightning/recover
+                    {
+                        #[cfg(feature = "direct_digital_payments")]
+                        {
+                            rsx! {
+                                details { class: "rounded-lg border border-border p-3 text-xs space-y-2",
+                                    summary { class: "cursor-pointer font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5",
+                                        KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Lost your key? Recover from Lightning Payment Hash"
+                                    }
+                                    div { class: "pt-2 flex flex-col sm:flex-row gap-2",
+                                        input {
+                                            r#type: "text",
+                                            class: "flex-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-mono",
+                                            placeholder: "payment_hash or invoice_id",
+                                            value: "{recover_hash_input}",
+                                            oninput: move |e| {
+                                                recover_hash_input.set(e.value());
+                                                recover_error.set(None);
+                                                recover_success.set(None);
+                                            },
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: *recover_loading.read() || recover_hash_input.read().trim().is_empty(),
+                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let hash = recover_hash_input.read().trim().to_string();
+                                                let base = state.read().routstr_base_url.clone();
+                                                recover_loading.set(true);
+                                                recover_error.set(None);
+                                                recover_success.set(None);
+                                                spawn(async move {
+                                                    match routstr::recover_lightning_key(base.as_deref(), &hash).await {
+                                                        Ok(status) => {
+                                                            if let Some(recovered_key) = status.api_key {
+                                                                let mut next = state.read().clone();
+                                                                next.routstr_api_key = Some(recovered_key);
+                                                                save.call((next, None));
+                                                                recover_hash_input.set(String::new());
+                                                                recover_success.set(Some("Recovered Routstr API key!".to_string()));
+                                                            } else {
+                                                                recover_error.set(Some("Node returned no API key for that payment hash.".to_string()));
+                                                            }
+                                                        }
+                                                        Err(err) => recover_error.set(Some(err)),
+                                                    }
+                                                    recover_loading.set(false);
+                                                });
+                                            },
+                                            if *recover_loading.read() { "Recovering..." } else { "Recover Key" }
+                                        }
+                                    }
+                                    if let Some(err) = recover_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive", "{err}" }
+                                    }
+                                    if let Some(msg) = recover_success.read().as_ref() {
+                                        p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{msg}" }
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "direct_digital_payments"))]
+                        {
+                            rsx! {}
+                        }
                     }
                 }
             } else {
-                // Balance + Topup + Refund section
                 div { class: "space-y-4",
-                    // Balance card
-                    div { class: "rounded-lg border border-border p-4",
-                        div { class: "flex items-center justify-between",
+                    // Balance card + usage history toggle
+                    div { class: "rounded-lg border border-border p-4 space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
                             div {
                                 p { class: "text-sm text-muted-foreground", "Balance" }
                                 p { class: "text-2xl font-bold text-foreground",
@@ -200,210 +940,429 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                     span { class: "ml-1 text-sm font-normal text-muted-foreground", "sats" }
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60",
-                                disabled: *balance_loading.read(),
-                                onclick: move |_| {
-                                    let key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                    load_routstr_balance(
-                                        balance,
-                                        balance_loading,
-                                        balance_error,
-                                        key,
-                                        None,
-                                    );
-                                },
-                                if *balance_loading.read() { "Loading..." } else { "Refresh" }
+                            div { class: "flex items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent cursor-pointer",
+                                    onclick: move |_| {
+                                        let next = !*show_history.read();
+                                        show_history.set(next);
+                                        if next {
+                                            let key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.read().routstr_base_url.clone();
+                                            history_loading.set(true);
+                                            history_error.set(None);
+                                            spawn(async move {
+                                                match routstr::get_balance_history(base.as_deref(), &key).await {
+                                                    Ok(entries) => history_entries.set(entries),
+                                                    Err(err) => history_error.set(Some(err)),
+                                                }
+                                                history_loading.set(false);
+                                            });
+                                        }
+                                    },
+                                    if *show_history.read() { "Hide History" } else { "Usage History" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60 cursor-pointer",
+                                    disabled: *balance_loading.read(),
+                                    onclick: move |_| {
+                                        let key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                        let base = state.read().routstr_base_url.clone();
+                                        load_routstr_balance(
+                                            balance,
+                                            balance_loading,
+                                            balance_error,
+                                            base,
+                                            key,
+                                            None,
+                                        );
+                                    },
+                                    RefreshIcon { class: if *balance_loading.read() { "w-3 h-3 animate-spin".to_string() } else { "w-3 h-3".to_string() } }
+                                    "Refresh"
+                                }
                             }
                         }
                         if display_total_requests > 0 || display_total_spent_sats > 0 {
-                            div { class: "mt-2 flex gap-4 text-xs text-muted-foreground",
+                            div { class: "flex gap-4 text-xs text-muted-foreground",
                                 span { "{display_total_requests} requests" }
                                 span { "{display_total_spent_sats} sats spent" }
                             }
                         }
                         if let Some(err) = balance_error.read().as_ref() {
-                            p { class: "mt-2 text-xs text-red-600 dark:text-red-400", "{err}" }
+                            p { class: "text-xs text-destructive", "{err}" }
                         }
-                    }
-
-                    // Top up via Lightning
-                    div { class: "rounded-lg border border-border p-4 space-y-3",
-                        p { class: "text-sm font-medium text-foreground", "Top Up via Lightning" }
-                        div { class: "flex gap-2",
-                            input {
-                                r#type: "number",
-                                class: "w-32 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                                placeholder: "sats",
-                                value: "{topup_amount}",
-                                oninput: move |e| { topup_amount.set(e.value()); },
-                            }
-                            button {
-                                r#type: "button",
-                                class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                                disabled: *topup_loading.read(),
-                                onclick: move |_| {
-                                    let amount = match topup_amount.read().trim().parse::<u64>() {
-                                        Ok(a) if a > 0 => a,
-                                        _ => {
-                                            topup_error.set(Some("Enter a valid amount in sats".to_string()));
-                                            return;
-                                        }
-                                    };
-                                    let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                    topup_error.set(None);
-                                    topup_loading.set(true);
-                                    spawn(async move {
-                                        match routstr::create_lightning_invoice(amount, "topup", Some(&api_key)).await {
-                                            Ok(invoice) => {
-                                                topup_invoice.set(Some(invoice));
-                                            }
-                                            Err(err) => {
-                                                topup_error.set(Some(err));
+                        if *show_history.read() {
+                            div { class: "pt-2 border-t border-border/60 space-y-1.5",
+                                if *history_loading.read() {
+                                    p { class: "text-xs text-muted-foreground", "Loading balance history..." }
+                                } else if let Some(err) = history_error.read().as_ref() {
+                                    p { class: "text-xs text-destructive", "{err}" }
+                                } else if history_entries.read().is_empty() {
+                                    p { class: "text-xs text-muted-foreground", "No balance history returned by this node." }
+                                } else {
+                                    div { class: "max-h-48 overflow-y-auto scrollbar-styled divide-y divide-border/50",
+                                        for item in history_entries.read().iter().take(25) {
+                                            div {
+                                                key: "{item.id}",
+                                                class: "py-1.5 flex items-center justify-between gap-2 text-xs",
+                                                div { class: "min-w-0",
+                                                    span { class: "font-medium text-foreground", "{item.entry_type}" }
+                                                    if let Some(ref model) = item.model {
+                                                        span { class: "ml-1.5 font-mono text-[11px] text-muted-foreground truncate", "{model}" }
+                                                    }
+                                                }
+                                                if let Some(msats) = item.amount_msats {
+                                                    span { class: "font-mono text-muted-foreground shrink-0",
+                                                        "{msats / 1000} sats"
+                                                    }
+                                                }
                                             }
                                         }
-                                        topup_loading.set(false);
-                                    });
-                                },
-                                if *topup_loading.read() { "Creating..." } else { "Create Invoice" }
-                            }
-                        }
-                        if let Some(err) = topup_error.read().as_ref() {
-                            p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
-                        }
-                        if let Some(invoice) = topup_invoice_display.as_ref() {
-                            if let Some(bolt11) = invoice.bolt11.as_deref() {
-                                LightningInvoicePanel {
-                                    invoice: bolt11.trim().to_uppercase(),
+                                    }
                                 }
-                                p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
                             }
                         }
                     }
 
-                    // Top up via Cashu
-                    div { class: "rounded-lg border border-border p-4 space-y-3",
-                        p { class: "text-sm font-medium text-foreground", "Top Up via Cashu Token" }
-                        textarea {
-                            class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary resize-y",
-                            rows: "2",
-                            placeholder: "cashuA...",
-                            value: "{cashu_token_input}",
-                            oninput: move |e| {
-                                cashu_token_input.set(e.value());
-                                cashu_error.set(None);
-                                cashu_success.set(None);
-                            },
-                        }
-                        if let Some(err) = cashu_error.read().as_ref() {
-                            p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
-                        }
-                        if let Some(msg) = cashu_success.read().as_ref() {
-                            p { class: "text-xs text-green-600 dark:text-green-400", "{msg}" }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                            disabled: *cashu_loading.read() || cashu_token_input.read().trim().is_empty(),
-                            onclick: move |_| {
-                                let token = cashu_token_input.read().trim().to_string();
-                                if token.is_empty() {
-                                    return;
+                    // Top up via Lightning / Cashu & Withdraw (disabled in Play Store BYOK builds)
+                    {
+                        #[cfg(feature = "direct_digital_payments")]
+                        {
+                            rsx! {
+                                // 1-Click Top-Up from Built-In Cashu Wallet
+                                {
+                                    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+                                    {
+                                        if !available_mints.is_empty() {
+                                            let default_mint = if wallet_selected_mint.read().is_empty() {
+                                                available_mints[0].0.clone()
+                                            } else {
+                                                wallet_selected_mint.read().clone()
+                                            };
+                                            rsx! {
+                                                div { class: "rounded-lg border border-border p-4 space-y-3",
+                                                    div { class: "flex items-center gap-2",
+                                                        WalletIcon { class: "w-4 h-4 text-primary".to_string() }
+                                                        p { class: "text-sm font-medium text-foreground", "1-Click Top Up from Cashu Wallet" }
+                                                    }
+                                                    div { class: "flex flex-col sm:flex-row gap-2",
+                                                        select {
+                                                            class: "flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground",
+                                                            value: "{default_mint}",
+                                                            onchange: move |e| wallet_selected_mint.set(e.value()),
+                                                            for (mint_url, bal) in available_mints.iter() {
+                                                                option {
+                                                                    key: "top-{mint_url}",
+                                                                    value: "{mint_url}",
+                                                                    selected: *mint_url == default_mint,
+                                                                    "{mint_url} ({bal} sats)"
+                                                                }
+                                                            }
+                                                        }
+                                                        input {
+                                                            r#type: "number",
+                                                            class: "w-28 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground",
+                                                            value: "{wallet_fund_sats}",
+                                                            oninput: move |e| wallet_fund_sats.set(e.value()),
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *wallet_fund_loading.read(),
+                                                            class: "rounded-lg bg-primary px-3.5 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-60",
+                                                            onclick: move |_| {
+                                                                let amount = match wallet_fund_sats.read().trim().parse::<u64>() {
+                                                                    Ok(a) if a > 0 => a,
+                                                                    _ => {
+                                                                        cashu_error.set(Some("Enter a valid sats amount".to_string()));
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                let mint = default_mint.clone();
+                                                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                                                let base = state.read().routstr_base_url.clone();
+                                                                wallet_fund_loading.set(true);
+                                                                cashu_error.set(None);
+                                                                cashu_success.set(None);
+                                                                spawn(async move {
+                                                                    match crate::stores::cashu::send::send_tokens(mint, amount).await {
+                                                                        Ok(token) => {
+                                                                            match routstr::topup_with_cashu_with_base(
+                                                                                base.as_deref(),
+                                                                                &api_key,
+                                                                                &token,
+                                                                            )
+                                                                            .await
+                                                                            {
+                                                                                Ok(res) => {
+                                                                                    let sats = res.msats.map(|m| m / 1000).unwrap_or(amount);
+                                                                                    cashu_success.set(Some(format!("Added {sats} sats from built-in Cashu wallet.")));
+                                                                                    load_routstr_balance(
+                                                                                        balance,
+                                                                                        balance_loading,
+                                                                                        balance_error,
+                                                                                        base,
+                                                                                        api_key,
+                                                                                        None,
+                                                                                    );
+                                                                                }
+                                                                                Err(err) => {
+                                                                                    cashu_error.set(Some(format!(
+                                                                                        "Top-up failed ({err}). Reclaim token: {token}"
+                                                                                    )));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        Err(err) => cashu_error.set(Some(err)),
+                                                                    }
+                                                                    wallet_fund_loading.set(false);
+                                                                });
+                                                            },
+                                                            if *wallet_fund_loading.read() { "Sending..." } else { "Top Up" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                    #[cfg(not(all(feature = "cashu", feature = "direct_digital_payments")))]
+                                    {
+                                        rsx! {}
+                                    }
                                 }
-                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                cashu_loading.set(true);
-                                spawn(async move {
-                                    match routstr::topup_with_cashu(&api_key, &token).await {
-                                        Ok(result) => {
-                                            let sats = result.msats.map(|m| m / 1000).unwrap_or(0);
-                                            cashu_success.set(Some(format!("Added {} sats", sats)));
-                                            cashu_error.set(None);
-                                            cashu_token_input.set(String::new());
-                                            // Refresh balance
-                                            let key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                            load_routstr_balance(
-                                                balance,
-                                                balance_loading,
-                                                balance_error,
-                                                key,
-                                                None,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            cashu_error.set(Some(err));
-                                        }
-                                    }
-                                    cashu_loading.set(false);
-                                });
-                            },
-                            if *cashu_loading.read() { "Processing..." } else { "Top Up" }
-                        }
-                    }
 
-                    // Refund / Withdraw
-                    div { class: "rounded-lg border border-border p-4 space-y-3",
-                        p { class: "text-sm font-medium text-foreground", "Withdraw" }
-                        p { class: "text-xs text-muted-foreground",
-                            "Withdraw your remaining balance as a Cashu token. The token can be claimed in any Cashu wallet."
-                        }
-                        button {
-                            r#type: "button",
-                            class: "rounded-lg border border-red-500/20 px-4 py-2 text-sm text-red-600 transition hover:bg-red-500/10 dark:text-red-400 disabled:opacity-60",
-                            disabled: *refund_loading.read(),
-                            onclick: move |_| {
-                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                refund_loading.set(true);
-                                spawn(async move {
-                                    match routstr::refund(&api_key).await {
-                                        Ok(result) => {
-                                            refund_result.set(Some(result));
-                                            refund_error.set(None);
-                                            // Refresh balance
-                                            let key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                            load_routstr_balance(
-                                                balance,
-                                                balance_loading,
-                                                balance_error,
-                                                key,
-                                                None,
-                                            );
+                                div { class: "rounded-lg border border-border p-4 space-y-3",
+                                    p { class: "text-sm font-medium text-foreground", "Top Up via Lightning" }
+                                    div { class: "flex gap-2",
+                                        input {
+                                            r#type: "number",
+                                            class: "w-32 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary",
+                                            placeholder: "sats",
+                                            value: "{topup_amount}",
+                                            oninput: move |e| topup_amount.set(e.value()),
                                         }
-                                        Err(err) => {
-                                            refund_error.set(Some(err));
-                                        }
-                                    }
-                                    refund_loading.set(false);
-                                });
-                            },
-                            if *refund_loading.read() { "Processing..." } else { "Withdraw Remaining Balance" }
-                        }
-                        if let Some(err) = refund_error.read().as_ref() {
-                            p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
-                        }
-                        if let Some(result) = refund_display.as_ref() {
-                            if let Some(token) = result.token.as_ref() {
-                                div { class: "rounded-lg bg-background border border-border p-3 space-y-2",
-                                    p { class: "text-xs font-medium text-foreground", "Cashu Token" }
-                                    p { class: "break-all text-xs text-muted-foreground", "{token}" }
-                                    div { class: "flex items-center gap-2",
                                         button {
                                             r#type: "button",
-                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
+                                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
+                                            disabled: *topup_loading.read(),
                                             onclick: move |_| {
-                                                let token = refund_result.read().as_ref().and_then(|r| r.token.clone()).unwrap_or_default();
+                                                let amount = match topup_amount.read().trim().parse::<u64>() {
+                                                    Ok(a) if a > 0 => a,
+                                                    _ => {
+                                                        topup_error.set(Some("Enter a valid amount in sats".to_string()));
+                                                        return;
+                                                    }
+                                                };
+                                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                                let base = state.read().routstr_base_url.clone();
+                                                let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                topup_error.set(None);
+                                                topup_loading.set(true);
                                                 spawn(async move {
-                                                    let _ = platform::clipboard::copy_to_clipboard(&token).await;
+                                                    match routstr::create_lightning_invoice_with_base(
+                                                        base.as_deref(),
+                                                        amount,
+                                                        "topup",
+                                                        Some(&api_key),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(invoice) => {
+                                                            save_pending_routstr_invoice("topup", &account_key, &invoice).await;
+                                                            topup_poll_paused.set(false);
+                                                            topup_invoice.set(Some(invoice));
+                                                        }
+                                                        Err(err) => topup_error.set(Some(err)),
+                                                    }
+                                                    topup_loading.set(false);
                                                 });
                                             },
-                                            "Copy Token"
+                                            if *topup_loading.read() { "Creating..." } else { "Create Invoice" }
                                         }
-                                        if let Some(sats) = result.sats.or_else(|| result.msats.map(|m| m / 1000)) {
-                                            span { class: "text-xs text-muted-foreground", "{sats} sats" }
+                                    }
+                                    if let Some(err) = topup_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive", "{err}" }
+                                    }
+                                    if let Some(invoice) = topup_invoice_display.as_ref() {
+                                        if let Some(bolt11) = invoice.bolt11.as_deref() {
+                                            LightningInvoicePanel {
+                                                invoice: bolt11.trim().to_uppercase(),
+                                                expected_sats: invoice.amount_sats,
+                                            }
+                                            p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
+                                        }
+                                        div { class: "flex flex-wrap gap-2",
+                                            button {
+                                                r#type: "button",
+                                                class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent disabled:opacity-60 cursor-pointer",
+                                                disabled: *topup_checking.read(),
+                                                onclick: move |_| {
+                                                    let Some(inv) = topup_invoice.read().clone() else {
+                                                        return;
+                                                    };
+                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    let base = state.read().routstr_base_url.clone();
+                                                    topup_checking.set(true);
+                                                    topup_error.set(None);
+                                                    spawn(async move {
+                                                        match routstr::get_lightning_invoice_status_with_base(
+                                                            base.as_deref(),
+                                                            &inv.invoice_id,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(status) => {
+                                                                if status.status.as_deref() == Some("paid") {
+                                                                    clear_pending_routstr_invoice("topup", &account_key).await;
+                                                                    topup_invoice.set(None);
+                                                                    topup_poll_paused.set(false);
+                                                                    if let Some(key) = state.read().routstr_api_key.clone().as_deref()
+                                                                        && let Ok(result) = routstr::get_balance_with_base(base.as_deref(), key).await
+                                                                    {
+                                                                        balance.set(Some(result));
+                                                                    }
+                                                                } else if status.status.as_deref() == Some("expired") {
+                                                                    clear_pending_routstr_invoice("topup", &account_key).await;
+                                                                    topup_invoice.set(None);
+                                                                    topup_poll_paused.set(false);
+                                                                    topup_error.set(Some("Invoice expired. Please create a new invoice.".to_string()));
+                                                                } else {
+                                                                    topup_poll_paused.set(false);
+                                                                    topup_error.set(Some("Invoice is still pending payment.".to_string()));
+                                                                }
+                                                            }
+                                                            Err(err) => topup_error.set(Some(err)),
+                                                        }
+                                                        topup_checking.set(false);
+                                                    });
+                                                },
+                                                if *topup_checking.read() { "Checking..." } else { "Check Payment Status" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:bg-accent cursor-pointer",
+                                                onclick: move |_| {
+                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    topup_invoice.set(None);
+                                                    topup_poll_paused.set(false);
+                                                    topup_error.set(None);
+                                                    spawn(async move {
+                                                        clear_pending_routstr_invoice("topup", &account_key).await;
+                                                    });
+                                                },
+                                                "Cancel Invoice"
+                                            }
                                         }
                                     }
                                 }
+
+                                div { class: "rounded-lg border border-border p-4 space-y-3",
+                                    p { class: "text-sm font-medium text-foreground", "Top Up via Cashu Token" }
+                                    textarea {
+                                        class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary resize-y",
+                                        rows: "2",
+                                        placeholder: "cashuA...",
+                                        value: "{cashu_token_input}",
+                                        oninput: move |e| {
+                                            cashu_token_input.set(e.value());
+                                            cashu_error.set(None);
+                                            cashu_success.set(None);
+                                        },
+                                    }
+                                    if let Some(err) = cashu_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive break-all", "{err}" }
+                                    }
+                                    if let Some(msg) = cashu_success.read().as_ref() {
+                                        p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{msg}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
+                                        disabled: *cashu_loading.read() || cashu_token_input.read().trim().is_empty(),
+                                        onclick: move |_| {
+                                            let token = cashu_token_input.read().trim().to_string();
+                                            if token.is_empty() {
+                                                return;
+                                            }
+                                            let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.read().routstr_base_url.clone();
+                                            cashu_loading.set(true);
+                                            spawn(async move {
+                                                match routstr::topup_with_cashu_with_base(base.as_deref(), &api_key, &token).await {
+                                                    Ok(result) => {
+                                                        let sats = result.msats.map(|m| m / 1000).unwrap_or(0);
+                                                        cashu_success.set(Some(format!("Added {sats} sats")));
+                                                        cashu_error.set(None);
+                                                        cashu_token_input.set(String::new());
+                                                        load_routstr_balance(
+                                                            balance,
+                                                            balance_loading,
+                                                            balance_error,
+                                                            base,
+                                                            api_key,
+                                                            None,
+                                                        );
+                                                    }
+                                                    Err(err) => cashu_error.set(Some(err)),
+                                                }
+                                                cashu_loading.set(false);
+                                            });
+                                        },
+                                        if *cashu_loading.read() { "Processing..." } else { "Top Up" }
+                                    }
+                                }
+
+                                div { class: "rounded-lg border border-border p-4 space-y-3",
+                                    p { class: "text-sm font-medium text-foreground", "Withdraw" }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Withdraw your remaining balance as a Cashu token (claimable in 1 click into your built-in wallet or any external Cashu wallet)."
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "rounded-lg border border-destructive/30 px-4 py-2 text-sm text-destructive transition hover:bg-destructive/10 disabled:opacity-60 cursor-pointer",
+                                        disabled: *refund_loading.read(),
+                                        onclick: move |_| {
+                                            let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.read().routstr_base_url.clone();
+                                            let account_key = crate::stores::ai_chat_store::current_account_key();
+                                            refund_loading.set(true);
+                                            spawn(async move {
+                                                match routstr::refund_with_base(base.as_deref(), &api_key).await {
+                                                    Ok(result) => {
+                                                        if result.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+                                                            save_pending_routstr_refund(&account_key, &result).await;
+                                                        }
+                                                        refund_copied.set(false);
+                                                        refund_result.set(Some(result));
+                                                        refund_error.set(None);
+                                                        load_routstr_balance(
+                                                            balance,
+                                                            balance_loading,
+                                                            balance_error,
+                                                            base,
+                                                            api_key,
+                                                            None,
+                                                        );
+                                                    }
+                                                    Err(err) => refund_error.set(Some(err)),
+                                                }
+                                                refund_loading.set(false);
+                                            });
+                                        },
+                                        if *refund_loading.read() { "Processing..." } else { "Withdraw Remaining Balance" }
+                                    }
+                                    if let Some(err) = refund_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive", "{err}" }
+                                    }
+                                }
                             }
+                        }
+                        #[cfg(not(feature = "direct_digital_payments"))]
+                        {
+                            rsx! {}
                         }
                     }
 
@@ -411,18 +1370,25 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                     div { class: "pt-2",
                         button {
                             r#type: "button",
-                            class: "text-xs text-muted-foreground hover:text-foreground transition",
+                            class: "text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
                             onclick: move |_| {
                                 let mut next_state = state.read().clone();
                                 next_state.routstr_api_key = None;
                                 save.call((next_state, None));
                                 balance.set(None);
                                 balance_error.set(None);
-                                topup_invoice.set(None);
-                                topup_error.set(None);
-                                refund_result.set(None);
-                                cashu_success.set(None);
-                                cashu_error.set(None);
+                                #[cfg(feature = "direct_digital_payments")]
+                                {
+                                    topup_invoice.set(None);
+                                    topup_poll_paused.set(false);
+                                    topup_error.set(None);
+                                    cashu_success.set(None);
+                                    cashu_error.set(None);
+                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                    spawn(async move {
+                                        clear_pending_routstr_invoice("topup", &account_key).await;
+                                    });
+                                }
                             },
                             "Replace Key"
                         }
@@ -437,6 +1403,7 @@ fn load_routstr_balance(
     mut balance: Signal<Option<RoutstrBalance>>,
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
+    base_url: Option<String>,
     api_key: String,
     request_generation: Option<(StaleGuard, u64)>,
 ) {
@@ -448,7 +1415,7 @@ fn load_routstr_balance(
                 .as_ref()
                 .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
-        match routstr::get_balance(&api_key).await {
+        match routstr::get_balance_with_base(base_url.as_deref(), &api_key).await {
             Ok(result) => {
                 if current() {
                     balance.set(Some(result));
@@ -465,4 +1432,3 @@ fn load_routstr_balance(
         }
     });
 }
-

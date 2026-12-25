@@ -33,7 +33,8 @@ use nostr::nips::nip57::ZapRequestData;
 use super::nip57_private as nip57_v;
 use nostr::event::FinalizeEvent;
 use nostr::prelude::{
-    Event, EventBuilder, EventId, Keys, Kind, PublicKey, RelayUrl, Tag, };
+    Event, EventBuilder, EventId, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
+};
 
 const PZAP_HRP: Hrp = Hrp::parse_unchecked("pzap");
 const IV_HRP: Hrp = Hrp::parse_unchecked("iv");
@@ -139,6 +140,7 @@ pub async fn build_private_zap_request(
     message: Option<String>,
     event_id: Option<EventId>,
     event_coordinate: Option<Coordinate>,
+    extra_tags: &[Tag],
 ) -> Result<Event, PrivateZapError> {
     let signer =
         crate::stores::signer::get_signer().ok_or(PrivateZapError::NoSigner)?;
@@ -155,8 +157,18 @@ pub async fn build_private_zap_request(
             .tags(inner_tags);
     let inner_event = sign_inner_event(&signer, inner_builder).await?;
 
-    // Random ephemeral keypair (pure Rust keygen; works on WASM too).
-    let ephemeral_keys = Keys::generate();
+    // Local keys derive the NIP-57 deterministic ephemeral key so the sender can
+    // also decrypt their own sent private zaps later; remote signers use a random
+    // ephemeral key because raw secret keys are unavailable.
+    let (ephemeral_keys, custom_created_at) = match &signer {
+        crate::stores::signer::SignerType::Keys(keys) => {
+            let now = Timestamp::from_secs(crate::platform::timestamp::now_secs());
+            let enc_sk = nip57_v::create_encryption_key(keys.secret_key(), &recipient_pubkey, now)
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
+            (Keys::new(enc_sk), Some(now))
+        }
+        _ => (Keys::generate(), None),
+    };
 
     let mut data = ZapRequestData::new(recipient_pubkey, relays).amount(amount_msats);
     if let Some(eid) = event_id {
@@ -166,7 +178,13 @@ pub async fn build_private_zap_request(
         data = data.event_coordinate(coord);
     }
 
-    compose_private_zap_request(inner_event, &ephemeral_keys, data)
+    compose_private_zap_request_impl(
+        inner_event,
+        &ephemeral_keys,
+        data,
+        extra_tags,
+        custom_created_at,
+    )
 }
 
 /// Build a DIP-03 **anonymous** zap request (kind 9734): a random ephemeral
@@ -179,6 +197,7 @@ pub fn build_anonymous_zap_request(
     message: Option<String>,
     event_id: Option<EventId>,
     event_coordinate: Option<Coordinate>,
+    extra_tags: &[Tag],
 ) -> Result<Event, PrivateZapError> {
     let mut data = ZapRequestData::new(recipient_pubkey, relays).amount(amount_msats);
     if let Some(msg) = message {
@@ -190,16 +209,31 @@ pub fn build_anonymous_zap_request(
     if let Some(coord) = event_coordinate {
         data = data.event_coordinate(coord);
     }
-    nip57_v::anonymous_zap_request(data).map_err(|e| PrivateZapError::Sign(e.to_string()))
+    nip57_v::anonymous_zap_request(data, extra_tags)
+        .map_err(|e| PrivateZapError::Sign(e.to_string()))
 }
 
 /// Compose the outer kind-9734 from an already-signed inner kind-9733 event.
 ///
 /// Pure function (no signer access) — also the unit-test entry point.
-fn compose_private_zap_request(
+/// `extra_tags` are placed on the outer kind-9734 (e.g. `["poll_option", "0"]`
+/// so public zap poll tallies can read the option without revealing the sender).
+#[cfg(test)]
+pub(crate) fn compose_private_zap_request(
     inner_event: Event,
     ephemeral_keys: &Keys,
     data: ZapRequestData,
+    extra_tags: &[Tag],
+) -> Result<Event, PrivateZapError> {
+    compose_private_zap_request_impl(inner_event, ephemeral_keys, data, extra_tags, None)
+}
+
+fn compose_private_zap_request_impl(
+    inner_event: Event,
+    ephemeral_keys: &Keys,
+    data: ZapRequestData,
+    extra_tags: &[Tag],
+    custom_created_at: Option<Timestamp>,
 ) -> Result<Event, PrivateZapError> {
     let payload = nip57_v::encrypt_private_zap_message(
         &mut OsRng,
@@ -211,13 +245,15 @@ fn compose_private_zap_request(
 
     let mut tags: Vec<Tag> = data.into();
     tags.push(Tag::custom("anon", [payload]));
+    tags.extend(extra_tags.iter().cloned());
 
-    {
-                EventBuilder::new(Kind::ZapRequest, "")
-            .tags(tags)
-            .finalize(ephemeral_keys)
-            .map_err(|e| PrivateZapError::Sign(e.to_string()))
+    let mut builder = EventBuilder::new(Kind::ZapRequest, "").tags(tags);
+    if let Some(ts) = custom_created_at {
+        builder = builder.custom_created_at(ts);
     }
+    builder
+        .finalize(ephemeral_keys)
+        .map_err(|e| PrivateZapError::Sign(e.to_string()))
 }
 
 async fn sign_inner_event(
@@ -375,7 +411,7 @@ pub async fn decrypt_private_zap(
             // failure and a dismissed/unavailable signer are
             // indistinguishable, so classify as transient (retryable).
             .map_err(|e| PrivateZapError::Signer(e.to_string()))?;
-            decode_inner_event(&decrypted)
+            decode_inner_event(&decrypted, zap_request)
         }
     };
 
@@ -402,17 +438,51 @@ fn decrypt_with_keys(
     secret_key: &SecretKey,
     zap_request: &Event,
 ) -> Result<DecryptedPrivateZap, PrivateZapError> {
-    let inner = nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
-        .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
-    validate_inner_event(inner)
+    let local_pk = Keys::new(secret_key.clone()).public_key();
+    let outer_p = first_p_tag_pubkey(zap_request);
+    let inner = match outer_p {
+        Some(recipient_pk) if recipient_pk != local_pk => {
+            nip57_v::decrypt_sent_private_zap_message(secret_key, &recipient_pk, zap_request)
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?
+        }
+        Some(recipient_pk) => {
+            nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
+                .or_else(|_| {
+                    nip57_v::decrypt_sent_private_zap_message(
+                        secret_key,
+                        &recipient_pk,
+                        zap_request,
+                    )
+                })
+                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?
+        }
+        None => nip57_v::decrypt_received_private_zap_message(secret_key, zap_request)
+            .map_err(|e| PrivateZapError::Crypto(e.to_string()))?,
+    };
+    validate_inner_event(inner, zap_request)
 }
 
-fn decode_inner_event(json: &str) -> Result<DecryptedPrivateZap, PrivateZapError> {
+fn decode_inner_event(
+    json: &str,
+    zap_request: &Event,
+) -> Result<DecryptedPrivateZap, PrivateZapError> {
     let inner = Event::from_json(json).map_err(|e| PrivateZapError::Malformed(e.to_string()))?;
-    validate_inner_event(inner)
+    validate_inner_event(inner, zap_request)
 }
 
-fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapError> {
+fn first_p_tag_pubkey(event: &Event) -> Option<PublicKey> {
+    event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "p")
+        .and_then(|t| t.content())
+        .and_then(|hex| PublicKey::from_hex(hex).ok())
+}
+
+fn validate_inner_event(
+    inner: Event,
+    zap_request: &Event,
+) -> Result<DecryptedPrivateZap, PrivateZapError> {
     if inner.kind != Kind::ZapPrivateMessage {
         return Err(PrivateZapError::Malformed(format!(
             "expected kind 9733, found {}",
@@ -423,6 +493,14 @@ fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapE
         return Err(PrivateZapError::Crypto(
             "inner event signature invalid".to_string(),
         ));
+    }
+    if let Some(outer_p) = first_p_tag_pubkey(zap_request) {
+        let inner_p = first_p_tag_pubkey(&inner);
+        if inner_p != Some(outer_p) {
+            return Err(PrivateZapError::Malformed(
+                "inner kind-9733 recipient p-tag does not match outer zap request".to_string(),
+            ));
+        }
     }
     let message = {
         let trimmed = inner.content.trim();
@@ -436,6 +514,18 @@ fn validate_inner_event(inner: Event) -> Result<DecryptedPrivateZap, PrivateZapE
         sender_pubkey: inner.pubkey,
         message,
     })
+}
+
+/// Clear the DIP-03 private zap decryption outcome and cooldown caches.
+/// Called on logout / account switch so a failure under Account A does not
+/// poison decryption for Account B.
+pub fn clear_private_zap_cache() {
+    if let Ok(mut cache) = private_zap_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut attempts) = transient_attempts().lock() {
+        attempts.clear();
+    }
 }
 
 fn private_zap_cache() -> &'static Mutex<LruCache<String, Option<DecryptedPrivateZap>>> {
@@ -525,7 +615,7 @@ mod tests {
         let data = ZapRequestData::new(bob.public_key(), test_relays())
             .amount(21_000)
             .event_id(EventId::from_byte_array([0u8; 32]));
-        let outer = compose_private_zap_request(inner, &ephemeral, data).unwrap();
+        let outer = compose_private_zap_request(inner, &ephemeral, data, &[]).unwrap();
 
         // Outer shape: ephemeral signer, anon tag, valid signature.
         assert_eq!(outer.kind, Kind::ZapRequest);
@@ -580,7 +670,7 @@ mod tests {
 
         let inner = signed_inner(&alice, &bob.public_key(), "hi bob");
         let data = ZapRequestData::new(bob.public_key(), test_relays()).amount(1_000);
-        let outer = compose_private_zap_request(inner, &ephemeral, data).unwrap();
+        let outer = compose_private_zap_request(inner, &ephemeral, data, &[]).unwrap();
 
         let AnonKind::Private(payload) = classify_anon(&outer) else {
             panic!("expected private anon tag");
@@ -592,7 +682,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        let decrypted = decode_inner_event(&decrypted_json).unwrap();
+        let decrypted = decode_inner_event(&decrypted_json, &outer).unwrap();
 
         assert_eq!(decrypted.sender_pubkey, alice.public_key());
         assert_eq!(decrypted.message.as_deref(), Some("hi bob"));
@@ -601,12 +691,66 @@ mod tests {
     #[test]
     fn anonymous_zap_request_classifies() {
         let bob = Keys::generate();
-        let request =
-            build_anonymous_zap_request(bob.public_key(), test_relays(), 1_000, None, None, None)
-                .unwrap();
+        let request = build_anonymous_zap_request(
+            bob.public_key(),
+            test_relays(),
+            1_000,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(request.kind, Kind::ZapRequest);
         assert!(request.verify().is_ok());
         assert!(matches!(classify_anon(&request), AnonKind::Anonymous));
+    }
+
+    #[test]
+    fn extra_tags_survive_all_zap_visibilities() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ephemeral = Keys::generate();
+        let poll_tag = Tag::custom("poll_option", ["2"]);
+
+        // Public
+        let public_req = crate::services::payments::lnurl::create_zap_request_unsigned(
+            bob.public_key(),
+            test_relays(),
+            21_000,
+            None,
+            None,
+            None,
+            std::slice::from_ref(&poll_tag),
+        )
+        .finalize(&alice)
+        .unwrap();
+        assert_eq!(crate::utils::event::tag_value(&public_req, "poll_option").as_deref(), Some("2"));
+
+        // Anonymous
+        let anon_req = build_anonymous_zap_request(
+            bob.public_key(),
+            test_relays(),
+            21_000,
+            None,
+            None,
+            None,
+            std::slice::from_ref(&poll_tag),
+        )
+        .unwrap();
+        assert!(matches!(classify_anon(&anon_req), AnonKind::Anonymous));
+        assert_eq!(crate::utils::event::tag_value(&anon_req, "poll_option").as_deref(), Some("2"));
+
+        // Private (poll_option must sit on the outer kind-9734 so talliers see it)
+        let inner = signed_inner(&alice, &bob.public_key(), "private poll vote");
+        let data = ZapRequestData::new(bob.public_key(), test_relays()).amount(21_000);
+        let priv_req =
+            compose_private_zap_request(inner, &ephemeral, data, std::slice::from_ref(&poll_tag))
+                .unwrap();
+        assert!(matches!(classify_anon(&priv_req), AnonKind::Private(_)));
+        assert_eq!(crate::utils::event::tag_value(&priv_req, "poll_option").as_deref(), Some("2"));
+        let decrypted = decrypt_with_keys(bob.secret_key(), &priv_req).unwrap();
+        assert_eq!(decrypted.sender_pubkey, alice.public_key());
     }
 
     #[test]
@@ -655,6 +799,29 @@ mod tests {
             1_000_000 + TRANSIENT_RETRY_COOLDOWN_MS
         ));
         assert!(!transient_attempt_pending_at("never-attempted", 1_000_000));
+    }
+
+    #[test]
+    fn sender_with_local_keys_can_decrypt_own_sent_private_zap() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ts = Timestamp::from_secs(1_700_000_000);
+        let enc_sk =
+            nip57_v::create_encryption_key(alice.secret_key(), &bob.public_key(), ts).unwrap();
+        let ephemeral = Keys::new(enc_sk);
+
+        let inner = signed_inner(&alice, &bob.public_key(), "secret note from sender");
+        let data = ZapRequestData::new(bob.public_key(), test_relays()).amount(21_000);
+        let priv_req =
+            compose_private_zap_request_impl(inner, &ephemeral, data, &[], Some(ts)).unwrap();
+
+        let as_recipient = decrypt_with_keys(bob.secret_key(), &priv_req).unwrap();
+        assert_eq!(as_recipient.sender_pubkey, alice.public_key());
+        assert_eq!(as_recipient.message.as_deref(), Some("secret note from sender"));
+
+        let as_sender = decrypt_with_keys(alice.secret_key(), &priv_req).unwrap();
+        assert_eq!(as_sender.sender_pubkey, alice.public_key());
+        assert_eq!(as_sender.message.as_deref(), Some("secret note from sender"));
     }
 
     #[test]

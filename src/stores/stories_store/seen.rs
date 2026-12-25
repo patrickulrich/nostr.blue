@@ -6,51 +6,117 @@
 use super::STORIES_TICK;
 use dioxus::prelude::*;
 
-const STORAGE_KEY: &str = "nostrblue_stories_seen";
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
+const STORAGE_KEY_PREFIX: &str = "nostrblue_stories_seen";
 /// Bounded so years of use cannot grow the record (or storage) forever.
 const MAX_SEEN: usize = 600;
 
 pub static SEEN_STORIES: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 
-static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// O(1) lookup mirror synchronized with [`SEEN_STORIES`] so rail/viewer checks
+/// avoid O(N) linear scans per ring.
+static SEEN_INDEX: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Loads the persisted list once per process. Safe to call from anywhere.
-pub fn ensure_loaded() {
-    if LOADED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let stored = crate::platform::storage::get_string(STORAGE_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .unwrap_or_default();
-    if !stored.is_empty() {
-        let mut seen = SEEN_STORIES.write();
-        seen.extend(stored);
+/// Account scope currently loaded into memory (reloads cleanly on account switch — `D9`).
+static LOADED_SCOPE: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+fn active_scope_key() -> String {
+    let scope = crate::stores::auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{STORAGE_KEY_PREFIX}/{scope}")
+}
+
+/// Pure in-memory reset on logout / account switch (`D9`).
+pub fn reset() {
+    *LOADED_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SEEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if dioxus::core::Runtime::try_current().is_some() {
+        SEEN_STORIES.write().clear();
     }
 }
 
+/// Delete persisted per-account seen-stories cache on logout (`D9`).
+pub fn clear_storage(pubkey: &str) {
+    let pk = pubkey.trim().to_ascii_lowercase();
+    if !pk.is_empty() {
+        let _ = crate::platform::storage::delete(&format!("{STORAGE_KEY_PREFIX}/{pk}"));
+    }
+}
+
+/// Loads the persisted list for the active account scope. Safe to call from anywhere.
+pub fn ensure_loaded() {
+    let key = active_scope_key();
+    {
+        let mut scope = LOADED_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
+        if scope.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        *scope = Some(key.clone());
+    }
+    let stored = crate::platform::storage::get_string(&key)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+    {
+        let mut idx = SEEN_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        idx.clear();
+        idx.extend(stored.iter().cloned());
+    }
+    *SEEN_STORIES.write() = stored;
+}
+
 pub fn has_seen(id: &str) -> bool {
-    SEEN_STORIES.read().iter().any(|s| s == id)
+    // Subscribe reactively to `SEEN_STORIES` so callers re-render when seen state changes,
+    // while performing the membership test in O(1) via `SEEN_INDEX`.
+    let _len = SEEN_STORIES.read().len();
+    SEEN_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
+}
+
+/// Snapshot of watched story IDs as a `HashSet` (subscribes reactively once,
+/// then lets callers perform O(1) checks across all rings in a single render).
+pub fn seen_set_tracked() -> HashSet<String> {
+    let _len = SEEN_STORIES.read().len();
+    SEEN_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Marks a story watched: appended in watch order, trimmed to [`MAX_SEEN`],
 /// persisted immediately (the write is tiny and rare — one per story).
 pub fn mark_seen(id: &str) {
-    if has_seen(id) {
-        return;
+    {
+        let idx = SEEN_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        if idx.contains(id) {
+            return;
+        }
     }
     let next = {
         let mut seen = SEEN_STORIES.write();
-        seen.push(id.to_string());
+        if !seen.iter().any(|s| s == id) {
+            seen.push(id.to_string());
+        }
         if seen.len() > MAX_SEEN {
             let drop = seen.len() - MAX_SEEN;
             seen.drain(0..drop);
         }
         seen.clone()
     };
-    if let Ok(raw) = serde_json::to_string(&next) {
-        if let Err(e) = crate::platform::storage::set_string(STORAGE_KEY, &raw) {
-            log::warn!("Stories: failed to persist seen list: {e}");
-        }
+    {
+        let mut idx = SEEN_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        *idx = next.iter().cloned().collect();
+    }
+    let key = active_scope_key();
+    if let Ok(raw) = serde_json::to_string(&next)
+        && let Err(e) = crate::platform::storage::set_string(&key, &raw)
+    {
+        log::warn!("Stories: failed to persist seen list: {e}");
     }
 }
 

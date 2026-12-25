@@ -3,10 +3,28 @@ use crate::stores::{auth_store, nostr_client, settings_store, subscription_manag
 use crate::utils::notification_nip78;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey, SingleLetterTag, SubscriptionId, EventId};
+#[cfg(test)]
+use nostr_sdk::prelude::SingleLetterTag;
+use nostr_sdk::prelude::{EventId, Filter, FromBech32, Kind, PublicKey, SubscriptionId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const NOTIFICATIONS_CHECKED_AT_KEY: &str = "notifications_checked_at";
+
+fn checked_at_storage_key() -> String {
+    let scope = auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{NOTIFICATIONS_CHECKED_AT_KEY}/{scope}")
+}
+
+/// Delete persisted per-account `notifications_checked_at` watermark on logout (`D9`).
+pub fn clear_checked_at_storage(pubkey: &str) {
+    let pk = pubkey.trim().to_ascii_lowercase();
+    if !pk.is_empty() {
+        let _ = storage::delete(&format!("{NOTIFICATIONS_CHECKED_AT_KEY}/{pk}"));
+    }
+}
 /// Minimum interval between NIP-78 publishes (10 minutes)
 const PUBLISH_THROTTLE_SECONDS: i64 = 10 * 60;
 /// Global signal to track unread notification count
@@ -44,29 +62,471 @@ const REALTIME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs
 const REALTIME_LOOKBACK_SECS: u64 = 7 * 86400;
 /// Own-note ids packed into one e/q-tag filter (64 hex chars each, so one
 /// REQ carries ~13 KiB of ids across its two filters).
+#[cfg(test)]
 const ETAG_QTAG_IDS_PER_FILTER: usize = 100;
 /// Hard cap on tracked e/q-tag subscriptions (own ids are capped at 500 by
 /// the lookup below — previously up to 20 untracked REQs, 50 ids at a time).
+#[cfg(test)]
 const ETAG_QTAG_MAX_SUBSCRIPTIONS: usize = 5;
 /// Per-filter result cap for the e/q-tag REQs (unchanged from before).
+#[cfg(test)]
 const ETAG_QTAG_FILTER_LIMIT: usize = 100;
-/// Phase 6 staged rollout: when true, the unread badge is DERIVED from the
-/// SDK database via `nostr_client::observe` (initial catch-up of offline
-/// events + debounced live re-queries through a re-derivable
-/// unread-since-last-checked window) instead of increment-only live
-/// counting. Flip to `true` and `dx serve` to validate; leave off until the
-/// live-refresh path is confirmed (plan phase 6 first consumer).
-const OBSERVE_BADGE_ENABLED: bool = false;
+/// When true, the unread badge is derived from the SDK database via
+/// `nostr_client::observe` (initial catch-up of offline events + debounced
+/// live re-queries through a re-derivable unread-since-last-checked window).
+const OBSERVE_BADGE_ENABLED: bool = true;
 static OBSERVE_BADGE_GUARD: GlobalSignal<
     Option<crate::stores::nostr_client::observe::ObserveGuard>,
 > = Signal::global(|| None);
 /// Global signal to track when notifications were last checked
 /// Timestamp in Unix seconds (i64)
 pub static NOTIFICATIONS_CHECKED_AT: GlobalSignal<i64> = Signal::global(|| 0);
+/// Snapshot of `NOTIFICATIONS_CHECKED_AT` immediately before the user opened
+/// `/notifications`, so newly arrived items stay visually highlighted as unread
+/// during that visit.
+pub static PREVIOUS_CHECKED_AT: GlobalSignal<i64> = Signal::global(|| 0);
 /// Track when we last published a NIP-78 event (for throttling)
 pub static LAST_PUBLISHED_AT: GlobalSignal<i64> = Signal::global(|| 0);
+
+static NOTIFIED_OS_EVENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<EventId>>> =
+    std::sync::OnceLock::new();
+static SUPPRESSION_TRACKER: std::sync::OnceLock<
+    std::sync::Mutex<nostrblue_protocol::notification_policy::NotificationSuppressionTracker>,
+> = std::sync::OnceLock::new();
+
+fn notified_os_events() -> &'static std::sync::Mutex<std::collections::HashSet<EventId>> {
+    NOTIFIED_OS_EVENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn suppression_tracker() -> &'static std::sync::Mutex<
+    nostrblue_protocol::notification_policy::NotificationSuppressionTracker,
+> {
+    SUPPRESSION_TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(
+            nostrblue_protocol::notification_policy::NotificationSuppressionTracker::new(
+                crate::platform::timestamp::now_secs(),
+            ),
+        )
+    })
+}
+
+/// Local timezone offset in seconds east of UTC (safe on WASM and native).
+pub fn local_tz_offset_secs() -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mins_west = js_sys::Date::new_0().get_timezone_offset();
+        (-(mins_west * 60.0).round()) as i32
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Local::now().offset().local_minus_utc()
+    }
+}
+
+/// Canonical event kinds subscribed for live notifications and queried by `/notifications`.
+pub fn notification_subscription_kinds() -> Vec<Kind> {
+    #[allow(unused_mut)]
+    let mut kinds = vec![
+        Kind::TextNote,
+        Kind::Repost,
+        Kind::GenericRepost,
+        Kind::Reaction,
+        Kind::BadgeAward,
+        Kind::ZapReceipt,
+        Kind::Comment,
+        Kind::Custom(9802), // NIP-84 Highlights
+        Kind::Custom(818),  // NIP-54 Wiki Merge Requests
+        Kind::Custom(20),   // NIP-68 Picture mentions
+        Kind::Custom(21),   // NIP-71 Video mentions
+        Kind::Custom(22),   // NIP-71 Short video mentions
+        Kind::Custom(1068), // NIP-88 Poll mentions
+        Kind::Custom(1222), // NIP-A0 Voice mentions
+        Kind::Custom(1244), // NIP-A0 Voice replies
+        Kind::LongFormTextNote,
+        Kind::Custom(nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST),
+        Kind::Custom(nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT),
+        Kind::Custom(nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT),
+        Kind::Custom(nostrblue_protocol::nip52::KIND_CALENDAR_RSVP),
+    ];
+    #[cfg(feature = "cashu")]
+    {
+        kinds.push(Kind::Custom(9321)); // NIP-61 Nutzaps
+    }
+    kinds.push(Kind::Custom(
+        nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
+    ));
+    kinds.push(Kind::Custom(
+        nostrblue_protocol::bch_tips::KIND_BCH_TIP,
+    ));
+    kinds
+}
+
+/// Clear the in-memory OS notification dedup set & reset suppression tracker (called on account reset).
+pub fn clear_notified_event_ids() {
+    notified_os_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    suppression_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_session(crate::platform::timestamp::now_secs());
+}
+
+/// Record `id` as already OS-notified; returns `true` iff it was newly added.
+fn claim_os_notify_id(id: EventId) -> bool {
+    let mut set = notified_os_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.len() > 2_048 {
+        set.clear();
+    }
+    set.insert(id)
+}
+
+fn is_event_blocked_or_muted(event: &nostr::event::Event, author_hex: &str) -> bool {
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(cache) = nostr_client::MUTE_LIST_CACHE.peek().as_ref()
+    {
+        if !author_hex.is_empty() && cache.blocked_users.contains(author_hex) {
+            return true;
+        }
+        let eid = event.id.to_hex();
+        if cache.muted_posts.contains(&eid) {
+            return true;
+        }
+        // Check referenced thread/target event IDs (`e` tags) against muted posts.
+        for tag in event.tags.iter() {
+            if tag.kind() == "e"
+                && let Some(ref_id) = tag.content()
+                && cache.muted_posts.contains(ref_id)
+            {
+                return true;
+            }
+        }
+        if !cache.muted_words.is_empty() && !event.content.is_empty() {
+            let lower = event.content.to_lowercase();
+            if cache
+                .muted_words
+                .iter()
+                .any(|w| !w.is_empty() && lower.contains(&w.to_lowercase()))
+            {
+                return true;
+            }
+        }
+    }
+    if !event.content.is_empty() {
+        let hashtags: Vec<String> = event
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "t")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        if crate::stores::social::lists_store::match_subscribed_mute_word(&event.content, &hashtags)
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Policy-gated cross-platform OS notification dispatcher shared by Mentions,
+/// Replies, Zaps, DMs, Marmot MLS groups, Calendar reminders, and P2P trades.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_category_os_alert(
+    category: nostrblue_protocol::notification_policy::AlertCategory,
+    notify_kind: crate::platform::os_notify::NotifyKind,
+    event_id: &str,
+    author_pubkey: Option<&str>,
+    target_id: Option<&str>,
+    created_at_secs: u64,
+    zap_sats: Option<u64>,
+    title: &str,
+    body: &str,
+    target_path: Option<&str>,
+    force_when_visible: bool,
+    skip_freshness_gate: bool,
+    already_blocked_or_muted: bool,
+) {
+    use nostrblue_protocol::notification_policy::{
+        local_hour_from_offset, redacted_banner, AlertCandidate, AlertDecision,
+    };
+
+    let now_secs = crate::platform::timestamp::now_secs();
+    let local_hour = local_hour_from_offset(now_secs, local_tz_offset_secs());
+    let os_enabled = settings_store::load_device_os_alerts_enabled();
+    let policy_cfg = if dioxus_core::Runtime::try_current().is_some() {
+        settings_store::SETTINGS
+            .peek()
+            .notifications
+            .to_policy_config(os_enabled)
+    } else {
+        nostrblue_protocol::notification_policy::NotificationPolicyConfig {
+            os_alerts_enabled: os_enabled,
+            ..Default::default()
+        }
+    };
+
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let author_hex = author_pubkey.unwrap_or("");
+    let is_self = !my_pk.is_empty() && !author_hex.is_empty() && author_hex.eq_ignore_ascii_case(&my_pk);
+    let mut blocked = already_blocked_or_muted;
+    if !blocked
+        && !author_hex.is_empty()
+        && dioxus_core::Runtime::try_current().is_some()
+        && let Some(cache) = nostr_client::MUTE_LIST_CACHE.peek().as_ref()
+        && cache.blocked_users.contains(author_hex)
+    {
+        blocked = true;
+    }
+
+    let is_following = !author_hex.is_empty() && nostr_client::is_following_cached(author_hex);
+    let wot_active = crate::stores::social::wot_store::is_wot_active();
+    let is_wot_trusted = !author_hex.is_empty()
+        && crate::stores::social::wot_store::is_known_or_trusted(author_hex);
+
+    let candidate = AlertCandidate {
+        category,
+        event_id,
+        target_id,
+        created_at_secs,
+        zap_sats,
+        is_self_authored: is_self,
+        is_blocked_or_muted: blocked,
+        is_following_author: is_following,
+        is_wot_trusted_author: is_wot_trusted,
+        wot_active,
+        skip_freshness_gate,
+    };
+
+    let decision = suppression_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evaluate(&policy_cfg, &candidate, now_secs, local_hour);
+
+    match decision {
+        AlertDecision::Allow { redacted } => {
+            let (final_title, final_body) = if redacted {
+                redacted_banner(category)
+            } else {
+                (title, body)
+            };
+            crate::platform::os_notify::send(
+                notify_kind,
+                final_title,
+                final_body,
+                target_path,
+                force_when_visible,
+            );
+        }
+        AlertDecision::Suppress(_) => {}
+    }
+}
+
+fn first_e_tag_str(event: &nostr::event::Event) -> Option<&str> {
+    event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "e")
+        .and_then(|t| t.content())
+}
+
+fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
+    use crate::platform::os_notify::NotifyKind;
+    use nostrblue_protocol::notification_policy::AlertCategory;
+
+    if !claim_os_notify_id(event.id) {
+        return;
+    }
+
+    let author_hex = event.pubkey.to_hex();
+    let event_id_hex = event.id.to_hex();
+    let created_at = event.created_at.as_secs();
+    let target_e = first_e_tag_str(event);
+    let blocked_or_muted = is_event_blocked_or_muted(event, &author_hex);
+
+    match event.kind {
+        Kind::TextNote | Kind::Comment => {
+            let is_reply =
+                event.kind == Kind::Comment || crate::utils::event::is_thread_reply(event);
+            let (cat, kind, title) = if is_reply {
+                (AlertCategory::Reply, NotifyKind::Reply, "New reply")
+            } else {
+                (AlertCategory::Mention, NotifyKind::Mention, "New mention")
+            };
+            let body = if event.content.trim().is_empty() {
+                "Someone tagged you in a note"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                cat,
+                kind,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                title,
+                body,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Reaction => {
+            let emoji = if event.content.trim().is_empty() || event.content.trim() == "+" {
+                "reacted to your post"
+            } else {
+                event.content.trim()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Reaction,
+                NotifyKind::Reaction,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "New reaction",
+                emoji,
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::Repost | Kind::GenericRepost => {
+            dispatch_category_os_alert(
+                AlertCategory::Repost,
+                NotifyKind::Repost,
+                &event_id_hex,
+                Some(&author_hex),
+                target_e,
+                created_at,
+                None,
+                "New repost",
+                "Someone reposted your post",
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        Kind::ZapReceipt => {
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok())
+            else {
+                return;
+            };
+            let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, &my_pk)
+            else {
+                return;
+            };
+            let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
+            // Check mute/block against the zap REQUEST sender (not the LNURL provider pubkey).
+            let zap_blocked_or_muted = is_event_blocked_or_muted(event, &sender_hex);
+            let sats = z.amount_sats();
+            let body = if sats > 0 {
+                format!("You received {sats} sats")
+            } else {
+                "You received a zap".to_string()
+            };
+            dispatch_category_os_alert(
+                AlertCategory::Zap,
+                NotifyKind::Zap,
+                &event_id_hex,
+                (!sender_hex.is_empty()).then_some(sender_hex.as_str()),
+                target_e,
+                created_at,
+                Some(sats),
+                "Zap received",
+                &body,
+                Some("/notifications"),
+                false,
+                false,
+                zap_blocked_or_muted,
+            );
+        }
+        Kind::Custom(k)
+            if k == nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+                || k == nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT =>
+        {
+            if let Ok(cal) = crate::utils::nip52::parse_calendar_event(event) {
+                let title = if cal.is_cancelled() {
+                    "Event cancelled"
+                } else {
+                    "Event invitation"
+                };
+                let body = if cal.title.is_empty() {
+                    "You were tagged on a calendar event"
+                } else {
+                    cal.title.as_str()
+                };
+                dispatch_category_os_alert(
+                    AlertCategory::Calendar,
+                    NotifyKind::Calendar,
+                    &event_id_hex,
+                    Some(&author_hex),
+                    Some(&cal.coordinate),
+                    created_at,
+                    None,
+                    title,
+                    body,
+                    Some("/notifications"),
+                    false,
+                    false,
+                    blocked_or_muted,
+                );
+            }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nip52::KIND_CALENDAR_RSVP => {
+            if let Ok(rsvp) = crate::utils::nip52::parse_calendar_rsvp(event) {
+                let body = if rsvp.note.trim().is_empty() {
+                    format!("Someone RSVP'd: {}", rsvp.status.display_name())
+                } else {
+                    format!("{}: {}", rsvp.status.display_name(), rsvp.note.trim())
+                };
+                dispatch_category_os_alert(
+                    AlertCategory::Calendar,
+                    NotifyKind::Calendar,
+                    &event_id_hex,
+                    Some(&author_hex),
+                    Some(&rsvp.event_coordinate),
+                    created_at,
+                    None,
+                    "New Event RSVP",
+                    &body,
+                    Some("/notifications"),
+                    false,
+                    false,
+                    blocked_or_muted,
+                );
+            }
+        }
+        Kind::BadgeAward => {
+            dispatch_category_os_alert(
+                AlertCategory::Mention,
+                NotifyKind::General,
+                &event_id_hex,
+                Some(&author_hex),
+                None,
+                created_at,
+                None,
+                "Badge awarded",
+                "You were awarded a new badge",
+                Some("/notifications"),
+                false,
+                false,
+                blocked_or_muted,
+            );
+        }
+        _ => {}
+    }
+}
 /// Set the unread notification count
-#[allow(dead_code)]
 pub fn set_unread_count(count: usize) {
     *UNREAD_COUNT.write() = count;
 }
@@ -79,16 +539,16 @@ pub fn clear_unread_count() {
     *UNREAD_COUNT.write() = 0;
 }
 /// Increment unread count
-#[allow(dead_code)]
 pub fn increment_unread_count() {
     *UNREAD_COUNT.write() += 1;
 }
-/// Load the last checked timestamp from localStorage and update the signal
+/// Load the last checked timestamp from per-account localStorage and update the signal.
 pub fn load_checked_at() {
-    let timestamp = storage::get::<i64>(NOTIFICATIONS_CHECKED_AT_KEY).unwrap_or(0);
+    let key = checked_at_storage_key();
+    let timestamp = storage::get::<i64>(&key).unwrap_or(0);
     *NOTIFICATIONS_CHECKED_AT.write() = timestamp;
     log::debug!(
-        "Loaded notifications checked_at from localStorage: {}",
+        "Loaded notifications checked_at from localStorage ({key}): {}",
         timestamp
     );
 }
@@ -96,65 +556,82 @@ pub fn load_checked_at() {
 pub fn get_checked_at() -> i64 {
     *NOTIFICATIONS_CHECKED_AT.read()
 }
-/// Set the checked_at timestamp, updating both the signal and localStorage
-/// Optionally publishes to NIP-78 if sync is enabled (throttled to once per 10 min)
+/// Get the `checked_at` watermark captured just before the current visit to
+/// `/notifications`, used to highlight unread notifications.
+pub fn get_previous_checked_at() -> i64 {
+    *PREVIOUS_CHECKED_AT.read()
+}
+/// Capture the current read watermark at the start of a visit to `/notifications`
+/// without immediately clearing unread highlights, returning the previous watermark.
+pub fn begin_notifications_visit() -> i64 {
+    let prev = *NOTIFICATIONS_CHECKED_AT.peek();
+    if prev > 0 {
+        *PREVIOUS_CHECKED_AT.write() = prev;
+    }
+    prev
+}
+
+/// Explicitly mark all notifications as read right now (clears unread highlights,
+/// zeroes the shell badge, and enqueues encrypted `UserPrefsBlob` sync if enabled).
+pub fn mark_all_read_now() {
+    let now = crate::platform::timestamp::now_secs() as i64;
+    *PREVIOUS_CHECKED_AT.write() = now;
+    set_checked_at_internal(now, false);
+}
+
+/// Set the checked_at timestamp, updating both the signal and localStorage.
+/// Preserves the prior watermark in `PREVIOUS_CHECKED_AT` when `preserve_previous` is true.
 pub fn set_checked_at(timestamp: i64) {
+    set_checked_at_internal(timestamp, true);
+}
+
+fn set_checked_at_internal(timestamp: i64, preserve_previous: bool) {
+    let prev = *NOTIFICATIONS_CHECKED_AT.peek();
+    if preserve_previous && prev > 0 && timestamp > prev {
+        *PREVIOUS_CHECKED_AT.write() = prev;
+    }
     *NOTIFICATIONS_CHECKED_AT.write() = timestamp;
-    if let Err(e) = storage::set(NOTIFICATIONS_CHECKED_AT_KEY, &timestamp) {
+    if let Err(e) = storage::set(&checked_at_storage_key(), &timestamp) {
         log::error!("Failed to save checked_at to localStorage: {}", e);
     }
     log::debug!("Set notifications checked_at: {}", timestamp);
     clear_unread_count();
-    spawn(async move {
-        publish_checked_at_if_enabled(timestamp).await;
-    });
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "notifications_publish_checked_at",
+        async move {
+            publish_checked_at_if_enabled(timestamp).await;
+        },
+    );
 }
-/// Publish checked_at to NIP-78 if sync is enabled and throttle allows
+/// Sync checked_at encrypted inside `UserPrefsBlob` (NIP-44 to self, kind 30078
+/// `d="nostr.blue/prefs"`) when notification sync is enabled and throttle allows.
+/// No longer publishes a public plaintext `notifications_checked_at` event.
 async fn publish_checked_at_if_enabled(timestamp: i64) {
     let settings = settings_store::SETTINGS.peek();
     if !settings.sync_notifications {
-        log::debug!("NIP-78 sync disabled, skipping publish");
+        log::debug!("Notification sync disabled, skipping encrypted NIP-78 publish");
         return;
     }
     drop(settings);
     if !auth_store::is_authenticated() {
-        log::debug!("Not authenticated, skipping NIP-78 publish");
+        log::debug!("Not authenticated, skipping encrypted NIP-78 publish");
         return;
     }
     let last_published = *LAST_PUBLISHED_AT.peek();
     let time_since_last = timestamp - last_published;
     if last_published > 0 && time_since_last < PUBLISH_THROTTLE_SECONDS {
         log::debug!(
-            "Throttled NIP-78 publish (last: {} seconds ago, need: {})",
+            "Throttled encrypted notification read sync (last: {}s ago, need: {}s)",
             time_since_last,
             PUBLISH_THROTTLE_SECONDS
         );
         return;
     }
-    let _client = match nostr_client::get_client() {
-        Some(c) => c,
-        None => {
-            log::error!("No client available for NIP-78 publish");
-            return;
-        }
-    };
-    let builder = notification_nip78::create_checked_at_event(timestamp);
-    let event = match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!("Failed to sign checked_at: {}", e);
-            return;
-        }
-    };
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("notification".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    if nostr_client::get_client().is_none() {
+        log::error!("No client available for notification read sync");
+        return;
+    }
     *LAST_PUBLISHED_AT.write() = timestamp;
-    // The unified blob carries the pointer too (the snapshot reads the
-    // signal `set_checked_at` already updated) — under the same throttle.
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
 }
 /// Fetch and merge notification checked_at from NIP-78 relays
@@ -233,7 +710,7 @@ pub async fn fetch_and_merge_from_nip78() {
                 );
                 if merged_timestamp > local_timestamp {
                     *NOTIFICATIONS_CHECKED_AT.write() = merged_timestamp;
-                    if let Err(e) = storage::set(NOTIFICATIONS_CHECKED_AT_KEY, &merged_timestamp)
+                    if let Err(e) = storage::set(&checked_at_storage_key(), &merged_timestamp)
                     {
                         log::error!("Failed to save merged checked_at: {}", e);
                     }
@@ -287,6 +764,7 @@ pub async fn start_realtime_subscription() {
         log::error!("Cannot start notification subscription: no client");
         return;
     }
+    settings_store::sync_android_bg_relay_service(true);
     // Supersede any running loop: the bump makes it stand down at its next
     // check, and retiring here closes its REQs. Both the published id and
     // the guard slots are emptied before the first await below.
@@ -324,14 +802,17 @@ pub async fn start_realtime_subscription() {
             None => return,
         };
         nostr_client::ensure_relays_ready(&client).await;
-        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_read_relays(
+            "notifications:live",
+            &client,
+        )
+        .await
+        .map(|ts| ts.saturating_sub(120))
+        .unwrap_or(0);
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at())
+            .max(holder_since);
         let my_pk = my_pubkey;
-        let kinds = vec![
-            Kind::TextNote,
-            Kind::Repost,
-            Kind::Reaction,
-            Kind::ZapReceipt,
-        ];
+        let kinds = notification_subscription_kinds();
         // Live signal: static, wide (7-day clamped) window.
         let signal_filter = Filter::new()
             .kinds(kinds.clone())
@@ -339,7 +820,7 @@ pub async fn start_realtime_subscription() {
             .since(nostr::types::time::Timestamp::from(since_secs));
         let make_query: crate::stores::nostr_client::observe::MakeQueryFilter = Arc::new(
             move || {
-                let checked = realtime_since(
+                let checked = unread_query_since(
                     crate::platform::timestamp::now_secs(),
                     get_checked_at(),
                 );
@@ -350,13 +831,25 @@ pub async fn start_realtime_subscription() {
             },
         );
         let my_pk_count = my_pubkey;
+        let initialized_snapshot = Arc::new(AtomicBool::new(false));
         let on_events: Arc<dyn Fn(Vec<nostr::event::Event>) + Send + Sync> = Arc::new(
             move |events: Vec<nostr::event::Event>| {
-                // Mirror the live counter's own-author exclusion.
-                let count = events
-                    .iter()
-                    .filter(|e| e.pubkey != my_pk_count)
-                    .count();
+                let first_pass = !initialized_snapshot.swap(true, Ordering::SeqCst);
+                let checked_at = get_checked_at();
+                let mut count = 0usize;
+                for event in &events {
+                    if !should_count_live_notification(event, &my_pk_count, checked_at) {
+                        continue;
+                    }
+                    count += 1;
+                    if first_pass {
+                        // Mark already-present backlog events as seen so boot
+                        // doesn't fire OS banners for historical items.
+                        let _ = claim_os_notify_id(event.id);
+                    } else {
+                        dispatch_os_alert_for_event(event);
+                    }
+                }
                 set_unread_count(count);
             },
         );
@@ -369,15 +862,20 @@ pub async fn start_realtime_subscription() {
         .await
         {
             Ok(guard) => {
+                if !realtime_generation_is_live(generation)
+                    || auth_store::get_pubkey().as_deref() != Some(my_pubkey_str.as_str())
+                {
+                    log::debug!(
+                        "Notification observe badge superseded during setup (gen {generation}); shutting down"
+                    );
+                    guard.shutdown().await;
+                    return;
+                }
                 log::info!("Notification badge observing (phase 6 staged)");
-                *OBSERVE_BADGE_GUARD.write() = Some(guard);
-                // Still run the e/q-tag helper subscriptions (client is
-                // consumed here; the re-arm loop below only runs when
-                // observe failed, in which case this spawn never happened).
-                let client_for_etag = client.clone();
-                spawn(async move {
-                    spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
-                });
+                let prev = OBSERVE_BADGE_GUARD.write().replace(guard);
+                if let Some(prev) = prev {
+                    prev.shutdown().await;
+                }
             }
             Err(e) => {
                 log::error!("observe badge failed, falling back to live counter: {e}");
@@ -404,6 +902,47 @@ fn realtime_since(now_secs: u64, checked_at: i64) -> u64 {
     now_secs
         .saturating_sub(REALTIME_LOOKBACK_SECS)
         .max(checked_at.max(0) as u64)
+}
+
+/// Exclusive `since` (`checked_at + 1` when `checked_at > 0`) for DB unread queries so
+/// events whose `created_at == checked_at` are not perpetually re-counted as unread.
+fn unread_query_since(now_secs: u64, checked_at: i64) -> u64 {
+    let base = realtime_since(now_secs, checked_at);
+    if checked_at > 0 {
+        base.max((checked_at as u64).saturating_add(1))
+    } else {
+        base
+    }
+}
+
+/// Gate live unread badge counting & OS alert dispatch on:
+/// - timestamp strictly newer than `checked_at`
+/// - non-self authorship
+/// - strict NIP-57 verification for `Kind::ZapReceipt` (and mute/block by zap sender)
+/// - mute/block list filtering for all other kinds.
+fn should_count_live_notification(
+    event: &nostr::event::Event,
+    my_pk: &PublicKey,
+    checked_at: i64,
+) -> bool {
+    if (event.created_at.as_secs() as i64) <= checked_at {
+        return false;
+    }
+    if event.kind == Kind::ZapReceipt {
+        let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, my_pk) else {
+            return false;
+        };
+        if z.sender.as_ref() == Some(my_pk) {
+            return false;
+        }
+        let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
+        return !is_event_blocked_or_muted(event, &sender_hex);
+    }
+    if event.pubkey == *my_pk {
+        return false;
+    }
+    let author_hex = event.pubkey.to_hex();
+    !is_event_blocked_or_muted(event, &author_hex)
 }
 
 /// True while `generation` is still the live one and no stop was requested.
@@ -436,7 +975,7 @@ fn clear_published_subscription_id(id: &SubscriptionId) {
 fn take_realtime_sub(generation: Option<u64>) -> Option<crate::stores::subscription_manager::SpawnedSubscription> {
     let mut slot = REALTIME_SUB.write();
     let owned = match slot.as_ref() {
-        Some((owner, _)) => generation.is_none_or(|gen| gen == *owner),
+        Some((owner, _)) => generation.is_none_or(|g| g == *owner),
         None => false,
     };
     if owned {
@@ -454,7 +993,7 @@ fn take_etag_qtag_subscriptions(
     let mut taken = Vec::new();
     let mut kept = Vec::new();
     for (owner, sub) in slot.drain(..) {
-        if generation.is_none_or(|gen| gen == owner) {
+        if generation.is_none_or(|g| g == owner) {
             taken.push(sub);
         } else {
             kept.push((owner, sub));
@@ -472,11 +1011,19 @@ fn take_etag_qtag_subscriptions(
 async fn retire_realtime_subscriptions(generation: Option<u64>) {
     let sub = take_realtime_sub(generation);
     let helpers = take_etag_qtag_subscriptions(generation);
+    let observe_guard = if generation.is_none() {
+        OBSERVE_BADGE_GUARD.write().take()
+    } else {
+        None
+    };
     if let Some(sub) = &sub {
         clear_published_subscription_id(sub.sub_id());
     }
     if let Some(sub) = sub {
         sub.shutdown().await;
+    }
+    if let Some(guard) = observe_guard {
+        guard.shutdown().await;
     }
     for helper in helpers {
         helper.shutdown().await;
@@ -518,14 +1065,17 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         if !realtime_generation_is_live(generation) {
             return;
         }
-        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
+        let holder_since = crate::stores::subscription_coordinator::holder_since_for_read_relays(
+            "notifications:live",
+            &client,
+        )
+        .await
+        .map(|ts| ts.saturating_sub(120))
+        .unwrap_or(0);
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at())
+            .max(holder_since);
         let filter = Filter::new()
-            .kinds(vec![
-                Kind::TextNote,
-                Kind::Repost,
-                Kind::Reaction,
-                Kind::ZapReceipt,
-            ])
+            .kinds(notification_subscription_kinds())
             .pubkey(my_pubkey)
             .since(nostr::types::time::Timestamp::from(since_secs))
             .limit(20);
@@ -547,19 +1097,16 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
             #[allow(clippy::arc_with_non_send_sync)]
             std::sync::Arc::new(std::sync::Mutex::new(Box::new(
                 move |event: &nostr::event::Event| {
-                    if event.pubkey == my_pubkey_clone {
-                        return;
-                    }
                     let checked_at = get_checked_at();
-                    let event_timestamp = event.created_at.as_secs() as i64;
-                    if event_timestamp > checked_at {
+                    if should_count_live_notification(event, &my_pubkey_clone, checked_at) {
                         log::debug!(
                             "New notification received: kind={}, from={}, created_at={}",
                             event.kind,
                             event.pubkey,
-                            event_timestamp
+                            event.created_at.as_secs()
                         );
                         increment_unread_count();
+                        dispatch_os_alert_for_event(event);
                     }
                 },
             ))),
@@ -574,7 +1121,13 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         )
         .await;
         let sub = match armed {
-            Ok(sub) => sub,
+            Ok(sub) => {
+                crate::stores::subscription_coordinator::register_subscription_holder(
+                    sub.sub_id(),
+                    "notifications:live",
+                );
+                sub
+            }
             Err(e) => {
                 log::error!(
                     "Failed to start notification subscription: {e}; retrying in {:?}",
@@ -598,11 +1151,6 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         );
         *SUBSCRIPTION_ID.write() = Some(sub.sub_id().clone());
         *REALTIME_SUB.write() = Some((generation, sub));
-
-        let client_for_etag = client.clone();
-        spawn(async move {
-            spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
-        });
 
         // Stopped/superseded while the awaits above were in flight: the stop
         // could not see this arm yet — close it ourselves.
@@ -645,6 +1193,7 @@ pub async fn stop_realtime_subscription() {
     REALTIME_STOPPED.store(true, Ordering::SeqCst);
     REALTIME_GENERATION.fetch_add(1, Ordering::SeqCst);
     *SUBSCRIPTION_ID.write() = None;
+    settings_store::sync_android_bg_relay_service(false);
     let guard = OBSERVE_BADGE_GUARD.write().take();
     retire_realtime_subscriptions(None).await;
     if let Some(guard) = guard {
@@ -656,6 +1205,7 @@ pub async fn stop_realtime_subscription() {
 /// Split own note ids into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] chunks of
 /// at least [`ETAG_QTAG_IDS_PER_FILTER`] ids each — more ids make for wider
 /// filters, never for more REQs.
+#[cfg(test)]
 fn etag_qtag_chunks(ids: &[EventId]) -> Vec<&[EventId]> {
     if ids.is_empty() {
         return Vec::new();
@@ -671,6 +1221,7 @@ fn etag_qtag_chunks(ids: &[EventId]) -> Vec<&[EventId]> {
 /// to `ids` since `since`. Two filters, because NIP-01 ANDs the fields of a
 /// single filter — one filter with both tags would only match notes that
 /// are a reply AND a quote of the same set.
+#[cfg(test)]
 fn etag_qtag_filters(ids: &[EventId], since: nostr::types::time::Timestamp) -> Vec<Filter> {
     vec![
         Filter::new()
@@ -687,85 +1238,6 @@ fn etag_qtag_filters(ids: &[EventId], since: nostr::types::time::Timestamp) -> V
             .since(since)
             .limit(ETAG_QTAG_FILTER_LIMIT),
     ]
-}
-
-/// Issue the e/q-tag helper subscriptions for replies to and quotes of
-/// `my_pubkey`'s recent notes, tracked under `generation`.
-///
-/// Consolidated: replies and quotes are OR'd as two filters of ONE REQ, and
-/// own ids are packed into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] tracked
-/// REQs that `stop`/the next re-arm close. Previously this issued up to 20
-/// untracked, auto-closing REQs (ids chunked by 50, one per tag kind) that
-/// nothing could unsubscribe.
-async fn spawn_etag_qtag_subscriptions(
-    client: std::sync::Arc<nostr_sdk::client::Client>,
-    my_pubkey: PublicKey,
-    generation: u64,
-) {
-    let my_event_ids: Vec<EventId> = {
-        let filter = Filter::new()
-            .author(my_pubkey)
-            .kinds(vec![Kind::TextNote, Kind::Custom(20), Kind::LongFormTextNote])
-            .limit(500);
-        match crate::stores::nostr_client::fetch_with_client(
-            &client,
-            crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-            crate::stores::nostr_client::FetchProfile::Ui,
-        )
-        .await
-        {
-            Ok(events) => events.into_iter().map(|e| e.id).collect(),
-            Err(e) => {
-                log::warn!("Failed to fetch own event IDs for e-tag/q-tag subscriptions: {}", e);
-                return;
-            }
-        }
-    };
-
-    if my_event_ids.is_empty() {
-        return;
-    }
-    // Stopped/superseded while the lookup was in flight.
-    if !realtime_generation_is_live(generation) {
-        return;
-    }
-
-    let since = nostr::types::time::Timestamp::from(realtime_since(
-        crate::platform::timestamp::now_secs(),
-        get_checked_at(),
-    ));
-    let chunks = etag_qtag_chunks(&my_event_ids);
-    let mut issued = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        match subscription_manager::subscribe_tracked(
-            client.clone(),
-            etag_qtag_filters(chunk, since),
-            None,
-        )
-        .await
-        {
-            Ok(guard) => issued.push(guard),
-            Err(e) => log::debug!("Failed to subscribe for e-tag/q-tag events: {}", e),
-        }
-    }
-
-    // The stop/supersede may have landed during the REQs above, before the
-    // guards were published: close them again rather than leak them.
-    if !realtime_generation_is_live(generation) {
-        for guard in issued {
-            guard.shutdown().await;
-        }
-        return;
-    }
-
-    let count = issued.len();
-    ETAG_QTAG_SUBS
-        .write()
-        .extend(issued.into_iter().map(|guard| (generation, guard)));
-    log::info!(
-        "Started {count} e/q-tag subscription(s) for {} own events",
-        my_event_ids.len()
-    );
 }
 
 #[cfg(test)]

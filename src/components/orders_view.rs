@@ -59,11 +59,10 @@ pub fn use_shop_orders(side: OrderSide) -> ShopOrders {
         spawn(async move {
             loading.set(true);
             error.set(None);
-            if side == OrderSide::Buyer {
-                if let Err(e) = ensure_orders_loaded().await {
+            if side == OrderSide::Buyer
+                && let Err(e) = ensure_orders_loaded().await {
                     log::warn!("Failed to ensure orders loaded: {}", e);
                 }
-            }
             // What came in since the last load; the fetch below reads the store they update.
             if let Err(e) = listen_for_order_updates().await {
                 log::warn!("Failed to fetch order updates: {}", e);
@@ -216,9 +215,13 @@ pub fn OrderCard(
 ) -> Element {
     let order_id = short(&order.order_id);
     let created = order_date(order.created_at);
+    let is_scruple = order.is_scruple();
+    let total_display = order.display_total();
+    let order_status = order.status;
+    let order_key = order.order_id.clone();
     rsx! {
         div {
-            key: "{order.order_id}",
+            key: "{order_key}",
             class: "bg-card border border-border rounded-lg p-4 cursor-pointer hover:border-ring transition",
             onclick: move |_| on_select.call(order.clone()),
             div { class: "flex items-start justify-between mb-3",
@@ -226,12 +229,13 @@ pub fn OrderCard(
                     p { class: "font-medium text-sm font-mono", "Order #{order_id}" }
                     p { class: "text-xs text-muted-foreground", "{created}" }
                 }
-                OrderStatusBadge { status: order.status }
+                OrderStatusBadge { status: order_status }
             }
             {children}
             div { class: "flex items-center justify-between",
-                span { class: "text-amber-500 font-medium",
-                    "⚡{order.amount_sats} sats"
+                span {
+                    class: if is_scruple { "text-teal-500 font-medium" } else { "text-amber-500 font-medium" },
+                    "{total_display}"
                 }
                 {beside_total}
             }
@@ -254,7 +258,7 @@ pub fn OrderDetailsModal(
         Modal {
             open,
             size: ModalSize::Lg,
-            class: "bg-background max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
                 DialogTitle { class: "text-lg font-semibold", "Order Details" }
@@ -282,8 +286,9 @@ pub fn OrderDetailsModal(
                     }
                     div { class: "flex items-center justify-between",
                         span { class: "text-sm text-muted-foreground", "Total" }
-                        span { class: "text-amber-500 font-medium",
-                            "⚡{order.amount_sats} sats"
+                        span {
+                            class: if order.is_scruple() { "text-teal-500 font-medium" } else { "text-amber-500 font-medium" },
+                            "{order.display_total()}"
                         }
                     }
                 }
@@ -331,6 +336,9 @@ mod tests {
             merchant_pubkey: String::new(),
             items: Vec::new(),
             amount_sats: 0,
+            currency: None,
+            amount_grains: None,
+            amount_bch_sats: None,
             status: Default::default(),
             shipping_status: None,
             shipping_option: None,
@@ -347,6 +355,13 @@ mod tests {
             note: None,
             download_url: None,
             license_key: None,
+            payment_method: None,
+            payment_proof: None,
+            payment_request: None,
+            payment_options: Vec::new(),
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: None,
         }
     }
 

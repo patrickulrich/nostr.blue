@@ -100,12 +100,30 @@ nostr.blue's additions to that convention:
 - More than 30 story ids are sent as several messages rather than cut.
 - Ids are recorded as sent only after the publish was queued; a story is
   reported once.
-- Receipt wraps are broadcast from your write relays and routed to the
-  author from there, not addressed to the author's inbox relays alone. The
-  wrap's `p` tag names the author in clear, and your write relays can
-  attribute the send to your connection. The content stays readable only
-  by the author.
-- nostr.blue does not receive or display receipts.
+- Outgoing receipt wraps are targeted strictly to the author's NIP-17 inbox
+  relays (`kind 10050`), falling back to their NIP-65 read relays
+  (`kind 10002`) only when no inbox relays are published, and skipped when
+  neither is published (never broadcast to arbitrary public relays).
+- Incoming `kind 1417` receipts addressed to you are unwrapped on the
+  existing gift-wrap stream and displayed in the **Viewers** sheet on your
+  own stories. Only viewers who opted in to send receipts appear there.
+
+## Close Friends stories
+
+A story can also be shared privately to your **Close Friends** circle:
+
+- The Close Friends list is stored privately as a NIP-51 Follow Set
+  (`kind 30000`, `d="close-friends"`) with its member list NIP-44 encrypted
+  to your own pubkey.
+- Before upload, EXIF/container metadata is stripped locally, the media is
+  encrypted with a fresh random AES-256-GCM key and 12-byte nonce, and the
+  opaque ciphertext is uploaded to Blossom using an ephemeral throw-away
+  signing key so the media server never learns your pubkey.
+- The inner unsigned `kind 20` / `kind 22` rumor carries
+  `["audience", "close-friends"]`, both story label namespaces, a 24-hour
+  `expiration`, and the AES-256-GCM parameters inside `imeta`, and is
+  delivered via NIP-59 gift wraps strictly to each friend's inbox/read
+  relays (plus a self-copy for your own devices).
 
 ## Standards source
 

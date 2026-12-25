@@ -1,6 +1,8 @@
 //! Recipes By Tag Page
 //! Browse recipes filtered by category tag
-use crate::components::{RecipeCard, RecipeCardSkeleton};
+use crate::components::icons::{ArrowLeftIcon, BookOpenIcon, TagIcon, UtensilsIcon};
+use crate::components::{PublishQueueIndicator, RecipeCard, RecipeCardSkeleton};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::stores::recipe_store::{self, CachedRecipe};
@@ -17,6 +19,7 @@ pub fn RecipesByTag(tag: String) -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut pagination_loading = use_signal(|| false);
+    let fetch_guard = use_stale_guard();
     let is_all_tags = tag == "all";
     let tag_info = find_tag_by_slug(&tag_for_display);
     let display_name = tag_info.map(|t| t.name).unwrap_or(&tag_for_display);
@@ -30,12 +33,16 @@ pub fn RecipesByTag(tag: String) -> Element {
         if !client_initialized {
             return;
         }
+        let stamp = fetch_guard.bump();
         let tag_clone = tag_for_effect.clone();
         loading.set(true);
         error.set(None);
         spawn(async move {
             match recipe_store::fetch_recipes_by_tag(&tag_clone, 50, None).await {
                 Ok(recipe_list) => {
+                    if fetch_guard.is_stale(stamp) {
+                        return;
+                    }
                     if let Some(last) = recipe_list.last() {
                         oldest_timestamp.set(Some(last.event.created_at.as_secs()));
                     }
@@ -43,6 +50,9 @@ pub fn RecipesByTag(tag: String) -> Element {
                     loading.set(false);
                 }
                 Err(e) => {
+                    if fetch_guard.is_stale(stamp) {
+                        return;
+                    }
                     error.set(Some(e));
                     loading.set(false);
                 }
@@ -87,30 +97,35 @@ pub fn RecipesByTag(tag: String) -> Element {
     };
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3",
-                    Link {
-                        to: Route::RecipesHome {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition mb-3",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                        "All Recipes"
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        if is_all_tags {
-                            span { class: "text-2xl", "🏷️" }
-                            "Browse All Tags"
-                        } else {
-                            if let Some(e) = emoji {
-                                span { class: "text-2xl", "{e}" }
+            div { class: "sticky top-0 pt-safe-top lg:pt-0 z-20 bg-background/85 backdrop-blur-md border-b border-border",
+                div { class: "h-[52px] px-4 flex items-center justify-between gap-3",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        Link {
+                            to: Route::RecipesHome {},
+                            aria_label: "Back to Recipes",
+                            class: "p-1.5 hover:bg-accent rounded-full transition text-muted-foreground hover:text-foreground shrink-0",
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                        }
+                        div { class: "min-w-0",
+                            h1 { class: "text-base sm:text-lg font-bold flex items-center gap-2 truncate",
+                                if is_all_tags {
+                                    TagIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                                    span { class: "truncate", "Browse All Tags" }
+                                } else {
+                                    if let Some(e) = emoji {
+                                        span { class: "text-lg shrink-0", "{e}" }
+                                    }
+                                    span { class: "truncate", "{display_name}" }
+                                }
                             }
-                            "{display_name}"
+                            if !is_all_tags {
+                                p { class: "text-[11px] text-muted-foreground leading-none",
+                                    "{recipe_count} {recipe_text}"
+                                }
+                            }
                         }
                     }
-                    if !is_all_tags {
-                        p { class: "text-sm text-muted-foreground mt-1",
-                            "{recipe_count} {recipe_text}"
-                        }
-                    }
+                    PublishQueueIndicator {}
                 }
             }
             if is_all_tags {
@@ -143,7 +158,7 @@ pub fn RecipesByTag(tag: String) -> Element {
                     }
                     div {
                         h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                            span { class: "text-xl", "📚" }
+                            BookOpenIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
                             "All Tags (A-Z)"
                         }
                         div { class: "flex flex-wrap gap-2",
@@ -203,7 +218,9 @@ pub fn RecipesByTag(tag: String) -> Element {
                     }
                     if recipes.read().is_empty() {
                         div { class: "flex flex-col items-center justify-center py-12 text-center",
-                            span { class: "text-5xl mb-4", "🍽️" }
+                            div { class: "w-16 h-16 rounded-full nb-orb-surface flex items-center justify-center mb-4",
+                                UtensilsIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
+                            }
                             h3 { class: "text-lg font-medium mb-1", "No recipes found" }
                             p { class: "text-muted-foreground text-sm mb-4",
                                 "No recipes with this tag yet"

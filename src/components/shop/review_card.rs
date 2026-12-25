@@ -9,6 +9,15 @@ pub struct ReviewCardProps {
 #[component]
 pub fn ReviewCard(props: ReviewCardProps) -> Element {
     let review = &props.review;
+    let visibility = crate::stores::social::content_policy::use_metadata_visibility(
+        review.event_id.clone(),
+        review.reviewer_pubkey.clone(),
+        review.created_at,
+        review.content.clone(),
+    );
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
     let avg_rating = review.as_stars();
     let full_stars = avg_rating.floor() as usize;
     let has_half_star = (avg_rating - full_stars as f64) >= 0.5;

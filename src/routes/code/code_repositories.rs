@@ -1,19 +1,25 @@
-use crate::components::{icons, CodeRepoCard};
+//! My Repositories Page
+//!
+//! Lists the signed-in user's NIP-34 repositories inside `CodeHubShell`.
+use crate::components::code::{CodeHubShell, CodeHubTab};
+use crate::components::{icons, ApiAuthRequiredState, CodeRepoCard};
 use crate::hooks::{use_nostr_resource, NostrResourceState};
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_user_repositories;
 use crate::stores::auth_store;
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
-use crate::components::ApiAuthRequiredState;
 
 #[component]
 pub fn CodeRepositories() -> Element {
     let auth = auth_store::AUTH_STATE.read();
-    let pubkey_hex = auth.pubkey.clone().unwrap_or_default();
 
     let repos = use_nostr_resource(move || {
-        let pk = pubkey_hex.clone();
+        let pk = auth_store::AUTH_STATE
+            .read()
+            .pubkey
+            .clone()
+            .unwrap_or_default();
         async move {
             if pk.is_empty() {
                 return Err("No public key".to_string());
@@ -27,69 +33,54 @@ pub fn CodeRepositories() -> Element {
 
     if !auth.is_authenticated {
         return rsx! {
-ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to view and manage your repositories.".to_string()),
-                back_to: Some(Route::CodeHome {}),
-                back_label: "← Back to Code".to_string(),
+            CodeHubShell { active_tab: CodeHubTab::Repositories,
+                ApiAuthRequiredState {
+                    description: Some("Connect with your Nostr identity to view and manage your repositories.".to_string()),
+                    back_to: Some(Route::CodeHome {}),
+                    back_label: "Back to Code".to_string(),
+                }
             }
         };
     }
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::CodeHome {},
-                            class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::GithubIcon { class: "w-5 h-5".to_string() }
-                            "My Repositories"
-                        }
-                    }
-                    Link {
-                        to: Route::CodeImport {},
-                        class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
-                        "Import"
-                    }
+        CodeHubShell {
+            active_tab: CodeHubTab::Repositories,
+            trailing: Some(rsx! {
+                Link {
+                    to: Route::CodeImport {},
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border border-border bg-card hover:bg-accent transition",
+                    icons::DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                    span { class: "hidden sm:inline", "Import" }
                 }
-            }
-            div { class: "p-4",
-                div { class: "mb-6 p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
-                    div { class: "flex items-start gap-3",
-                        div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            crate::components::icons::GitBranchIcon { class: "w-4 h-4 text-blue-500".to_string() }
-                        }
-                        div {
-                            p { class: "text-sm",
-                                span { class: "font-medium", "NIP-34 Git Repositories" }
-                                span { class: "text-muted-foreground",
-                                    " - Manage issues, pull requests, and collaborate without centralized servers."
-                                }
-                            }
+            }),
+            div { class: "space-y-4",
+                div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-4 flex items-start gap-3",
+                    div { class: "w-9 h-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0",
+                        icons::GitBranchIcon { class: "w-4.5 h-4.5".to_string() }
+                    }
+                    div {
+                        h2 { class: "text-sm font-semibold text-foreground", "My NIP-34 Repositories" }
+                        p { class: "text-xs text-muted-foreground mt-0.5",
+                            "Manage issues, pull requests, releases, and static pages without centralized servers."
                         }
                     }
                 }
                 match &*repos.state().read() {
                     NostrResourceState::Loaded(list) if !list.is_empty() => rsx! {
-                        div { class: "space-y-3",
+                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
                             for repo in list.iter() {
                                 CodeRepoCard { key: "{repo.event_id}", repo: repo.clone() }
                             }
                         }
                     },
-                    NostrResourceState::Loaded(_) => rsx! {
-                        EmptyState {}
-                    },
+                    NostrResourceState::Loaded(_) => rsx! { EmptyState {} },
                     NostrResourceState::Error(e) => rsx! {
-                        div { class: "text-center py-12 text-destructive", "Error loading repositories: {e}" }
+                        div { class: "nb-orb-surface rounded-2xl border border-destructive/30 p-8 text-center space-y-2",
+                            p { class: "text-sm text-destructive", "Error loading repositories: {e}" }
+                        }
                     },
-                    _ => rsx! {
-                        LoadingState {}
-                    },
+                    _ => rsx! { LoadingState {} },
                 }
             }
         }
@@ -99,19 +90,27 @@ ApiAuthRequiredState {
 #[component]
 fn EmptyState() -> Element {
     rsx! {
-        div { class: "text-center py-16",
-            div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                crate::components::icons::GithubIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
+        div { class: "nb-orb-surface rounded-2xl border border-border/60 p-10 text-center space-y-4",
+            div { class: "w-16 h-16 mx-auto rounded-full bg-muted flex items-center justify-center",
+                icons::BookClosedIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
-            h3 { class: "font-semibold text-xl mb-2", "No Repositories Yet" }
-            p { class: "text-muted-foreground max-w-md mx-auto mb-6",
-                "Import a Git repository from GitHub, GitLab, or Codeberg to start hosting your code on Nostr."
+            h3 { class: "font-semibold text-lg text-foreground", "No Repositories Yet" }
+            p { class: "text-sm text-muted-foreground max-w-md mx-auto",
+                "Import a Git repository from GitHub, GitLab, or Codeberg, or create a new repository announcement."
             }
-            Link {
-                to: Route::CodeImport {},
-                class: "inline-flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition font-medium",
-                crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
-                "Import Your First Repository"
+            div { class: "flex flex-wrap items-center justify-center gap-3 pt-1",
+                Link {
+                    to: Route::CodeImport {},
+                    class: "inline-flex items-center gap-2 px-5 py-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition text-sm font-medium",
+                    icons::DownloadIcon { class: "w-4 h-4".to_string() }
+                    "Import Repository"
+                }
+                Link {
+                    to: Route::CodeNew {},
+                    class: "inline-flex items-center gap-2 px-5 py-2.5 border border-border rounded-xl hover:bg-accent transition text-sm font-medium",
+                    icons::PlusIcon { class: "w-4 h-4".to_string() }
+                    "Create Repository"
+                }
             }
         }
     }
@@ -120,23 +119,19 @@ fn EmptyState() -> Element {
 #[component]
 fn LoadingState() -> Element {
     rsx! {
-        div { class: "space-y-3",
-            for i in 0..5 {
+        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+            for i in 0..4 {
                 div {
                     key: "{i}",
-                    class: "p-4 border border-border rounded-lg animate-pulse",
+                    class: "p-4 rounded-2xl bg-card border border-border/60 animate-pulse space-y-3",
                     div { class: "flex items-start gap-3",
-                        div { class: "w-10 h-10 rounded-lg bg-muted" }
-                        div { class: "flex-1",
-                            div { class: "h-4 bg-muted rounded w-1/3 mb-2" }
+                        div { class: "w-10 h-10 rounded-xl bg-muted" }
+                        div { class: "flex-1 space-y-2",
+                            div { class: "h-4 bg-muted rounded w-1/3" }
                             div { class: "h-3 bg-muted rounded w-1/4" }
                         }
                     }
-                    div { class: "h-3 bg-muted rounded w-2/3 mt-3" }
-                    div { class: "flex gap-4 mt-3",
-                        div { class: "h-3 bg-muted rounded w-12" }
-                        div { class: "h-3 bg-muted rounded w-12" }
-                    }
+                    div { class: "h-3 bg-muted rounded w-2/3" }
                 }
             }
         }

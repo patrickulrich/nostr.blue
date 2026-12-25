@@ -10,8 +10,8 @@ pub enum SyncPhase {
     Failed,
 }
 
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum SyncTarget {
     FollowingFeed,
     RelayList,

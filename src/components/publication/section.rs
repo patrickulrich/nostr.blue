@@ -1,144 +1,150 @@
-//! Publication Section Component
-//! Renders individual publication sections (NKBIP-01 Kind 30041 or nested Kind 30040)
+//! Publication Section Component (NKBIP-01 Kind 30041, nested Kind 30040, and mixed leaves)
+//!
+//! - Renders leaf sections (`30041`, `30818`, `30817`, `30023`) through the unified
+//!   `AsciiDocContent` pipeline with Reader Kit typography, inline highlights, and `on_headings_ready`.
+//! - Uses batched parallel `publication_store::fetch_sections_batch` + `use_stale_guard()` for
+//!   nested `30040` sub-indexes and surfaces fetch errors cleanly with a Retry CTA.
+//! - Replaces `FileVideoIcon` with `FileTextIcon` and backs `SectionOutline` with `ArticleTocList`.
 use crate::components::icons::{
-    ArrowLeftIcon, BookOpenIcon, ChevronDownIcon, ClockIcon, FileVideoIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, ChevronDownIcon, ClockIcon, FileTextIcon,
+    RefreshIcon,
 };
+use crate::components::viewers::article_viewer::toc_rail::ArticleTocList;
 use crate::components::{AsciiDocContent, CitationMetadata};
-use crate::stores::nostr_client;
-use crate::stores::publication_store::{
-    build_event_id_to_coordinate_map, extend_address_order_with_coordinates,
-    parse_publication_section, sections_by_addresses_filter, PublicationSection,
-};
+use crate::hooks::use_stale_guard;
+use crate::stores::publication_store::{self, AutoUpdate, PublicationSection};
+use crate::utils::parsing::markdown::{ArticleHeading, ArticleHighlightSpan};
 use dioxus::prelude::*;
-use std::time::Duration;
-/// Publication section content renderer
+use nostr::nips::nip19::ToBech32;
+
+/// Publication section content renderer.
 #[component]
 pub fn PublicationSectionContent(
-    /// The section data
     section: PublicationSection,
-    /// Enable book:: link parsing
-    #[props(default = true)]
-    enable_book_links: bool,
-    /// Show section header
-    #[props(default = true)]
-    show_header: bool,
-    /// Callback when citation metadata is available
-    #[props(default = None)]
-    on_citations_loaded: Option<EventHandler<CitationMetadata>>,
-    /// Callback when a child section is selected (for nested indexes)
-    #[props(default = None)]
-    on_child_select: Option<EventHandler<String>>,
+    #[props(default = AutoUpdate::No)] auto_update: AutoUpdate,
+    #[props(default = true)] enable_book_links: bool,
+    #[props(default = true)] show_header: bool,
+    #[props(default)] prose_class: Option<String>,
+    #[props(default)] prose_style: Option<String>,
+    #[props(default)] container_id: Option<String>,
+    #[props(default)] highlights: Vec<ArticleHighlightSpan>,
+    #[props(default = None)] on_citations_loaded: Option<EventHandler<CitationMetadata>>,
+    #[props(default = None)] on_headings_ready: Option<EventHandler<Vec<ArticleHeading>>>,
+    #[props(default = None)] on_child_select: Option<EventHandler<String>>,
+    #[props(default = None)] on_children_loaded: Option<EventHandler<Vec<PublicationSection>>>,
 ) -> Element {
     if section.is_index && !section.child_addresses.is_empty() {
         rsx! {
-            NestedIndexContent { section, show_header, on_child_select }
+            NestedIndexContent {
+                section,
+                auto_update,
+                show_header,
+                on_child_select,
+                on_children_loaded,
+            }
         }
     } else {
+        let author_npub = section.event.pubkey.to_bech32().ok();
         rsx! {
             article { class: "publication-section",
                 if show_header {
-                    header { class: "mb-6 pb-4 border-b border-border",
-                        h1 { class: "text-2xl font-bold text-foreground", "{section.title}" }
+                    header { class: "mb-6 pb-4 border-b border-border/70 space-y-2",
+                        h1 { class: "nb-font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-foreground leading-tight",
+                            "{section.title}"
+                        }
+                        if let Some(ref sum) = section.summary {
+                            p { class: "text-sm sm:text-base text-muted-foreground leading-relaxed",
+                                "{sum}"
+                            }
+                        }
                     }
                 }
                 AsciiDocContent {
                     content: section.content.clone(),
+                    event_kind: Some(section.kind),
+                    mime_type: section.mime_type.as_ref().map(|m| m.standard.clone()),
+                    created_at: Some(section.event.created_at.as_secs()),
+                    title: Some(section.title.clone()),
                     enable_wikilinks: true,
                     enable_book_links,
+                    enable_citations: true,
+                    highlights,
+                    prose_class: prose_class.or_else(|| Some("nb-font-editorial".to_string())),
+                    prose_style,
+                    container_id,
                     on_citations_loaded,
+                    on_headings_ready,
+                    author_npub,
                 }
             }
         }
     }
 }
-/// Component for displaying nested index content (kind 30040 with children)
+
+/// Displays a nested `kind 30040` sub-index with batched child loading + explicit Retry on error.
 #[component]
 fn NestedIndexContent(
     section: PublicationSection,
+    auto_update: AutoUpdate,
     show_header: bool,
     on_child_select: Option<EventHandler<String>>,
+    on_children_loaded: Option<EventHandler<Vec<PublicationSection>>>,
 ) -> Element {
     let mut child_sections = use_signal(Vec::<PublicationSection>::new);
     let mut loading = use_signal(|| true);
     let mut fetch_error = use_signal(|| None::<String>);
-    let mut fetch_task: Signal<Option<dioxus::dioxus_core::Task>> = use_signal(|| None);
-    let mut current_addresses: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut retry_attempts = use_signal(|| 0u32);
+    let guard = use_stale_guard();
+
     let child_addresses = section.child_addresses.clone();
-    let addresses_key: Vec<String> = child_addresses.iter().map(|a| a.address.clone()).collect();
-    use_effect(use_reactive!(|addresses_key| {
-        if let Some(existing_task) = fetch_task.write().take() {
-            existing_task.cancel();
-        }
-        current_addresses.set(addresses_key.clone());
-        let expected_addresses = addresses_key.clone();
-        let addresses = child_addresses.clone();
-        let task = spawn(async move {
+    let addresses_key: String = child_addresses
+        .iter()
+        .map(|a| a.address.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let retry_val = *retry_attempts.read();
+    use_effect(use_reactive(
+        (&addresses_key, &retry_val),
+        move |(_, _)| {
+            let token = guard.bump();
+            let addresses = child_addresses.clone();
             loading.set(true);
             fetch_error.set(None);
-            let filters = sections_by_addresses_filter(&addresses);
-            let mut loaded_sections = Vec::new();
-            let mut all_raw_events: Vec<nostr::event::Event> = Vec::new();
-            let mut errors = Vec::new();
-            for filter in filters {
-                match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                    Ok(events) => {
-                        for event in &events {
-                            all_raw_events.push(event.clone());
+            spawn(async move {
+                match publication_store::fetch_sections_batch(&addresses, auto_update).await {
+                    Ok(loaded) => {
+                        if guard.is_stale(token) {
+                            return;
                         }
-                        for event in events {
-                            if let Some(section) = parse_publication_section(&event) {
-                                loaded_sections.push(section);
-                            }
+                        if !loaded.is_empty()
+                            && let Some(cb) = on_children_loaded
+                        {
+                            cb.call(loaded.clone());
                         }
+                        child_sections.set(loaded);
+                        loading.set(false);
                     }
                     Err(e) => {
-                        errors.push(e);
+                        if guard.is_stale(token) {
+                            return;
+                        }
+                        fetch_error.set(Some(e));
+                        loading.set(false);
                     }
                 }
-            }
-            if *current_addresses.read() != expected_addresses {
-                log::debug!("Discarding stale publication section fetch");
-                return;
-            }
-            let mut seen = std::collections::HashSet::new();
-            loaded_sections.retain(|s| seen.insert(s.a_tag.clone()));
-            let mut address_order: std::collections::HashMap<String, usize> = addresses
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (a.address.clone(), i))
-                .collect();
-            let event_id_map = build_event_id_to_coordinate_map(&all_raw_events);
-            extend_address_order_with_coordinates(&mut address_order, &event_id_map);
-            loaded_sections
-                .sort_by_key(|s| address_order.get(&s.a_tag).copied().unwrap_or(usize::MAX));
+            });
+        },
+    ));
 
-            if loaded_sections.is_empty() && !errors.is_empty() {
-                let error_msg = if errors.len() == 1 {
-                    format!("Failed to load sections: {}", errors[0])
-                } else {
-                    format!("Failed to load sections: {} errors occurred", errors.len())
-                };
-                log::error!("{}", error_msg);
-                fetch_error.set(Some(error_msg));
-                loading.set(false);
-                return;
-            }
-
-            fetch_error.set(None);
-            child_sections.set(loaded_sections);
-            if !errors.is_empty() {
-                log::warn!("Some section fetches failed: {:?}", errors);
-            }
-            loading.set(false);
-        });
-        fetch_task.set(Some(task));
-    }));
     rsx! {
         article { class: "publication-section",
             if show_header {
-                header { class: "mb-6 pb-4 border-b border-border",
-                    h1 { class: "text-2xl font-bold text-foreground", "{section.title}" }
-                    p { class: "text-muted-foreground mt-2",
+                header { class: "mb-6 pb-4 border-b border-border/70",
+                    h1 { class: "nb-font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-foreground",
+                        "{section.title}"
+                    }
+                    p { class: "text-sm text-muted-foreground mt-1.5",
                         "{section.child_addresses.len()} chapters"
                     }
                 }
@@ -146,17 +152,45 @@ fn NestedIndexContent(
             if *loading.read() {
                 div { class: "space-y-3",
                     for _ in 0..5 {
-                        div { class: "h-14 bg-muted/50 rounded-lg animate-pulse" }
+                        div { class: "h-16 bg-muted/50 rounded-2xl animate-pulse" }
+                    }
+                }
+            } else if let Some(ref err) = *fetch_error.read() {
+                div { class: "rounded-2xl bg-destructive/10 border border-destructive/25 p-6 text-center space-y-3",
+                    div { class: "flex items-center justify-center gap-2 text-destructive font-semibold text-sm",
+                        AlertTriangleIcon { class: "w-4.5 h-4.5".to_string() }
+                        span { "Failed to load chapters" }
+                    }
+                    p { class: "text-xs text-muted-foreground max-w-md mx-auto", "{err}" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            let cur = *retry_attempts.peek();
+                            retry_attempts.set(cur.wrapping_add(1));
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Retry"
                     }
                 }
             } else if child_sections.read().is_empty() {
-                div { class: "text-center py-8 text-muted-foreground",
-                    BookOpenIcon { class: "w-12 h-12 mx-auto mb-3 opacity-50" }
-                    p { "No chapters found" }
+                div { class: "text-center py-10 text-muted-foreground space-y-2 rounded-2xl border border-dashed border-border",
+                    BookOpenIcon { class: "w-10 h-10 mx-auto opacity-50".to_string() }
+                    p { class: "text-sm", "No chapters could be resolved from connected relays." }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-muted hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                        onclick: move |_| {
+                            let cur = *retry_attempts.peek();
+                            retry_attempts.set(cur.wrapping_add(1));
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Try again"
+                    }
                 }
             } else {
-                div { class: "space-y-2",
-                    for (idx , child) in child_sections.read().iter().enumerate() {
+                div { class: "space-y-2.5",
+                    for (idx, child) in child_sections.read().iter().enumerate() {
                         ChildSectionCard {
                             key: "{child.a_tag}",
                             section: child.clone(),
@@ -169,7 +203,7 @@ fn NestedIndexContent(
         }
     }
 }
-/// Card component for a child section
+
 #[component]
 fn ChildSectionCard(
     section: PublicationSection,
@@ -182,49 +216,51 @@ fn ChildSectionCard(
     let child_count = section.child_addresses.len();
     rsx! {
         button {
-            class: "w-full flex items-center gap-4 p-4 rounded-lg border border-border hover:bg-accent/50 transition-colors text-left group",
+            r#type: "button",
+            class: "w-full flex items-center gap-3.5 p-4 rounded-2xl bg-card border border-border/60 shadow-xs hover:border-primary/40 hover:bg-accent/40 transition text-left group cursor-pointer",
             onclick: move |_| {
                 if let Some(handler) = &on_select {
                     handler.call(a_tag.clone());
                 }
             },
-            div { class: "w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center text-sm font-medium shrink-0",
+            div { class: "w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center text-xs font-semibold shrink-0 tabular-nums",
                 "{index + 1}"
             }
             div { class: "flex-1 min-w-0",
-                h3 { class: "font-medium text-foreground truncate", "{section.title}" }
+                h3 { class: "font-semibold text-sm text-foreground group-hover:text-primary transition truncate",
+                    "{section.title}"
+                }
                 if is_nested && child_count > 0 {
-                    p { class: "text-sm text-muted-foreground", "{child_count} sections" }
+                    p { class: "text-xs text-muted-foreground mt-0.5", "{child_count} sections" }
                 } else if has_content {
-                    p { class: "text-sm text-muted-foreground",
-                        "{estimate_word_count(&section.content)} words"
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "{estimate_word_count(&section.content)} words · {estimate_reading_time(&section.content)} min read"
                     }
                 }
             }
-            ChevronDownIcon { class: "w-5 h-5 -rotate-90 text-muted-foreground group-hover:text-foreground transition-colors shrink-0" }
+            ChevronDownIcon { class: "w-4.5 h-4.5 -rotate-90 text-muted-foreground group-hover:text-foreground transition shrink-0".to_string() }
         }
     }
 }
-/// Section navigation component
+
+/// Previous / Next section bar.
 #[component]
 pub fn SectionNavigation(
-    /// Previous section (if any)
     prev_section: Option<(String, String)>,
-    /// Next section (if any)
     next_section: Option<(String, String)>,
-    /// Callback when navigation is triggered
     on_navigate: EventHandler<String>,
 ) -> Element {
     rsx! {
-        nav { class: "flex items-center justify-between py-6 border-t border-border",
+        nav { class: "flex items-center justify-between gap-4 py-6 mt-8 border-t border-border/70",
             if let Some((addr, title)) = prev_section {
                 button {
-                    class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors",
+                    r#type: "button",
+                    class: "flex items-center gap-2.5 text-sm text-muted-foreground hover:text-foreground transition max-w-[46%] cursor-pointer",
                     onclick: move |_| on_navigate.call(addr.clone()),
-                    ArrowLeftIcon { class: "w-4 h-4" }
-                    div { class: "text-left",
-                        span { class: "text-xs block", "Previous" }
-                        span { class: "font-medium line-clamp-1", "{title}" }
+                    ArrowLeftIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    div { class: "text-left min-w-0",
+                        span { class: "text-[11px] uppercase tracking-wider block text-muted-foreground/80", "Previous" }
+                        span { class: "font-medium line-clamp-1 text-foreground", "{title}" }
                     }
                 }
             } else {
@@ -232,13 +268,14 @@ pub fn SectionNavigation(
             }
             if let Some((addr, title)) = next_section {
                 button {
-                    class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors",
+                    r#type: "button",
+                    class: "flex items-center gap-2.5 text-sm text-muted-foreground hover:text-foreground transition max-w-[46%] cursor-pointer",
                     onclick: move |_| on_navigate.call(addr.clone()),
-                    div { class: "text-right",
-                        span { class: "text-xs block", "Next" }
-                        span { class: "font-medium line-clamp-1", "{title}" }
+                    div { class: "text-right min-w-0",
+                        span { class: "text-[11px] uppercase tracking-wider block text-muted-foreground/80", "Next" }
+                        span { class: "font-medium line-clamp-1 text-foreground", "{title}" }
                     }
-                    ArrowLeftIcon { class: "w-4 h-4 rotate-180" }
+                    ArrowLeftIcon { class: "w-4 h-4 rotate-180 shrink-0".to_string() }
                 }
             } else {
                 div {}
@@ -246,13 +283,14 @@ pub fn SectionNavigation(
         }
     }
 }
-/// Section loading skeleton
+
+/// Section loading skeleton.
 #[component]
 pub fn PublicationSectionSkeleton() -> Element {
     rsx! {
         article { class: "publication-section animate-pulse",
-            header { class: "mb-6 pb-4 border-b border-border",
-                div { class: "h-8 bg-muted rounded w-2/3" }
+            header { class: "mb-6 pb-4 border-b border-border/70",
+                div { class: "h-8 bg-muted rounded-lg w-2/3" }
             }
             div { class: "space-y-4",
                 for _ in 0..5 {
@@ -264,73 +302,51 @@ pub fn PublicationSectionSkeleton() -> Element {
         }
     }
 }
-/// Section metadata display
+
+/// Section metadata strip (word count & reading time using `FileTextIcon`, never `FileVideoIcon`).
 #[component]
 pub fn SectionMetadata(section: PublicationSection) -> Element {
     rsx! {
-        div { class: "flex flex-wrap gap-4 text-sm text-muted-foreground",
-            div { class: "flex items-center gap-1",
-                FileVideoIcon { class: "w-4 h-4" }
+        div { class: "flex flex-wrap items-center gap-4 text-xs text-muted-foreground",
+            div { class: "flex items-center gap-1.5",
+                FileTextIcon { class: "w-3.5 h-3.5".to_string() }
                 span { {format!("{} words", estimate_word_count(&section.content))} }
             }
-            div { class: "flex items-center gap-1",
-                ClockIcon { class: "w-4 h-4" }
+            div { class: "flex items-center gap-1.5",
+                ClockIcon { class: "w-3.5 h-3.5".to_string() }
                 span { {format!("{} min read", estimate_reading_time(&section.content))} }
             }
         }
     }
 }
-/// Estimate word count from content
+
 fn estimate_word_count(content: &str) -> usize {
     content.split_whitespace().count()
 }
-/// Estimate reading time in minutes (assuming 200 words per minute)
+
 fn estimate_reading_time(content: &str) -> usize {
-    let words = estimate_word_count(content);
-    std::cmp::max(1, words / 200)
+    std::cmp::max(1, estimate_word_count(content) / 200)
 }
-/// Section outline (headings extracted from content)
+
+/// Section outline backed by unified `ArticleHeading`s + `ArticleTocList` + `scroll_to_heading_id`
+/// (eliminating the legacy `user-content-` ID prefix mismatch).
 #[component]
-pub fn SectionOutline(content: String, on_heading_click: EventHandler<String>) -> Element {
-    let headings = use_memo(use_reactive(&content, |c| extract_headings(&c)));
-    if headings.read().is_empty() {
+pub fn SectionOutline(
+    headings: Vec<ArticleHeading>,
+    #[props(default)] active_heading: Option<String>,
+) -> Element {
+    if headings.is_empty() {
         return rsx! {};
     }
     rsx! {
         nav { class: "section-outline",
-            h4 { class: "text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2",
+            h4 { class: "text-[11px] font-semibold text-muted-foreground uppercase tracking-[0.14em] mb-2.5",
                 "On this page"
             }
-            ul { class: "space-y-1",
-                for (level , text , id) in headings.read().iter() {
-                    li { style: "padding-left: {(*level - 1) * 8}px",
-                        button {
-                            class: "text-sm text-muted-foreground hover:text-foreground transition-colors text-left w-full truncate",
-                            onclick: {
-                                let id = id.clone();
-                                move |_| on_heading_click.call(id.clone())
-                            },
-                            "{text}"
-                        }
-                    }
-                }
+            ArticleTocList {
+                headings,
+                active_heading,
             }
         }
     }
-}
-/// Extract headings from AsciiDoc content
-fn extract_headings(content: &str) -> Vec<(usize, String, String)> {
-    let heading_pattern = regex::Regex::new(r"(?m)^(=+)\s+(.+)$").unwrap();
-    heading_pattern
-        .captures_iter(content)
-        .map(|cap| {
-            let level = cap.get(1).map(|m| m.as_str().len()).unwrap_or(1);
-            let text = cap
-                .get(2)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-            let id = crate::utils::slugify(&text);
-            (level, text, id)
-        })
-        .collect()
 }

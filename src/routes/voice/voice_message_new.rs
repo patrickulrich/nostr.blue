@@ -1,20 +1,50 @@
-use crate::components::VoiceRecorder;
-use crate::stores::{auth_store, blossom_store};
-use crate::utils::format::display_server_url;
+//! Voice Message Composer (NIP-A0 · Kind 1222).
+//!
+//! Modernized on `ComposerShell` with `use_unsaved_changes`, `BlossomServerSelect`,
+//! `ComposerTagChips`, and `NostrPublishOptionsBar`.
+
+use crate::components::icons::CheckCircleIcon;
+use crate::components::toast::show_queued_toast;
+use crate::components::{
+    BlossomServerSelect, ComposerCard, ComposerField, ComposerShell, ComposerTagChips,
+    ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, VoiceRecorder,
+};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
+use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::{
+    blossom_store,
+    nostr_client::{self, HAS_SIGNER},
+};
+use crate::utils::format::format_bytes;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::consume_toast;
+
 #[component]
 pub fn VoiceMessageNew() -> Element {
     let navigator = navigator();
+    let toast = consume_toast();
     let mut audio_data = use_signal(|| None::<(Vec<u8>, f64, Vec<u8>, String)>);
-    let mut hashtags = use_signal(String::new);
+    let hashtags = use_signal(Vec::<String>::new);
+    let nostr_opts = use_signal(NostrOptionsState::default);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
-    let mut selected_server = use_signal(blossom_store::get_primary_server);
-    let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
-    let can_publish = audio_data.read().is_some() && !*is_publishing.read();
-    let handle_close = move |_| {
-        navigator.go_back();
-    };
+    let selected_server = use_signal(blossom_store::get_primary_server);
+
+    let content_hash = use_memo(move || {
+        let audio_len = audio_data
+            .read()
+            .as_ref()
+            .map(|(b, d, _, _)| format!("{}:{:.1}", b.len(), d))
+            .unwrap_or_default();
+        let tags_str = hashtags.read().join(",");
+        calculate_multi_hash(&[&audio_len, &tags_str])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
+    let can_publish =
+        audio_data.read().is_some() && !*is_publishing.read() && *HAS_SIGNER.read();
+
     let handle_recording_complete =
         move |(bytes, duration, waveform, mime_type): (Vec<u8>, f64, Vec<u8>, String)| {
             log::info!(
@@ -26,6 +56,7 @@ pub fn VoiceMessageNew() -> Element {
             );
             audio_data.set(Some((bytes, duration, waveform, mime_type)));
         };
+
     let handle_publish = move |_| {
         if !can_publish {
             return;
@@ -33,140 +64,127 @@ pub fn VoiceMessageNew() -> Element {
         let Some((bytes, duration, waveform, mime_type)) = audio_data.read().clone() else {
             return;
         };
-        let hashtags_val = hashtags.read().clone();
+        let tags_vec = hashtags.read().clone();
         let server_url = selected_server.read().clone();
+        let opts = nostr_opts.read().to_publish_options();
         is_publishing.set(true);
         error_message.set(None);
+        let toast_api = toast;
         spawn(async move {
-            let tags_vec: Vec<String> = hashtags_val
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match blossom_store::upload_audio(bytes, mime_type.clone(), Some(server_url)).await {
+            let target_server = blossom_store::upload_target_for_selection(&server_url);
+            match blossom_store::upload_audio(bytes, mime_type.clone(), target_server).await {
                 Ok(audio_url) => {
                     log::info!("Audio uploaded successfully: {}", audio_url);
-                    match crate::stores::nostr_client::publish_voice_message(
+                    match nostr_client::publish_voice_message_with_options(
                         audio_url,
                         duration,
                         waveform,
                         tags_vec,
                         Some(mime_type),
+                        opts,
                     )
                     .await
                     {
-                        Ok(event_id) => {
-                            log::info!("Voice message published successfully: {}", event_id);
+                        Ok(res) => {
+                            log::info!("Voice message published successfully: {}", res.event_id);
+                            show_queued_toast(toast_api, "Voice message");
+                            unsaved.mark_saved(*content_hash.peek());
                             is_publishing.set(false);
-                            navigator.push(crate::routes::Route::VoiceMessages {});
+                            navigator.push(Route::VoiceMessages {});
                         }
                         Err(e) => {
                             log::error!("Failed to publish voice message: {}", e);
-                            error_message.set(Some(format!("Failed to publish: {}", e)));
+                            error_message.set(Some(format!("Failed to publish: {e}")));
                             is_publishing.set(false);
                         }
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to upload audio: {}", e);
-                    error_message.set(Some(format!("Failed to upload audio: {}", e)));
+                    error_message.set(Some(format!("Failed to upload audio: {e}")));
                     is_publishing.set(false);
                 }
             }
         });
     };
-    use_effect(move || {
-        if !*is_authenticated.read() {
-            navigator.push(crate::routes::Route::Home {
-                list: String::new(),
-            });
+
+    let preview_tags: Vec<Vec<String>> = {
+        let mut t = Vec::new();
+        if let Some((_, dur, _, ref mime)) = *audio_data.read() {
+            t.push(vec![
+                "imeta".to_string(),
+                format!("duration {}", dur.round() as u64),
+                format!("m {mime}"),
+            ]);
         }
-    });
-    if !*is_authenticated.read() {
-        return rsx! {
-            div { class: "flex items-center justify-center h-screen", "Redirecting..." }
-        };
-    }
+        for tag in hashtags.read().iter() {
+            t.push(vec!["t".to_string(), tag.clone()]);
+        }
+        t
+    };
+
     rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "border-b border-border bg-background sticky top-0 z-10",
-                div { class: "max-w-4xl mx-auto px-4 py-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-4",
-                        button {
-                            class: "text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_close,
-                            crate::components::icons::ArrowLeftIcon { class: "w-6 h-6".to_string() }
+        ComposerShell {
+            action: Some(CreateAction::Voice),
+            title: "Voice Message".to_string(),
+            subtitle: Some("NIP-A0 · Kind 1222 · Up to 60 seconds".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::VoiceMessages {}),
+            submit_label: "Post Voice".to_string(),
+            submitting_label: "Uploading…".to_string(),
+            can_submit: can_publish,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+
+            ComposerCard {
+                title: Some("Audio Recording".to_string()),
+                description: Some("Record up to 60 seconds. Waveform samples and duration are embedded as NIP-92 imeta.".to_string()),
+                VoiceRecorder { on_recording_complete: handle_recording_complete }
+                if let Some((ref bytes, dur, _, ref mime)) = *audio_data.read() {
+                    div { class: "flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-xs font-medium",
+                        div { class: "flex items-center gap-1.5",
+                            CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "Recording ready · {dur:.1}s · {format_bytes(bytes.len())}" }
                         }
-                        h1 { class: "text-2xl font-bold", "Record Voice Message" }
-                    }
-                    button {
-                        class: if can_publish { "px-6 py-2 bg-blue-500 hover:bg-blue-600 text-white font-bold rounded-full transition" } else { "px-6 py-2 bg-gray-300 text-gray-500 font-bold rounded-full cursor-not-allowed" },
-                        disabled: !can_publish,
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            "Publishing..."
-                        } else {
-                            "Post"
-                        }
+                        span { class: "font-mono text-[11px] opacity-80", "{mime}" }
                     }
                 }
             }
-            div { class: "max-w-4xl mx-auto px-4 py-8",
-                if let Some(err) = error_message.read().as_ref() {
-                    div { class: "mb-4 p-4 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg text-red-800 dark:text-red-200",
-                        "{err}"
+
+            ComposerCard {
+                title: Some("Tags & Storage".to_string()),
+                ComposerField {
+                    label: "Hashtags".to_string(),
+                    ComposerTagChips {
+                        tags: hashtags,
+                        placeholder: "Add tags (e.g. voicenote, podcast)…".to_string(),
+                        suggestions: vec![
+                            "voicenote".to_string(),
+                            "nostr".to_string(),
+                            "audio".to_string(),
+                            "podcast".to_string(),
+                        ],
+                        disabled: *is_publishing.read(),
                     }
                 }
-                div { class: "space-y-6",
-                    div {
-                        label { class: "block text-sm font-medium mb-2",
-                            "Voice Recording * (up to 60 seconds)"
-                        }
-                        VoiceRecorder { on_recording_complete: handle_recording_complete }
-                        if audio_data.read().is_some() {
-                            div { class: "mt-2 text-sm text-green-600", "✓ Recording ready" }
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Hashtags (optional)" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            placeholder: "music, podcast, voicenote (comma separated)",
-                            value: "{hashtags}",
-                            oninput: move |e| hashtags.set(e.value()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Upload to" }
-                        select {
-                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            disabled: *is_publishing.read(),
-                            onchange: move |evt| {
-                                selected_server.set(evt.value());
-                            },
-                            {
-                                let servers = blossom_store::get_servers();
-                                let current_server = selected_server.read().clone();
-                                rsx! {
-                                    for server in servers.iter() {
-                                        option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg",
-                        div { class: "text-sm text-blue-800 dark:text-blue-200",
-                            p { class: "font-semibold mb-2", "Voice Message Guidelines:" }
-                            ul { class: "list-disc list-inside space-y-1",
-                                li { "Maximum duration: 60 seconds" }
-                                li { "Audio will be uploaded to Blossom server" }
-                                li { "Audio format: MP4/WebM/OGG (browser dependent)" }
-                                li { "Published as NIP-A0 Kind 1222 event" }
-                            }
-                        }
-                    }
+                BlossomServerSelect {
+                    selected: selected_server,
+                    label: Some("Blossom Server".to_string()),
+                    disabled: *is_publishing.read(),
+                }
+            }
+
+            ComposerCard {
+                title: Some("Nostr Publishing Options".to_string()),
+                NostrPublishOptionsBar {
+                    state: nostr_opts,
+                    caps: NostrOptionsCaps::MEDIA,
+                    event_kind: 1222,
+                    preview_tags,
+                    disabled: *is_publishing.read(),
                 }
             }
         }

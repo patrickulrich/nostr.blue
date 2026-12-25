@@ -1,39 +1,130 @@
 //! Wallet Health Indicator Component
 //!
-//! Displays a badge when there are stuck/pending proofs and opens a health modal.
-use crate::stores::cashu::proof_recovery;
+//! Displays a badge when there are stuck/pending proofs or unswept legacy-seed
+//! sats (carried over at zero fee during wallet upgrade) and exposes a per-mint
+//! "Sweep now (X sats fee)" panel alongside the stuck-proofs modal trigger.
+use crate::components::icons::{AlertTriangleIcon, RefreshIcon};
+use crate::stores::cashu::{migration, proof_recovery};
 use dioxus::prelude::*;
 /// Inline wallet health indicator shown in the wallet card.
 ///
-/// Shows pending balance and stuck proofs badge (if any).
-/// Clicking the stuck badge opens the health modal.
+/// Shows pending balance, stuck proofs badge (if any), and any remaining
+/// legacy-seed carryover balance with an on-demand per-mint sweep action.
 #[component]
 pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
+    let mut show_sweep_panel = use_signal(|| false);
+    let mut sweep_estimates = use_signal(Vec::<migration::MintSweepEstimate>::new);
+    let mut sweeping_mint = use_signal(|| Option::<String>::None);
+    let mut sweep_feedback = use_signal(|| Option::<String>::None);
+
     let stats = use_memo(move || {
         let _ = crate::stores::cashu_cdk_bridge::WALLET_BALANCES.read();
         let _ = crate::stores::cashu::WALLET_TOKENS.read();
         proof_recovery::get_wallet_health_stats()
     });
+    let unswept = use_memo(move || {
+        let _ = crate::stores::cashu::WALLET_TOKENS.read();
+        let _ = crate::stores::onboarding::UNSWEPT_LEGACY_SECRETS.read();
+        migration::unswept_legacy_stats()
+    });
     let health = stats.read().clone();
-    if health.stuck_count == 0 && health.pending_count == 0 {
+    let (_unswept_count, unswept_sats) = *unswept.read();
+    if health.stuck_count == 0 && health.pending_count == 0 && unswept_sats == 0 {
         return rsx! {};
     }
     rsx! {
-        div { class: "flex items-center gap-2 text-sm mt-2",
-            if health.pending_count > 0 {
-                div { class: "flex items-center gap-1 text-yellow-300",
-                    span { class: "animate-pulse", aria_hidden: "true", "..." }
-                    span { "{health.pending_balance} sats pending" }
-                    span { class: "sr-only", "pending balance: {health.pending_balance} sats" }
+        div { class: "mt-2 space-y-2",
+            div { class: "flex flex-wrap items-center gap-2 text-sm",
+                if health.pending_count > 0 {
+                    div { class: "flex items-center gap-1 text-yellow-300",
+                        span { class: "animate-pulse", aria_hidden: "true", "..." }
+                        span { "{health.pending_balance} sats pending" }
+                        span { class: "sr-only", "pending balance: {health.pending_balance} sats" }
+                    }
+                }
+                if health.stuck_count > 0 {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 bg-destructive/25 text-white rounded-full text-xs font-medium hover:bg-destructive/35 transition cursor-pointer",
+                        aria_label: "Open stuck proofs modal",
+                        onclick: move |_| on_open_modal.call(()),
+                        AlertTriangleIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { "{health.stuck_count} stuck" }
+                    }
+                }
+                if unswept_sats > 0 {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 bg-white/15 hover:bg-white/25 text-white rounded-full text-xs transition cursor-pointer",
+                        onclick: move |_| {
+                            let next = !*show_sweep_panel.peek();
+                            show_sweep_panel.set(next);
+                            if next {
+                                spawn(async move {
+                                    let est = migration::estimate_unswept_mint_fees().await;
+                                    sweep_estimates.set(est);
+                                });
+                            }
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { "{unswept_sats} sats on legacy seed (rolls on spend)" }
+                    }
                 }
             }
-            if health.stuck_count > 0 {
-                button {
-                    class: "flex items-center gap-1 px-2 py-1 bg-red-500/20 text-red-200 rounded-md hover:bg-red-500/30 transition",
-                    aria_label: "Open stuck proofs modal",
-                    onclick: move |_| on_open_modal.call(()),
-                    span { "!" }
-                    span { "{health.stuck_count} stuck" }
+            if *show_sweep_panel.read() && unswept_sats > 0 {
+                div { class: "rounded-lg bg-black/25 border border-white/15 p-3 space-y-2 text-xs text-white",
+                    p { class: "text-white/80",
+                        "These proofs carry over at 0 fee and automatically move onto your unified recovery phrase as you spend them. You can also sweep any mint now:"
+                    }
+                    for est in sweep_estimates.read().iter() {
+                        {
+                            let mint = est.mint_url.clone();
+                            let fee = est.estimated_fee_sats;
+                            let bal = est.balance_sats;
+                            let is_busy = sweeping_mint.read().as_deref() == Some(mint.as_str());
+                            rsx! {
+                                div {
+                                    key: "{mint}",
+                                    class: "flex items-center justify-between gap-2 bg-white/10 rounded px-2.5 py-1.5",
+                                    span { class: "truncate", "{mint} ({bal} sats)" }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-1 rounded bg-white/20 hover:bg-white/30 font-medium shrink-0 disabled:opacity-50",
+                                        disabled: is_busy,
+                                        onclick: move |_| {
+                                            let m = mint.clone();
+                                            sweeping_mint.set(Some(m.clone()));
+                                            sweep_feedback.set(None);
+                                            spawn(async move {
+                                                match migration::sweep_legacy_mint_now(&m).await {
+                                                    Ok(r) => {
+                                                        sweep_feedback.set(Some(format!(
+                                                            "Swept {} sats (fee: {} sats)",
+                                                            r.output_amount, r.fee_paid
+                                                        )));
+                                                        let refreshed = migration::estimate_unswept_mint_fees().await;
+                                                        sweep_estimates.set(refreshed);
+                                                    }
+                                                    Err(e) => sweep_feedback.set(Some(format!("Sweep failed: {e}"))),
+                                                }
+                                                sweeping_mint.set(None);
+                                            });
+                                        },
+                                        if is_busy {
+                                            "Sweeping..."
+                                        } else if let Some(fee_sats) = fee {
+                                            "Sweep now ({fee_sats} sats fee)"
+                                        } else {
+                                            "Sweep now (fee unknown)"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = sweep_feedback.read().as_ref() {
+                        p { class: "text-white/90", "{msg}" }
+                    }
                 }
             }
         }

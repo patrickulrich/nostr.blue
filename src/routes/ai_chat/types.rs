@@ -1,13 +1,14 @@
+use crate::hooks::use_stale_guard::StaleGuard;
 use crate::services::ai_chat::ChatModelKind;
 use crate::stores::ai_chat_store::PersistedChatState;
 use std::hash::{Hash, Hasher};
-use crate::hooks::use_stale_guard::StaleGuard;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayMessage {
     pub id: String,
     pub role: DisplayRole,
     pub content: String,
+    pub reasoning: Option<String>,
     pub images: Vec<ChatImage>,
     pub tool_calls: Vec<ExecutedToolCall>,
 }
@@ -19,7 +20,7 @@ pub struct ChatImage {
     pub title: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayRole {
     User,
     Assistant,
@@ -29,7 +30,42 @@ pub enum DisplayRole {
 pub struct ExecutedToolCall {
     pub id: String,
     pub name: String,
+    pub arguments: String,
     pub result: String,
+}
+
+/// A single custom MCP tool invocation awaiting explicit user confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingMcpToolCall {
+    pub call_id: String,
+    pub namespaced_name: String,
+    pub server_name: String,
+    pub endpoint: String,
+    pub tool_name: String,
+    pub arguments_pretty: String,
+}
+
+/// Component-local batch approval request for one or more custom MCP tool calls.
+/// Dropping the wrapped `oneshot::Sender` (e.g. on unmount or conversation switch)
+/// cancels the waiter and fails closed (denies execution).
+#[derive(Clone)]
+pub struct PendingMcpApproval {
+    pub calls: Vec<PendingMcpToolCall>,
+    pub responder: std::rc::Rc<std::cell::RefCell<Option<futures::channel::oneshot::Sender<bool>>>>,
+}
+
+impl PartialEq for PendingMcpApproval {
+    fn eq(&self, other: &Self) -> bool {
+        self.calls == other.calls && std::rc::Rc::ptr_eq(&self.responder, &other.responder)
+    }
+}
+
+impl PendingMcpApproval {
+    pub fn resolve(&self, approved: bool) {
+        if let Some(tx) = self.responder.borrow_mut().take() {
+            let _ = tx.send(approved);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +100,16 @@ pub enum PendingProviderSaveAction {
     #[default]
     None,
     BootstrapPpq,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelFilterTab {
+    #[default]
+    All,
+    Chat,
+    Reasoning,
+    Vision,
+    Image,
 }
 
 pub fn history_save_snapshot_key(

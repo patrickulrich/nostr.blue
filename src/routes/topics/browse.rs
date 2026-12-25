@@ -1,3 +1,4 @@
+use crate::components::topic::TopicsHeader;
 use crate::components::TopicCard;
 use crate::hooks::use_stale_guard;
 use crate::stores::nostr_client::CLIENT_INITIALIZED;
@@ -61,9 +62,11 @@ pub fn TopicsBrowse() -> Element {
         .collect();
 
     rsx! {
-        div {
-            class: "w-full max-w-6xl mx-auto px-4 py-4",
-            h1 { class: "text-2xl font-bold text-foreground mb-4", "Browse Topics" }
+        div { class: "min-h-screen",
+            TopicsHeader {}
+            div {
+                class: "w-full max-w-6xl mx-auto px-4 py-4",
+                h1 { class: "text-2xl font-bold text-foreground mb-4", "Browse Topics" }
             div {
                 class: "mb-4",
                 input {
@@ -122,6 +125,7 @@ pub fn TopicsBrowse() -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }

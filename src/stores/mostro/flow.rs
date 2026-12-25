@@ -5,105 +5,245 @@
 //! NOT sign or publish — that is done by [`super::client::send_mostro_message`].
 //!
 //! Each builder applies the project's privacy-mode convention internally
-//! (via [`maybe_trade_index`]) so callers never accidentally leak the
+//! (via [`maybe_trade_index_for_trade`]) so callers never accidentally leak the
 //! monotonic trade counter when privacy mode is on.
 //!
-//! Reference: the daemon source at `/home/patrick/mostro/src/` and the
-//! `mostro-core` API surface (now pinned at 0.13.2).
+//! Reference: the daemon source at `/home/patrick/mostro/src/` and
+//! `mostro-core 0.18.0`.
 
 use mostro_core::prelude::*;
 use std::str::FromStr;
 use uuid::Uuid;
 
+#[cfg(test)]
 use super::keys::MostroKeys;
 
-/// Trade index helper.
+/// Trade index helper scoped to a specific trade's `privacy_mode` flag
+/// (never the mutable global toggle).
 ///
-/// In privacy mode the user sends `trade_index: None` on the wire. The
-/// daemon treats a missing trade_index as 0 for the monotonic-sequence
-/// check (`take_sell.rs:171`), which is fine because identity == trade
-/// key in privacy mode and there's no per-trade reputation to preserve.
-///
-/// In normal mode the caller passes the `trade_index` they used to
-/// derive the `trade_keys` for this trade.
-#[allow(dead_code)]
-pub fn maybe_trade_index(keys: &MostroKeys, trade_index: u32) -> Option<i64> {
-    if keys.privacy_mode {
+/// In Full Privacy mode the client sends `trade_index: None` on the wire
+/// (while still using a fresh per-trade keypair with `identity == sender`).
+/// In Reputation mode it sends `Some(trade_index as i64)`.
+pub fn maybe_trade_index_for_trade(trade_privacy_mode: bool, trade_index: u32) -> Option<i64> {
+    if trade_privacy_mode {
         None
     } else {
         Some(trade_index as i64)
     }
 }
 
+/// Trade index helper reading `keys.privacy_mode` (kept for tests/legacy callers;
+/// prefer [`maybe_trade_index_for_trade`] with the trade's own `privacy_mode`).
+#[cfg(test)]
+pub fn maybe_trade_index(keys: &MostroKeys, trade_index: u32) -> Option<i64> {
+    maybe_trade_index_for_trade(keys.privacy_mode, trade_index)
+}
+
 /// Validate a BOLT11 invoice string or Lightning Address.
 ///
 /// Accepts:
-/// - `lnbc...` / `lntb...` BOLT11 invoice strings (parsed with `lightning-invoice`)
+/// - `lnbc...` / `lntb...` / `lntbs...` / `lnbcrt...` BOLT11 invoice strings
+///   matched against the configured daemon's Lightning network (default mainnet)
 /// - `user@domain` Lightning Address patterns
 ///
 /// Returns `Ok(())` if valid, `Err(reason)` otherwise.
-#[allow(dead_code)]
 pub fn validate_invoice(input: &str) -> std::result::Result<(), String> {
     validate_invoice_with_amount(input, None)
 }
 
-#[allow(dead_code)]
-pub fn validate_invoice_with_amount(
+/// Expected net satoshis the buyer receives after half of Mostro's split fee.
+pub fn expected_buyer_net_sats(book_sats: u64, fee_rate: Option<f64>) -> u64 {
+    if book_sats == 0 {
+        return 0;
+    }
+    let split_fee = fee_rate
+        .filter(|r| *r > 0.0 && *r < 1.0)
+        .map(|r| ((book_sats as f64) * r / 2.0).round() as u64)
+        .unwrap_or(0);
+    book_sats.saturating_sub(split_fee)
+}
+
+/// Validate that a buyer's fixed-amount invoice matches the expected payout
+/// sats (`book_sats - split_fee` when the daemon charges a fee, or `book_sats`
+/// when fee is zero), returning a descriptive error when the amount differs.
+/// Zero-amount invoices are always allowed (`mostro/src/lightning/invoice.rs:194-197`).
+pub fn validate_add_invoice_sats(
+    invoice_sats: u64,
+    book_sats: u64,
+    fee_rate: Option<f64>,
+) -> std::result::Result<(), String> {
+    if invoice_sats == 0 || book_sats == 0 {
+        return Ok(());
+    }
+    let expected_net = expected_buyer_net_sats(book_sats, fee_rate);
+    let split_fee = book_sats.saturating_sub(expected_net);
+    // Mostro's `validate_bolt11_invoice` requires `amount_sat == order.amount - order.fee`
+    // (or `amount_sat == 0`). When a fee applies, gross `book_sats` is rejected by the
+    // daemon, so only accept `expected_net` (±1 sat for floating-point rounding).
+    let matches_expected = if split_fee > 0 {
+        expected_net > 0 && invoice_sats.abs_diff(expected_net) <= 1
+    } else {
+        invoice_sats.abs_diff(book_sats) <= 1
+    };
+    if matches_expected {
+        Ok(())
+    } else if split_fee > 0 {
+        Err(format!(
+            "Invoice amount ({invoice_sats} sats) must equal net payout ({expected_net} sats after {split_fee} sats fee; gross order is {book_sats} sats) or be amountless"
+        ))
+    } else {
+        Err(format!(
+            "Invoice amount ({invoice_sats} sats) does not match expected ({book_sats} sats)"
+        ))
+    }
+}
+
+fn allowed_bolt11_currencies(lnd_networks: &[String]) -> Vec<lightning_invoice::Currency> {
+    if lnd_networks.is_empty() {
+        return vec![lightning_invoice::Currency::Bitcoin];
+    }
+    let mut out = Vec::new();
+    for net in lnd_networks {
+        let mapped = match net.to_ascii_lowercase().as_str() {
+            "mainnet" | "bitcoin" => Some(lightning_invoice::Currency::Bitcoin),
+            "testnet" | "testnet3" | "testnet4" => Some(lightning_invoice::Currency::BitcoinTestnet),
+            "signet" => Some(lightning_invoice::Currency::Signet),
+            "regtest" => Some(lightning_invoice::Currency::Regtest),
+            _ => None,
+        };
+        if let Some(c) = mapped
+            && !out.contains(&c)
+        {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        out.push(lightning_invoice::Currency::Bitcoin);
+    }
+    out
+}
+
+/// Validate a BOLT-11 invoice, Lightning Address (`user@domain`), or Bech32
+/// LNURL (`lnurl1...`) against all daemon constraints:
+/// - expiry >= `now_secs + invoice_expiration_window`
+/// - network in `lnd_networks` (`mainnet`, `testnet`, `signet`, `regtest`)
+/// - minimum payment amount (`min_order_amount`)
+/// - expected payout amount match (net or gross ±1 sat)
+pub fn validate_invoice_for_node_full(
     input: &str,
     expected_sats: Option<u64>,
+    fee_rate: Option<f64>,
+    lnd_networks: &[String],
+    invoice_expiration_window: Option<u64>,
+    min_order_amount: Option<u64>,
+    now_secs: u64,
 ) -> std::result::Result<(), String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Invoice is empty".to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("lightning:")
+        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
     if lower.starts_with("lnbc") || lower.starts_with("lntb") {
-        match lightning_invoice::Bolt11Invoice::from_str(trimmed) {
+        match lightning_invoice::Bolt11Invoice::from_str(stripped) {
             Ok(inv) => {
                 if let Some(expiry) = inv.expires_at() {
-                    let now_secs = crate::platform::timestamp::now_secs();
-                    if expiry.as_secs() <= now_secs {
+                    let exp_secs = expiry.as_secs();
+                    if exp_secs <= now_secs {
                         return Err("Invoice has expired".to_string());
                     }
+                    if let Some(min_window) = invoice_expiration_window
+                        && min_window > 0
+                        && exp_secs < now_secs.saturating_add(min_window)
+                    {
+                        let remaining = exp_secs.saturating_sub(now_secs);
+                        return Err(format!(
+                            "Invoice expires too soon ({remaining}s remaining); this daemon requires at least {min_window}s before expiry."
+                        ));
+                    }
                 }
-                // Reject non-mainnet invoices. A testnet `lntb...` invoice
-                // pasted into a mainnet trade would be silently accepted
-                // here and only rejected by the daemon later with a less
-                // helpful error.
-                if inv.currency() != lightning_invoice::Currency::Bitcoin {
+                let allowed = allowed_bolt11_currencies(lnd_networks);
+                if !allowed.contains(&inv.currency()) {
                     return Err(format!(
-                        "Invoice is for {:?}, expected mainnet (Bitcoin)",
-                        inv.currency()
+                        "Invoice is for {:?}, expected {:?}",
+                        inv.currency(),
+                        allowed
                     ));
                 }
-                if let Some(expected) = expected_sats {
-                    if let Some(msats) = inv.amount_milli_satoshis() {
-                        let invoice_sats = msats.div_ceil(1000);
-                        if invoice_sats != expected && invoice_sats != 0 {
-                            return Err(format!(
-                                "Invoice amount ({invoice_sats} sats) does not match expected ({expected} sats)"
-                            ));
-                        }
+                if let Some(msats) = inv.amount_milli_satoshis() {
+                    let invoice_sats = msats.div_ceil(1000);
+                    if let Some(min_sats) = min_order_amount
+                        && invoice_sats > 0
+                        && invoice_sats < min_sats
+                    {
+                        return Err(format!(
+                            "Invoice amount ({invoice_sats} sats) is below this daemon's minimum payment ({min_sats} sats)"
+                        ));
+                    }
+                    if let Some(expected) = expected_sats {
+                        validate_add_invoice_sats(invoice_sats, expected, fee_rate)?;
                     }
                 }
                 Ok(())
             }
             Err(e) => Err(format!("Invalid BOLT11 invoice: {e}")),
         }
-    } else if trimmed.contains('@') && trimmed.contains('.') {
-        let parts: Vec<&str> = trimmed.split('@').collect();
+    } else if lower.starts_with("lnurl1") {
+        if lower.len() >= 16
+            && lower
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+        {
+            Ok(())
+        } else {
+            Err("Invalid LNURL string".to_string())
+        }
+    } else if stripped.contains('@') && stripped.contains('.') {
+        let parts: Vec<&str> = stripped.split('@').collect();
         if parts.len() == 2 && !parts[0].is_empty() && parts[1].contains('.') {
             Ok(())
         } else {
             Err("Invalid Lightning Address format".to_string())
         }
     } else {
-        Err("Expected a BOLT11 invoice (lnbc...) or Lightning Address (user@domain)".to_string())
+        Err(
+            "Expected a BOLT11 invoice (lnbc...), Lightning Address (user@domain), or LNURL (lnurl1...)"
+                .to_string(),
+        )
     }
 }
 
+pub fn validate_invoice_with_amount(
+    input: &str,
+    expected_sats: Option<u64>,
+) -> std::result::Result<(), String> {
+    let (networks, fee, exp_window, min_sats) = dioxus::core::Runtime::try_current()
+        .and_then(|_| super::node_config::try_get())
+        .map(|n| {
+            (
+                n.lnd_networks,
+                n.fee,
+                n.invoice_expiration_window,
+                n.min_order_amount,
+            )
+        })
+        .unwrap_or_default();
+    validate_invoice_for_node_full(
+        input,
+        expected_sats,
+        fee,
+        &networks,
+        exp_window,
+        min_sats,
+        crate::platform::timestamp::now_secs(),
+    )
+}
+
 /// Build a request id counter (monotonic per session, just a u64).
-#[allow(dead_code)]
 pub fn next_request_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -127,21 +267,22 @@ pub fn next_request_id() -> u64 {
 /// See `mostro-cli/src/cli/take_order.rs:22-43` for the reference
 /// implementation: amount is `None` unless `-a <fiat>` was passed for a
 /// range-order partial take.
-#[allow(dead_code)]
 pub fn take_sell(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     buyer_invoice: Option<String>,
     range_fiat_amount: Option<i64>,
 ) -> Message {
-    let payload = buyer_invoice.map(|bolt11| {
-        Payload::PaymentRequest(None, bolt11, range_fiat_amount)
-    });
+    let payload = match (buyer_invoice, range_fiat_amount) {
+        (Some(bolt11), amt) => Some(Payload::PaymentRequest(None, bolt11, amt)),
+        (None, Some(amt)) => Some(Payload::Amount(amt)),
+        (None, None) => None,
+    };
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::TakeSell,
         payload,
     )
@@ -152,9 +293,8 @@ pub fn take_sell(
 /// Per the daemon (`take_buy.rs`): payload is usually `None` (we want
 /// the full amount). The daemon replies with `PayInvoice(SmallOrder, bolt11)`
 /// to the taker (we are now the seller).
-#[allow(dead_code)]
 pub fn take_buy(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     amount_override: Option<i64>,
@@ -163,7 +303,7 @@ pub fn take_buy(
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::TakeBuy,
         payload,
     )
@@ -173,9 +313,8 @@ pub fn take_buy(
 ///
 /// Sent in response to `AddInvoice(SmallOrder)` from the daemon.
 /// Per `add_invoice.rs` the payload is `PaymentRequest(None, bolt11, None)`.
-#[allow(dead_code)]
 pub fn add_invoice(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     bolt11: String,
@@ -183,7 +322,7 @@ pub fn add_invoice(
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::AddInvoice,
         Some(Payload::PaymentRequest(None, bolt11, None)),
     )
@@ -191,9 +330,8 @@ pub fn add_invoice(
 
 /// User provides a bond invoice in response to `Action::AddBondInvoice` from
 /// the daemon. Payload is `PaymentRequest(None, bolt11, None)`.
-#[allow(dead_code)]
 pub fn add_bond_invoice(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     bolt11: String,
@@ -201,7 +339,7 @@ pub fn add_bond_invoice(
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::AddBondInvoice,
         Some(Payload::PaymentRequest(None, bolt11, None)),
     )
@@ -213,23 +351,20 @@ pub fn add_bond_invoice(
 /// the daemon sends `FiatSentOk(Peer)` to the seller, disclosing the
 /// counterparty's trade pubkey — which is what unlocks chat.
 ///
-/// E1: passing `next_trade = Some(...)` while `keys.privacy_mode` is true
-/// is a misuse — the daemon's child-order handler requires unique per-
-/// slice trade keys (`mostro/src/app/release.rs:394-444`). In debug builds
-/// we assert; in release we silently drop the payload (treat as None).
-#[allow(dead_code)]
+/// E1: passing `next_trade = Some(...)` while `privacy_mode` is true
+/// is dropped to preserve privacy semantics.
 pub fn fiat_sent(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     next_trade: Option<(String, u32)>,
 ) -> Message {
-    let next_trade = sanitize_next_trade(keys, next_trade);
+    let next_trade = sanitize_next_trade(privacy_mode, next_trade);
     let payload = next_trade.map(|(pk, idx)| Payload::NextTrade(pk, idx));
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::FiatSent,
         payload,
     )
@@ -241,61 +376,60 @@ pub fn fiat_sent(
 /// invoice and pays the buyer's invoice. Both sides receive `Rate` next.
 ///
 /// E1: same privacy-mode guard as `fiat_sent` — see that function's docs.
-#[allow(dead_code)]
 pub fn release(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     next_trade: Option<(String, u32)>,
 ) -> Message {
-    let next_trade = sanitize_next_trade(keys, next_trade);
+    let next_trade = sanitize_next_trade(privacy_mode, next_trade);
     let payload = next_trade.map(|(pk, idx)| Payload::NextTrade(pk, idx));
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::Release,
         payload,
     )
 }
 
-/// E1: privacy-mode guard for `Payload::NextTrade`. In privacy mode the
-/// maker's identity key would be exposed across all range-order slices
-/// (per the daemon's release.rs:394-444, the next-trade pubkey becomes
-/// the child slice's seller pubkey). Disable to preserve unlinkability.
+/// E1: privacy-mode guard for `Payload::NextTrade`. Range-order continuation
+/// binds the child slice to a maker-supplied `next_trade_pubkey`
+/// (`mostro/src/app/release.rs`), which would correlate child slices across
+/// trades if emitted in privacy mode; drop it in privacy mode to preserve
+/// unlinkability.
 fn sanitize_next_trade(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     next_trade: Option<(String, u32)>,
 ) -> Option<(String, u32)> {
-    if keys.privacy_mode && next_trade.is_some() {
+    if privacy_mode && next_trade.is_some() {
         // Log a warning instead of debug_assert — the production behavior
         // is to silently drop the payload (so a stale caller doesn't crash
         // the app), and tests need to verify that runtime behavior.
         log::warn!(
             "Dropping NextTrade payload in privacy mode (range order continuation is \
-             incompatible with privacy mode — would leak maker identity across all \
-             child slices; see mostro/src/app/release.rs:394-444)."
+             incompatible with privacy mode — would correlate child slices across trades)."
         );
         return None;
     }
     next_trade
 }
 
-/// Cancel a trade. Works at any state, but the daemon's behavior varies:
+/// Cancel a trade. Works at most pre-settlement states, with daemon behavior:
 ///
 /// - For `Pending` / `WaitingPayment` / `WaitingBuyerInvoice` /
-///   `WaitingTakerBond`: unilateral cancel is accepted. Daemon sends
-///   `Canceled` to the user.
-/// - For `Active` / `FiatSent` / `Dispute` / `SettledHoldInvoice`:
-///   cooperative cancel. Daemon sends `CooperativeCancelInitiatedByYou`
-///   to the user, and waits for the counterparty's `Action::Cancel`.
-///   When both sides have agreed, both receive `Action::Canceled`.
-#[allow(dead_code)]
-pub fn cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
+///   `WaitingTakerBond` / `WaitingMakerBond`: unilateral cancel is accepted.
+///   Daemon sends `Canceled` to the user.
+/// - For `Active` / `FiatSent` / `Dispute`: cooperative cancel. Daemon sends
+///   `CooperativeCancelInitiatedByYou` to the user, and waits for the
+///   counterparty's `Action::Cancel`. When both sides have agreed, both
+///   receive `Action::Canceled`. (`SettledHoldInvoice` is NOT cooperatively
+///   cancelable on `mostrod v0.20.5`.)
+pub fn cancel(privacy_mode: bool, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::Cancel,
         None,
     )
@@ -315,12 +449,11 @@ pub fn cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
 /// Note: `Action::CooperativeCancelAccepted` is a server-push action only.
 /// Sending it from the client silently does nothing (the daemon's router
 /// falls through to the `_ => Ok(())` catch-all at `app.rs:258-261`).
-#[allow(dead_code)]
-pub fn accept_cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
+pub fn accept_cancel(privacy_mode: bool, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::Cancel,
         None,
     )
@@ -333,21 +466,19 @@ pub fn accept_cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Mes
 /// order. The daemon replies with `DisputeInitiatedByYou` to the sender
 /// and `DisputeInitiatedByPeer` to the counterparty, each with
 /// `Payload::Dispute(dispute_id, None)`.
-#[allow(dead_code)]
-pub fn dispute(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
+pub fn dispute(privacy_mode: bool, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::Dispute,
         None,
     )
 }
 
 /// Submit a rating for a completed trade (1..=5).
-#[allow(dead_code)]
 pub fn rate_user(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order_id: Uuid,
     trade_index: u32,
     rating: u8,
@@ -358,7 +489,7 @@ pub fn rate_user(
     Ok(Message::new_order(
         Some(order_id),
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::RateUser,
         Some(Payload::RatingUser(rating)),
     ))
@@ -370,16 +501,15 @@ pub fn rate_user(
 /// daemon assigns the final order id and acknowledges with `NewOrder`
 /// (with the same payload, but the order now has its canonical id). On
 /// a taker, the maker receives `BuyerTookOrder(SmallOrder)`.
-#[allow(dead_code)]
 pub fn new_order(
-    keys: &MostroKeys,
+    privacy_mode: bool,
     order: SmallOrder,
     trade_index: u32,
 ) -> Message {
     Message::new_order(
         order.id,
         Some(next_request_id()),
-        maybe_trade_index(keys, trade_index),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
         Action::NewOrder,
         Some(Payload::Order(order)),
     )
@@ -389,7 +519,6 @@ pub fn new_order(
 ///
 /// Per the daemon (`restore_session.rs`): payload is `None`. Reply is
 /// `Action::RestoreData(RestoreSessionInfo)`.
-#[allow(dead_code)]
 pub fn restore_session() -> Message {
     Message::new_restore(None)
 }
@@ -399,7 +528,6 @@ pub fn restore_session() -> Message {
 /// Built inline because `Message::new_last_trade_index` does not exist
 /// in `mostro-core 0.11.5`. The daemon ignores the payload and replies
 /// with `Message::Restore(MessageKind { action: LastTradeIndex, .. })`.
-#[allow(dead_code)]
 pub fn last_trade_index() -> Message {
     Message::Restore(MessageKind::new(
         None,
@@ -410,12 +538,33 @@ pub fn last_trade_index() -> Message {
     ))
 }
 
+/// Ask Mostro for this identity's own reputation (`Action::UserInfo`).
+pub fn user_info() -> Message {
+    Message::Restore(MessageKind::new(
+        None,
+        Some(next_request_id()),
+        None,
+        Action::UserInfo,
+        None,
+    ))
+}
+
+/// Admin/solver read-only query for an order's ground-truth state (`Action::AdminOrderInfo`).
+pub fn admin_order_info(order_id: Uuid) -> Message {
+    Message::new_order(
+        Some(order_id),
+        Some(next_request_id()),
+        None,
+        Action::AdminOrderInfo,
+        None,
+    )
+}
+
 /// Request full `SmallOrder` details for a list of order IDs.
 ///
 /// The daemon replies with `Action::Orders(Payload::Orders(Vec<SmallOrder>))`
 /// where each `SmallOrder` includes `buyer_trade_pubkey` and
 /// `seller_trade_pubkey` for role derivation during restore Stage 2.
-#[allow(dead_code)]
 pub fn request_orders(order_ids: Vec<Uuid>) -> Message {
     Message::new_order(
         None,
@@ -423,6 +572,107 @@ pub fn request_orders(order_ids: Vec<Uuid>) -> Message {
         None,
         Action::Orders,
         Some(Payload::Ids(order_ids)),
+    )
+}
+
+/// Buyer declares a hash-only commitment to the fiat account they will pay from
+/// (`mostro` v0.20.5 anti-triangulation).
+pub fn declare_payer(
+    privacy_mode: bool,
+    order_id: Uuid,
+    trade_index: u32,
+    payment_hash: String,
+) -> Result<Message, String> {
+    if !mostro_core::payer::is_valid_payment_hash(&payment_hash) {
+        return Err("Invalid payment hash (must be 64 lowercase hex characters)".to_string());
+    }
+    Ok(Message::new_order(
+        Some(order_id),
+        Some(next_request_id()),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
+        Action::DeclarePayer,
+        Some(Payload::PayerDeclaration(
+            mostro_core::payer::PayerDeclaration::new(payment_hash),
+        )),
+    ))
+}
+
+/// Seller manually queries aggregate payer history (`Action::PaymentHistory`, `payload: None`).
+/// Retained for protocol completeness; `mostro` v0.20.5 pushes `PaymentHistory` automatically
+/// and does not currently route inbound queries.
+#[allow(dead_code)]
+pub fn query_payment_history(
+    privacy_mode: bool,
+    order_id: Uuid,
+    trade_index: u32,
+) -> Message {
+    Message::new_order(
+        Some(order_id),
+        Some(next_request_id()),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
+        Action::PaymentHistory,
+        None,
+    )
+}
+
+/// Request a signed kind-38388 portable reputation attestation from the active
+/// daemon for `destination_hex` (with optional `ReputationRebind` event JSON).
+/// Uses `Message::Order` so `mostro/src/app.rs:564` replies with `CantDo` on error
+/// instead of silently dropping errors (as `Message::Restore` does).
+pub fn export_reputation(destination_hex: String, rebind_json: Option<String>) -> Message {
+    Message::new_order(
+        None,
+        Some(next_request_id()),
+        None,
+        Action::ExportReputation,
+        Some(Payload::ReputationExportRequest(
+            mostro_core::message::ReputationExportRequest {
+                destination: destination_hex,
+                rebind: rebind_json,
+            },
+        )),
+    )
+}
+
+/// Import a verified kind-38388 portable reputation attestation JSON on the
+/// active daemon. Uses `Message::Order` so `CantDo` refusals are delivered back.
+pub fn import_reputation(attestation_json: String) -> Message {
+    Message::new_order(
+        None,
+        Some(next_request_id()),
+        None,
+        Action::ImportReputation,
+        Some(Payload::ReputationAttestation(attestation_json)),
+    )
+}
+
+/// Rotate the maker's pre-trade pubkey on a `Pending` / `WaitingTakerBond`
+/// order (`mostro/src/app/trade_pubkey.rs`). Must be wrapped with the NEW
+/// `trade_keys` and the maker's master `identity_keys`.
+pub fn rotate_trade_pubkey(order_id: Uuid) -> Message {
+    Message::new_order(
+        Some(order_id),
+        Some(next_request_id()),
+        None,
+        Action::TradePubkey,
+        None,
+    )
+}
+
+/// Submit a 2-of-3 Cashu escrow lock proof for an order (`Action::AddCashuEscrow`).
+/// Per `mostro/src/app/add_cashu_escrow.rs`, payload MUST be `Payload::CashuLockProof`.
+pub fn add_cashu_escrow(
+    privacy_mode: bool,
+    order_id: Uuid,
+    trade_index: u32,
+    lock_proof: CashuLockProof,
+) -> Message {
+    Message::new_order(
+        Some(order_id),
+        Some(next_request_id()),
+        maybe_trade_index_for_trade(privacy_mode, trade_index),
+        Action::AddCashuEscrow,
+        Some(Payload::CashuLockProof(lock_proof)),
     )
 }
 
@@ -434,7 +684,7 @@ pub fn request_orders(order_ids: Vec<Uuid>) -> Message {
 /// caller must construct the `SharedKey` via
 /// [`SharedKey::derive`](mostro_core::prelude::SharedKey::derive) and
 /// pass the `trade_keys` used to derive it.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn send_dm(body: String) -> Message {
     Message::new_dm(
         None,
@@ -453,19 +703,11 @@ pub fn send_dm(body: String) -> Message {
 ///
 /// - `ReadOnly` → `npub:read` (category 1)
 /// - `ReadWrite` → bare `npub` (category 2, the daemon's default)
-/// - `ReadWriteExplicit` → `npub:read-write` (explicit category 2; the
-///   `:write` alias is accepted by the daemon as equivalent — see
-///   `admin_add_solver.rs:34-37` — but we don't expose it as a separate
-///   variant because there's no behavioral difference)
-#[allow(dead_code, clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolverPermission {
     ReadOnly,
     ReadWrite,
-    /// C3: explicit `:read-write` suffix. Same daemon behavior as
-    /// `ReadWrite` (bare npub), but the explicit suffix documents intent
-    /// and matches Mobile's `SolverPermission.ReadWrite` UI parity.
-    ReadWriteExplicit,
 }
 
 /// Build an `AdminAddSolver` message to register a new dispute solver.
@@ -474,16 +716,14 @@ pub enum SolverPermission {
 /// `TextMessage` whose content is either a bare npub (defaults to
 /// read-write) or `"npub:read"` for read-only. The `dispute_id` is a
 /// throwaway UUID (there is no real dispute context for this action).
-#[allow(dead_code)]
 pub fn admin_add_solver(solver_npub: String, permission: SolverPermission) -> Message {
     let text = match permission {
         SolverPermission::ReadWrite => solver_npub,
-        SolverPermission::ReadWriteExplicit => format!("{solver_npub}:read-write"),
         SolverPermission::ReadOnly => format!("{solver_npub}:read"),
     };
     Message::new_dispute(
         Some(uuid::Uuid::new_v4()),
-        None,
+        Some(next_request_id()),
         None,
         Action::AdminAddSolver,
         Some(Payload::TextMessage(text)),
@@ -495,7 +735,7 @@ pub fn admin_add_solver(solver_npub: String, permission: SolverPermission) -> Me
 /// Sent by a solver/admin to the daemon; the daemon responds with
 /// `AdminTookDispute` carrying the `SolverDisputeInfo` (buyer/seller pubkeys).
 /// `dispute_id` is the UUID assigned by the daemon when the dispute was opened.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn admin_take_dispute(dispute_id: Uuid) -> Message {
     Message::new_dispute(
         Some(dispute_id),
@@ -506,22 +746,14 @@ pub fn admin_take_dispute(dispute_id: Uuid) -> Message {
     )
 }
 
-/// Build an `AdminSettle` message, optionally directing a bond slash.
+/// Build an `AdminSettle` message for `order_id`, optionally directing a bond slash.
 ///
-/// `slash` controls the `BondResolution` payload:
-/// - `BondSlash::None` → `payload: null` (release-by-default; neither side
-///   slashed, both bonds refunded).
-/// - `BondSlash::Seller` / `BondSlash::Buyer` / `BondSlash::Both` → the
-///   corresponding `slash_*` flag(s) set, directing the daemon to forfeit
-///   that side's anti-abuse bond.
-///
-/// The daemon responds with `AdminSettled`, then settles the trade and
-/// processes any slash (sending `BondSlashed` to the losing side + an
-/// `AddBondInvoice` payout request to the winner).
-#[allow(dead_code)]
-pub fn admin_settle(dispute_id: Uuid, slash: BondSlash) -> Message {
+/// Per `mostro/src/app/admin_settle.rs:49`, `get_order(&msg, pool)` looks up the
+/// order by `order_id` (NOT `dispute_id`).
+#[cfg(test)]
+pub fn admin_settle(order_id: Uuid, slash: BondSlash) -> Message {
     Message::new_dispute(
-        Some(dispute_id),
+        Some(order_id),
         None,
         None,
         Action::AdminSettle,
@@ -529,12 +761,13 @@ pub fn admin_settle(dispute_id: Uuid, slash: BondSlash) -> Message {
     )
 }
 
-/// Build an `AdminCancel` message, optionally directing a bond slash.
-/// Same `BondSlash` semantics as [`admin_settle`].
-#[allow(dead_code)]
-pub fn admin_cancel(dispute_id: Uuid, slash: BondSlash) -> Message {
+/// Build an `AdminCancel` message for `order_id`, optionally directing a bond slash.
+/// Per `mostro/src/app/admin_cancel.rs:70`, `get_order(&msg, pool)` looks up the
+/// order by `order_id` (NOT `dispute_id`).
+#[cfg(test)]
+pub fn admin_cancel(order_id: Uuid, slash: BondSlash) -> Message {
     Message::new_dispute(
-        Some(dispute_id),
+        Some(order_id),
         None,
         None,
         Action::AdminCancel,
@@ -545,7 +778,7 @@ pub fn admin_cancel(dispute_id: Uuid, slash: BondSlash) -> Message {
 /// Which side(s) of a dispute get their anti-abuse bond slashed by an
 /// admin settle/cancel decision. Matches the daemon's `BondResolution`
 /// `{ slash_seller, slash_buyer }` semantics.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BondSlash {
     /// Release both bonds (neither side slashed). `payload: null`.
@@ -561,6 +794,7 @@ pub enum BondSlash {
 /// Build the `BondResolution` payload for an admin settle/cancel, or `None`
 /// for release-by-default. A slash against a side with no active bond is
 /// rejected by the daemon with `CantDo(InvalidPayload)`.
+#[cfg(test)]
 fn bond_resolution_payload(slash: BondSlash) -> Option<Payload> {
     match slash {
         BondSlash::None => None,
@@ -610,9 +844,8 @@ mod tests {
 
     #[test]
     fn test_take_sell_no_payload() {
-        let k = test_keys();
         let oid = Uuid::new_v4();
-        let m = take_sell(&k, oid, 0, None, None);
+        let m = take_sell(false, oid, 0, None, None);
         match m {
             Message::Order(kind) => {
                 assert_eq!(kind.action, Action::TakeSell);
@@ -626,9 +859,8 @@ mod tests {
 
     #[test]
     fn test_take_sell_with_buyer_invoice() {
-        let k = test_keys();
         let oid = Uuid::new_v4();
-        let m = take_sell(&k, oid, 1, Some("lnbc...".to_string()), None);
+        let m = take_sell(false, oid, 1, Some("lnbc...".to_string()), None);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::TakeSell);
         match kind.payload.as_ref().unwrap() {
@@ -644,11 +876,10 @@ mod tests {
 
     #[test]
     fn test_take_sell_with_range_fiat_amount() {
-        let k = test_keys();
         let oid = Uuid::new_v4();
         // Range-order partial take: third field is the fiat amount.
         let m = take_sell(
-            &k,
+            false,
             oid,
             1,
             Some("lnbc...".to_string()),
@@ -664,20 +895,16 @@ mod tests {
         }
     }
 
-
     #[test]
     fn test_take_sell_privacy_mode_hides_index() {
-        let mut k = test_keys();
-        k.privacy_mode = true;
-        let m = take_sell(&k, Uuid::new_v4(), 7, None, None);
+        let m = take_sell(true, Uuid::new_v4(), 7, None, None);
         let kind = m.get_inner_message_kind();
         assert!(kind.trade_index.is_none());
     }
 
     #[test]
     fn test_take_buy_default_no_payload() {
-        let k = test_keys();
-        let m = take_buy(&k, Uuid::new_v4(), 0, None);
+        let m = take_buy(false, Uuid::new_v4(), 0, None);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::TakeBuy);
         assert!(kind.payload.is_none());
@@ -685,8 +912,7 @@ mod tests {
 
     #[test]
     fn test_add_invoice_carries_bolt11() {
-        let k = test_keys();
-        let m = add_invoice(&k, Uuid::new_v4(), 0, "lnbc100...".to_string());
+        let m = add_invoice(false, Uuid::new_v4(), 0, "lnbc100...".to_string());
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::AddInvoice);
         match kind.payload.as_ref().unwrap() {
@@ -700,8 +926,7 @@ mod tests {
 
     #[test]
     fn test_add_bond_invoice_carries_bolt11() {
-        let k = test_keys();
-        let m = add_bond_invoice(&k, Uuid::new_v4(), 0, "lnbc50...".to_string());
+        let m = add_bond_invoice(false, Uuid::new_v4(), 0, "lnbc50...".to_string());
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::AddBondInvoice);
         match kind.payload.as_ref().unwrap() {
@@ -715,8 +940,7 @@ mod tests {
 
     #[test]
     fn test_fiat_sent_no_payload() {
-        let k = test_keys();
-        let m = fiat_sent(&k, Uuid::new_v4(), 0, None);
+        let m = fiat_sent(false, Uuid::new_v4(), 0, None);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::FiatSent);
         assert!(kind.payload.is_none());
@@ -724,8 +948,7 @@ mod tests {
 
     #[test]
     fn test_release_no_payload() {
-        let k = test_keys();
-        let m = release(&k, Uuid::new_v4(), 0, None);
+        let m = release(false, Uuid::new_v4(), 0, None);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::Release);
         assert!(kind.payload.is_none());
@@ -733,9 +956,8 @@ mod tests {
 
     #[test]
     fn test_release_with_next_trade() {
-        let k = test_keys();
         let next_pk = "02abcdef".to_string();
-        let m = release(&k, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
+        let m = release(false, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::Release);
         match kind.payload.as_ref().unwrap() {
@@ -748,36 +970,26 @@ mod tests {
     }
 
     /// E1: range-order continuation (`Payload::NextTrade`) is incompatible
-    /// with privacy mode. The flow functions silently drop the payload
-    /// (and `debug_assert!` in debug builds) to keep privacy semantics
-    /// intact. See `sanitize_next_trade` docs for the rationale.
+    /// with privacy mode. The flow functions silently drop the payload.
     #[test]
     fn test_release_drops_next_trade_in_privacy_mode() {
-        let mut k = test_keys();
-        k.privacy_mode = true;
         let next_pk = "02abcdef".to_string();
-        let m = release(&k, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
+        let m = release(true, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
         let kind = m.get_inner_message_kind();
-        // Payload should be None — sanitize_next_trade dropped it.
-        // NOTE: debug_assert fires in debug builds but does not panic in
-        // release builds; the assertion below holds in both.
         assert!(kind.payload.is_none(), "NextTrade payload must be dropped in privacy mode");
     }
 
     #[test]
     fn test_fiat_sent_drops_next_trade_in_privacy_mode() {
-        let mut k = test_keys();
-        k.privacy_mode = true;
         let next_pk = "02abcdef".to_string();
-        let m = fiat_sent(&k, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
+        let m = fiat_sent(true, Uuid::new_v4(), 0, Some((next_pk.clone(), 5)));
         let kind = m.get_inner_message_kind();
         assert!(kind.payload.is_none(), "NextTrade payload must be dropped in privacy mode");
     }
 
     #[test]
     fn test_cancel_no_payload() {
-        let k = test_keys();
-        let m = cancel(&k, Uuid::new_v4(), 0);
+        let m = cancel(false, Uuid::new_v4(), 0);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::Cancel);
         assert!(kind.payload.is_none());
@@ -785,8 +997,7 @@ mod tests {
 
     #[test]
     fn test_accept_cancel() {
-        let k = test_keys();
-        let m = accept_cancel(&k, Uuid::new_v4(), 0);
+        let m = accept_cancel(false, Uuid::new_v4(), 0);
         let kind = m.get_inner_message_kind();
         // Client must send Action::Cancel (not CooperativeCancelAccepted,
         // which is server-push only and would be silently dropped by the
@@ -797,8 +1008,7 @@ mod tests {
 
     #[test]
     fn test_dispute_no_payload() {
-        let k = test_keys();
-        let m = dispute(&k, Uuid::new_v4(), 0);
+        let m = dispute(false, Uuid::new_v4(), 0);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::Dispute);
         assert!(kind.payload.is_none());
@@ -806,9 +1016,8 @@ mod tests {
 
     #[test]
     fn test_rate_user_valid_range() {
-        let k = test_keys();
         for r in 1..=5u8 {
-            let m = rate_user(&k, Uuid::new_v4(), 0, r).unwrap();
+            let m = rate_user(false, Uuid::new_v4(), 0, r).unwrap();
             let kind = m.get_inner_message_kind();
             assert_eq!(kind.action, Action::RateUser);
             match kind.payload.as_ref().unwrap() {
@@ -820,14 +1029,12 @@ mod tests {
 
     #[test]
     fn test_rate_user_rejects_out_of_range() {
-        let k = test_keys();
-        assert!(rate_user(&k, Uuid::new_v4(), 0, 0).is_err());
-        assert!(rate_user(&k, Uuid::new_v4(), 0, 6).is_err());
+        assert!(rate_user(false, Uuid::new_v4(), 0, 0).is_err());
+        assert!(rate_user(false, Uuid::new_v4(), 0, 6).is_err());
     }
 
     #[test]
     fn test_new_order_carries_small_order() {
-        let k = test_keys();
         let order = SmallOrder::new(
             None,
             Some(mostro_core::order::Kind::Sell),
@@ -845,7 +1052,7 @@ mod tests {
             None,
             None,
         );
-        let m = new_order(&k, order.clone(), 0);
+        let m = new_order(false, order.clone(), 0);
         let kind = m.get_inner_message_kind();
         assert_eq!(kind.action, Action::NewOrder);
         assert!(matches!(kind.payload, Some(Payload::Order(_))));
@@ -962,5 +1169,143 @@ mod tests {
             }
             other => panic!("expected BondResolution, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_admin_cancel_slash_buyer_only() {
+        let id = uuid::Uuid::new_v4();
+        let m = admin_cancel(id, BondSlash::Buyer);
+        let kind = m.get_inner_message_kind();
+        assert_eq!(kind.action, Action::AdminCancel);
+        match &kind.payload {
+            Some(Payload::BondResolution(br)) => {
+                assert!(!br.slash_seller);
+                assert!(br.slash_buyer);
+            }
+            other => panic!("expected BondResolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_take_sell_without_invoice_with_range_amount_emits_amount_payload() {
+        let id = uuid::Uuid::new_v4();
+        let m = take_sell(false, id, 3, None, Some(50));
+        let kind = m.get_inner_message_kind();
+        assert_eq!(kind.action, Action::TakeSell);
+        assert!(
+            matches!(kind.payload, Some(Payload::Amount(50))),
+            "expected Payload::Amount(50), got {:?}",
+            kind.payload
+        );
+    }
+
+    #[test]
+    fn test_validate_add_invoice_sats_gross_net_and_mismatch() {
+        // Zero-amount invoices always pass
+        assert!(validate_add_invoice_sats(0, 100_000, Some(0.006)).is_ok());
+        // On a fee-charging daemon, gross amount is rejected by mostrod (must be net or 0)
+        assert!(validate_add_invoice_sats(100_000, 100_000, Some(0.006)).is_err());
+        // On a zero-fee daemon, exact gross amount passes
+        assert!(validate_add_invoice_sats(100_000, 100_000, Some(0.0)).is_ok());
+        // Net of split fee (0.6% total => 0.3% buyer half = 300 sats => 99,700) passes
+        assert!(validate_add_invoice_sats(99_700, 100_000, Some(0.006)).is_ok());
+        // Way off amount fails
+        assert!(validate_add_invoice_sats(50_000, 100_000, Some(0.006)).is_err());
+    }
+
+    #[test]
+    fn test_user_info_and_admin_order_info_builders() {
+        let ui = user_info();
+        assert!(matches!(ui, Message::Restore(_)));
+        assert_eq!(ui.get_inner_message_kind().action, Action::UserInfo);
+        assert!(ui.verify());
+
+        let oid = uuid::Uuid::new_v4();
+        let oi = admin_order_info(oid);
+        assert!(matches!(oi, Message::Order(_)));
+        assert_eq!(oi.get_inner_message_kind().action, Action::AdminOrderInfo);
+        assert_eq!(oi.get_inner_message_kind().id, Some(oid));
+        assert!(oi.verify());
+    }
+
+    #[test]
+    fn test_expected_buyer_net_sats_and_v20_5_builders() {
+        assert_eq!(expected_buyer_net_sats(100_000, Some(0.006)), 99_700);
+        assert_eq!(expected_buyer_net_sats(100_000, None), 100_000);
+        assert_eq!(expected_buyer_net_sats(0, Some(0.006)), 0);
+
+        let oid = Uuid::new_v4();
+        assert!(declare_payer(false, oid, 1, "not-a-hash".to_string()).is_err());
+        let valid_hash = "ab".repeat(32);
+        let decl = declare_payer(false, oid, 1, valid_hash.clone()).unwrap();
+        assert_eq!(decl.get_inner_message_kind().action, Action::DeclarePayer);
+
+        let ph = query_payment_history(false, oid, 1);
+        assert_eq!(ph.get_inner_message_kind().action, Action::PaymentHistory);
+        assert!(ph.get_inner_message_kind().payload.is_none());
+
+        let exp = export_reputation("cc".repeat(32), None);
+        assert!(matches!(exp, Message::Order(_)));
+        assert_eq!(
+            exp.get_inner_message_kind().action,
+            Action::ExportReputation
+        );
+
+        let imp = import_reputation("{}".to_string());
+        assert!(matches!(imp, Message::Order(_)));
+        assert_eq!(
+            imp.get_inner_message_kind().action,
+            Action::ImportReputation
+        );
+
+        let rot = rotate_trade_pubkey(oid);
+        assert_eq!(rot.get_inner_message_kind().action, Action::TradePubkey);
+        assert_eq!(rot.get_inner_message_kind().id, Some(oid));
+
+        let cashu_proof = CashuLockProof::new(
+            "cashuBtest".to_string(),
+            "https://mint.example.com".to_string(),
+            "aa".repeat(32),
+            "bb".repeat(32),
+            "cc".repeat(32),
+        );
+        let cashu = add_cashu_escrow(false, oid, 2, cashu_proof);
+        assert_eq!(cashu.get_inner_message_kind().action, Action::AddCashuEscrow);
+        assert!(matches!(
+            cashu.get_inner_message_kind().payload,
+            Some(Payload::CashuLockProof(_))
+        ));
+
+        let solver_msg = admin_add_solver("npub1test".to_string(), SolverPermission::ReadWrite);
+        assert!(
+            solver_msg.get_inner_message_kind().request_id.is_some(),
+            "admin_add_solver must stamp a request_id for reply correlation"
+        );
+    }
+
+    #[test]
+    fn test_validate_invoice_for_node_full_accepts_lnurl_and_ln_address() {
+        let nets = vec!["mainnet".to_string()];
+        assert!(
+            validate_invoice_for_node_full("alice@wallet.example", None, None, &nets, Some(3600), Some(1000), 1_700_000_000).is_ok()
+        );
+        assert!(
+            validate_invoice_for_node_full(
+                "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns",
+                None,
+                None,
+                &nets,
+                Some(3600),
+                Some(1000),
+                1_700_000_000
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_invoice_for_node_full("lnurl1short", None, None, &nets, Some(3600), Some(1000), 1_700_000_000).is_err()
+        );
+        assert!(
+            validate_invoice_for_node_full("", None, None, &nets, Some(3600), Some(1000), 1_700_000_000).is_err()
+        );
     }
 }

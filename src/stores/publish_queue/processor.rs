@@ -1,18 +1,150 @@
 use super::persistence;
 use super::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent,
+    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent, RelayPublishOutcome,
 };
 use super::PUBLISH_QUEUE;
 use dioxus::prelude::*;
 
+static PROCESSOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PROCESSOR_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 static PROCESSING_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static QUEUE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Broadcast notifier waking `enqueue_and_await` and `drain_before_shutdown`
+/// immediately whenever any queued event transitions status or a processing
+/// pass finishes — replacing 150ms/200ms poll loops.
+static QUEUE_STATE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake the event-driven publish queue processor immediately (called on
+/// enqueue, retry reset, or when network connectivity returns).
+pub fn notify_queue() {
+    QUEUE_NOTIFY.notify_one();
+}
+
+/// Wake waiters observing queue item state transitions.
+pub(super) fn notify_queue_state_changed() {
+    QUEUE_STATE_NOTIFY.notify_waiters();
+}
+
+/// Access the state-change notifier for `enqueue_and_await` / `drain_before_shutdown`.
+pub(super) fn queue_state_notify() -> &'static tokio::sync::Notify {
+    &QUEUE_STATE_NOTIFY
+}
+
 const PROCESSING_TIMEOUT_SECS: u64 = 60;
 const SEND_TIMEOUT_SECS: u64 = 20;
+const IDLE_WATCHDOG_MS: u32 = 30_000;
+const MAX_BACKOFF_SECS: u64 = 120;
+
+/// Exponential retry backoff in seconds (`2^retry * 2s`, capped at 120s).
+fn retry_backoff_secs(retry_count: u32) -> u64 {
+    if retry_count == 0 {
+        return 0;
+    }
+    let shift = retry_count.saturating_sub(1).min(6);
+    (2u64 << shift).min(MAX_BACKOFF_SECS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishFailureKind {
+    /// Relay already stores this event (`duplicate:`). Treat as delivered.
+    Duplicate,
+    /// Permanent rejection (`invalid:`, `blocked:`, `pow:`, `restricted:`).
+    Permanent,
+    /// Rate-limited (`rate-limited:`). Stamp cooldown + backoff.
+    RateLimited,
+    /// Transient failure (`auth-required:`, `error:`, timeout, disconnect).
+    Transient,
+}
+
+fn classify_publish_error(error: &str) -> PublishFailureKind {
+    use nostr::message::relay::MachineReadablePrefix;
+    let trimmed = error.trim();
+    match MachineReadablePrefix::parse(trimmed) {
+        Some(MachineReadablePrefix::Duplicate) => PublishFailureKind::Duplicate,
+        Some(
+            MachineReadablePrefix::Invalid
+            | MachineReadablePrefix::Blocked
+            | MachineReadablePrefix::Pow
+            | MachineReadablePrefix::Restricted,
+        ) => PublishFailureKind::Permanent,
+        Some(MachineReadablePrefix::RateLimited) => PublishFailureKind::RateLimited,
+        _ => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("duplicate:") {
+                PublishFailureKind::Duplicate
+            } else if lower.contains("rate-limited:") {
+                PublishFailureKind::RateLimited
+            } else if lower.contains("invalid:")
+                || lower.contains("blocked:")
+                || lower.contains("pow:")
+                || lower.contains("restricted:")
+            {
+                PublishFailureKind::Permanent
+            } else {
+                PublishFailureKind::Transient
+            }
+        }
+    }
+}
+
+/// Returns the number of queued events that are currently `Publishing` or
+/// `Pending` and immediately due for dispatch (i.e. NOT waiting in future retry
+/// backoff). Used by `drain_before_shutdown` so logout never spins waiting out
+/// a multi-second backoff timer.
+pub(super) fn due_pending_count() -> usize {
+    let now = crate::platform::timestamp::now_secs();
+    let queue = PUBLISH_QUEUE.resolve();
+    let events_sig = queue.events();
+    let events = events_sig.read();
+    events
+        .iter()
+        .filter(|e| match e.status {
+            QueueEventStatus::Publishing => true,
+            QueueEventStatus::Pending => match e.last_retry_at {
+                Some(last) if e.retry_count > 0 => {
+                    now >= last.saturating_add(retry_backoff_secs(e.retry_count))
+                }
+                _ => true,
+            },
+            _ => false,
+        })
+        .count()
+}
+
+/// Milliseconds until the earliest pending item becomes eligible for dispatch,
+/// or `IDLE_WATCHDOG_MS` if no items are pending.
+fn next_wakeup_delay_ms() -> u32 {
+    let now = crate::platform::timestamp::now_secs();
+    let queue = PUBLISH_QUEUE.resolve();
+    let events_sig = queue.events();
+    let events = events_sig.read();
+    let mut min_wait_secs: Option<u64> = None;
+    for e in events.iter() {
+        if !matches!(e.status, QueueEventStatus::Pending) {
+            continue;
+        }
+        let wait = match e.last_retry_at {
+            Some(last) if e.retry_count > 0 => {
+                let due = last.saturating_add(retry_backoff_secs(e.retry_count));
+                due.saturating_sub(now)
+            }
+            _ => 0,
+        };
+        min_wait_secs = Some(min_wait_secs.map_or(wait, |cur| cur.min(wait)));
+    }
+    match min_wait_secs {
+        Some(0) => 250,
+        Some(secs) => (secs.saturating_mul(1000)).min(u64::from(IDLE_WATCHDOG_MS)) as u32,
+        None => IDLE_WATCHDOG_MS,
+    }
+}
 /// Upper bound on the background gossip-propagation pass (inbox/outbox
 /// relays plus the SDK's ack waits). The pass is idempotent, so abandoning
 /// it after this bound loses nothing the retry path cannot redo.
@@ -33,6 +165,32 @@ const STUCK_PUBLISHING_THRESHOLD_SECS: i64 = 60;
 ///
 /// Returns `Err(String)` on failure or timeout (message is the rendered
 /// error, used by the corruption classifier).
+/// Events that MUST NEVER fall back to untargeted public WRITE broadcast:
+/// - NIP-59 gift wraps (`1059`)
+/// - NIP-04 legacy DMs (`4`)
+/// - Marmot MLS group messages (`445`)
+/// - NIP-37 encrypted drafts (`31234`)
+/// - NIP-29 relay-scoped group events carrying an `"h"` tag
+///
+/// Intentionally excludes NIP-78 (`30078`) because `user_prefs` publishes
+/// encrypted app preferences to the user's NIP-65 WRITE relays (`target_relays: None`).
+pub(crate) fn is_never_broadcast_publicly(event: &nostr::event::Event) -> bool {
+    matches!(
+        event.kind,
+        nostr::event::Kind::GiftWrap
+            | nostr::event::Kind::EncryptedDirectMessage
+            | nostr::event::Kind::Custom(445)
+            | nostr::event::Kind::Custom(31234)
+    ) || event.tags.iter().any(|t| t.kind() == "h")
+}
+
+/// Metadata key allowing a non-private targeted event (e.g. poll vote, GIF, DVM)
+/// to fall back to the author's WRITE relays if all hint relays are unreachable.
+pub const ALLOW_WRITE_FALLBACK: &str = "allow_write_fallback";
+/// Metadata key marking optional best-effort interop events whose terminal failure
+/// should abort quietly without surfacing error toasts or failure badges.
+pub const BEST_EFFORT_SILENT: &str = "best_effort_silent";
+
 async fn send_routed(
     client: &nostr_sdk::client::Client,
     event: &QueuedEvent,
@@ -40,11 +198,28 @@ async fn send_routed(
     skip_local_save: bool,
     send_timeout: std::time::Duration,
 ) -> std::result::Result<nostr_sdk::client::SendEventOutput, String> {
-    // Strict-target: exactly the queued relays, connecting any that are not
-    // in the pool yet. No WRITE fallback, no broadcast. A strict event with
-    // no parsable target is refused before anything is sent.
+    let never_public = is_never_broadcast_publicly(event_obj);
+    let explicitly_strict =
+        event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1");
+    let allows_fallback =
+        !never_public && event.metadata.get(ALLOW_WRITE_FALLBACK).map(String::as_str) == Some("1");
+
+    let failed_retry_urls: Vec<nostr::types::url::RelayUrl> = event
+        .relay_outcomes
+        .iter()
+        .filter_map(|(url, outcome)| {
+            matches!(outcome, RelayPublishOutcome::Failed(_))
+                .then(|| nostr::types::url::RelayUrl::parse(url).ok())
+                .flatten()
+        })
+        .collect();
+
+    // Strict-target: explicit `STRICT_TARGET`, any privacy-sensitive/group event,
+    // or any `Some(target_relays)` without `ALLOW_WRITE_FALLBACK`.
+    // No WRITE fallback, no broadcast.
     let strict_targets: Option<Vec<nostr::types::url::RelayUrl>> =
-        if event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1") {
+        if explicitly_strict || never_public || (event.target_relays.is_some() && !allows_fallback)
+        {
             let targets: Vec<nostr::types::url::RelayUrl> = event
                 .target_relays
                 .as_deref()
@@ -55,7 +230,16 @@ async fn send_routed(
             if targets.is_empty() {
                 return Err("Strict-target event has no valid target relay".to_string());
             }
-            Some(targets)
+            if !failed_retry_urls.is_empty() {
+                let narrowed: Vec<nostr::types::url::RelayUrl> = targets
+                    .iter()
+                    .filter(|t| failed_retry_urls.contains(t))
+                    .cloned()
+                    .collect();
+                Some(if narrowed.is_empty() { targets } else { narrowed })
+            } else {
+                Some(targets)
+            }
         } else {
             None
         };
@@ -68,32 +252,115 @@ async fn send_routed(
             .cloned()
             .collect();
         let mut sender = client.send_event(event_obj);
+        let mut ephemeral_guard: Option<crate::stores::relay::coverage::EphemeralGuard> = None;
         if let Some(targets) = &strict_targets {
-            crate::stores::relay::coverage::connect_ephemeral_relays(
+            let target_strs: Vec<String> = targets.iter().map(|t| t.as_str().to_string()).collect();
+            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
                 client,
-                &targets.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>(),
+                &target_strs,
             )
             .await;
-            log::info!(
-                "[PQ] Strict-target send of {} to {} relays",
-                event.event_id,
-                targets.len()
-            );
-            sender = sender.to(targets.clone());
-        } else if let Some(ref urls) = event.target_relays {
-            let pool_urls: Vec<nostr::types::url::RelayUrl> = urls
+            let connected_urls: Vec<nostr::types::url::RelayUrl> = eph
+                .connected
                 .iter()
                 .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
-                .filter(|u| current_write.contains(u))
                 .collect();
-            if pool_urls.is_empty() {
+            if connected_urls.is_empty() {
+                eph.cleanup().await;
+                return Err(nostr_sdk::error::Error::other(format!(
+                    "No strict-target relays reachable for {}",
+                    event.event_id
+                )));
+            }
+            log::info!(
+                "[PQ] Strict-target send of {} to {}/{} reachable relays",
+                event.event_id,
+                connected_urls.len(),
+                targets.len()
+            );
+            sender = sender.to(connected_urls);
+            ephemeral_guard = Some(eph);
+        } else if !failed_retry_urls.is_empty() {
+            // Selective retry (`A6`): target ONLY relays that previously failed
+            // without mutating `event.target_relays` (preserving gossip intent).
+            let missing_strs: Vec<String> = failed_retry_urls
+                .iter()
+                .filter(|u| !current_write.contains(u))
+                .map(|u| u.as_str().to_string())
+                .collect();
+            let mut send_urls: Vec<nostr::types::url::RelayUrl> = failed_retry_urls
+                .iter()
+                .filter(|u| current_write.contains(u))
+                .cloned()
+                .collect();
+            if !missing_strs.is_empty() {
+                let eph =
+                    crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                        client,
+                        &missing_strs,
+                    )
+                    .await;
+                for u in &eph.connected {
+                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u)
+                        && !send_urls.contains(&parsed)
+                    {
+                        send_urls.push(parsed);
+                    }
+                }
+                ephemeral_guard = Some(eph);
+            }
+            if send_urls.is_empty() {
                 if current_write.is_empty() {
                     sender = sender.broadcast();
                 } else {
                     sender = sender.to(current_write);
                 }
             } else {
-                sender = sender.to(pool_urls);
+                log::info!(
+                    "[PQ] Retrying {} on {} previously failed relay(s)",
+                    event.event_id,
+                    send_urls.len()
+                );
+                sender = sender.to(send_urls);
+            }
+        } else if let Some(ref urls) = event.target_relays {
+            let parsed_targets: Vec<nostr::types::url::RelayUrl> = urls
+                .iter()
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            let missing_strs: Vec<String> = parsed_targets
+                .iter()
+                .filter(|u| !current_write.contains(u))
+                .map(|u| u.as_str().to_string())
+                .collect();
+            let mut send_urls: Vec<nostr::types::url::RelayUrl> = parsed_targets
+                .into_iter()
+                .filter(|u| current_write.contains(u))
+                .collect();
+            if !missing_strs.is_empty() {
+                let eph =
+                    crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                        client,
+                        &missing_strs,
+                    )
+                    .await;
+                for u in &eph.connected {
+                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u)
+                        && !send_urls.contains(&parsed)
+                    {
+                        send_urls.push(parsed);
+                    }
+                }
+                ephemeral_guard = Some(eph);
+            }
+            if send_urls.is_empty() {
+                if current_write.is_empty() {
+                    sender = sender.broadcast();
+                } else {
+                    sender = sender.to(current_write);
+                }
+            } else {
+                sender = sender.to(send_urls);
             }
         } else if current_write.is_empty() {
             // No WRITE relays: plain send resolves URLs via gossip routing.
@@ -112,7 +379,11 @@ async fn send_routed(
         if skip_local_save {
             sender = sender.save_into_database(false);
         }
-        sender.ok_timeout(send_timeout).await
+        let send_res = sender.ok_timeout(send_timeout).await;
+        if let Some(eph) = ephemeral_guard {
+            eph.cleanup().await;
+        }
+        send_res
     };
     match crate::platform::future::with_timeout_ms(inner, (SEND_TIMEOUT_SECS * 1000) as u32).await {
         Ok(result) => result.map_err(|e| e.to_string()),
@@ -204,6 +475,7 @@ impl Drop for ProcessingGuard {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
         PROCESSING_LOCK.store(false, Ordering::SeqCst);
+        notify_queue_state_changed();
         log::debug!("ProcessingGuard dropped, lock released");
     }
 }
@@ -217,22 +489,39 @@ pub fn start_publish_queue_processor() {
         log::debug!("Publish queue processor already running");
         return;
     }
-    // One loop on every platform: a pass, then the interval, on a task that
-    // outlives whatever scope started it. (The web build used to wait the
-    // interval before its first pass, and ran on a scope-bound task.)
-    dioxus_core::spawn_forever(async {
+    let my_gen = PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // Event-driven loop on every platform: runs a pass immediately, then sleeps
+    // until either `notify_queue()` wakes it (on enqueue / connectivity change)
+    // or the earliest retry backoff / idle watchdog expires.
+    dioxus_core::spawn_forever(async move {
+        use futures::FutureExt;
         loop {
-            if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
-                log::info!("Publish queue processor stopped");
+            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
+                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                log::info!("Publish queue processor (gen {my_gen}) stopped");
                 break;
             }
             if let Err(e) = process_once_guarded().await {
                 log::error!("Publish queue processor error: {}", e);
             }
-            crate::platform::timer::sleep_ms(2_000).await;
+            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
+                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                log::info!("Publish queue processor (gen {my_gen}) stopped");
+                break;
+            }
+            let delay_ms = next_wakeup_delay_ms();
+            let notified = QUEUE_NOTIFY.notified().fuse();
+            let timer = crate::platform::timer::sleep_ms(delay_ms).fuse();
+            futures::pin_mut!(notified, timer);
+            futures::select! {
+                _ = notified => {}
+                _ = timer => {}
+            }
         }
     });
-    log::info!("Started publish queue processor");
+    log::info!("Started event-driven publish queue processor (gen {my_gen})");
 }
 
 pub async fn process_once_guarded() -> Result<(), String> {
@@ -262,15 +551,38 @@ pub async fn process_once_guarded() -> Result<(), String> {
 }
 
 pub async fn process_once() -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     recover_stuck_publishing().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
+    // Skip network dispatch while offline so retries aren't burned while
+    // disconnected; `online_status` calls `notify_queue()` upon reconnect.
+    if !*crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+        return Ok(());
+    }
+
+    let now_secs = crate::platform::timestamp::now_secs();
     let pending: Vec<QueuedEvent> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
             .iter()
-            .filter(|e| matches!(e.status, QueueEventStatus::Pending))
+            .filter(|e| {
+                if !matches!(e.status, QueueEventStatus::Pending) {
+                    return false;
+                }
+                if e.retry_count > 0
+                    && let Some(last) = e.last_retry_at {
+                        let due = last.saturating_add(retry_backoff_secs(e.retry_count));
+                        if now_secs < due {
+                            return false;
+                        }
+                    }
+                true
+            })
             .take(MAX_EVENTS_PER_CYCLE)
             .cloned()
             .collect()
@@ -278,14 +590,30 @@ pub async fn process_once() -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
+    if *crate::stores::nostr_client::HAS_SIGNER.peek() {
+        crate::stores::relay::wait_for_user_relays(
+            std::time::Duration::from_secs(8),
+            "publish_queue::process_once",
+        )
+        .await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+    }
     log::info!("Processing {} pending publish queue events", pending.len());
     let client = crate::stores::nostr_client::get_client()
         .ok_or("Client not initialized for publish queue")?;
     crate::stores::relay::connection::ensure_relays_ready(&client).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
     let send_timeout = std::time::Duration::from_secs(SEND_TIMEOUT_SECS);
 
     for event in pending {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
         log::debug!("[PQ] setting event {} to Publishing", event.event_id);
         set_status(&event.id, QueueEventStatus::Publishing).await;
         set_metadata(
@@ -294,6 +622,9 @@ pub async fn process_once() -> Result<(), String> {
             &chrono::Utc::now().timestamp().to_string(),
         )
         .await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
 
         let event_obj: nostr::event::Event = match serde_json::from_str(&event.event_json) {
             Ok(e) => e,
@@ -302,63 +633,83 @@ pub async fn process_once() -> Result<(), String> {
                 log::error!("{}", msg);
                 set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() })
                     .await;
+                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg), session_gen);
                 continue;
             }
         };
 
-        // A gift wrap names its recipient in its `p` tag. One queued without
-        // explicit target relays would be broadcast to every write relay,
-        // telling each of them who is talking to whom. It is never sent:
-        // callers resolve the recipient's inbox relays and target them
-        // (`enqueue_targeted`).
-        if event_obj.kind == nostr::event::Kind::GiftWrap && event.target_relays.is_none() {
-            let msg = "Gift wrap queued without target relays; not broadcast (recipient                        inbox relays could not be resolved)"
-                .to_string();
+        // Private/group events (NIP-59 gift wraps, NIP-04 DMs, Marmot MLS
+        // kind 445, NIP-37 drafts, NIP-29 `h`-tagged events) must never be
+        // broadcast to general WRITE relays when queued without explicit targets.
+        if is_never_broadcast_publicly(&event_obj)
+            && event.target_relays.as_ref().is_none_or(|r| r.is_empty())
+        {
+            let msg = format!(
+                "Private/scoped event (kind {}) queued without target relays; refusing public broadcast",
+                event_obj.kind.as_u16()
+            );
             log::error!("[PQ] {} ({})", msg, event.event_id);
             set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
+            notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
             super::push_notice(super::PublishNotice::Failed {
-                label: "Private message".to_string(),
+                label: "Private event".to_string(),
                 error: msg,
             });
             continue;
         }
 
-        // First attempt with the SDK defaults (event saved into the local
-        // DB before broadcasting). Corruption-class failures escalate below.
-        let mut result = send_routed(&client, &event, &event_obj, false, send_timeout).await;
+        // E8: Always send with `save_into_database(false)` so an unaccepted or
+        // terminally rejected replaceable event never overwrites prior local
+        // SQLite/NDB rows before at least one relay returns `OK true`.
+        let result = send_routed(&client, &event, &event_obj, true, send_timeout).await;
+        if let Err(msg) = &result
+            && crate::utils::db_corruption::is_corruption_error(msg)
+        {
+            schedule_corruption_recovery(msg).await;
+        }
 
-        // Corruption escalation ladder: the SDK runs `database().save_event`
-        // and `gossip.store().process` BEFORE contacting relays and
-        // propagates their errors, so a corrupt local cache write would
-        // otherwise hold every broadcast hostage (reactions enqueue fine
-        // but never reach a relay). Retry once without the local save; if
-        // the corruption failure persists it is the gossip store (not
-        // skippable per-call) — schedule a cache rebuild + reload.
-        if let Err(msg) = &result {
-            if crate::utils::db_corruption::is_corruption_error(msg) {
-                log::warn!(
-                    "[PQ] corruption-class failure for {}: {} — retrying without local DB save",
-                    event.event_id,
-                    msg
-                );
-                result = send_routed(&client, &event, &event_obj, true, send_timeout).await;
-                if let Err(retry_msg) = &result {
-                    if crate::utils::db_corruption::is_corruption_error(retry_msg) {
-                        schedule_corruption_recovery(retry_msg).await;
-                    }
-                }
-            }
+        if !crate::stores::auth_store::session_current(session_gen) {
+            log::debug!(
+                "[PQ] Session changed while publishing {}; skipping post-send queue updates",
+                event.event_id
+            );
+            return Ok(());
         }
 
         match result {
             Ok(output) => {
-                let success_count = output.success.len();
-                let fail_count = output.failed.len();
-                // No relay accepted the event — including the case where no
-                // relay was attempted at all (0/0), which must never be
-                // recorded as a successful publish.
-                if success_count == 0 {
-                    for (relay, err) in &output.failed {
+                let mut merged_outcomes = event.relay_outcomes.clone();
+                let mut any_transient = false;
+                let mut attempt_accepted = 0usize;
+
+                for relay in output.success.keys() {
+                    merged_outcomes.insert(relay.to_string(), RelayPublishOutcome::Accepted);
+                    attempt_accepted += 1;
+                }
+                for (relay, err) in &output.failed {
+                    let kind = classify_publish_error(err);
+                    if kind == PublishFailureKind::Duplicate {
+                        merged_outcomes.insert(relay.to_string(), RelayPublishOutcome::Accepted);
+                        attempt_accepted += 1;
+                        log::info!(
+                            "Event {} already stored on {} (duplicate OK)",
+                            event.event_id,
+                            relay
+                        );
+                    } else {
+                        merged_outcomes.insert(
+                            relay.to_string(),
+                            RelayPublishOutcome::Failed(err.clone()),
+                        );
+                        if kind == PublishFailureKind::RateLimited {
+                            crate::stores::relay::refusal::record_rate_limit(
+                                relay,
+                                crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                            );
+                            any_transient = true;
+                        } else if kind == PublishFailureKind::Transient {
+                            any_transient = true;
+                        }
                         log::warn!(
                             "Event {} rejected by {}: {}",
                             event.event_id,
@@ -366,37 +717,84 @@ pub async fn process_once() -> Result<(), String> {
                             err
                         );
                     }
+                }
+                set_relay_outcomes(&event.id, merged_outcomes.clone()).await;
+
+                let accepted_relays: Vec<String> = merged_outcomes
+                    .iter()
+                    .filter(|(_, outcome)| matches!(outcome, RelayPublishOutcome::Accepted))
+                    .map(|(url, _)| url.clone())
+                    .collect();
+                let failed_relays_count = merged_outcomes
+                    .values()
+                    .filter(|o| matches!(o, RelayPublishOutcome::Failed(_)))
+                    .count();
+
+                // E11: If no relay accepted on this attempt (0/0 or all attempted
+                // relays failed), delegate to `handle_failure` so transient
+                // failures back off & retry and permanent/exhausted failures
+                // preserve prior `PartialFailure` or mark terminal failure.
+                if accepted_relays.is_empty() || attempt_accepted == 0 {
                     let first_err = output
                         .failed
                         .values()
                         .next()
                         .cloned()
                         .unwrap_or_else(|| "No relay accepted the event".to_string());
-                    handle_failure(&event, &first_err).await;
+                    let failure_kind = if !any_transient && !output.failed.is_empty() {
+                        classify_publish_error(&first_err)
+                    } else {
+                        PublishFailureKind::Transient
+                    };
+                    handle_failure(&event, &first_err, failure_kind, session_gen).await;
                 } else {
-                    if fail_count > 0 {
+                    // E8: Persist locally ONLY after at least one relay returned OK.
+                    if let Err(db_err) = client.database().save_event(&event_obj).await {
+                        let msg = db_err.to_string();
                         log::warn!(
-                            "Event {} partial: {}/{} relays",
+                            "[PQ] Post-OK local DB save failed for {}: {}",
                             event.event_id,
-                            success_count,
-                            success_count + fail_count
+                            msg
+                        );
+                        if crate::utils::db_corruption::is_corruption_error(&msg) {
+                            schedule_corruption_recovery(&msg).await;
+                        }
+                    }
+                    let is_partial = failed_relays_count > 0;
+                    if is_partial {
+                        log::warn!(
+                            "Event {} partial: {}/{} relays accepted",
+                            event.event_id,
+                            accepted_relays.len(),
+                            accepted_relays.len() + failed_relays_count
                         );
                     } else {
                         log::info!(
                             "Event {} published to {} relays",
                             event.event_id,
-                            success_count
+                            accepted_relays.len()
                         );
                     }
 
-                    let has_p_tags = event_obj.tags.public_keys().next().is_some();
-                    let needs_gossip = has_p_tags && event.target_relays.is_none();
+                    let succeeded_write_relays: std::collections::HashSet<String> = accepted_relays
+                        .iter()
+                        .map(|u| crate::utils::relay::normalize_known_relay_url(u))
+                        .collect();
+                    let needs_gossip =
+                        event.target_relays.is_none() && should_gossip_propagate(&event_obj);
 
-                    set_status(&event.id, QueueEventStatus::Success).await;
+                    let final_status = if is_partial {
+                        QueueEventStatus::PartialFailure
+                    } else {
+                        QueueEventStatus::Success
+                    };
+                    set_status(&event.id, final_status).await;
+                    crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
+                    notify_dm_wrap_outcome(&event, true, accepted_relays, None, session_gen);
 
                     if needs_gossip {
                         log::info!(
-                            "[PQ] Event {} has p-tags, scheduling background gossip propagation",
+                            "[PQ] Event {} qualifies for background gossip propagation",
                             event.event_id
                         );
                         set_metadata(&event.id, "gossip_propagation", "pending").await;
@@ -407,16 +805,24 @@ pub async fn process_once() -> Result<(), String> {
                             &auto_remove_ts.to_string(),
                         )
                         .await;
-                        spawn_gossip_task(event_obj, event.id.clone());
+                        spawn_gossip_task(
+                            event_obj,
+                            event.id.clone(),
+                            succeeded_write_relays,
+                            session_gen,
+                        );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
-                        schedule_auto_remove(&event.id, 30);
+                        // Give partial failures a 10-minute TTL so users can
+                        // inspect or retry failed relays without leaking entries.
+                        schedule_auto_remove(&event.id, if is_partial { 600 } else { 30 });
                     }
                 }
             }
             Err(msg) => {
                 log::error!("Event {} send_event failed: {}", event.event_id, msg);
-                handle_failure(&event, &msg).await;
+                let kind = classify_publish_error(&msg);
+                handle_failure(&event, &msg, kind, session_gen).await;
             }
         }
     }
@@ -425,7 +831,7 @@ pub async fn process_once() -> Result<(), String> {
 
 async fn recover_stuck_publishing() {
     let stuck_ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         let now_ts = chrono::Utc::now().timestamp();
         queue
             .events()
@@ -453,18 +859,56 @@ async fn recover_stuck_publishing() {
     }
 }
 
+/// Kind-aware gossip routing predicate: determines whether an event carrying
+/// `p` tags should be gossip-propagated to tagged users' NIP-65 inbox relays.
+///
+/// Personal lists, preferences, drafts, wallet/private events, and NIP-29
+/// group-scoped (`h`-tag) events MUST NEVER be broadcast to tagged users'
+/// inbox relays.
+fn should_gossip_propagate(event: &nostr::event::Event) -> bool {
+    if event.tags.public_keys().next().is_none() {
+        return false;
+    }
+    // NIP-29 group-scoped events belong only on their host group relay.
+    if event.tags.iter().any(|t| t.kind() == "h") {
+        return false;
+    }
+    match event.kind.as_u16() {
+        // Contacts, mute lists, pin lists, relay lists, bookmarks, private storage
+        3 | 10_000 | 10_001 | 10_002 | 10_003 | 10_004 | 10_005 | 10_006 | 10_007 | 10_009
+        | 10_012 | 10_013 | 10_015 | 10_019 | 10_030 | 10_050 | 10_063 | 10_086 | 10_087
+        | 10_088 | 10_089 | 30_000..=30_005 | 30_078 | 31_234 => false,
+        // Private DMs / gift wraps / seals / Cashu wallet & tokens / MLS
+        4 | 13 | 443 | 445 | 1_059 | 7_375 | 7_376 | 17_375 => false,
+        _ => true,
+    }
+}
+
 /// One task on every platform, and one that outlives the scope that
 /// queued the event and reports a panic instead of losing it.
-fn spawn_gossip_task(event_obj: nostr::event::Event, queue_id: String) {
+fn spawn_gossip_task(
+    event_obj: nostr::event::Event,
+    queue_id: String,
+    already_succeeded: std::collections::HashSet<String>,
+    session_gen: u64,
+) {
     crate::platform::spawn::spawn_forever_catch_unwind(
         "publish queue gossip propagation",
         async move {
-            propagate_via_gossip(&event_obj, &queue_id).await;
+            propagate_via_gossip(&event_obj, &queue_id, &already_succeeded, session_gen).await;
         },
     );
 }
 
-async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
+async fn propagate_via_gossip(
+    event_obj: &nostr::event::Event,
+    queue_id: &str,
+    already_succeeded: &std::collections::HashSet<String>,
+    session_gen: u64,
+) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let client = match crate::stores::nostr_client::get_client() {
         Some(c) => c,
         None => {
@@ -474,7 +918,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
             );
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_error", "client unavailable").await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
     };
@@ -484,16 +928,81 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
         event_obj.id.to_hex()
     );
 
-    // Bounded: an unresponsive relay must not pin this task forever. The
-    // pass re-sends to the WRITE relays as well (the SDK's gossip routing
-    // includes them); that duplicate is idempotent.
+    // Combine explicit outbox/hint targets (`plan_publish_relays`) while
+    // excluding relays that already accepted the event during the primary write pass.
+    let planned_urls: Vec<String> =
+        crate::stores::relay::hints::plan_publish_relays(&client, event_obj)
+            .await
+            .into_iter()
+            .filter(|u| {
+                let norm = crate::utils::relay::normalize_known_relay_url(u);
+                !already_succeeded.contains(&norm)
+            })
+            .collect();
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    if planned_urls.is_empty() {
+        log::debug!(
+            "[PQ] Gossip propagation for {}: all planned relays already succeeded",
+            event_obj.id.to_hex()
+        );
+        set_metadata(queue_id, "gossip_propagation", "done").await;
+        schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
+        return;
+    }
+    let ephemeral =
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &planned_urls,
+        )
+        .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        ephemeral.cleanup().await;
+        return;
+    }
     let propagated = crate::platform::future::with_timeout_ms(
-        async { client.send_event(event_obj).await },
+        async {
+            let all_relays = client.relays().all().await;
+            let targets: Vec<nostr::types::url::RelayUrl> = ephemeral
+                .connected
+                .iter()
+                .filter(|u| {
+                    let norm = crate::utils::relay::normalize_known_relay_url(u);
+                    !already_succeeded.contains(&norm)
+                })
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .filter(|u| !crate::stores::relay::refusal::is_rate_limited(u))
+                .filter(|u| {
+                    all_relays
+                        .get(u)
+                        .is_some_and(|r| r.capabilities().load().can_write())
+                })
+                .collect();
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            client
+                .send_event(event_obj)
+                .to(targets)
+                .save_into_database(false)
+                .await
+                .map(Some)
+        },
         (GOSSIP_PROPAGATION_TIMEOUT_SECS * 1000) as u32,
     )
     .await;
+    ephemeral.cleanup().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let output = match propagated {
-        Ok(Ok(output)) => output,
+        Ok(Ok(Some(output))) => output,
+        Ok(Ok(None)) => {
+            set_metadata(queue_id, "gossip_propagation", "done").await;
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
+            return;
+        }
         Ok(Err(e)) => {
             log::warn!(
                 "[PQ] Gossip propagation failed for {}: {}",
@@ -503,7 +1012,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_fail_count", "all").await;
             set_metadata(queue_id, "gossip_error", &e.to_string()).await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
         Err(_) => {
@@ -515,7 +1024,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_fail_count", "all").await;
             set_metadata(queue_id, "gossip_error", "timed out").await;
-            schedule_auto_remove(queue_id, 30);
+            schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
             return;
         }
     };
@@ -535,18 +1044,27 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
     set_metadata(queue_id, "gossip_success_relays", &success_urls.join(",")).await;
     set_metadata(queue_id, "gossip_fail_count", &fail_count.to_string()).await;
 
-    schedule_auto_remove(queue_id, 30);
+    schedule_auto_remove(queue_id, auto_remove_delay_for(queue_id));
 }
 
 pub fn resume_gossip_propagation() {
-    spawn(async move {
+    let session_gen = crate::stores::auth_store::session_generation();
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_resume_gossip", async move {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         let events: Vec<QueuedEvent> = {
-            let queue = PUBLISH_QUEUE.read();
+            let queue = PUBLISH_QUEUE.resolve();
             queue
                 .events()
                 .read()
                 .iter()
-                .filter(|e| matches!(e.status, QueueEventStatus::Success))
+                .filter(|e| {
+                    matches!(
+                        e.status,
+                        QueueEventStatus::Success | QueueEventStatus::PartialFailure
+                    )
+                })
                 .cloned()
                 .collect()
         };
@@ -554,6 +1072,9 @@ pub fn resume_gossip_propagation() {
         let now_ts = chrono::Utc::now().timestamp();
 
         for event in events {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             let gossip_state = event
                 .metadata
                 .get("gossip_propagation")
@@ -575,27 +1096,35 @@ pub fn resume_gossip_propagation() {
                             }
                         };
 
-                    if event_obj.tags.public_keys().next().is_some() {
+                    if should_gossip_propagate(&event_obj) {
                         log::info!(
                             "[PQ] Resuming gossip propagation for event {}",
                             event.event_id
                         );
-                        spawn_gossip_task(event_obj, event.id.clone());
+                        spawn_gossip_task(
+                            event_obj,
+                            event.id.clone(),
+                            std::collections::HashSet::new(),
+                            session_gen,
+                        );
                     } else {
                         set_metadata(&event.id, "gossip_propagation", "skipped").await;
-                        schedule_auto_remove(&event.id, 30);
+                        schedule_auto_remove(&event.id, auto_remove_delay_for(&event.id));
                     }
                 }
                 "done" | "skipped" => {
-                    if let Some(ts_str) = event.metadata.get("auto_remove_after") {
-                        if let Ok(ts) = ts_str.parse::<i64>() {
-                            if now_ts >= ts {
-                                deque(&event.id).await;
-                                continue;
-                            }
+                    let remaining_delay = if let Some(ts_str) = event.metadata.get("auto_remove_after")
+                        && let Ok(ts) = ts_str.parse::<i64>()
+                    {
+                        if now_ts >= ts {
+                            deque(&event.id).await;
+                            continue;
                         }
-                    }
-                    schedule_auto_remove(&event.id, 30);
+                        (ts - now_ts) as u64
+                    } else {
+                        auto_remove_delay_for(&event.id)
+                    };
+                    schedule_auto_remove(&event.id, remaining_delay);
                 }
                 _ => {
                     deque(&event.id).await;
@@ -605,14 +1134,98 @@ pub fn resume_gossip_propagation() {
     });
 }
 
-async fn handle_failure(event: &QueuedEvent, error: &str) {
+async fn handle_failure(
+    event: &QueuedEvent,
+    error: &str,
+    kind: PublishFailureKind,
+    session_gen: u64,
+) {
+    let has_prior_accepted = event
+        .relay_outcomes
+        .values()
+        .any(|o| matches!(o, RelayPublishOutcome::Accepted));
+    if kind == PublishFailureKind::Duplicate {
+        set_status(&event.id, QueueEventStatus::Success).await;
+        notify_dm_wrap_outcome(event, true, Vec::new(), None, session_gen);
+        schedule_auto_remove(&event.id, 30);
+        return;
+    }
+    let best_effort_silent = event
+        .metadata
+        .get(BEST_EFFORT_SILENT)
+        .map(String::as_str)
+        == Some("1");
+    if kind == PublishFailureKind::Permanent {
+        if has_prior_accepted {
+            log::warn!(
+                "Event {} retry permanently rejected on remaining relay(s) ({}); preserving PartialFailure",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::PartialFailure).await;
+            schedule_auto_remove(&event.id, 600);
+            return;
+        }
+        if best_effort_silent {
+            log::debug!(
+                "Best-effort silent event {} rejected by relay(s) ({}); aborting quietly",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::Aborted).await;
+            schedule_auto_remove(&event.id, 5);
+            return;
+        }
+        log::error!(
+            "Event {} permanently rejected by relay(s): {}",
+            event.event_id,
+            error
+        );
+        crate::stores::replaceable_publish::forget_failed_publish(&event.event_id);
+        set_status(
+            &event.id,
+            QueueEventStatus::Failed {
+                error: error.to_string(),
+            },
+        )
+        .await;
+        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
+        if is_user_facing(&event.event_type) {
+            super::push_notice(super::PublishNotice::Failed {
+                label: event_type_label(&event.event_type),
+                error: error.to_string(),
+            });
+        }
+        return;
+    }
     let new_retry = event.retry_count + 1;
     if new_retry >= event.max_retries {
+        if has_prior_accepted {
+            log::warn!(
+                "Event {} retry exhausted on remaining relay(s) ({}); preserving PartialFailure",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::PartialFailure).await;
+            schedule_auto_remove(&event.id, 600);
+            return;
+        }
+        if best_effort_silent {
+            log::debug!(
+                "Best-effort silent event {} exhausted retries ({}); aborting quietly",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::Aborted).await;
+            schedule_auto_remove(&event.id, 5);
+            return;
+        }
         log::error!(
             "Event {} exceeded max retries ({})",
             event.event_id,
             event.max_retries
         );
+        crate::stores::replaceable_publish::forget_failed_publish(&event.event_id);
         set_status(
             &event.id,
             QueueEventStatus::MaxRetriesExceeded {
@@ -620,6 +1233,7 @@ async fn handle_failure(event: &QueuedEvent, error: &str) {
             },
         )
         .await;
+        notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
         // Enqueue-time success hides relay-side failures from the UI, so a
         // terminal failure of a user-facing action is surfaced as a toast.
         if is_user_facing(&event.event_type) {
@@ -630,22 +1244,22 @@ async fn handle_failure(event: &QueuedEvent, error: &str) {
         }
     } else {
         log::warn!(
-            "Event {} publish failed (retry {}/{}): {}",
+            "Event {} publish failed (retry {}/{}, backoff {}s): {}",
             event.event_id,
             new_retry,
             event.max_retries,
+            retry_backoff_secs(new_retry),
             error
         );
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(queued) = events_guard.iter_mut().find(|e| e.id == event.id) {
             queued.retry_count = new_retry;
             queued.status = QueueEventStatus::Pending;
-            queued.last_retry_at = Some(chrono::Utc::now().timestamp() as u64);
+            queued.last_retry_at = Some(crate::platform::timestamp::now_secs());
             let updated = queued.clone();
             drop(events_guard);
-            drop(queue);
             let _ = persistence::update_queued_event(&updated).await;
         }
     }
@@ -676,38 +1290,94 @@ fn event_type_label(event_type: &QueueEventType) -> String {
 }
 
 async fn set_status(id: &str, status: QueueEventStatus) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     let mut events = queue.events();
     let mut events_guard = events.write();
     if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
         event.status = status.clone();
         let updated = event.clone();
         drop(events_guard);
-        drop(queue);
+        notify_queue_state_changed();
         let _ = persistence::update_queued_event(&updated).await;
     }
 }
 
+async fn set_relay_outcomes(
+    id: &str,
+    outcomes: std::collections::HashMap<String, RelayPublishOutcome>,
+) {
+    let queue = PUBLISH_QUEUE.resolve();
+    let mut events = queue.events();
+    let mut events_guard = events.write();
+    if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
+        event.relay_outcomes = outcomes;
+        let updated = event.clone();
+        drop(events_guard);
+        let _ = persistence::update_queued_event(&updated).await;
+    }
+}
+
+fn notify_dm_wrap_outcome(
+    event: &QueuedEvent,
+    succeeded: bool,
+    accepted_relays: Vec<String>,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    let Some(rumor_hex) = event.metadata.get("dm_rumor_id") else {
+        return;
+    };
+    let Ok(rumor_id) = nostr::event::EventId::from_hex(rumor_hex) else {
+        return;
+    };
+    let is_recipient_wrap = event
+        .metadata
+        .get("dm_wrap_role")
+        .map(String::as_str)
+        == Some("recipient");
+    crate::stores::dms::record_wrap_delivery_outcome(
+        rumor_id,
+        event.event_id.clone(),
+        is_recipient_wrap,
+        succeeded,
+        accepted_relays,
+        error,
+        session_gen,
+    );
+}
+
 async fn set_metadata(id: &str, key: &str, value: &str) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     let mut events = queue.events();
     let mut events_guard = events.write();
     if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
         event.metadata.insert(key.to_string(), value.to_string());
         let updated = event.clone();
         drop(events_guard);
-        drop(queue);
         let _ = persistence::update_queued_event(&updated).await;
     }
 }
 
+/// Preserve the 10-minute inspection/retry window for `PartialFailure` entries
+/// when background gossip propagation finishes.
+fn auto_remove_delay_for(id: &str) -> u64 {
+    let queue = PUBLISH_QUEUE.resolve();
+    let is_partial = queue
+        .events()
+        .read()
+        .iter()
+        .find(|e| e.id == id)
+        .is_some_and(|e| matches!(e.status, QueueEventStatus::PartialFailure));
+    if is_partial { 600 } else { 30 }
+}
+
 fn schedule_auto_remove(id: &str, delay_secs: u64) {
     let id = id.to_string();
+    let session_gen = crate::stores::auth_store::session_generation();
     let auto_remove_ts = chrono::Utc::now().timestamp() + delay_secs as i64;
-    let _ = auto_remove_ts;
 
     {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -717,27 +1387,156 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
             );
             let updated = event.clone();
             drop(events_guard);
-            drop(queue);
-            spawn(async move {
-                let _ = persistence::update_queued_event(&updated).await;
-            });
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "publish_queue_auto_remove_persist",
+                async move {
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    let _ = persistence::update_queued_event(&updated).await;
+                },
+            );
         }
     }
 
-    dioxus_core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_auto_remove", async move {
         crate::platform::timer::sleep_ms((delay_secs * 1000) as u32).await;
-        deque(&id).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        // Re-check before removing: a retried entry that moved back to
+        // `Pending`/`Publishing`/`Failed` or had its TTL extended must NEVER
+        // be deleted by a stale auto-remove timer.
+        let now_ts = chrono::Utc::now().timestamp();
+        let still_removable = {
+            let queue = PUBLISH_QUEUE.resolve();
+            queue.events().read().iter().find(|e| e.id == id).is_some_and(|e| {
+                let removable_status = matches!(
+                    e.status,
+                    QueueEventStatus::Success
+                        | QueueEventStatus::PartialFailure
+                        | QueueEventStatus::Aborted
+                );
+                let deadline_passed = e
+                    .metadata
+                    .get("auto_remove_after")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|ts| now_ts >= ts)
+                    .unwrap_or(true);
+                removable_status && deadline_passed
+            })
+        };
+        if still_removable {
+            deque(&id).await;
+        }
     });
 }
 
 pub async fn deque(id: &str) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     queue.events().write().retain(|e| e.id != id);
-    drop(queue);
     let _ = persistence::remove_queued_event(id).await;
 }
 
 pub fn stop_processor() {
     use std::sync::atomic::Ordering;
+    PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst);
     PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
+    notify_queue();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_nip01_machine_readable_prefixes() {
+        assert_eq!(
+            classify_publish_error("duplicate: already have this event"),
+            PublishFailureKind::Duplicate
+        );
+        assert_eq!(
+            classify_publish_error("invalid: bad signature"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("blocked: pubkey banned"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("pow: difficulty 10 is less than 20"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("restricted: members only"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("rate-limited: slow down"),
+            PublishFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_publish_error("auth-required: please auth"),
+            PublishFailureKind::Transient
+        );
+        assert_eq!(
+            classify_publish_error("Send timed out after 20s"),
+            PublishFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn exponential_backoff_grows_and_caps() {
+        assert_eq!(retry_backoff_secs(0), 0);
+        assert_eq!(retry_backoff_secs(1), 2);
+        assert_eq!(retry_backoff_secs(2), 4);
+        assert_eq!(retry_backoff_secs(3), 8);
+        assert_eq!(retry_backoff_secs(4), 16);
+        assert_eq!(retry_backoff_secs(10), MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn should_gossip_propagate_blocks_private_lists_and_nip29_groups() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+        use nostr::key::Keys;
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Kind 1 with no `p` tags -> no gossip targets.
+        let plain_note = EventBuilder::new(Kind::TextNote, "no mentions")
+            .finalize(&alice)
+            .unwrap();
+        assert!(!should_gossip_propagate(&plain_note));
+
+        // Kind 1 mentioning Bob -> SHOULD gossip-propagate.
+        let reply_note = EventBuilder::new(Kind::TextNote, "hi bob")
+            .tag(Tag::public_key(bob.public_key()))
+            .finalize(&alice)
+            .unwrap();
+        assert!(should_gossip_propagate(&reply_note));
+
+        // NIP-29 group-scoped event (`h` tag) with `p` tag -> MUST NOT gossip-propagate.
+        let group_msg = EventBuilder::new(Kind::Custom(9), "group chat")
+            .tag(Tag::custom("h", ["my-group"]))
+            .tag(Tag::public_key(bob.public_key()))
+            .finalize(&alice)
+            .unwrap();
+        assert!(!should_gossip_propagate(&group_msg));
+
+        // Personal lists, NIP-78 prefs, NIP-37 drafts, private DMs/MLS/Cashu -> MUST NOT propagate.
+        for suppressed_kind in [
+            3u16, 4, 13, 443, 445, 1_059, 7_375, 10_000, 10_002, 10_050, 17_375, 30_000, 30_078,
+            31_234,
+        ] {
+            let ev = EventBuilder::new(Kind::from(suppressed_kind), "private")
+                .tag(Tag::public_key(bob.public_key()))
+                .finalize(&alice)
+                .unwrap();
+            assert!(
+                !should_gossip_propagate(&ev),
+                "kind {suppressed_kind} must never gossip-propagate to tagged users' relays"
+            );
+        }
+    }
 }

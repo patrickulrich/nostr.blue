@@ -7,9 +7,9 @@ use nostr::key::PublicKey;
 use std::cell::Cell;
 use std::rc::Rc;
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
@@ -227,7 +227,8 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     button {
-                        class: if *p2pk_enabled.read() { "w-12 h-6 rounded-full bg-blue-500 relative transition-colors" } else { "w-12 h-6 rounded-full bg-gray-300 dark:bg-gray-600 relative transition-colors" },
+                        r#type: "button",
+                        class: if *p2pk_enabled.read() { "w-12 h-6 rounded-full bg-blue-500 relative transition-colors cursor-pointer" } else { "w-12 h-6 rounded-full bg-muted border border-border relative transition-colors cursor-pointer" },
                         onclick: move |_| {
                             let current = *p2pk_enabled.read();
                             p2pk_enabled.set(!current);
@@ -248,10 +249,11 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                             }
                         }
                         button {
+                            r#type: "button",
                             role: "switch",
                             aria_checked: if *p2bk_enabled.read() { "true" } else { "false" },
                             aria_label: "Toggle P2BK privacy",
-                            class: if *p2bk_enabled.read() { "w-12 h-6 rounded-full bg-purple-500 relative transition-colors" } else { "w-12 h-6 rounded-full bg-gray-300 dark:bg-gray-600 relative transition-colors" },
+                            class: if *p2bk_enabled.read() { "w-12 h-6 rounded-full bg-violet-500 relative transition-colors cursor-pointer" } else { "w-12 h-6 rounded-full bg-muted border border-border relative transition-colors cursor-pointer" },
                             onclick: move |_| {
                                 let current = *p2bk_enabled.read();
                                 p2bk_enabled.set(!current);
@@ -305,11 +307,11 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "⚠️" }
+                            AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                p { class: "text-sm text-destructive",
                                     "{msg}"
                                 }
                             }
@@ -317,23 +319,23 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(token) = token_result.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "space-y-2",
                             div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "✅" }
+                                CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                                 div { class: "flex-1",
                                     div { class: "flex items-center justify-between",
-                                        p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                        p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                             "Token created successfully!"
                                         }
                                         match *token_claimed.read() {
                                             Some(true) => rsx! {
-                                                span { class: "px-2 py-0.5 text-xs font-medium bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 rounded-full",
+                                                span { class: "px-2 py-0.5 text-xs font-medium bg-violet-500/15 text-violet-600 dark:text-violet-400 rounded-full",
                                                     "Claimed"
                                                 }
                                             },
                                             Some(false) => rsx! {
-                                                span { class: "px-2 py-0.5 text-xs font-medium bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 rounded-full animate-pulse",
+                                                span { class: "px-2 py-0.5 text-xs font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full animate-pulse",
                                                     "Pending"
                                                 }
                                             },
@@ -343,7 +345,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                 }
                             }
                             div {
-                                label { class: "block text-xs font-semibold mb-1 text-green-800 dark:text-green-200",
+                                label { class: "block text-xs font-semibold mb-1 text-emerald-700 dark:text-emerald-300",
                                     "Share this token:"
                                 }
                                 crate::components::animated_qr::AnimatedQr {
@@ -352,7 +354,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                 div { class: "flex gap-2",
                                     textarea {
                                         id: "send-token",
-                                        class: "flex-1 px-3 py-2 bg-white dark:bg-gray-900 border border-green-300 dark:border-green-700 rounded font-mono text-xs min-h-[80px]",
+                                        class: "flex-1 px-3 py-2 bg-background border border-emerald-500/40 rounded-lg font-mono text-xs min-h-[80px] text-foreground",
                                         readonly: true,
                                         value: token.clone(),
 onclick: move |_| {
@@ -422,7 +424,7 @@ onclick: move |_| {
                         div { class: "flex justify-between",
                             span { class: "text-muted-foreground", "Mint:" }
                             span { class: "font-mono text-xs truncate max-w-[200px]",
-                                {selected_mint.read().as_str()}
+                                "{selected_mint.read()}"
                             }
                         }
                         div { class: "flex justify-between",

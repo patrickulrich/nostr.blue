@@ -1,0 +1,194 @@
+//! Scruple SIP-0002 eCash payment rail (`scruple_ecash`).
+
+use crate::services::payments::coordinator::{
+    AvailableRailOption, CoordinatorPayOutcome, PaymentTarget,
+};
+use nostrblue_protocol::wallet_keys::{rail_ids, PaymentRailSpec};
+
+#[cfg(feature = "scruple")]
+use crate::services::payments::asset::AssetAmount;
+#[cfg(feature = "scruple")]
+use crate::services::payments::coordinator::RailReadiness;
+#[cfg(feature = "scruple")]
+use crate::stores::scruple::{self, ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+#[cfg(feature = "scruple")]
+use dioxus::prelude::ReadableExt;
+#[cfg(feature = "scruple")]
+use nostrblue_protocol::scruple_tips::format_scruple_auto;
+
+pub fn evaluate(
+    spec: &PaymentRailSpec,
+    target: &PaymentTarget,
+) -> Option<AvailableRailOption> {
+    #[cfg(not(feature = "scruple"))]
+    {
+        let _ = (spec, target);
+        None
+    }
+    #[cfg(feature = "scruple")]
+    {
+        let required = target.expected_grains();
+        if required == 0 {
+            return None;
+        }
+        // Recipient must accept Scruple eCash (explicit federations or SQIsign lock key).
+        let recipient_accepts = !target.recipient_scruple_federations.is_empty()
+            || target.recipient_scruple_lock_pubkey.is_some();
+        if !recipient_accepts {
+            return None;
+        }
+
+        let store = SCRUPLE_WALLET.resolve();
+        let status = store.status().read().clone();
+        if status != ScrupleWalletStatus::Ready {
+            return Some(AvailableRailOption {
+                rail_id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                short_label: spec.short_label.to_string(),
+                readiness: RailReadiness::NeedsSetup {
+                    action_label: "Open Scruple".to_string(),
+                    subtitle: "Initialize your Scruple wallet at /scruplewallet first.".to_string(),
+                },
+                selected_mint: None,
+            });
+        }
+
+        let feds = store.federations().read().clone();
+        let matching_fed = if target.recipient_scruple_federations.is_empty() {
+            feds.iter().max_by_key(|f| f.unspent_grains).cloned()
+        } else {
+            feds.iter()
+                .filter(|f| {
+                    target
+                        .recipient_scruple_federations
+                        .iter()
+                        .any(|(fid, _)| fid.eq_ignore_ascii_case(&f.federation_id))
+                })
+                .max_by_key(|f| f.unspent_grains)
+                .cloned()
+        };
+
+        let Some(best) = matching_fed else {
+            return Some(AvailableRailOption {
+                rail_id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                short_label: spec.short_label.to_string(),
+                readiness: RailReadiness::Incompatible {
+                    reason: "No shared Scruple federation joined with this recipient.".to_string(),
+                },
+                selected_mint: None,
+            });
+        };
+
+        let total_needed = required.saturating_add(best.swap_fee_grains);
+        let readiness = if required <= best.swap_fee_grains {
+            RailReadiness::Incompatible {
+                reason: format!(
+                    "Amount ({}) must exceed federation swap fee ({}).",
+                    format_scruple_auto(required),
+                    format_scruple_auto(best.swap_fee_grains)
+                ),
+            }
+        } else if best.unspent_grains >= total_needed {
+            RailReadiness::Ready {
+                balance: Some(AssetAmount::grains(best.unspent_grains)),
+                subtitle: format!(
+                    "Instant SIP-0002 eCash · swap fee {}",
+                    format_scruple_auto(best.swap_fee_grains)
+                ),
+            }
+        } else {
+            RailReadiness::InsufficientBalance {
+                balance: AssetAmount::grains(best.unspent_grains),
+                required: AssetAmount::grains(total_needed),
+                subtitle: format!(
+                    "Need {} (incl. fee), have {} in matching federation",
+                    format_scruple_auto(total_needed),
+                    format_scruple_auto(best.unspent_grains)
+                ),
+            }
+        };
+
+        Some(AvailableRailOption {
+            rail_id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            short_label: spec.short_label.to_string(),
+            readiness,
+            selected_mint: Some(best.federation_id),
+        })
+    }
+}
+
+pub async fn pay(
+    target: &PaymentTarget,
+    selected_federation: Option<&str>,
+) -> CoordinatorPayOutcome {
+    #[cfg(not(feature = "scruple"))]
+    {
+        let _ = (target, selected_federation);
+        CoordinatorPayOutcome::Failed {
+            rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+            before_publish: true,
+            reason: "Scruple eCash wallet is not enabled in this build.".to_string(),
+        }
+    }
+    #[cfg(feature = "scruple")]
+    {
+        let grains = target.expected_grains();
+        if grains == 0 {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                before_publish: true,
+                reason: "Scruple payment amount must be greater than 0 grains.".to_string(),
+            };
+        }
+        if !scruple::is_wallet_ready() {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                before_publish: true,
+                reason: "Scruple wallet is not initialized yet.".to_string(),
+            };
+        }
+
+        let explicit_fed = selected_federation.or_else(|| {
+            target
+                .recipient_scruple_federations
+                .first()
+                .map(|(fid, _)| fid.as_str())
+        });
+
+        let send_res = if let Some(ref lock_hex) = target.recipient_scruple_lock_pubkey {
+            match hex::decode(lock_hex.trim())
+                .map_err(|e| format!("Invalid recipient SQIsign pubkey: {e}"))
+                .and_then(|bytes| {
+                    let arr: [u8; nostrblue_scruple::PK_LEN] = bytes
+                        .try_into()
+                        .map_err(|_| "Recipient SQIsign pubkey must be 83 bytes".to_string())?;
+                    Ok(arr)
+                }) {
+                Ok(pk) => {
+                    scruple::send_ecash_p2pk(explicit_fed, grains, pk, 0, None, "nostr.blue order")
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            scruple::send_ecash_bearer(explicit_fed, grains, "nostr.blue order").await
+        };
+
+        match send_res {
+            Ok(sent) => CoordinatorPayOutcome::Paid {
+                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                proof_medium: "scruple_ecash".to_string(),
+                proof: sent.token,
+                reference: Some(sent.fed_id_hex),
+                fee: Some(AssetAmount::grains(sent.fee_grains)),
+            },
+            Err(reason) => CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                before_publish: true,
+                reason,
+            },
+        }
+    }
+}

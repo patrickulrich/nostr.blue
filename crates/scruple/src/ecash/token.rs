@@ -1,0 +1,186 @@
+//! Zero-network offline `scashA...` (`TokenV1`) decoding, commitment/nullifier
+//! computation, P2PK/HTLC lock inspection, and SIP-0002 §3.7 context-binding verification.
+
+#[cfg(test)]
+use scruple_cash_core::{compute_context_secret, Hash32};
+use scruple_cash_core::{
+    compute_commitment, compute_note_id, compute_nullifier, LockDescriptor, TokenV1,
+    BEARER_LOCK_HASH,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ScrupleError, ScrupleResult};
+
+/// Parsed lock descriptor on a `CompactNote`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecodedLock {
+    Bearer,
+    P2pk {
+        receiver_pk_hex: String,
+        locktime: u64,
+        refund_pk_hex: String,
+        lock_hash_hex: String,
+    },
+    Htlc {
+        htlc_digest_hex: String,
+        receiver_pk_hex: String,
+        locktime: u64,
+        refund_pk_hex: String,
+        lock_hash_hex: String,
+    },
+}
+
+/// Offline-inspected note inside a `scashA...` token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedScrupleNote {
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount_grains: u64,
+    pub secret_hex: String,
+    pub commitment_hex: String,
+    pub nullifier_hex: String,
+    pub lock_hash_hex: String,
+    pub lock: DecodedLock,
+}
+
+/// Offline-inspected `scashA...` (`TokenV1`) payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedScrupleToken {
+    pub version: u8,
+    pub suite_id: u8,
+    pub fed_id_hex: String,
+    pub gateway_url: String,
+    pub memo: String,
+    pub total_grains: u64,
+    pub notes: Vec<DecodedScrupleNote>,
+}
+
+/// Strip optional URI prefixes (`scruple://ecash/`, `scruple:ecash:`, `scash:`, etc.).
+pub fn strip_token_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("scruple://ecash/")
+        .or_else(|| trimmed.strip_prefix("scruple:ecash:"))
+        .or_else(|| trimmed.strip_prefix("scruple:"))
+        .or_else(|| trimmed.strip_prefix("ecash:"))
+        .or_else(|| trimmed.strip_prefix("scash:"))
+        .unwrap_or(trimmed)
+}
+
+/// Strictly decode and inspect a `scashA...` token offline (verifying prefix,
+/// unpadded base64url, trailing 4-byte BLAKE3 checksum, canonical LEB128 varints,
+/// lock descriptors, and per-note commitments/nullifiers).
+pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
+    let stripped = strip_token_uri_prefix(raw);
+    let token = TokenV1::decode_string(stripped)?;
+
+    let mut total_grains = 0u64;
+    let mut notes = Vec::with_capacity(token.notes.len());
+    for cn in &token.notes {
+        total_grains = total_grains
+            .checked_add(cn.amount)
+            .ok_or_else(|| ScrupleError::InvalidArgument("token amount overflow".into()))?;
+        let (lock, lock_hash) = match &cn.lock_desc {
+            Some(bytes) => {
+                let parsed = LockDescriptor::from_bytes(bytes)?;
+                let lh = parsed.lock_hash();
+                let decoded_lock = match parsed {
+                    LockDescriptor::P2pk(p) => DecodedLock::P2pk {
+                        receiver_pk_hex: hex::encode(p.receiver_pk),
+                        locktime: p.locktime,
+                        refund_pk_hex: hex::encode(p.refund_pk),
+                        lock_hash_hex: hex::encode(lh),
+                    },
+                    LockDescriptor::Htlc(h) => DecodedLock::Htlc {
+                        htlc_digest_hex: hex::encode(h.htlc_digest),
+                        receiver_pk_hex: hex::encode(h.receiver_pk),
+                        locktime: h.locktime,
+                        refund_pk_hex: hex::encode(h.refund_pk),
+                        lock_hash_hex: hex::encode(lh),
+                    },
+                };
+                (decoded_lock, lh)
+            }
+            None => (DecodedLock::Bearer, BEARER_LOCK_HASH),
+        };
+        let note_id = compute_note_id(&cn.secret);
+        let cm = compute_commitment(&token.fed_id, cn.tree_id, cn.amount, &lock_hash, &note_id)?;
+        let nf = compute_nullifier(&token.fed_id, cn.tree_id, &cm, &cn.secret);
+        notes.push(DecodedScrupleNote {
+            tree_id: cn.tree_id,
+            leaf_index: cn.leaf_index,
+            amount_grains: cn.amount,
+            secret_hex: hex::encode(cn.secret),
+            commitment_hex: hex::encode(cm),
+            nullifier_hex: hex::encode(nf),
+            lock_hash_hex: hex::encode(lock_hash),
+            lock,
+        });
+    }
+
+    Ok(DecodedScrupleToken {
+        version: token.version,
+        suite_id: token.suite_id,
+        fed_id_hex: hex::encode(token.fed_id),
+        gateway_url: token.gateway_url,
+        memo: token.memo,
+        total_grains,
+        notes,
+    })
+}
+
+/// Verify SIP-0002 §3.7 context-bound attribution for note `note_index`:
+/// `BLAKE3("scruple-ecash-context-v1" || context_hash || u32_le(note_index) || salt) == secret`.
+#[cfg(test)]
+pub fn verify_note_context_binding(
+    context_hash: &Hash32,
+    note_index: u32,
+    salt: &Hash32,
+    note_secret: &Hash32,
+) -> bool {
+    compute_context_secret(context_hash, note_index, salt) == *note_secret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple_cash_core::{CompactNote, P2pkLock, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1};
+
+    #[test]
+    fn offline_decode_and_context_binding_roundtrip() {
+        let fed_id = [0x11u8; 32];
+        let ctx_hash = [0x22u8; 32];
+        let salt = [0x33u8; 32];
+        let secret = compute_context_secret(&ctx_hash, 0, &salt);
+        let receiver_pk = [0x44u8; 83];
+        let lock = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk,
+            locktime: 0,
+            refund_pk: [0u8; 83],
+        });
+
+        let token = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: "https://scruple.grownostr.org".to_string(),
+            memo: "tip".to_string(),
+            notes: vec![CompactNote {
+                tree_id: 0,
+                leaf_index: 42,
+                amount: 5_000,
+                secret,
+                lock_desc: Some(lock.to_bytes()),
+            }],
+        };
+        let encoded = token.encode_string().unwrap();
+        assert!(encoded.starts_with("scashA"));
+
+        let decoded = decode_token_offline(&format!("scash:{encoded}")).unwrap();
+        assert_eq!(decoded.total_grains, 5_000);
+        assert_eq!(decoded.fed_id_hex, hex::encode(fed_id));
+        assert_eq!(decoded.notes.len(), 1);
+        assert!(verify_note_context_binding(&ctx_hash, 0, &salt, &secret));
+        assert!(!verify_note_context_binding(&ctx_hash, 1, &salt, &secret));
+    }
+}

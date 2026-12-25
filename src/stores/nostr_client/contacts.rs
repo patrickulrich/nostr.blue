@@ -2,14 +2,13 @@
 //!
 //! Functions for managing contacts list (NIP-02).
 use crate::stores::replaceable_publish::{ListMutation, Published, publish_verified_replaceable};
-use super::fetching::{fetch_events_aggregated, get_client};
+use super::fetching::fetch_events_aggregated;
 use super::signals::{
-    get_cache_generation, get_contacts_cache, invalidate_contacts_cache, CachedContacts, HAS_SIGNER,
+    get_cache_generation, get_contacts_cache, invalidate_contacts_cache, CachedContacts,
 };
-use super::types::PublishResult;
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,16 +27,16 @@ type FetchContactsResult = std::result::Result<Vec<String>, String>;
 type InFlightContactsMap =
     Arc<Mutex<HashMap<String, Arc<OnceCell<FetchContactsResult>>>>>;
 
-static IN_FLIGHT_CONTACTS: Lazy<InFlightContactsMap> =
-    Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
+static IN_FLIGHT_CONTACTS: LazyLock<InFlightContactsMap> =
+    LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 
 /// Last follow-set broadcast through `CONTACTS_VERSION`, for change
 /// detection (pubkey + followed set). Ordinary refreshes with an unchanged
 /// set must NOT bump the version — reactive consumers re-key
 /// subscriptions on every bump (plan wave B3).
 type BroadcastFollowSet = (String, HashSet<String>);
-static LAST_BROADCAST_SET: Lazy<std::sync::Mutex<Option<BroadcastFollowSet>>> =
-    Lazy::new(|| std::sync::Mutex::new(None));
+static LAST_BROADCAST_SET: LazyLock<std::sync::Mutex<Option<BroadcastFollowSet>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 
 /// Bump [`CONTACTS_VERSION`](super::signals::CONTACTS_VERSION) if the
 /// followed-pubkey set for `pubkey` differs from the last one broadcast
@@ -63,6 +62,20 @@ fn maybe_bump_contacts_version(pubkey: &str, contacts: &[EnrichedContact]) -> bo
         );
     }
     changed
+}
+
+/// Synchronous check against the most recently loaded follow set for the
+/// current account (zero network, zero async). Used by privacy gates such as
+/// `LinkPreviewPolicy::FollowsOnly` and local WoT scoring.
+pub fn is_following_cached(pubkey: &str) -> bool {
+    let target = nostr::key::PublicKey::parse(pubkey)
+        .map(|pk| pk.to_hex())
+        .unwrap_or_else(|_| pubkey.to_string());
+    let last = LAST_BROADCAST_SET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    last.as_ref()
+        .is_some_and(|(owner, set)| owner == &target || set.contains(&target))
 }
 /// Enriched contact with optional relay hint and petname (NIP-02)
 /// Follows nostr-sdk Contact pattern and CDK derive conventions
@@ -125,8 +138,8 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
         let mut cache = get_contacts_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ref mut cached) = *cache {
-            if cached.pubkey == normalized_pubkey
+        if let Some(ref mut cached) = *cache
+            && cached.pubkey == normalized_pubkey
                 && cached.cached_at.elapsed() < Duration::from_secs(300)
             {
                 log::debug!("Contacts cache hit ({} contacts)", cached.contacts.len());
@@ -137,7 +150,7 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
                     .map(|t| t.elapsed() >= Duration::from_secs(BACKGROUND_REFRESH_COOLDOWN_SECS))
                     .unwrap_or(true);
                 if should_refresh {
-                    cached.last_refresh_spawned = Some(instant::Instant::now());
+                    cached.last_refresh_spawned = Some(universal_time::Instant::now());
                     drop(cache);
                     let start_gen = get_cache_generation();
                     let pk = normalized_pubkey.clone();
@@ -149,7 +162,6 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
                 }
                 return Ok(contacts);
             }
-        }
     }
 
     // In-flight dedup: grab-or-init a OnceCell keyed on the normalized pubkey.
@@ -171,11 +183,10 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
 
     {
         let mut map = IN_FLIGHT_CONTACTS.lock().await;
-        if let Some(c) = map.get(&normalized_pubkey) {
-            if Arc::ptr_eq(c, &cell) {
+        if let Some(c) = map.get(&normalized_pubkey)
+            && Arc::ptr_eq(c, &cell) {
                 map.remove(&normalized_pubkey);
             }
-        }
     }
 
     result
@@ -272,16 +283,15 @@ async fn fetch_enriched_contacts_from_relay_impl(
             .collect();
         log::info!("Found {} enriched contacts from relay", contacts.len());
         let current_gen = get_cache_generation();
-        if let Some(gen) = start_gen {
-            if gen != current_gen {
+        if let Some(generation) = start_gen
+            && generation != current_gen {
                 log::debug!(
                     "Discarding stale background refresh (gen {} vs current {})",
-                    gen,
+                    generation,
                     current_gen
                 );
                 return Ok(contacts);
             }
-        }
         {
             let mut cache = get_contacts_cache()
                 .lock()
@@ -290,9 +300,8 @@ async fn fetch_enriched_contacts_from_relay_impl(
             *cache = Some(CachedContacts {
                 pubkey: normalized_pubkey.clone(),
                 contacts: contacts.clone(),
-                cached_at: instant::Instant::now(),
+                cached_at: universal_time::Instant::now(),
                 last_refresh_spawned: existing_refresh,
-                generation: current_gen,
             });
         }
         // Follow-set change detection: bumps CONTACTS_VERSION only when the
@@ -304,16 +313,15 @@ async fn fetch_enriched_contacts_from_relay_impl(
     } else {
         log::info!("No contact list found for {}", normalized_pubkey);
         let current_gen = get_cache_generation();
-        if let Some(gen) = start_gen {
-            if gen != current_gen {
+        if let Some(generation) = start_gen
+            && generation != current_gen {
                 log::debug!(
                     "Discarding stale background refresh (gen {} vs current {})",
-                    gen,
+                    generation,
                     current_gen
                 );
                 return Ok(Vec::new());
             }
-        }
         // Do NOT cache an empty result. Caching empty contacts for 5
         // minutes would poison every subsequent caller — including the
         // home feed, which would fall back to Global instead of showing
@@ -330,96 +338,6 @@ pub(crate) async fn fetch_contacts_from_relay(
 ) -> std::result::Result<Vec<String>, String> {
     let enriched = fetch_enriched_contacts_from_relay(pubkey_str).await?;
     Ok(enriched.iter().map(|c| c.pubkey.clone()).collect())
-}
-/// Internal: Publish enriched contacts preserving relay hints and petnames
-/// Uses nostr-sdk EventBuilder::contact_list() pattern
-async fn publish_enriched_contacts(
-    contacts: Vec<EnrichedContact>,
-) -> std::result::Result<PublishResult, String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let input_count = contacts.len();
-    log::info!(
-        "Publishing enriched contact list with {} contacts",
-        input_count
-    );
-    use nostr::key::PublicKey;
-    use nostr::nips::nip02::Contact;
-    let mut dropped_pubkeys: Vec<String> = Vec::new();
-    let contact_list: Vec<Contact> = contacts
-        .into_iter()
-        .filter_map(|c| {
-            match PublicKey::from_hex(&c.pubkey).or_else(|_| PublicKey::parse(&c.pubkey)) {
-                Ok(pk) => {
-                    let mut contact = Contact::new(pk);
-                    if let Some(relay) = c.relay_url {
-                        match nostr::types::url::RelayUrl::parse(&relay) {
-                            Ok(url) => contact.relay_url = Some(url),
-                            Err(e) => {
-                                log::debug!(
-                                    "Invalid relay URL '{}' in contact, skipping: {}",
-                                    relay,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    if let Some(alias) = c.petname {
-                        contact.alias = Some(alias);
-                    }
-                    Some(contact)
-                }
-                Err(_) => {
-                    dropped_pubkeys.push(c.pubkey);
-                    None
-                }
-            }
-        })
-        .collect();
-    if !dropped_pubkeys.is_empty() {
-        log::warn!(
-            "Dropped {} invalid pubkeys from contact list: {:?}",
-            dropped_pubkeys.len(),
-            dropped_pubkeys.iter().take(5).collect::<Vec<_>>()
-        );
-    }
-    log::info!(
-        "Publishing {} valid contacts (dropped {} invalid)",
-        contact_list.len(),
-        input_count - contact_list.len()
-    );
-    let builder = nostr::nips::nip02::ContactListBuilder::new(contact_list).into_event_builder();
-    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Contacts,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign contact list: {}", e))?;
-    let event_id = event.id.to_hex();
-    let result = PublishResult::queued(queue_id, event_id);
-    log::info!("Contact list queued: {}", result.event_id);
-    Ok(result)
-}
-/// Publish a contact list (kind 3 event) with relay feedback
-/// NIP-02: https://github.com/nostr-protocol/nips/blob/master/02.md
-/// Note: This creates contacts without relay hints/petnames. For preserving
-/// existing metadata, use follow_user/unfollow_user which work with enriched data.
-#[allow(dead_code)]
-pub async fn publish_contacts_tracked(
-    contacts: Vec<String>,
-) -> std::result::Result<PublishResult, String> {
-    let enriched: Vec<EnrichedContact> = contacts.into_iter().map(EnrichedContact::new).collect();
-    publish_enriched_contacts(enriched).await
-}
-/// Publish a contact list (kind 3 event)
-/// For relay feedback, use publish_contacts_tracked instead
-#[allow(dead_code)]
-pub async fn publish_contacts(contacts: Vec<String>) -> std::result::Result<String, String> {
-    publish_contacts_tracked(contacts)
-        .await
-        .map(|result| result.event_id)
 }
 /// Whether a contact-list tag names `target`.
 fn tag_names_contact(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> bool {
@@ -524,35 +442,60 @@ pub async fn is_following(pubkey: String) -> std::result::Result<bool, String> {
     let contacts = fetch_contacts(current_pubkey).await?;
     Ok(contacts.contains(&normalized_pubkey))
 }
-/// Batch follow multiple users in a single contact list publish
-/// Returns the number of newly followed users (skips already-followed)
+/// Batch follow multiple users in a single contact list publish.
+/// Returns the number of newly followed users (skips already-followed).
 pub async fn follow_users_batch(
     pubkeys_to_follow: Vec<String>,
 ) -> std::result::Result<usize, String> {
-    if pubkeys_to_follow.is_empty() {
+    let with_hints = pubkeys_to_follow
+        .into_iter()
+        .map(|pk| (pk, None))
+        .collect();
+    follow_users_batch_with_hints(with_hints).await
+}
+
+/// Batch follow multiple users in a single contact list publish, preserving
+/// optional NIP-02 relay hints (e.g. from NIP-51 Follow Packs).
+/// Returns the number of newly followed users (skips already-followed).
+pub async fn follow_users_batch_with_hints(
+    targets_with_hints: Vec<(String, Option<String>)>,
+) -> std::result::Result<usize, String> {
+    if targets_with_hints.is_empty() {
         return Ok(0);
     }
-    // One publish for the whole batch: every key is added unless present.
-    let mut targets: Vec<nostr::key::PublicKey> = Vec::new();
-    for pk in &pubkeys_to_follow {
-        match crate::utils::nips::nip19::normalize_pubkey(pk)
-            .and_then(|normalized| nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string()))
-        {
-            Ok(target) => targets.push(target),
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<(nostr::key::PublicKey, Option<String>)> = Vec::new();
+    for (pk, hint) in targets_with_hints {
+        match crate::utils::nips::nip19::normalize_pubkey(&pk).and_then(|normalized| {
+            nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string())
+        }) {
+            Ok(target) => {
+                if seen.insert(target) {
+                    let clean_hint = hint
+                        .map(|h| h.trim().to_string())
+                        .filter(|h| crate::stores::relay::coverage::is_connectable_relay_url(h));
+                    targets.push((target, clean_hint));
+                }
+            }
             Err(e) => log::warn!("Skipping invalid pubkey '{}': {}", pk, e),
         }
     }
     if targets.is_empty() {
         return Ok(0);
     }
-    // `PublicKey` is `Copy`: each closure owns its key.
-    let first = targets[0];
-    let mut mutation = ListMutation::add_tag_unless(
-        nostr::event::Tag::public_key(first),
-        move |tag| tag_names_contact(tag, &first),
-    );
-    for target in targets.iter().skip(1).copied() {
-        mutation = mutation.and_add_tag_unless(nostr::event::Tag::public_key(target), move |tag| {
+    let make_tag = |pk: nostr::key::PublicKey, hint: Option<String>| -> nostr::event::Tag {
+        match hint {
+            Some(relay_url) => nostr::event::Tag::custom("p", [pk.to_hex(), relay_url]),
+            None => nostr::event::Tag::public_key(pk),
+        }
+    };
+    let mut iter = targets.into_iter();
+    let (first_pk, first_hint) = iter.next().unwrap();
+    let mut mutation = ListMutation::add_tag_unless(make_tag(first_pk, first_hint), move |tag| {
+        tag_names_contact(tag, &first_pk)
+    });
+    for (target, hint) in iter {
+        mutation = mutation.and_add_tag_unless(make_tag(target, hint), move |tag| {
             tag_names_contact(tag, &target)
         });
     }
@@ -599,8 +542,8 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
         let cache = get_contacts_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.as_ref() {
-            if existing.pubkey == pubkey
+        if let Some(existing) = cache.as_ref()
+            && existing.pubkey == pubkey
                 && existing
                     .contacts
                     .iter()
@@ -608,7 +551,6 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
             {
                 return;
             }
-        }
     }
     let enriched: Vec<EnrichedContact> = contact_pubkeys
         .into_iter()
@@ -621,9 +563,8 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
     *cache = Some(CachedContacts {
         pubkey: pubkey.to_string(),
         contacts: enriched,
-        cached_at: instant::Instant::now(),
+        cached_at: universal_time::Instant::now(),
         last_refresh_spawned: None,
-        generation: get_cache_generation(),
     });
     log::info!("Pre-populated CONTACTS_CACHE with {} contacts from SDK DB", count);
 }

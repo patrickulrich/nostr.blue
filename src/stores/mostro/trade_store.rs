@@ -21,24 +21,34 @@ use std::result::Result;
 
 use crate::platform::storage;
 use crate::stores::auth_store;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client;
-use crate::stores::publish_queue::{self, types::QueueEventType};
+use nostrblue_mostro::next_step::{
+    derive_next_step, CancelActor, NextStep, NextStepInput, TradePhase,
+};
 
 /// NIP-78 d-tag for the trades list event.
 pub const TRADES_D_TAG: &str = "nostr.blue/p2p/trades";
 
-/// NIP-78 d-tag prefix for per-trade events.
-const TRADE_D_TAG_PREFIX: &str = "nostr.blue/p2p/trade/";
 
-/// Local cache key (in `platform::storage`).
-const CACHE_KEY: &str = "mostro_trades_v1";
+/// Legacy unscoped local cache key (migrated once on read and deleted on clear).
+const LEGACY_CACHE_KEY: &str = "mostro_trades_v1";
+/// Account-scoped encrypted local cache key prefix.
+const SCOPED_CACHE_KEY_PREFIX: &str = "mostro_trades_v2_";
+const TRADES_CIPHERTEXT_PREFIX: &str = "nip44:";
+
+fn scoped_cache_key() -> Option<String> {
+    auth_store::get_pubkey()
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .map(|pk| format!("{SCOPED_CACHE_KEY_PREFIX}{pk}"))
+}
 
 /// Bumped only if the on-wire `Trade` schema changes.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const TRADES_VERSION: u32 = 1;
 
 /// What side of the trade the user is on.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TradeRole {
@@ -50,7 +60,6 @@ pub enum TradeRole {
 
 /// Phase 3.5 (F15): who initiated a cancel. Drives cleanup timing — see
 /// `Trade::cancel_initiator` doc.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CancelInitiator {
@@ -70,7 +79,6 @@ pub enum CancelInitiator {
 }
 
 impl TradeRole {
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             TradeRole::Taker => "taker",
@@ -83,7 +91,6 @@ impl TradeRole {
 ///
 /// This is a derived view of the `Action` + `Status` we have most recently
 /// observed from the daemon. It is not the canonical status.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TradeStatus {
@@ -107,7 +114,6 @@ pub enum TradeStatus {
 }
 
 impl TradeStatus {
-    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             TradeStatus::Pending => "Pending",
@@ -132,7 +138,6 @@ impl TradeStatus {
 
     /// Progress rank for monotonicity guard. Stale relay events that would
     /// regress the status are silently dropped.
-    #[allow(dead_code)]
     pub fn progress_rank(&self) -> u8 {
         match self {
             TradeStatus::Pending => 0,
@@ -151,7 +156,6 @@ impl TradeStatus {
     }
 
     /// Terminal statuses that block all further transitions.
-    #[allow(dead_code)]
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -164,8 +168,27 @@ impl TradeStatus {
     }
 }
 
+/// Verifiable Lightning payout receipt delivered in `Action::PurchaseCompleted`
+/// (`Payload::PayoutProof`, introduced in `mostro-core 0.18.0`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PayoutProofRecord {
+    /// BOLT-11 invoice paid by Mostro.
+    pub payment_request: String,
+    /// Hex-encoded Lightning payment preimage proving settlement.
+    pub preimage: String,
+    /// Sats paid to the buyer (routing fees excluded).
+    pub amount: i64,
+}
+
+/// Inline counterparty reputation snapshot delivered via `Payload::Peer.reputation`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CounterpartyReputation {
+    pub rating: f64,
+    pub reviews: u32,
+    pub days: u64,
+}
+
 /// A single Mostro trade record persisted to NIP-78.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Trade {
     /// Stable identifier: order id when known, otherwise the `event_id` of
@@ -223,6 +246,37 @@ pub struct Trade {
     /// Daemon requested a bond payout invoice after a slash (terminal trade).
     #[serde(default)]
     pub needs_bond_payout: bool,
+    /// Sats amount of the slashed-bond payout claim (`BondPayoutRequest.order.amount`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_payout_amount_sats: Option<i64>,
+    /// True once the daemon acknowledged our bond payout invoice (`BondInvoiceAccepted`).
+    #[serde(default)]
+    pub bond_payout_accepted: bool,
+    /// Unix timestamp when this trade first entered a terminal status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_at: Option<i64>,
+    /// Inline counterparty reputation snapshot delivered on match/take (`Peer.reputation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_reputation: Option<CounterpartyReputation>,
+    /// Anti-triangulation payer-account hash declared for this order (`DeclarePayer`/`PayerDeclared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_declaration_hash: Option<String>,
+    /// True if the local user (buyer) submitted `DeclarePayer` for this trade.
+    #[serde(default)]
+    pub payer_declared_by_me: bool,
+    /// Aggregate payer history pushed by Mostro to the seller at `fiat-sent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_history: Option<mostro_core::payer::PaymentHistory>,
+    /// Cashu 2-of-3 escrow lock confirmation (`Action::CashuEscrowLocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_escrow_locked: Option<bool>,
+    /// Dedicated immutable storage for the locked 2-of-3 Cashu escrow token
+    /// (`cashuA...`/`cashuB...`), persisted immediately post-swap before DM send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_escrow_token: Option<String>,
+    /// Optional dedicated Cashu fee token (reserved for future TA-1f daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_fee_token: Option<String>,
     /// Free-form notes the user attached (not sent to the daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -235,11 +289,24 @@ pub struct Trade {
     /// Dispute ID assigned by the daemon. Set when a dispute is opened or restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispute_id: Option<String>,
-    /// Payment failure details from the daemon (retry count, interval).
+    /// Payment failure details from the daemon (retry count, interval, reason).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment_failed_attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment_failed_retries_interval: Option<u32>,
+    /// Classified payout failure reason from `mostro-core 0.18.0`
+    /// (`"payee-unreachable"`, `"no-route"`, or `"unknown"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_failed_reason: Option<String>,
+    /// Verifiable payout proof delivered on `PurchaseCompleted` (`mostro-core 0.18.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payout_proof: Option<PayoutProofRecord>,
+    /// Whether this trade was opened in full privacy mode (identity key used as trade key).
+    #[serde(default)]
+    pub privacy_mode: bool,
+    /// Whether the local user has already submitted a counterparty rating for this trade.
+    #[serde(default)]
+    pub rated: bool,
     /// Whether fiat has been marked as sent (for cooperative cancel UX).
     #[serde(default)]
     pub fiat_was_sent: bool,
@@ -286,6 +353,24 @@ pub struct Trade {
     /// `expires_at` tag or computed from creation + expiration hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// In-flight maker pre-trade key rotation target pubkey/index so late ACKs
+    /// past the 15s wait window are still picked up by the session monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation_index: Option<u32>,
+    /// Cashu 2-of-3 escrow mint URL for Cashu-mode orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_mint_url: Option<String>,
+    /// Cashu `Action::CashuPmSignature` signature payloads delivered by Mostro.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cashu_pm_signatures: Vec<String>,
+    /// Scruple (`XSL`) receive address (`xsl1p...` / `xsl1z...`) shared for settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_receive_address: Option<String>,
+    /// Scruple (`XSL`) L1 transaction ID (`64-hex`) submitted/verified for settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_txid: Option<String>,
 }
 
 impl Trade {
@@ -300,16 +385,92 @@ impl Trade {
         !self.is_buyer()
     }
 
-    #[allow(dead_code)]
     pub fn is_range_order(&self) -> bool {
         self.min_fiat.is_some() && self.max_fiat.is_some()
+    }
+
+    /// Derive the canonical single-source-of-truth [`NextStep`] for this trade.
+    pub fn next_step(&self, now_secs: i64, daemon_requires_payer_declaration: bool) -> NextStep {
+        let phase = match self.status {
+            TradeStatus::Pending => TradePhase::Pending,
+            TradeStatus::WaitingBuyerInvoice => TradePhase::WaitingBuyerInvoice,
+            TradeStatus::WaitingSellerToPay => TradePhase::WaitingSellerToPay,
+            TradeStatus::WaitingBond => TradePhase::WaitingBond,
+            TradeStatus::WaitingTakerBond => TradePhase::WaitingTakerBond,
+            TradeStatus::WaitingMakerBond => TradePhase::WaitingMakerBond,
+            TradeStatus::Active => TradePhase::Active,
+            TradeStatus::FiatSent => TradePhase::FiatSent,
+            TradeStatus::Settled => TradePhase::Settled,
+            TradeStatus::Success => TradePhase::Success,
+            TradeStatus::Canceled => TradePhase::Canceled,
+            TradeStatus::CancelPending => TradePhase::CancelPending,
+            TradeStatus::CooperativelyCanceled => TradePhase::CooperativelyCanceled,
+            TradeStatus::CanceledByAdmin => TradePhase::CanceledByAdmin,
+            TradeStatus::Expired => TradePhase::Expired,
+            TradeStatus::Dispute => TradePhase::Dispute,
+            TradeStatus::PaymentFailed => TradePhase::PaymentFailed,
+        };
+        let cancel_actor = self.cancel_initiator.map(|c| match c {
+            CancelInitiator::User => CancelActor::User,
+            CancelInitiator::Peer => CancelActor::Peer,
+            CancelInitiator::Admin => CancelActor::Admin,
+            CancelInitiator::Daemon => CancelActor::Daemon,
+        });
+        let bond_payout_expired = self.bond_payout_deadline.is_some_and(|dl| now_secs >= dl);
+        let is_cashu_escrow = self
+            .cashu_mint_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let is_scruple = self.fiat_code.eq_ignore_ascii_case("XSL");
+
+        derive_next_step(&NextStepInput {
+            phase,
+            is_buyer: self.is_buyer(),
+            is_maker: self.role == TradeRole::Maker,
+            is_cashu_escrow,
+            cashu_escrow_locked: self.cashu_escrow_locked.unwrap_or(false),
+            is_scruple,
+            has_pending_hold_invoice: self.pending_hold_invoice.is_some(),
+            needs_bond_payout: self.needs_bond_payout,
+            bond_payout_accepted: self.bond_payout_accepted,
+            bond_payout_expired,
+            bond_payout_amount_sats: self.bond_payout_amount_sats,
+            requires_payer_declaration: daemon_requires_payer_declaration,
+            payer_declared_by_me: self.payer_declared_by_me,
+            cancel_actor,
+            fiat_was_sent: self.fiat_was_sent,
+            rated: self.rated,
+            payment_failed_reason: self.payment_failed_reason.clone(),
+        })
     }
 
     /// Returns true if `order_id` is a local placeholder (not yet
     /// confirmed by the daemon with a real UUID). Bug #11 fix: used
     /// to guard outbound actions that require a real order_id.
     pub fn is_placeholder(&self) -> bool {
-        self.order_id.starts_with("maker-") || self.order_id.starts_with("taker-")
+        self.order_id.starts_with("maker-")
+            || self.order_id.starts_with("taker-")
+            || self.order_id.starts_with("range-child-pending-")
+    }
+
+    /// True when this trade should remain subscribed & backfilled for incoming
+    /// daemon DMs: all active trades plus terminal trades with unclaimed bond
+    /// payouts, pending counterparty rating, or within the 24h post-terminal
+    /// grace window (so trailing `BondSlashed`, `AddBondInvoice`,
+    /// `BondInvoiceAccepted`, `BondPayoutCompleted`, and `RateReceived` DMs are
+    /// never dropped).
+    pub fn needs_monitoring(&self, now_secs: i64) -> bool {
+        if !self.status.is_terminal() {
+            return true;
+        }
+        if self.needs_bond_payout && !self.bond_payout_accepted {
+            return true;
+        }
+        if self.status == TradeStatus::Success && !self.rated {
+            return true;
+        }
+        let ref_ts = self.terminal_at.unwrap_or(self.updated_at);
+        now_secs.saturating_sub(ref_ts) <= 24 * 3600
     }
 
     pub fn should_send_next_trade(&self) -> bool {
@@ -324,7 +485,7 @@ impl Trade {
     }
 
     /// Build a new trade record from a take-action context.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new_pending(
         order_id: String,
         d_tag: String,
@@ -362,12 +523,26 @@ impl Trade {
             my_payout_invoice: None,
             needs_bond_invoice: false,
             needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
             dispute_id: None,
             payment_failed_attempts: None,
             payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: super::keys::is_privacy_mode(),
+            rated: false,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -381,12 +556,19 @@ impl Trade {
                 .map(|c| c.pubkey)
                 .unwrap_or_default(),
             expires_at: None,
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: None,
+            cashu_pm_signatures: Vec::new(),
+            scruple_receive_address: None,
+            scruple_txid: None,
         }
     }
 
     /// Build a new trade record with explicit timestamps. Used by tests
     /// and by callers that have already obtained a timestamp.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new_pending_at(
         now: i64,
         order_id: String,
@@ -424,12 +606,26 @@ impl Trade {
             my_payout_invoice: None,
             needs_bond_invoice: false,
             needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
             dispute_id: None,
             payment_failed_attempts: None,
             payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: false,
+            rated: false,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -441,6 +637,12 @@ impl Trade {
             next_trade_index: None,
             daemon_pubkey: String::new(),
             expires_at: None,
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: None,
+            cashu_pm_signatures: Vec::new(),
+            scruple_receive_address: None,
+            scruple_txid: None,
         }
     }
 }
@@ -453,15 +655,42 @@ impl Trade {
 /// `CooperativelyCanceled`, and `CanceledByAdmin` statuses are exceptions —
 /// they can be entered from any non-terminal rank because they represent
 /// external events that override normal progression.
-#[allow(dead_code)]
 pub fn apply_status(trade: &Trade, new_status: TradeStatus) -> Trade {
-    if !is_status_transition_allowed(&trade.status, &new_status) {
+    if !is_status_transition_allowed_for_role(trade.role, &trade.status, &new_status) {
         return trade.clone();
     }
     let mut t = trade.clone();
+    let now = crate::platform::timestamp::now_secs() as i64;
     t.status = new_status;
-    t.updated_at = crate::platform::timestamp::now_secs() as i64;
+    t.updated_at = now;
+    if new_status.is_terminal() && t.terminal_at.is_none() {
+        t.terminal_at = Some(now);
+    }
     t
+}
+
+/// Role-aware monotonicity check: extends [`is_status_transition_allowed`] with
+/// the legitimate maker pre-Active book republish / post-maker-bond transition
+/// back to `Pending` (`Action::NewOrder(status = Pending)`).
+pub fn is_status_transition_allowed_for_role(
+    role: TradeRole,
+    current: &TradeStatus,
+    new_status: &TradeStatus,
+) -> bool {
+    if role == TradeRole::Maker
+        && matches!(new_status, TradeStatus::Pending)
+        && matches!(
+            current,
+            TradeStatus::WaitingBond
+                | TradeStatus::WaitingMakerBond
+                | TradeStatus::WaitingTakerBond
+                | TradeStatus::WaitingBuyerInvoice
+                | TradeStatus::WaitingSellerToPay
+        )
+    {
+        return true;
+    }
+    is_status_transition_allowed(current, new_status)
 }
 
 /// Pure monotonicity predicate — no platform/timestamp dependency.
@@ -482,7 +711,6 @@ pub fn apply_status(trade: &Trade, new_status: TradeStatus) -> Trade {
 /// `is_terminal()` so cleanup, active-trades filtering, and the
 /// background monitor's lifecycle continue to treat it as terminal for
 /// their respective purposes.
-#[allow(dead_code)]
 pub fn is_status_transition_allowed(
     current: &TradeStatus,
     new_status: &TradeStatus,
@@ -525,7 +753,7 @@ pub fn is_status_transition_allowed(
 
 /// Set a new status with an explicit timestamp. Pure logic, no platform
 /// dependency — used by tests and by callers that already have a timestamp.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_status_at(trade: &Trade, new_status: TradeStatus, now: i64) -> Trade {
     let mut t = trade.clone();
     t.status = new_status;
@@ -533,51 +761,136 @@ pub fn apply_status_at(trade: &Trade, new_status: TradeStatus, now: i64) -> Trad
     t
 }
 
-/// Global reactive list of all trades.
-#[allow(dead_code)]
+const TRADE_REGISTRY_CAP: usize = 512;
+
+/// Global reactive list of all trades (for whole-list views & NIP-78 sync).
 pub static TRADES: GlobalSignal<Vec<Trade>> = Signal::global(Vec::new);
 
-/// Read from local cache. Returns empty Vec if nothing cached.
+/// O(1) per-trade reactive registry keyed by `order_id` so `MostroTradeDetail`
+/// and order-book status badges only re-render when their own `order_id` changes.
+pub static TRADE_REGISTRY: GlobalEntityStore<String, Trade> =
+    Global::new(|| EntityMap::new(TRADE_REGISTRY_CAP));
+
+/// Monotonic list version bumped whenever [`TRADES`] / [`TRADE_REGISTRY`] changes.
+pub static TRADES_LIST_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+
+fn sync_trade_registry(list: &[Trade]) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = TRADE_REGISTRY.resolve();
+    let existing_keys: std::collections::HashSet<String> =
+        store.snapshot_entries().into_keys().collect();
+    let mut live_keys = std::collections::HashSet::with_capacity(list.len());
+    let mut changed = false;
+    for trade in list {
+        live_keys.insert(trade.order_id.clone());
+        if store.peek_entry(&trade.order_id).as_ref() != Some(trade) {
+            store.insert_entry(trade.order_id.clone(), trade.clone());
+            changed = true;
+        }
+    }
+    for stale in existing_keys.difference(&live_keys) {
+        store.remove_entry(stale);
+        changed = true;
+    }
+    if changed {
+        let mut ver = TRADES_LIST_VERSION.write();
+        *ver = ver.wrapping_add(1);
+    }
+}
+
+/// O(1) reactively read a single trade by `order_id` without subscribing to
+/// unrelated trade updates in [`TRADES`].
+pub fn get_trade_tracked(order_id: &str) -> Option<Trade> {
+    dioxus_core::Runtime::try_current()?;
+    TRADE_REGISTRY.resolve().get_tracked(order_id)
+}
+
+/// Encrypt/decrypt local trade cache using the local Mostro identity key
+/// (failing closed when keys are absent — never writing plaintext trade PII).
+fn encrypt_trades_cache(trades: &[Trade]) -> Option<String> {
+    let json = serde_json::to_string(trades).ok()?;
+    let mostro_keys = super::keys::try_get()?;
+    let pk = mostro_keys.identity_keys.public_key();
+    let ct = nostr::nips::nip44::encrypt(
+        mostro_keys.identity_keys.secret_key(),
+        &pk,
+        &json,
+        nostr::nips::nip44::Version::V2,
+    )
+    .ok()?;
+    Some(format!("{TRADES_CIPHERTEXT_PREFIX}{ct}"))
+}
+
+fn decrypt_trades_cache(raw: &str) -> Option<Vec<Trade>> {
+    if let Some(ct) = raw.strip_prefix(TRADES_CIPHERTEXT_PREFIX) {
+        let mostro_keys = super::keys::try_get()?;
+        let pk = mostro_keys.identity_keys.public_key();
+        let pt = nostr::nips::nip44::decrypt(mostro_keys.identity_keys.secret_key(), &pk, ct).ok()?;
+        serde_json::from_str(&pt).ok()
+    } else {
+        // One-time migration path for pre-Phase-8 plaintext cache entries.
+        serde_json::from_str(raw).ok()
+    }
+}
+
+/// Read from account-scoped encrypted local cache (migrating legacy plaintext once).
 fn read_cache() -> Vec<Trade> {
-    storage::get::<String>(CACHE_KEY)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
+    if let Some(scoped) = scoped_cache_key()
+        && let Ok(raw) = storage::get::<String>(&scoped)
+        && let Some(parsed) = decrypt_trades_cache(&raw)
+    {
+        return parsed;
+    }
+    if let Ok(raw) = storage::get::<String>(LEGACY_CACHE_KEY)
+        && let Some(parsed) = decrypt_trades_cache(&raw)
+    {
+        // Migrate into encrypted account-scoped key and delete legacy plaintext.
+        if write_cache(&parsed).is_ok() {
+            let _ = storage::delete(LEGACY_CACHE_KEY);
+        }
+        return parsed;
+    }
+    Vec::new()
 }
 
 fn write_cache(trades: &[Trade]) -> Result<(), String> {
-    let json = serde_json::to_string(trades)
-        .map_err(|e| format!("failed to serialize trades: {e}"))?;
-    storage::set(CACHE_KEY, &json).map_err(|e| format!("failed to cache trades: {e}"))
+    let Some(scoped) = scoped_cache_key() else {
+        // Unauthenticated / pre-login: keep in-memory only (fail closed).
+        return Ok(());
+    };
+    let Some(ciphertext) = encrypt_trades_cache(trades) else {
+        // Mostro keys not yet unlocked: keep in-memory only (fail closed, never plaintext).
+        return Ok(());
+    };
+    storage::set(&scoped, &ciphertext).map_err(|e| format!("failed to cache trades: {e}"))
 }
 
 /// Synchronously load the cache into the global signal. Call this at app
 /// init for instant trade list availability.
-#[allow(dead_code)]
 pub fn init_from_cache() {
     if TRADES.read().is_empty() {
         let cached = read_cache();
         if !cached.is_empty() {
+            sync_trade_registry(&cached);
             *TRADES.write() = cached;
         }
     }
 }
 
 /// Look up a trade by its `order_id`. Returns `None` if no such trade.
-#[allow(dead_code)]
 pub fn find_by_order_id(order_id: &str) -> Option<Trade> {
     TRADES.read().iter().find(|t| t.order_id == order_id).cloned()
 }
 
 /// Return all trades that are not in a terminal state (Success, Canceled, Expired).
-#[allow(dead_code)]
 pub fn active_trades() -> Vec<Trade> {
     TRADES.read().iter().filter(|t| !t.status.is_terminal()).cloned().collect()
 }
 
 /// Return active trades for the currently configured daemon.
 /// Legacy trades (empty daemon_pubkey) are always included.
-#[allow(dead_code)]
 pub fn active_trades_for_daemon() -> Vec<Trade> {
     let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
     TRADES.read().iter().filter(|t| {
@@ -585,9 +898,25 @@ pub fn active_trades_for_daemon() -> Vec<Trade> {
     }).cloned().collect()
 }
 
+/// Return all trades for the active daemon that should stay subscribed/backfilled
+/// (active trades + terminal trades with unclaimed bond payouts, unrated success,
+/// or within the 24h post-terminal grace window).
+pub fn monitored_trades_for_daemon() -> Vec<Trade> {
+    let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
+    let now = crate::platform::timestamp::now_secs() as i64;
+    TRADES
+        .read()
+        .iter()
+        .filter(|t| {
+            (t.daemon_pubkey.is_empty() || t.daemon_pubkey == daemon_pk)
+                && t.needs_monitoring(now)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Return all trades for the currently configured daemon (including terminal).
 /// Legacy trades (empty daemon_pubkey) are always included.
-#[allow(dead_code)]
 pub fn all_trades_for_daemon() -> Vec<Trade> {
     let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
     TRADES.read().iter().filter(|t| {
@@ -609,47 +938,89 @@ pub fn all_trades_for_daemon() -> Vec<Trade> {
 ///
 /// The change is reflected in the global signal and the local cache
 /// immediately. The NIP-78 publish happens separately via [`publish`].
-#[allow(dead_code)]
-pub fn upsert(trade: Trade) {
-    let mut list = TRADES.write();
-    if let Some(existing) = list.iter_mut().find(|t| {
-        // Primary key: (order_id, role). Same order_id but different role
-        // (e.g. self-take) does NOT match → both records coexist.
-        (t.order_id == trade.order_id && t.role == trade.role)
-            // Placeholder→UUID migration within the SAME role: a `maker-{N}`
-            // / `taker-{N}` placeholder is reconciled to its real UUID via
-            // trade_index / my_trade_pubkey (both role-scoped).
-            || (trade.trade_index.is_some()
-                && t.trade_index == trade.trade_index
-                && t.role == trade.role)
-            || (trade.my_trade_pubkey.is_some()
-                && trade.my_trade_pubkey == t.my_trade_pubkey
-                && t.role == trade.role)
-    }) {
-        *existing = trade;
+/// Pure helper for [`upsert`] (unit-testable without a Dioxus runtime).
+///
+/// Matching rules (in priority order):
+/// 1. Exact `order_id` match for non-placeholder UUIDs — guarantees zero
+///    duplicate UUID rows (including Restore Stage 1 `Taker` skeleton → Stage 2
+///    `Maker` enrichment).
+/// 2. Exact `order_id` match for placeholders.
+/// 3. Placeholder → UUID migration:
+///    - In privacy mode (shared identity pubkey / `trade_index == Some(0)`),
+///      ONLY match an existing placeholder via `last_request_id` (never by
+///      shared `my_trade_pubkey` or `trade_index == 0`, which would overwrite
+///      an unrelated concurrent trade).
+///    - In normal mode (unique per-trade derived key + index >= 1), match an
+///      existing placeholder by `(trade_index, role)` or `(my_trade_pubkey, role)`.
+pub fn upsert_in_vec(list: &mut Vec<Trade>, trade: Trade) {
+    let exact_idx = list.iter().position(|t| {
+        if !trade.is_placeholder() && !t.is_placeholder() {
+            t.order_id == trade.order_id
+        } else {
+            t.order_id == trade.order_id && t.role == trade.role
+        }
+    });
+
+    if let Some(idx) = exact_idx {
+        list[idx] = trade;
+        return;
+    }
+
+    let placeholder_idx = list.iter().position(|t| {
+        if !t.is_placeholder() && !trade.is_placeholder() {
+            return false;
+        }
+        if t.role != trade.role {
+            return false;
+        }
+        let either_privacy =
+            trade.privacy_mode || t.privacy_mode || trade.trade_index == Some(0) || t.trade_index == Some(0);
+        if either_privacy {
+            trade.last_request_id.is_some() && t.last_request_id == trade.last_request_id
+        } else {
+            (trade.trade_index.is_some_and(|i| i > 0) && t.trade_index == trade.trade_index)
+                || (trade.my_trade_pubkey.is_some() && t.my_trade_pubkey == trade.my_trade_pubkey)
+        }
+    });
+
+    if let Some(idx) = placeholder_idx {
+        list[idx] = trade;
     } else {
         list.push(trade);
     }
+}
+
+/// Add or update a trade in the global signal and local cache.
+pub fn upsert(trade: Trade) {
+    let mut list = TRADES.write();
+    upsert_in_vec(&mut list, trade);
     let snapshot = list.clone();
     drop(list);
+    sync_trade_registry(&snapshot);
     let _ = write_cache(&snapshot);
 }
 
 /// Remove a trade by `order_id`. No-op if not found.
-#[allow(dead_code)]
 pub fn remove(order_id: &str) {
     let mut list = TRADES.write();
     list.retain(|t| t.order_id != order_id);
     let snapshot = list.clone();
     drop(list);
+    sync_trade_registry(&snapshot);
     let _ = write_cache(&snapshot);
 }
 
 /// Wipe all trades. Used on logout or "Reset Mostro".
-#[allow(dead_code)]
 pub fn clear_all() {
-    let _ = storage::delete(CACHE_KEY);
-    *TRADES.write() = Vec::new();
+    if let Some(scoped) = scoped_cache_key() {
+        let _ = storage::delete(&scoped);
+    }
+    let _ = storage::delete(LEGACY_CACHE_KEY);
+    if dioxus_core::Runtime::try_current().is_some() {
+        *TRADES.write() = Vec::new();
+        TRADE_REGISTRY.resolve().clear_entries();
+        *TRADES_LIST_VERSION.write() = 0;
+    }
 }
 
 /// C6: insert a placeholder trade for the next slice of a range order.
@@ -665,16 +1036,15 @@ pub fn clear_all() {
 /// with the real child `order_id`, `upsert`'s `my_trade_pubkey` match
 /// (line 610-611) replaces the placeholder `order_id` with the real one —
 /// the standard placeholder→UUID migration path.
-#[allow(dead_code)]
 pub fn insert_range_child_placeholder(
     parent: &Trade,
     next_trade_pubkey: String,
     next_trade_index: u32,
-) {
+) -> String {
     let placeholder_id = format!("range-child-pending-{}", uuid::Uuid::new_v4());
     let now = crate::platform::timestamp::now_secs() as i64;
     let placeholder = Trade {
-        order_id: placeholder_id,
+        order_id: placeholder_id.clone(),
         d_tag: String::new(),
         maker_pubkey: parent.maker_pubkey.clone(),
         my_trade_pubkey: Some(next_trade_pubkey),
@@ -696,12 +1066,26 @@ pub fn insert_range_child_placeholder(
         my_payout_invoice: None,
         needs_bond_invoice: false,
         needs_bond_payout: false,
+        bond_payout_amount_sats: None,
+        bond_payout_accepted: false,
+        terminal_at: None,
+        counterparty_reputation: None,
+        payer_declaration_hash: None,
+        payer_declared_by_me: false,
+        payer_history: None,
+        cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
         note: None,
         min_fiat: parent.min_fiat,
         max_fiat: parent.max_fiat,
         dispute_id: None,
         payment_failed_attempts: None,
         payment_failed_retries_interval: None,
+        payment_failed_reason: None,
+        payout_proof: None,
+        privacy_mode: parent.privacy_mode,
+        rated: false,
         fiat_was_sent: false,
         is_bond_invoice: None,
         bond_slashed_at: None,
@@ -713,6 +1097,12 @@ pub fn insert_range_child_placeholder(
         next_trade_index: None,
         daemon_pubkey: parent.daemon_pubkey.clone(),
         expires_at: None,
+        pending_rotation_pubkey: None,
+        pending_rotation_index: None,
+        cashu_mint_url: parent.cashu_mint_url.clone(),
+        cashu_pm_signatures: Vec::new(),
+        scruple_receive_address: parent.scruple_receive_address.clone(),
+        scruple_txid: None,
     };
     log::info!(
         "C6: inserting range-child placeholder for parent {} (next_trade_pubkey={}, idx={})",
@@ -721,6 +1111,7 @@ pub fn insert_range_child_placeholder(
         next_trade_index,
     );
     upsert(placeholder);
+    placeholder_id
 }
 
 /// Verify a NIP-78 event is a valid trades record owned by the user.
@@ -758,7 +1149,6 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<Vec<Tra
 ///   still apply.
 /// - Local trades that aren't in the remote list are preserved (the relay
 ///   event may be older than local state).
-#[allow(dead_code)]
 pub async fn refresh_from_relays() -> Result<usize, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
@@ -844,91 +1234,36 @@ fn merge_remote_trades(remote_list: Vec<Trade>) -> usize {
             }
         }
     }
-    current.len()
+    let snapshot = current.clone();
+    let count = current.len();
+    drop(current);
+    sync_trade_registry(&snapshot);
+    count
 }
 
-/// Publish the current trade list to the user's write relays as a
-/// NIP-78 (kind 30078) event with d-tag `nostr.blue/p2p/trades`.
+/// Persist the current trade list locally and enqueue a debounced save of the
+/// unified encrypted `MostroPrefsBlob` (`nostr.blue/p2p`).
 ///
-/// Phase 1.2 (C4): the JSON content is encrypted via NIP-44 to self
-/// (using the Mostro identity key) before publishing, so that the
-/// sensitive cryptographic material in `Trade` (trade pubkeys, invoices,
-/// solver pubkeys, etc.) is not visible on public relays. When Mostro
-/// keys are unavailable (rare — trades only exist when keys exist), the
-/// publish is skipped and only the local cache is updated.
-#[allow(dead_code)]
+/// Consolidating onto `MostroPrefsBlob` eliminates redundant legacy NIP-78
+/// standalone publishes and external-signer popup storms while keeping all
+/// Mostro state (settings, node config, recent trades, creation ledger)
+/// encrypted via the local Mostro identity key.
 pub async fn publish() -> Result<(), String> {
-    if !auth_store::is_authenticated() {
-        return Err("Not authenticated".to_string());
-    }
-
     let list = TRADES.read().clone();
-    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
-        TRADES_D_TAG,
-        &list,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            log::debug!("Skipping encrypted trades publish: {e}");
-            write_cache(&list)?;
-            return Ok(());
-        }
-    };
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign trades: {e}"))?;
-
-    publish_queue::enqueue_and_await(
-        event,
-        QueueEventType::Other("p2p_trades".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map_err(|e| format!("Failed to publish trades: {e}"))?;
-
     write_cache(&list)?;
-    Ok(())
-}
 
-/// Publish a single trade as its own NIP-78 event (per-trade persistence).
-/// This avoids the multi-device conflict of the bulk snapshot approach.
-///
-/// Phase 1.2 (C4): the trade JSON is NIP-44-encrypted to self before
-/// publishing. See `publish()` for the full rationale.
-#[allow(dead_code)]
-pub async fn publish_single(order_id: &str) -> Result<(), String> {
     if !auth_store::is_authenticated() {
-        return Err("Not authenticated".to_string());
+        return Ok(());
+    }
+    if super::keys::try_get().is_none() {
+        log::debug!("Skipping MostroPrefsBlob enqueue (Mostro keys not initialized)");
+        return Ok(());
     }
 
-    let trade = TRADES
-        .read()
-        .iter()
-        .find(|t| t.order_id == order_id)
-        .cloned()
-        .ok_or_else(|| format!("Trade {order_id} not found"))?;
-
-    let d_tag = format!("{TRADE_D_TAG_PREFIX}{order_id}");
-    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
-        &d_tag,
-        &trade,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            log::debug!("Skipping encrypted single-trade publish: {e}");
-            return Ok(());
-        }
-    };
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        QueueEventType::Other("p2p_trade_single".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign trade: {e}"))?;
-
+    crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
     Ok(())
 }
+
 
 #[cfg(test)]
 pub mod tests {
@@ -958,12 +1293,26 @@ pub mod tests {
             my_payout_invoice: None,
             needs_bond_invoice: false,
             needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
             dispute_id: None,
             payment_failed_attempts: None,
             payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: false,
+            rated: false,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -975,6 +1324,12 @@ pub mod tests {
             next_trade_index: None,
             daemon_pubkey: String::new(),
             expires_at: None,
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: None,
+            cashu_pm_signatures: Vec::new(),
+            scruple_receive_address: None,
+            scruple_txid: None,
         }
     }
 
@@ -1016,12 +1371,26 @@ pub mod tests {
             my_payout_invoice: None,
             needs_bond_invoice: false,
             needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
             dispute_id: None,
             payment_failed_attempts: None,
             payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: false,
+            rated: false,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -1033,6 +1402,12 @@ pub mod tests {
             next_trade_index: None,
             daemon_pubkey: String::new(),
             expires_at: None,
+            pending_rotation_pubkey: None,
+            pending_rotation_index: None,
+            cashu_mint_url: None,
+            cashu_pm_signatures: Vec::new(),
+            scruple_receive_address: None,
+            scruple_txid: None,
         };
         let json = serde_json::to_string(&trade).unwrap();
         let parsed: Trade = serde_json::from_str(&json).unwrap();
@@ -1067,12 +1442,26 @@ pub mod tests {
             my_payout_invoice: None,
             needs_bond_invoice: false,
             needs_bond_payout: false,
+            bond_payout_amount_sats: None,
+            bond_payout_accepted: false,
+            terminal_at: None,
+            counterparty_reputation: None,
+            payer_declaration_hash: None,
+            payer_declared_by_me: false,
+            payer_history: None,
+            cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
             dispute_id: None,
             payment_failed_attempts: None,
             payment_failed_retries_interval: None,
+            payment_failed_reason: None,
+            payout_proof: None,
+            privacy_mode: false,
+            rated: false,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -1084,6 +1473,12 @@ pub mod tests {
             next_trade_index: None,
             daemon_pubkey: String::new(),
                 expires_at: None,
+                pending_rotation_pubkey: None,
+                pending_rotation_index: None,
+                cashu_mint_url: None,
+                cashu_pm_signatures: Vec::new(),
+                scruple_receive_address: None,
+                scruple_txid: None,
             },
         ];
         let json = serde_json::to_string(&trades).unwrap();
@@ -1156,5 +1551,146 @@ pub mod tests {
         assert_eq!(trade.status, TradeStatus::Pending);
         assert_eq!(trade.created_at, 1_700_000_000);
         assert_eq!(trade.updated_at, 1_700_000_000);
+    }
+
+    #[test]
+    fn test_upsert_in_vec_stage1_to_stage2_maker_no_duplicate() {
+        let uuid = "11111111-1111-1111-1111-111111111111".to_string();
+        let mut stage1 = Trade::new_pending_at(
+            1_700_000_000,
+            uuid.clone(),
+            String::new(),
+            String::new(),
+            TradeRole::Taker, // Stage 1 defaults unknown role to Taker
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            0.0,
+            vec![],
+            Some(5),
+        );
+        stage1.my_trade_pubkey = Some("aa".repeat(32));
+
+        let mut list = vec![stage1];
+
+        let mut stage2 = list[0].clone();
+        stage2.role = TradeRole::Maker; // Stage 2 discovers true role is Maker
+        stage2.fiat_amount = "100".to_string();
+        stage2.fiat_code = "USD".to_string();
+
+        upsert_in_vec(&mut list, stage2);
+        assert_eq!(list.len(), 1, "Stage 1 -> Stage 2 role upgrade must NOT duplicate the trade");
+        assert_eq!(list[0].role, TradeRole::Maker);
+        assert_eq!(list[0].fiat_amount, "100");
+    }
+
+    #[test]
+    fn test_upsert_in_vec_privacy_mode_concurrent_same_role_coexist() {
+        let shared_identity_pk = "bb".repeat(32);
+
+        let mut t1 = Trade::new_pending_at(
+            1_700_000_000,
+            "22222222-2222-2222-2222-222222222222".to_string(),
+            String::new(),
+            String::new(),
+            TradeRole::Taker,
+            "sell".to_string(),
+            "50".to_string(),
+            "EUR".to_string(),
+            None,
+            0.0,
+            vec!["SEPA".to_string()],
+            None,
+        );
+        t1.privacy_mode = true;
+        t1.my_trade_pubkey = Some(shared_identity_pk.clone());
+        t1.last_request_id = Some(10);
+
+        let mut t2 = t1.clone();
+        t2.order_id = "33333333-3333-3333-3333-333333333333".to_string();
+        t2.last_request_id = Some(20);
+
+        let mut list = Vec::new();
+        upsert_in_vec(&mut list, t1);
+        upsert_in_vec(&mut list, t2);
+        assert_eq!(
+            list.len(),
+            2,
+            "two concurrent privacy-mode trades sharing identity pubkey must both survive"
+        );
+    }
+
+    #[test]
+    fn test_needs_monitoring_tracks_unclaimed_bonds_and_post_settlement_grace() {
+        let now: i64 = 1_700_000_000;
+        let mut trade = Trade::new_pending_at(
+            now - 100,
+            "44444444-4444-4444-4444-444444444444".to_string(),
+            "daemon".to_string(),
+            "maker".to_string(),
+            TradeRole::Taker,
+            "sell".to_string(),
+            "50".to_string(),
+            "USD".to_string(),
+            Some(50_000),
+            0.0,
+            vec!["Strike".to_string()],
+            Some(1),
+        );
+        // Non-terminal trade always needs monitoring.
+        assert!(trade.needs_monitoring(now));
+
+        // Terminal trade with unclaimed bond payout stays monitored even beyond 24h.
+        trade.status = TradeStatus::CanceledByAdmin;
+        trade.terminal_at = Some(now - 48 * 3600);
+        trade.needs_bond_payout = true;
+        trade.bond_payout_accepted = false;
+        assert!(trade.needs_monitoring(now));
+
+        // Once bond payout is accepted (and past 24h grace), monitoring stops.
+        trade.bond_payout_accepted = true;
+        trade.needs_bond_payout = false;
+        assert!(!trade.needs_monitoring(now));
+
+        // Completed trade stays monitored while unrated, and within 24h grace window when rated.
+        trade.status = TradeStatus::Success;
+        trade.rated = false;
+        trade.terminal_at = Some(now - 48 * 3600);
+        assert!(trade.needs_monitoring(now));
+
+        trade.rated = true;
+        trade.terminal_at = Some(now - 3600);
+        assert!(trade.needs_monitoring(now));
+        // Past 24h grace window once rated and without unclaimed bond, monitoring stops.
+        trade.terminal_at = Some(now - 48 * 3600);
+        assert!(!trade.needs_monitoring(now));
+    }
+
+    #[test]
+    fn test_is_status_transition_allowed_for_role_permits_maker_book_republish() {
+        // Maker can return to Pending from pre-Active states (e.g. taker timed out / bond paid).
+        assert!(is_status_transition_allowed_for_role(
+            TradeRole::Maker,
+            &TradeStatus::WaitingMakerBond,
+            &TradeStatus::Pending
+        ));
+        assert!(is_status_transition_allowed_for_role(
+            TradeRole::Maker,
+            &TradeStatus::WaitingBuyerInvoice,
+            &TradeStatus::Pending
+        ));
+        // Taker MUST NOT regress to Pending.
+        assert!(!is_status_transition_allowed_for_role(
+            TradeRole::Taker,
+            &TradeStatus::WaitingBuyerInvoice,
+            &TradeStatus::Pending
+        ));
+        // Even Maker MUST NOT regress to Pending once Active.
+        assert!(!is_status_transition_allowed_for_role(
+            TradeRole::Maker,
+            &TradeStatus::Active,
+            &TradeStatus::Pending
+        ));
     }
 }

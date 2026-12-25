@@ -8,10 +8,7 @@
 //!
 //! # State Management
 //!
-//! This module provides two levels of swap functions:
-//!
-//! 1. `execute_swap()` - Low-level CDK wrapper, no NIP-60 sync (for internal use)
-//! 2. `execute_swap_with_nip60()` - Full NIP-60 state management (for UI operations)
+//! `execute_swap_with_nip60()` provides full NIP-60 state management:
 //!
 //! The NIP-60 wrapper follows the pattern from send.rs:
 //! - Acquire mint lock to prevent concurrent operations
@@ -28,8 +25,6 @@
 //! any proofs that exist in CDK but not in WALLET_TOKENS.
 //!
 //! Currently marked as dead_code - functions not yet wired to UI.
-#![allow(dead_code)]
-use super::denomination::DenominationStrategy;
 use super::events::update_token_event_id;
 use super::internal::get_or_create_wallet;
 use super::proofs::{
@@ -52,8 +47,6 @@ use nostr::prelude::EventId;
 pub struct SwapOptions {
     /// Target amount (None = swap all)
     pub amount: Option<u64>,
-    /// Denomination strategy
-    pub denomination: DenominationStrategy,
     /// Spending conditions for output proofs
     pub conditions: Option<SpendingConditions>,
     /// Include fee in output (true = fee taken from input)
@@ -63,28 +56,6 @@ impl SwapOptions {
     /// Create options for swapping all proofs
     pub fn all() -> Self {
         Self::default()
-    }
-    /// Create options for specific amount
-    pub fn amount(amount: u64) -> Self {
-        Self {
-            amount: Some(amount),
-            ..Default::default()
-        }
-    }
-    /// Set denomination strategy
-    pub fn with_denomination(mut self, strategy: DenominationStrategy) -> Self {
-        self.denomination = strategy;
-        self
-    }
-    /// Set spending conditions
-    pub fn with_conditions(mut self, conditions: SpendingConditions) -> Self {
-        self.conditions = Some(conditions);
-        self
-    }
-    /// Set include_fee flag
-    pub fn with_include_fee(mut self, include: bool) -> Self {
-        self.include_fee = include;
-        self
     }
 }
 
@@ -102,85 +73,17 @@ enum SwapPublishOutcome {
 /// Result of a swap operation
 #[derive(Debug, Clone)]
 pub struct SwapResult {
-    /// Output proofs from swap
-    pub proofs: Vec<ProofData>,
     /// Total value of output proofs
     pub output_amount: u64,
     /// Fee paid for the swap
     pub fee_paid: u64,
-    /// Number of input proofs consumed
-    pub inputs_consumed: usize,
-    /// Number of output proofs received
-    pub outputs_received: usize,
-}
-/// Execute a direct swap with the mint
-///
-/// This is a low-level operation that directly calls CDK's wallet.swap().
-/// Use for keyset migration, consolidation, or custom denomination strategies.
-pub async fn execute_swap(
-    mint_url: &str,
-    input_proofs: Vec<ProofData>,
-    options: SwapOptions,
-) -> Result<SwapResult, String> {
-    if input_proofs.is_empty() {
-        return Err("No input proofs provided".to_string());
-    }
-    let input_count = input_proofs.len();
-    let input_value: u64 = input_proofs
-        .iter()
-        .map(|p| p.amount)
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    log::info!(
-        "Executing swap: {} proofs ({} sats) at {}",
-        input_count,
-        input_value,
-        mint_url
-    );
-    let cdk_proofs: Vec<cdk::nuts::Proof> = input_proofs
-        .iter()
-        .map(proof_data_to_cdk_proof)
-        .collect::<Result<Vec<_>, _>>()?;
-    let wallet = get_or_create_wallet(mint_url).await?;
-    let amount = options.amount.map(cdk::Amount::from);
-    let split_target = options.denomination.to_split_target();
-    let output_proofs = wallet
-        .swap(
-            amount,
-            split_target,
-            cdk_proofs,
-            options.conditions,
-            options.include_fee,
-            false,
-        )
-        .await
-        .map_err(|e| format!("Swap failed: {}", e))?;
-    let output_proofs = output_proofs.ok_or("Swap returned no proofs")?;
-    let output_value: u64 = output_proofs
-        .iter()
-        .map(|p| u64::from(p.amount))
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    let fee_paid = input_value.saturating_sub(output_value);
-    let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    log::info!(
-        "Swap complete: {} -> {} proofs, fee {} sats",
-        input_count,
-        proof_data.len(),
-        fee_paid
-    );
-    Ok(SwapResult {
-        proofs: proof_data,
-        output_amount: output_value,
-        fee_paid,
-        inputs_consumed: input_count,
-        outputs_received: output_proofs.len(),
-    })
 }
 /// Execute a swap with full NIP-60 state management
 ///
 /// This is the safe version that updates both CDK and Nostr state.
 /// Use this for UI-facing operations.
 ///
-/// # Pattern (from send.rs + minibits)
+/// # Pattern (atomic local-first NIP-60 swap)
 ///
 /// 1. Acquire mint lock
 /// 2. Get event IDs for input proofs (for del tags)
@@ -278,7 +181,7 @@ pub async fn execute_swap_with_nip60(
         pre_swap_ys.len()
     );
     let amount = options.amount.map(cdk::Amount::from);
-    let split_target = options.denomination.to_split_target();
+    let split_target = cdk::amount::SplitTarget::default();
     let swap_result = wallet
         .swap(
             amount,
@@ -416,8 +319,8 @@ pub async fn execute_swap_with_nip60(
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    if !valid_created.is_empty() {
-        if let Err(e) = super::events::create_history_event(
+    if !valid_created.is_empty()
+        && let Err(e) = super::events::create_history_event(
             "in",
             output_value,
             valid_created.clone(),
@@ -427,10 +330,9 @@ pub async fn execute_swap_with_nip60(
         {
             log::error!("Failed to create history event: {}", e);
         }
-    }
     let publish_outcome = match publish_outcome {
         SwapPublishOutcome::Published { event_id } if !valid_created.is_empty() => {
-            if let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+            if let Some(client) = nostr_client::get_client() {
                 match record_deletion_follow_up(
                     publish_deletion_events(&client, &valid_destroyed).await,
                     &pending_event_id,
@@ -465,19 +367,15 @@ pub async fn execute_swap_with_nip60(
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync wallet state: {}", e);
     }
-    let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
     log::info!(
         "NIP-60 swap complete: {} -> {} proofs, fee {} sats",
         input_count,
-        proof_data.len(),
+        output_proofs.len(),
         fee_paid
     );
     Ok(SwapResult {
-        proofs: proof_data,
         output_amount: output_value,
         fee_paid,
-        inputs_consumed: input_count,
-        outputs_received: output_proofs.len(),
     })
 }
 /// Update local state after swap using crash-safe atomic replacement
@@ -598,48 +496,6 @@ async fn publish_deletion_events(
     }
     Ok(())
 }
-/// Swap all proofs for a mint to optimize denominations
-///
-/// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
-pub async fn swap_optimize_denominations(
-    mint_url: &str,
-    strategy: DenominationStrategy,
-) -> Result<SwapResult, String> {
-    let all_proofs = get_proofs_for_mint(mint_url)?;
-    if all_proofs.is_empty() {
-        return Err("No proofs found for this mint".to_string());
-    }
-    let options = SwapOptions::all().with_denomination(strategy);
-    execute_swap_with_nip60(mint_url, all_proofs, options).await
-}
-/// Swap proofs to add spending conditions (P2PK lock)
-///
-/// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
-pub async fn swap_to_locked(
-    mint_url: &str,
-    amount: u64,
-    conditions: SpendingConditions,
-) -> Result<SwapResult, String> {
-    let all_proofs = get_proofs_for_mint(mint_url)?;
-    if all_proofs.is_empty() {
-        return Err("No proofs found for this mint".to_string());
-    }
-    let total: u64 = all_proofs
-        .iter()
-        .map(|p| p.amount)
-        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-        .ok_or("Balance overflow")?;
-    if total < amount {
-        return Err(format!(
-            "Insufficient funds: have {} sats, need {}",
-            total, amount
-        ));
-    }
-    let options = SwapOptions::amount(amount)
-        .with_conditions(conditions)
-        .with_include_fee(true);
-    execute_swap_with_nip60(mint_url, all_proofs, options).await
-}
 /// Swap all proofs to fresh ones (privacy enhancement)
 ///
 /// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
@@ -648,12 +504,12 @@ pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
     if all_proofs.is_empty() {
         return Err("No proofs found for this mint".to_string());
     }
-    let options = SwapOptions::all().with_denomination(DenominationStrategy::PowerOfTwo);
+    let options = SwapOptions::all();
     execute_swap_with_nip60(mint_url, all_proofs, options).await
 }
 /// Get all proofs for a mint from local storage
 fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let normalized_url = normalize_mint_url(mint_url);
@@ -664,29 +520,4 @@ fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
         .filter(|p| p.state.is_spendable())
         .collect();
     Ok(proofs)
-}
-/// Estimate fee for a swap operation based on proof count
-/// Note: For full swap fee estimation with FeeEstimate struct, use fees::estimate_swap_fee
-pub async fn estimate_swap_proof_fee(mint_url: &str, proof_count: usize) -> Result<u64, String> {
-    let wallet = get_or_create_wallet(mint_url).await?;
-    let active_keyset = wallet
-        .active_keyset()
-        .await
-        .map_err(|e| format!("Failed to get active keyset: {}", e))?;
-    let fee_per_proof = active_keyset.input_fee_ppk.saturating_add(999) / 1000;
-    let total_fee = fee_per_proof.saturating_mul(proof_count as u64);
-    Ok(total_fee)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn test_swap_options() {
-        let opts = SwapOptions::amount(100)
-            .with_denomination(DenominationStrategy::Large)
-            .with_include_fee(true);
-        assert_eq!(opts.amount, Some(100));
-        assert_eq!(opts.denomination, DenominationStrategy::Large);
-        assert!(opts.include_fee);
-    }
 }

@@ -27,6 +27,14 @@ use wasm_bindgen::JsCast;
 
 const MAX_DEPTH: usize = 8;
 
+/// Total number of descendant replies under a thread node (for collapsed summaries).
+fn count_descendants(node: &ThreadNode) -> usize {
+    node.children
+        .iter()
+        .map(|child| 1 + count_descendants(child))
+        .sum()
+}
+
 #[component]
 pub fn ThreadedComment(
     node: ThreadNode,
@@ -37,7 +45,9 @@ pub fn ThreadedComment(
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
+    #[props(default = None)] collapsed_ids: Option<Signal<HashSet<nostr::event::EventId>>>,
 ) -> Element {
+    let mut local_collapsed = use_signal(|| false);
     let event = &node.event;
     let children = &node.children;
     let author_pubkey = event.pubkey;
@@ -110,16 +120,14 @@ pub fn ThreadedComment(
         )| {
             let event_id = event_id_mute_check.clone();
             let author_pubkey = author_pubkey_block_check.clone();
-            if let Some(ref muted_set) = cached_muted_posts_reactive {
-                if let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
+            if let Some(ref muted_set) = cached_muted_posts_reactive
+                && let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
                     is_muted.set(Some(muted));
                 }
-            }
-            if let Some(ref blocked_set) = cached_blocked_users_reactive {
-                if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
+            if let Some(ref blocked_set) = cached_blocked_users_reactive
+                && let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
                     is_author_blocked.set(Some(blocked));
                 }
-            }
             if let Some(ref words_set) = cached_muted_words_reactive {
                 if author_pubkey != my_pubkey_for_filter
                     && crate::utils::content_filter::contains_muted_word(
@@ -175,6 +183,8 @@ pub fn ThreadedComment(
     {
         let event_id_counts = event_id.clone();
         let skip = has_precomputed;
+        let allowed_zap_recipients_for_counts =
+            crate::services::aggregation::allowed_zap_recipients(event);
         use_effect(move || {
             if skip {
                 return;
@@ -187,6 +197,7 @@ pub fn ThreadedComment(
                 return;
             }
             let event_id_for_counts = event_id_counts.clone();
+            let allowed_recipients = allowed_zap_recipients_for_counts.clone();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -212,58 +223,33 @@ pub fn ThreadedComment(
                 )
                 .await
                 {
+                    let events_vec: Vec<nostr::event::Event> = events.into_iter().collect();
+                    crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed_recipients)
+                        .await;
                     let mut replies = 0usize;
                     let mut reposts = 0usize;
                     let mut total_sats = 0u64;
                     let mut user_has_reposted = false;
-                    for event in events {
+                    for event in events_vec {
                         match event.kind {
                             Kind::TextNote => replies += 1,
                             Kind::Repost => {
                                 reposts += 1;
-                                if let Some(ref user_pk) = current_user_pubkey {
-                                    if event.pubkey.to_string() == *user_pk {
-                                        user_has_reposted = true;
-                                    }
+                                if let Some(ref user_pk) = current_user_pubkey
+                                    && event.pubkey.to_string() == *user_pk
+                                {
+                                    user_has_reposted = true;
                                 }
                             }
                             Kind::ZapReceipt => {
-                                if let Some(amount) = event.tags.iter().find_map(|tag| {
-                                    let slice = tag.as_slice();
-                                    if slice.first()?.as_str() == "description" {
-                                        let zap_request_json = slice.get(1)?.as_str();
-                                        if let Ok(zap_request) =
-                                            serde_json::from_str::<serde_json::Value>(
-                                                zap_request_json,
-                                            )
-                                        {
-                                            if let Some(tags) =
-                                                zap_request.get("tags").and_then(|t| t.as_array())
-                                            {
-                                                for tag_array in tags {
-                                                    if let Some(tag_vals) = tag_array.as_array() {
-                                                        if tag_vals.first().and_then(|v| v.as_str())
-                                                            == Some("amount")
-                                                        {
-                                                            if let Some(amount_str) = tag_vals
-                                                                .get(1)
-                                                                .and_then(|v| v.as_str())
-                                                            {
-                                                                if let Ok(millisats) =
-                                                                    amount_str.parse::<u64>()
-                                                                {
-                                                                    return Some(millisats / 1000);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    None
-                                }) {
-                                    total_sats += amount;
+                                if let Some(zap) =
+                                    crate::services::aggregation::verified_zap_for_recipients(
+                                        &event,
+                                        Some(&event_id_parsed),
+                                        &allowed_recipients,
+                                    )
+                                {
+                                    total_sats += zap.amount_sats();
                                 }
                             }
                             _ => {}
@@ -331,23 +317,22 @@ pub fn ThreadedComment(
     let handle_timeupdate = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.as_web_event().target() {
-                if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target())
+                && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let time = audio.current_time();
                     current_time.set(time);
                     if voice_messages_store::is_playing(&event_id_parsed) {
                         voice_messages_store::set_current_time(time);
                     }
                 }
-            }
         }
     };
 
     let handle_loadedmetadata = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.as_web_event().target() {
-                if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target())
+                && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let dur = audio.duration();
                     if !dur.is_nan() {
                         duration.set(dur);
@@ -356,7 +341,6 @@ pub fn ThreadedComment(
                         }
                     }
                 }
-            }
         }
     };
 
@@ -384,13 +368,120 @@ pub fn ThreadedComment(
     let event_id_nav = event.id.to_hex();
     let nav = use_navigator();
 
-    let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
+    let author_is_trusted = crate::stores::nostr_client::is_following_cached(&author_pubkey_str)
+        || crate::stores::social::wot_store::is_known_or_trusted(&author_pubkey_str);
+    let spam_reason = match crate::stores::social::content_policy::check_broadcast_spam_readonly(
+        event,
+        author_is_trusted,
+    ) {
+        nostrblue_protocol::anti_spam::SpamVerdict::Clean => None,
+        nostrblue_protocol::anti_spam::SpamVerdict::HashtagStuffing { .. } => {
+            Some("Low-trust reply (excessive hashtags)")
+        }
+        nostrblue_protocol::anti_spam::SpamVerdict::ExcessiveMentions { .. } => {
+            Some("Low-trust reply (excessive mentions)")
+        }
+        nostrblue_protocol::anti_spam::SpamVerdict::DuplicateCampaign { .. } => {
+            Some("Low-trust reply (repetitive spam)")
+        }
+    };
+    let follow_reports = crate::stores::social::wot_store::follow_reports_for_event(&event_id);
+    let is_hidden = (is_muted.read().unwrap_or(false)
+        || is_author_blocked.read().unwrap_or(false)
+        || is_word_filtered.read().unwrap_or(false)
+        || spam_reason.is_some())
         && !*show_hidden_anyway.read();
+    let is_collapsed = match collapsed_ids {
+        Some(sig) => sig.read().contains(&event_id_parsed),
+        None => *local_collapsed.read(),
+    };
+    let hidden_descendants = count_descendants(&node);
+    let collapsed_author_name = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| {
+            m.display_name
+                .as_deref()
+                .or(m.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&author_pubkey_str));
+    let toggle_collapse = move |e: MouseEvent| {
+        e.stop_propagation();
+        if let Some(mut sig) = collapsed_ids {
+            let mut set = sig.write();
+            if !set.remove(&event_id_parsed) {
+                set.insert(event_id_parsed);
+            }
+        } else {
+            let cur = *local_collapsed.peek();
+            local_collapsed.set(!cur);
+        }
+    };
+
+    let is_deleted = crate::stores::event_cache::is_event_deleted_tracked(&event.id, &event.pubkey);
+    let is_vanished = crate::stores::event_cache::is_author_vanished_tracked(
+        &event.pubkey,
+        event.created_at.as_secs(),
+    );
+    if is_deleted || is_vanished {
+        if children.is_empty() {
+            return rsx! {};
+        }
+        return rsx! {
+            div { class: "comment-thread", style: "margin-left: {margin_left}px;",
+                div { class: "border-l-2 border-border pl-3 py-2 text-xs text-muted-foreground italic",
+                    if is_vanished { "Reply removed (author vanished)" } else { "This reply was deleted" }
+                }
+                for child in children {
+                    ThreadedComment {
+                        key: "{child.event.id}",
+                        node: child.clone(),
+                        depth: depth + 1,
+                        on_reply,
+                        precomputed_counts: None,
+                        root_event: root_event.clone(),
+                        cached_muted_posts: cached_muted_posts.clone(),
+                        cached_blocked_users: cached_blocked_users.clone(),
+                        cached_muted_words: cached_muted_words.clone(),
+                        collapsed_ids,
+                    }
+                }
+            }
+        };
+    }
 
     rsx! {
         UseGlobalInteraction { event_id: event_id.clone() }
         div { class: "comment-thread", style: "margin-left: {margin_left}px;",
-            if is_hidden {
+            if is_collapsed {
+                div {
+                    class: "border-l-2 border-border pl-3 py-1.5 flex items-center gap-2 text-xs text-muted-foreground hover:bg-accent/20 transition cursor-pointer",
+                    onclick: toggle_collapse,
+                    button {
+                        r#type: "button",
+                        class: "px-1.5 py-0.5 rounded border border-border bg-muted/50 font-mono text-[11px] text-foreground hover:bg-accent",
+                        aria_label: "Expand thread",
+                        "+"
+                    }
+                    span { class: "font-medium text-foreground truncate", "{collapsed_author_name}" }
+                    span { "·" }
+                    span { "{format_relative_time_ex(event.created_at, true, true)}" }
+                    if hidden_descendants > 0 {
+                        span { class: "ml-1 text-primary",
+                            if hidden_descendants == 1 {
+                                "(1 hidden reply)"
+                            } else {
+                                "({hidden_descendants} hidden replies)"
+                            }
+                        }
+                    } else {
+                        span { class: "ml-1", "(collapsed)" }
+                    }
+                }
+            } else if is_hidden {
                 div { class: "border-l-2 border-border pl-3 py-2",
                     div { class: "flex items-center gap-3 py-2",
                         div { class: "flex-1 text-muted-foreground text-sm",
@@ -400,6 +491,8 @@ pub fn ThreadedComment(
                                 "Muted post"
                             } else if is_word_filtered.read().unwrap_or(false) {
                                 "Contains muted word"
+                            } else if let Some(reason) = spam_reason {
+                                "{reason}"
                             }
                         }
                         button {
@@ -447,12 +540,14 @@ pub fn ThreadedComment(
                                 name: metadata.name.clone().unwrap_or_default(),
                                 class: "w-8 h-8 rounded-full shrink-0".to_string(),
                                 disc_class: "bg-blue-500 text-white text-xs font-bold".to_string(),
+                                author_pubkey: Some(author_pubkey_str.clone()),
                             }
                         } else {
                             UserAvatar {
                                 name: String::new(),
                                 class: "w-8 h-8 rounded-full shrink-0".to_string(),
                                 disc_class: "bg-gray-400 text-white text-xs".to_string(),
+                                author_pubkey: Some(author_pubkey_str.clone()),
                             }
                         }
                     }
@@ -480,8 +575,22 @@ pub fn ThreadedComment(
                                     }
                                 }
                             }
+                            crate::components::WotAuthorCue { author_pubkey: author_pubkey_str.clone() }
                             span { class: "text-xs text-muted-foreground",
                                 "{format_relative_time_ex(event.created_at, true, true)}"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "ml-auto px-1.5 py-0.5 rounded text-[11px] font-mono text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                aria_label: "Collapse thread",
+                                title: "Collapse branch",
+                                onclick: toggle_collapse,
+                                "−"
+                            }
+                        }
+                        if !follow_reports.is_empty() {
+                            div { class: "mt-1 px-2 py-1 rounded bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-700 dark:text-amber-300",
+                                "Reported by {follow_reports.len()} account(s) you follow"
                             }
                         }
                         div { class: "text-sm mt-1",
@@ -672,7 +781,7 @@ pub fn ThreadedComment(
                 }
             }
             }
-            if !children.is_empty() && depth < MAX_DEPTH {
+            if !is_collapsed && !children.is_empty() && depth < MAX_DEPTH {
                 div { class: "space-y-1 mt-1",
                     for child in children {
                         ThreadedComment {
@@ -684,10 +793,11 @@ pub fn ThreadedComment(
                             cached_muted_posts: cached_muted_posts.clone(),
                             cached_blocked_users: cached_blocked_users.clone(),
                             cached_muted_words: cached_muted_words.clone(),
+                            collapsed_ids,
                         }
                     }
                 }
-            } else if !children.is_empty() && depth >= MAX_DEPTH {
+            } else if !is_collapsed && !children.is_empty() && depth >= MAX_DEPTH {
                 div { class: "ml-4 mt-2",
                     Link {
                         to: Route::AddressViewer {
@@ -735,6 +845,8 @@ pub fn ThreadedComment(
                         lud16: author_metadata.read().as_ref().and_then(|m| m.lud16.clone()),
                         lud06: author_metadata.read().as_ref().and_then(|m| m.lud06.clone()),
                         event_id: Some(event_id.clone()),
+                        zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                        zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                         on_close: move |_| {
                             show_zap_modal.set(false);
                         },

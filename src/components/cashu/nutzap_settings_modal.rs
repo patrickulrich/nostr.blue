@@ -11,9 +11,9 @@ use crate::stores::cashu;
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{CheckIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
@@ -130,27 +130,29 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
             })),
-            div { class: "px-6 py-4 border-b border-border flex items-center justify-between sticky top-0 bg-card",
-                DialogTitle { class: "text-xl font-bold", "Nutzap Settings" }
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between sticky top-0 bg-card z-10",
+                DialogTitle { class: "text-lg font-bold", "Nutzap Settings" }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "x"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-6",
-                div { class: "flex items-center justify-between p-4 bg-accent/50 rounded-lg",
+                div { class: "flex items-center justify-between p-4 bg-accent/50 rounded-xl",
                     div {
                         h4 { class: "font-semibold", "Nutzap Receiving" }
                         p { class: "text-sm text-muted-foreground",
                             "Allow others to send you ecash tips via Nostr"
                         }
                     }
-                    div { class: if nutzap_enabled { "px-3 py-1 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400 rounded-full text-sm font-medium" } else { "px-3 py-1 bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 rounded-full text-sm font-medium" },
+                    div { class: if nutzap_enabled { "px-3 py-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 rounded-full text-xs font-semibold" } else { "px-3 py-1 bg-muted text-muted-foreground border border-border rounded-full text-xs font-semibold" },
                         if nutzap_enabled {
                             "Enabled"
                         } else {
@@ -190,12 +192,13 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                                     rsx! {
                                         button {
                                             key: "mint-{mint_url}",
-                                            class: if is_selected { "w-full px-4 py-3 text-left rounded-lg border-2 border-blue-500 bg-blue-50 dark:bg-blue-900/20 transition" } else { "w-full px-4 py-3 text-left rounded-lg border border-border hover:border-blue-300 bg-background transition" },
+                                            r#type: "button",
+                                            class: if is_selected { "w-full px-4 py-3 text-left rounded-xl border-2 border-blue-500 bg-blue-500/10 transition cursor-pointer" } else { "w-full px-4 py-3 text-left rounded-xl border border-border hover:border-blue-400/60 bg-background transition cursor-pointer" },
                                             onclick: move |_| toggle_mint(mint_url_clone.clone()),
                                             div { class: "flex items-center gap-3",
-                                                div { class: if is_selected { "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center text-white text-xs" } else { "w-5 h-5 rounded border-2 border-gray-300 dark:border-gray-600" },
+                                                div { class: if is_selected { "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center text-white shrink-0" } else { "w-5 h-5 rounded border-2 border-border shrink-0" },
                                                     if is_selected {
-                                                        "v"
+                                                        CheckIcon { class: "w-3.5 h-3.5".to_string() }
                                                     }
                                                 }
                                                 span { class: "font-mono text-sm truncate", {shorten_url(mint_url, 40)} }
@@ -230,7 +233,7 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                         role: "switch",
                         aria_checked: if *auto_redeem_enabled.read() { "true" } else { "false" },
                         aria_label: "Toggle automatic nutzap redemption",
-                        class: if *auto_redeem_enabled.read() { "w-12 h-6 rounded-full bg-blue-500 relative transition-colors" } else { "w-12 h-6 rounded-full bg-gray-300 dark:bg-gray-600 relative transition-colors" },
+                        class: if *auto_redeem_enabled.read() { "w-12 h-6 rounded-full bg-blue-500 relative transition-colors cursor-pointer" } else { "w-12 h-6 rounded-full bg-muted border border-border relative transition-colors cursor-pointer" },
                         onclick: move |_| {
                             let current = *auto_redeem_enabled.read();
                             auto_redeem_enabled.set(!current);
@@ -239,13 +242,13 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                        p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
+                        p { class: "text-sm text-destructive", "{msg}" }
                     }
                 }
                 if let Some(msg) = success_message.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                        p { class: "text-sm text-green-800 dark:text-green-200",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
+                        p { class: "text-sm text-emerald-700 dark:text-emerald-300",
                             "{msg}"
                         }
                     }

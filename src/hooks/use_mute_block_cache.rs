@@ -22,9 +22,11 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
     let mut last_pubkey: Signal<Option<String>> = use_signal(|| None);
     let mut last_invalidate_token = use_signal(|| 0u32);
     use_effect(move || {
-        let is_authenticated = crate::stores::auth_store::is_authenticated();
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
-        let current_pubkey = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let auth_state = crate::stores::auth_store::AUTH_STATE.read().clone();
+        let current_pubkey = auth_state.pubkey.clone();
         let current_token = *crate::stores::nostr_client::MUTE_BLOCK_INVALIDATE.read();
         if current_token != *last_invalidate_token.peek() {
             log::debug!("Mute/block invalidation detected, clearing caches");
@@ -34,35 +36,30 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
             last_fetch_error_at.set(None);
             last_invalidate_token.set(current_token);
         }
-        if !is_authenticated {
-            cached_muted_posts.set(None);
-            cached_blocked_users.set(None);
-            cached_muted_words.set(None);
-            last_pubkey.set(None);
-            last_fetch_error_at.set(None);
-            return;
-        }
         if current_pubkey.is_none() {
             cached_muted_posts.set(None);
             cached_blocked_users.set(None);
             cached_muted_words.set(None);
             last_fetch_error_at.set(None);
-            last_pubkey.set(current_pubkey.clone());
+            last_pubkey.set(None);
             return;
         }
         if let (Some(ref last), Some(ref current)) =
             (last_pubkey.peek().as_ref(), current_pubkey.as_ref())
-        {
-            if last != current {
+            && last != current {
                 log::debug!("Account switch detected, clearing mute/block cache");
                 cached_muted_posts.set(None);
                 cached_blocked_users.set(None);
                 cached_muted_words.set(None);
                 last_fetch_error_at.set(None);
             }
-        }
         last_pubkey.set(current_pubkey.clone());
-        if !client_initialized {
+        if !crate::stores::nostr_client::mute_list_hydration_ready(
+            &auth_state,
+            client_initialized,
+            has_signer,
+            user_relays_applied,
+        ) {
             return;
         }
         if cached_muted_posts.peek().is_some()
@@ -71,11 +68,10 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
         {
             return;
         }
-        if let Some(error_at) = *last_fetch_error_at.peek() {
-            if now_secs().saturating_sub(error_at) < FETCH_ERROR_COOLDOWN_SECS {
+        if let Some(error_at) = *last_fetch_error_at.peek()
+            && now_secs().saturating_sub(error_at) < FETCH_ERROR_COOLDOWN_SECS {
                 return;
             }
-        }
         let auth_pubkey_snapshot = current_pubkey.clone();
         let invalidate_token_snapshot = current_token;
         spawn(async move {
@@ -88,6 +84,16 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
                         && current_invalidate == invalidate_token_snapshot
                         && auth_pubkey_snapshot.is_some()
                     {
+                        if let Some(ref pk) = auth_pubkey_snapshot {
+                            *crate::stores::nostr_client::MUTE_LIST_CACHE.write() =
+                                Some(crate::stores::nostr_client::SharedMuteList {
+                                    pubkey: pk.clone(),
+                                    invalidate_token: invalidate_token_snapshot,
+                                    muted_posts: std::sync::Arc::new(data.muted_posts.clone()),
+                                    blocked_users: std::sync::Arc::new(data.blocked_users.clone()),
+                                    muted_words: std::sync::Arc::new(data.muted_words.clone()),
+                                });
+                        }
                         cached_muted_posts.set(Some(Rc::new(data.muted_posts)));
                         cached_blocked_users.set(Some(Rc::new(data.blocked_users)));
                         cached_muted_words.set(Some(Rc::new(data.muted_words)));

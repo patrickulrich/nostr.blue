@@ -5,7 +5,7 @@
 use crate::hooks::use_stale_guard;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 /// Whether the account follows `pubkey`, and how to change that.
 #[derive(Clone, Copy, PartialEq)]

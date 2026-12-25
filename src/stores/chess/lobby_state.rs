@@ -30,42 +30,7 @@ pub struct ActiveGame {
 
 pub static CHESS_LOBBY: GlobalSignal<ChessLobbyState> = Signal::global(ChessLobbyState::default);
 
-#[allow(dead_code)]
 impl ChessLobbyState {
-    pub fn incoming_challenges(&self, my_pubkey: &PublicKey) -> Vec<&ChessChallenge> {
-        self.challenges
-            .iter()
-            .filter(|c| c.is_directed_at(my_pubkey))
-            .collect()
-    }
-
-    pub fn outgoing_challenges(&self, my_pubkey: &PublicKey) -> Vec<&ChessChallenge> {
-        self.challenges
-            .iter()
-            .filter(|c| c.is_from(my_pubkey))
-            .collect()
-    }
-
-    pub fn open_challenges(&self, my_pubkey: &PublicKey) -> Vec<&ChessChallenge> {
-        self.challenges
-            .iter()
-            .filter(|c| c.is_open() && !c.is_from(my_pubkey) && !c.is_directed_at(my_pubkey))
-            .collect()
-    }
-
-    pub fn badge_count(&self, my_pubkey: &PublicKey) -> usize {
-        self.incoming_challenges(my_pubkey).len()
-            + self
-                .active_games
-                .iter()
-                .filter(|g| g.is_my_turn)
-                .count()
-    }
-
-    pub fn clear_error(&mut self) {
-        self.error = None;
-    }
-
     pub fn mark_challenge_accepted(&mut self, game_id: &EventId, my_pubkey: &PublicKey) {
         let idx = match self.challenges.iter().position(|c| &c.game_id == game_id) {
             Some(i) => i,

@@ -5,12 +5,10 @@ use crate::utils::nip34::IssueStatus;
 use dioxus::prelude::*;
 /// Size variants for the badge
 #[derive(Clone, Copy, PartialEq, Default)]
-#[allow(dead_code)]
 pub enum BadgeSize {
     Small,
     #[default]
     Default,
-    Large,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -29,7 +27,6 @@ pub fn CodeStatusBadge(
     let icon_class = match size {
         BadgeSize::Small => "w-3 h-3",
         BadgeSize::Default => "w-3.5 h-3.5",
-        BadgeSize::Large => "w-4 h-4",
     };
     let applied_text = match context {
         StatusDisplayContext::Issue => "Applied",
@@ -112,24 +109,12 @@ pub fn CodeStatusBadge(
     let size_class = match size {
         BadgeSize::Small => "px-1.5 py-0.5 text-xs gap-1",
         BadgeSize::Default => "px-2 py-1 text-sm gap-1.5",
-        BadgeSize::Large => "px-3 py-1.5 text-base gap-2",
     };
     rsx! {
         span { class: "inline-flex items-center rounded-full border font-medium {bg_class} {size_class}",
             {icon}
             span { "{text}" }
         }
-    }
-}
-/// Simple text-only status indicator
-#[allow(dead_code)]
-#[component]
-pub fn CodeStatusText(
-    status: IssueStatus,
-    #[props(default)] context: StatusDisplayContext,
-) -> Element {
-    rsx! {
-        span { class: "font-medium {status_color_class(status)}", "{status_text(status, context)}" }
     }
 }
 /// Get the color class for a status (for use in custom styling)
@@ -139,17 +124,5 @@ pub fn status_color_class(status: IssueStatus) -> &'static str {
         IssueStatus::Applied => "text-purple-500",
         IssueStatus::Closed => "text-red-500",
         IssueStatus::Draft => "text-yellow-500",
-    }
-}
-/// Get the display text for a status
-pub fn status_text(status: IssueStatus, context: StatusDisplayContext) -> &'static str {
-    match status {
-        IssueStatus::Open => "Open",
-        IssueStatus::Applied => match context {
-            StatusDisplayContext::Issue => "Applied",
-            StatusDisplayContext::PullRequest => "Merged",
-        },
-        IssueStatus::Closed => "Closed",
-        IssueStatus::Draft => "Draft",
     }
 }

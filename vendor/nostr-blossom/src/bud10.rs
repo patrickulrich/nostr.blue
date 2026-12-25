@@ -57,18 +57,42 @@ impl BlossomUri {
         for server in &self.servers {
             if server.contains("://") {
                 if let Ok(mut url) = Url::parse(server) {
-                    url.set_path(&path);
-                    candidates.push(url);
+                    // nostr.blue: reject non-http(s) schemes and embedded credentials in untrusted xs= hints.
+                    if matches!(url.scheme(), "http" | "https")
+                        && url.host().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                    {
+                        url.set_path(&path);
+                        url.set_query(None);
+                        url.set_fragment(None);
+                        candidates.push(url);
+                    }
                 }
             } else {
                 for scheme in ["https", "http"] {
-                    if let Ok(url) = Url::parse(&format!("{scheme}://{server}/{path}")) {
-                        candidates.push(url);
+                    if let Ok(mut url) = Url::parse(&format!("{scheme}://{server}/{path}")) {
+                        if url.host().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                        {
+                            url.set_path(&path);
+                            url.set_query(None);
+                            url.set_fragment(None);
+                            candidates.push(url);
+                        }
                     }
                 }
             }
         }
         for mut server in author_servers.into_iter().chain(fallback_servers) {
+            if !matches!(server.scheme(), "http" | "https")
+                || server.host().is_none()
+                || !server.username().is_empty()
+                || server.password().is_some()
+            {
+                continue;
+            }
             server.set_path(&path);
             server.set_query(None);
             server.set_fragment(None);

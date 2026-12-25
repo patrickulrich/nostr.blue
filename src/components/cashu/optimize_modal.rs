@@ -2,9 +2,9 @@ use crate::stores::cashu;
 use crate::stores::cashu::ConsolidationResult;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{AlertTriangleIcon, SparklesIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
@@ -56,42 +56,44 @@ pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
                 }
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
-                    span { "✨" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    SparklesIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     "Optimize Wallet"
                 }
                 if !*is_optimizing.read() {
                     button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        aria_label: "Close",
+                        class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "×"
+                        XIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             }
-            div { class: "p-6 space-y-4",
+            div { class: "p-6 space-y-4 overflow-y-auto scrollbar-styled",
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "!" }
-                            p { class: "text-sm text-red-800 dark:text-red-200",
+                            AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
+                            p { class: "text-sm text-destructive",
                                 "{msg}"
                             }
                         }
                     }
                 }
                 if *is_complete.read() && !results.read().is_empty() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "✨" }
+                            SparklesIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                     "Optimization complete!"
                                 }
-                                p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1",
                                     "Consolidated {total_before} proofs to {total_after} proofs"
                                 }
                                 if total_fees > 0 {
-                                    p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                    p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1",
                                         "Fee paid: {total_fees} sats"
                                     }
                                 }

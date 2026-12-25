@@ -2,10 +2,8 @@ name: CI
 
 on:
   pull_request:
-    # `up/*` targets the upstream-sync integration branches (e.g. the
-    # sdk-0.45 migration PR into `up/0.8.24`) — without them here, PRs
-    # into those branches run zero checks (reviewer note, rounds 2–6).
-    branches: [main, "up/*"]
+    # Cover `up/*` integration branches, `release/*` staging branches, and `main`.
+    branches: [main, "up/*", "release/*"]
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +17,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -50,10 +48,35 @@ jobs:
         run: npm run build:all
 
       - name: Cargo check
-        run: cargo check --target wasm32-unknown-unknown
+        run: cargo check --workspace --target wasm32-unknown-unknown
+
+      - name: Cargo check (lazy Scruple STARK prover WASM)
+        run: cargo check --manifest-path crates/scruple-prover-wasm/Cargo.toml --target wasm32-unknown-unknown
 
       - name: Clippy
-        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+
+      # Lean-core gate: keep all 10 vertical Cargo feature flags compiling and
+      # lint-clean when `full` is disabled (default shipped targets keep `full`).
+      - name: Cargo check (lean core — web without vertical features)
+        run: cargo check --no-default-features --features web --target wasm32-unknown-unknown
+
+      - name: Clippy (lean core — web without vertical features)
+        run: cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Verify Android variant source & Cargo feature boundaries
+        run: ./scripts/verify-android-variants.sh --source-only
+
+      - name: Verify release changelog on release/* or main PRs
+        if: startsWith(github.base_ref, 'release/') || github.base_ref == 'main'
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
+          CHANGELOG="public/docs/changelogs/${VERSION}.md"
+          if [ ! -s "$CHANGELOG" ]; then
+            echo "ERROR: Release PR requires non-empty changelog at $CHANGELOG" >&2
+            exit 1
+          fi
+          echo "Verified changelog present: $CHANGELOG"
 
   wasm-conformance:
     name: Wasm IndexedDB Conformance
@@ -124,7 +147,7 @@ jobs:
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -228,7 +251,7 @@ jobs:
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -284,7 +307,7 @@ jobs:
             libgdk-pixbuf-2.0-dev
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
       - name: Dioxus check
         run: dx check --platform linux --no-default-features --features desktop
@@ -297,13 +320,34 @@ jobs:
       # --all-targets: dependency test-targets (mio/notify family) do not
       # compile for wasm32 — 0 of those errors are in our source.
       - name: Clippy host
-        run: cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
+        run: |
+          cargo clippy -p nostrblue-protocol --all-features --all-targets -- -D warnings
+          cargo clippy -p nostrblue-platform --no-default-features --features desktop --all-targets -- -D warnings
+          cargo clippy -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places --all-targets -- -D warnings
+          cargo clippy -p nostrblue-mostro --all-targets -- -D warnings
+          cargo clippy -p nostrblue-nests-audio --features native --all-targets -- -D warnings
+          cargo clippy -p nostrblue-marmot --all-targets -- -D warnings
+          cargo clippy -p nostrblue-chess --all-targets -- -D warnings
+          cargo clippy -p nostrblue-ui --all-targets -- -D warnings
+          cargo clippy -p nostrblue-weather --no-default-features --features desktop --all-targets -- -D warnings
+          cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
       - name: Clippy wasm
-        run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
+        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 
       - name: Cargo test
         run: |
+          # Run fast workspace library crate test suites first.
+          cargo test -p nostrblue-protocol --all-features
+          cargo test -p nostrblue-platform --no-default-features --features desktop
+          cargo test -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places
+          cargo test -p nostrblue-scruple --features native-prover
+          cargo test -p nostrblue-mostro
+          cargo test -p nostrblue-nests-audio --features native
+          cargo test -p nostrblue-marmot
+          cargo test -p nostrblue-chess
+          cargo test -p nostrblue-ui
+          cargo test -p nostrblue-weather --no-default-features --features desktop
           # A fully-parallel `cargo test` runs the crate's big rustc units
           # (lib rlib + lib test binary) side by side: the SUMMED resident
           # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),
@@ -317,40 +361,40 @@ jobs:
 
       # tests/sdk45_semantics.rs is gated `feature = "web", not(target_arch
       # = "wasm32")`: the wasm32 test job excludes it by target, and the
-      # desktop test run above excludes it by feature. Run the web-feature
-      # graph on the native host so the file is actually exercised in CI
-      # (maintainers run host `cargo test` locally per AGENTS.md).
-      - name: Test (web feature on native host — runs tests/sdk45_semantics.rs)
+      # desktop test run above excludes it by feature. Run the lean-core
+      # web-feature graph on the native host (matching scripts/precommit.sh)
+      # so both lean-core web and sdk45_semantics are exercised in CI.
+      - name: Test (lean-core web feature on native host — runs tests/sdk45_semantics.rs)
         run: |
           # Same recipe as the desktop Cargo test step above: parallel
           # dep build, serialized test binaries, no overlapping
           # nostrblue compiles.
-          cargo build --features web
-          CARGO_BUILD_JOBS=1 cargo test --features web --no-run
-          cargo test --features web
+          cargo build --no-default-features --features web
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features web --no-run
+          cargo test --no-default-features --features web
 
-      # The Android APK builds with mobile+cashu_native via
-      # scripts/build-android.sh (the mobile feature list enables the
-      # native Cashu wallet). Keep that exact combo compiling and linted
-      # on the host — the android-build job below only produces the APK
-      # and would surface breakage much later in the pipeline.
-      - name: Cargo check (mobile + cashu_native)
-        run: cargo check --no-default-features --features mobile,cashu_native
+      # The FOSS / Zapstore Android APK builds with `mobile` (full feature
+      # parity including Cashu + Mostro, ZERO Play Services). Keep it compiling
+      # and linted on the host before the Android cross-build runs.
+      - name: Cargo check (mobile — FOSS APK)
+        run: cargo check --no-default-features --features mobile
 
-      - name: Clippy (mobile + cashu_native)
-        run: cargo clippy --no-default-features --features mobile,cashu_native -- -D warnings
+      - name: Clippy (mobile — FOSS APK)
+        run: cargo clippy --no-default-features --features mobile -- -D warnings
 
-      # The Play Store AAB builds with the plain `playstore` feature set —
-      # deliberately WITHOUT the cashu wallet (Google Play policy: wallets
-      # are removed from the Play version; the direct-download APK keeps
-      # them via mobile+cashu_native above). Keep the wallet-free config
-      # compiling and lint-clean so cashu-code drift can't break the AAB
-      # at deploy time.
-      - name: Check (playstore — wallet-free Play Store build)
+      # The Play Store AAB builds with `playstore` (Play Services + Android Auto,
+      # NWC-only, BYOK AI Chat, zero Cashu / Mostro / crypto URI intents).
+      - name: Check (playstore — Google Play AAB)
         run: cargo check --no-default-features --features playstore
 
-      - name: Clippy (playstore — wallet-free Play Store build)
+      - name: Clippy (playstore — Google Play AAB)
         run: cargo clippy --no-default-features --features playstore -- -D warnings
+
+      - name: Test (playstore — verify wallet/mostro-free build passes tests)
+        run: |
+          cargo build --no-default-features --features playstore
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features playstore --no-run
+          cargo test --no-default-features --features playstore
 
   android-build:
     name: Android APK Build
@@ -366,7 +410,7 @@ jobs:
           java-version: '17'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 
@@ -417,27 +461,178 @@ jobs:
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
-      - name: Build Android APK
+      - name: Build Android FOSS APK (mobile)
         run: |
           export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh
 
-      - name: Verify APK metadata
+      - name: Verify FOSS APK metadata & zero-GMS compliance
         run: |
           APK=nostrblue-debug.apk
           VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
           "$AAPT" dump badging "$APK" > apk-metadata.txt
-          grep -q "package: name='com.nostr.blue'" apk-metadata.txt
+          grep -q "package: name='com.nostr.blue.foss'" apk-metadata.txt
           grep -q "versionName='$VERSION'" apk-metadata.txt
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
+          ./scripts/verify-android-variants.sh --source-only --apk "$APK"
+
+      - name: Build Play Store dry-run AAB (playstore debug)
+        run: |
+          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
+          export ANDROID_BUILD_MODE=debug
+          ./scripts/google-play.sh
+
+      - name: Verify Play Store AAB compliance
+        run: |
+          AAB=nostrblue-android-play-store-debug.aab
+          ./scripts/verify-android-variants.sh --no-cargo-tree --aab "$AAB"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v7
         with:
           name: nostrblue-debug-apk
           path: nostrblue-debug.apk
+
+  web-e2e:
+    name: Web E2E (Local Relay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-e2e-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-cargo-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+
+      - name: Install desktop libs for e2e_relay example
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
+
+      - name: Build local E2E relay and web+e2e bundle
+        run: |
+          npm run e2e:relay
+          npm run e2e:build
+
+      - name: Run Playwright E2E suite
+        run: npm run e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-e2e-report
+          path: |
+            playwright-report/
+            test-results/
+
+  wasm-size:
+    name: WASM Bundle Size Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-wasm-size-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-size-cargo-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build CSS and JS assets
+        run: npm run build:all
+
+      - name: Build lazy Scruple STARK prover WASM
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1; then
+            curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
+            sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
+          fi
+          npm run scruple-prover:build
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+
+      - name: Install twiggy (best-effort for symbol summary)
+        run: |
+          if ! command -v twiggy >/dev/null 2>&1; then
+            cargo install twiggy --locked || true
+          fi
+
+      - name: Verify e2e feature is never enabled in production
+        run: |
+          if grep -qE 'default\s*=.*"e2e"' Cargo.toml; then
+            echo "ERROR: e2e feature must never be in default features" >&2
+            exit 1
+          fi
+
+      - name: Build release WASM with Dioxus
+        # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
+        # wasm-opt run with --debuginfo; binaryen then aborts parsing
+        # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
+        # silently ships the unoptimized wasm.
+        run: dx build --release --debug-symbols=false
+
+      - name: Enforce WASM gzip bundle size budget
+        env:
+          # Baseline measured on release WASM build (with Scruple eCash + SQIsign L1,
+          # lazy STARK prover kept out of main bundle): 19,233,342 B gzip (18.34 MiB; 49.71 MiB raw).
+          # Budget allows ~5% headroom (20,200,000 B ~= 19.26 MiB gzip).
+          WASM_MAX_GZIP_BYTES: "20200000"
+        run: ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public

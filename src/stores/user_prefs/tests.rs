@@ -6,6 +6,7 @@ use nostr::key::Keys;
 use nostr::nips::nip44::{self, Version};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::{MAX_RECENT_TRADES, PREFS_D_TAG};
 
@@ -18,11 +19,12 @@ fn user_prefs_blob_round_trip() {
         settings: crate::stores::ui::settings_store::AppSettings::default(),
         sidebar: crate::stores::ui::sidebar_store::SidebarPreferencesData::default(),
         reactions: vec![],
-        ai_credentials: crate::stores::ui::ai_provider_store::AiProviderState::default(),
+        ai_credentials: Default::default(),
         notifications_checked_at: 1700000000,
         cashu_terms_accepted: Some(1),
         p2p_terms_accepted: Some(3),
         mostro_mnemonic: None,
+        ..Default::default()
     };
     let json = serde_json::to_string(&blob).expect("serialize");
     let decoded: UserPrefsBlob = serde_json::from_str(&json).expect("deserialize");
@@ -37,7 +39,7 @@ fn mostro_mnemonic_survives_blob_round_trip() {
     // main signer, so this is the plaintext-within-blob serialization).
     let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let blob = UserPrefsBlob {
-        mostro_mnemonic: Some(mnemonic.to_string()),
+        mostro_mnemonic: Some(crate::utils::zeroize_string::ZeroizeString::from(mnemonic)),
         ..Default::default()
     };
     let json = serde_json::to_string(&blob).expect("serialize");
@@ -59,6 +61,7 @@ fn mostro_mnemonic_defaults_none_for_legacy_blobs() {
     assert_eq!(decoded.mostro_mnemonic, None);
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn mostro_prefs_blob_round_trip() {
     let blob = MostroPrefsBlob {
@@ -163,6 +166,7 @@ fn wrong_key_cannot_decrypt() {
 
 /// Create a Trade with the given order_id and updated_at, using serde
 /// default for all other fields (Trade has `#[serde(default)]` on all fields).
+#[cfg(feature = "mostro")]
 fn test_trade(order_id: &str, updated_at: i64) -> crate::stores::mostro::trade_store::Trade {
     let d_tag = format!("d-{order_id}");
     let json = format!(
@@ -171,6 +175,7 @@ fn test_trade(order_id: &str, updated_at: i64) -> crate::stores::mostro::trade_s
     serde_json::from_str(&json).unwrap_or_else(|e| panic!("test_trade serde: {e}"))
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn bound_trades_keeps_newest_50() {
     let mut blob = MostroPrefsBlob::default();
@@ -186,6 +191,7 @@ fn bound_trades_keeps_newest_50() {
     assert_eq!(spillover.last().unwrap().order_id, "order-0");
 }
 
+#[cfg(feature = "mostro")]
 #[test]
 fn merge_trades_unions_by_order_id() {
     use crate::stores::mostro::trade_store::Trade;
@@ -205,26 +211,6 @@ fn merge_trades_unions_by_order_id() {
     assert_eq!(b.updated_at, 300);
 }
 
-// ─── Merge helpers ──────────────────────────────────────────────────────
-
-#[test]
-fn notifications_checked_at_takes_max() {
-    let local = UserPrefsBlob {
-        notifications_checked_at: 100,
-        ..Default::default()
-    };
-    let remote = UserPrefsBlob {
-        notifications_checked_at: 200,
-        ..Default::default()
-    };
-    let merged = UserPrefsBlob::merge(&local, &remote);
-    assert_eq!(merged.notifications_checked_at, 200);
-
-    // Reverse order: local is newer.
-    let merged = UserPrefsBlob::merge(&remote, &local);
-    assert_eq!(merged.notifications_checked_at, 200);
-}
-
 // ─── d-tag constants ────────────────────────────────────────────────────
 
 #[test]
@@ -236,9 +222,35 @@ fn d_tag_constants_are_stable() {
         crate::stores::user_prefs::MOSTRO_PREFS_D_TAG,
         "nostr.blue/p2p"
     );
-    assert_eq!(
-        crate::stores::user_prefs::TRADES_ARCHIVE_D_TAG,
-        "nostr.blue/p2p/trades-archive"
-    );
     assert_eq!(MAX_RECENT_TRADES, 50);
+}
+
+#[test]
+fn user_prefs_blob_migrates_legacy_wallet_ids_to_cashu_on_roundtrip() {
+    let legacy_json = r#"{
+        "version": 1,
+        "sidebar": {
+            "items_order": ["home", "wallet", "explore"],
+            "items_per_page": 8,
+            "version": 2
+        },
+        "fast_pass": {
+            "items": ["photos", "wallet", "music"],
+            "max_slots": 8
+        }
+    }"#;
+    let mut blob: UserPrefsBlob =
+        serde_json::from_str(legacy_json).expect("legacy UserPrefsBlob deserializes");
+    assert_eq!(
+        blob.sidebar.items_order[1],
+        crate::stores::ui::sidebar_store::SidebarItem::Cashu
+    );
+    blob.sidebar = blob.sidebar.migrate_to_latest();
+    blob.fast_pass = blob.fast_pass.migrate_legacy_ids();
+
+    assert_eq!(blob.sidebar.version, crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION);
+    assert_eq!(blob.fast_pass.items, vec!["photos", "cashu", "music"]);
+    let reserialized = serde_json::to_string(&blob).expect("serialize migrated blob");
+    assert!(!reserialized.contains("\"wallet\""));
+    assert!(reserialized.contains("\"cashu\""));
 }

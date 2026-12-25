@@ -1,0 +1,51 @@
+[package]
+name = "nostrblue-weather"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Weather dashboard vertical (UI components, reactive stores, and views) for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+mobile_platform = [
+    "nostrblue-platform/mobile_platform",
+    "nostrblue-services-api/mobile_platform",
+]
+web = [
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+]
+desktop = [
+    "nostrblue-platform/desktop",
+    "nostrblue-services-api/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-platform/mobile",
+    "nostrblue-services-api/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "native",
+    "mobile_platform",
+]
+native = [
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+]
+
+[dependencies]
+chrono = { workspace = true, default-features = true }
+dioxus = { workspace = true, features = ["lib"] }
+dioxus-stores = { workspace = true }
+log = { workspace = true }
+nostrblue-icons = { path = "../icons" }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-ui = { path = "../ui" }
+serde = { workspace = true }

@@ -1,10 +1,10 @@
+use crate::components::icons::{CheckCircleIcon, CompassIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::Modal;
 use crate::stores::cashu;
 use crate::stores::cashu::DiscoveredMint;
-use crate::utils::format::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
 #[component]
 pub fn CashuMintDiscoveryModal(
     on_close: EventHandler<()>,
@@ -74,32 +74,39 @@ pub fn CashuMintDiscoveryModal(
                 }
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between shrink-0",
-                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
-                    span { class: "text-2xl", "!" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    CompassIcon { class: "w-5 h-5 text-violet-500".to_string() }
                     "Discover Mints"
                 }
                 if !*is_loading.read() && !*is_adding.read() {
                     button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        aria_label: "Close",
+                        class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                         onclick: move |_| on_close.call(()),
-                        "x"
+                        XIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             }
-            div { class: "p-6 overflow-y-auto flex-1",
+            div { class: "p-6 overflow-y-auto scrollbar-styled flex-1",
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4 mb-4",
-                        p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4 mb-4",
+                        p { class: "text-sm text-destructive", "{msg}" }
                     }
                 }
                 if *is_loading.read() {
-                    div { class: "flex flex-col items-center justify-center py-12",
-                        p { class: "text-muted-foreground", "Discovering mints via NIP-87..." }
+                    div { class: "space-y-3 animate-pulse",
+                        for idx in 0..4 {
+                            div { key: "dm-sk-{idx}", class: "h-24 rounded-xl bg-muted/60 border border-border/50" }
+                        }
+                        p { class: "text-center text-xs text-muted-foreground pt-2", "Discovering mints via NIP-87…" }
                     }
                 } else if discovered_mints.read().is_empty() {
                     div { class: "text-center py-12",
-                        div { class: "text-4xl mb-4", "!" }
-                        h4 { class: "text-lg font-semibold mb-2", "No mints discovered" }
+                        div { class: "w-12 h-12 rounded-full nb-orb-surface text-violet-500 flex items-center justify-center mx-auto mb-3",
+                            CompassIcon { class: "w-5 h-5".to_string() }
+                        }
+                        h4 { class: "text-base font-semibold mb-1", "No mints discovered" }
                         p { class: "text-muted-foreground text-sm",
                             "No Cashu mint announcements found on the network. Try adding a mint manually."
                         }
@@ -159,7 +166,7 @@ pub fn CashuMintDiscoveryModal(
                                                         let count = mint.recommendation_count;
                                                         let suffix = if count == 1 { "" } else { "s" };
                                                         rsx! {
-                                                            span { class: "text-green-500", "!" }
+                                                            CheckCircleIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                                                             span { class: "text-muted-foreground", "{count} recommendation{suffix}" }
                                                         }
                                                     }
@@ -172,9 +179,9 @@ pub fn CashuMintDiscoveryModal(
                                             }
                                         }
                                         div { class: "flex flex-wrap gap-x-3 gap-y-1 mt-2 text-xs text-muted-foreground",
-                                            span { title: "{mint.author_pubkey}", "Announced by: {truncate_pubkey(&mint.author_pubkey)}" }
+                                            span { title: "{mint.author_pubkey}", "Announced by: {format_npub_short(&mint.author_pubkey)}" }
                                             if let Some(mint_pk) = &mint.mint_pubkey {
-                                                span { title: "{mint_pk}", "Mint key: {truncate_pubkey(mint_pk)}" }
+                                                span { title: "{mint_pk}", "Mint key: {format_npub_short(mint_pk)}" }
                                             }
                                         }
                                         if !mint.recommendations.is_empty() {
@@ -195,7 +202,7 @@ pub fn CashuMintDiscoveryModal(
                                                                         p {
                                                                             class: "text-xs text-muted-foreground mt-1",
                                                                             title: "{rec.recommender}",
-                                                                            "— {truncate_pubkey(&rec.recommender)}"
+                                                                            "— {format_npub_short(&rec.recommender)}"
                                                                         }
                                                                     }
                                                                 }

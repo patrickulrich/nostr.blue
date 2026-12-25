@@ -1,153 +1,244 @@
-use dioxus::prelude::*;
-#[cfg(feature = "web")]
-use wasm_bindgen::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-#[cfg(feature = "native")]
-use crate::hooks::use_stale_guard::StaleGuard;
+//! LiveStreamPlayer — Unified HTML5 + `hls.js` video player across Web, Desktop, and Android.
+//!
+//! Features:
+//! - Dedicated `live-video` HLS profile (low-latency, higher retries, automatic network/media recovery)
+//! - Multi-URL failover across alternate `streaming` tags
+//! - HLS Quality Picker (`Auto`, `1080p`, `720p`, etc.)
+//! - Live-Edge latency indicator & 1-click "Jump to Live"
+//! - Native browser Picture-in-Picture, in-app Mini-Player popout, and Theater Mode toggle
+//! - Keyboard shortcuts (`M` mute, `F` fullscreen, `T` theater, `J` jump to live)
 
-#[cfg(feature = "native")]
-fn build_native_setup_script(
+use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
+use dioxus::prelude::*;
+use serde::Deserialize;
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct HlsQualityLevel {
+    index: i32,
+    bitrate: u64,
+    #[serde(default)]
+    height: u32,
+    name: String,
+}
+
+fn build_stream_setup_script(
     video_id: &str,
     stream_url: &str,
     autoplay: bool,
+    is_live: bool,
+    muted: bool,
+    prefer_native: bool,
     init_token: &str,
 ) -> String {
     let video_id_json = serde_json::to_string(video_id).unwrap_or_default();
     let stream_url_json = serde_json::to_string(stream_url).unwrap_or_default();
     let init_token_json = serde_json::to_string(init_token).unwrap_or_default();
+    let mode_json = serde_json::to_string(if is_live { "live-video" } else { "vod" })
+        .unwrap_or_else(|_| "\"live-video\"".to_string());
     let autoplay_str = if autoplay { "true" } else { "false" };
+    let muted_str = if muted { "true" } else { "false" };
+    let prefer_native_str = if prefer_native { "true" } else { "false" };
     format!(
         r#"
-                    return (async () => {{
-                        try {{
-                            let video = document.getElementById({video_id});
-                            if (!video) return "error:Video element not found";
+            return (async () => {{
+                try {{
+                    let video = document.getElementById({video_id});
+                    if (!video) return "error:Video element not found";
 
-                            let url = {stream_url};
-                            let initToken = {init_token};
-                            let isHls = url.toLowerCase().includes('.m3u8');
-                            video.dataset.nativeStreamToken = initToken;
-                            video.dataset.nativeStreamUrl = url;
+                    let url = {stream_url};
+                    let initToken = {init_token};
+                    let isHls = url.toLowerCase().includes('.m3u8');
+                    video.dataset.streamToken = initToken;
+                    video.dataset.streamUrl = url;
+                    video.dataset.streamBackend = '';
+                    if ({muted}) {{
+                        video.muted = true;
+                    }}
 
-                            // Always detach any existing stream first
-                            if (window.hlsManager) {{
-                                window.hlsManager.detach({video_id});
+                    window.__nostrLiveErrors = window.__nostrLiveErrors || {{}};
+                    delete window.__nostrLiveErrors[{video_id}];
+                    if (!window.__nostrLiveErrorListenerInstalled) {{
+                        window.__nostrLiveErrorListenerInstalled = true;
+                        window.addEventListener('hls-stream-error', (ev) => {{
+                            if (ev && ev.detail && ev.detail.elementId) {{
+                                window.__nostrLiveErrors[ev.detail.elementId] = ev.detail.error || 'Stream disconnected';
                             }}
+                        }});
+                    }}
 
-                            if (!isHls) {{
-                                if (video.dataset.nativeStreamToken !== initToken) {{
-                                    return "cancelled";
-                                }}
-                                video.removeAttribute('src');
-                                video.load();
-                                video.src = url;
-                            }} else if (window.hlsManager) {{
-                                let result = await window.hlsManager.attachToMedia({video_id}, url);
-                                if (video.dataset.nativeStreamToken !== initToken) {{
-                                    return "cancelled";
-                                }}
-                                console.log('[Live] HLS stream attached:', result);
-                                if (result && result.type === 'error') {{
-                                    return "error:" + (result.error || "Failed to attach HLS stream");
-                                }}
-                                if (result && result.type === 'cancelled') {{
-                                    return "cancelled";
-                                }}
-                            }} else {{
-                                return "error:HLS manager unavailable";
-                            }}
+                    if (window.hlsManager) {{
+                        window.hlsManager.detach({video_id});
+                    }}
 
-                            if ({autoplay}) {{
-                                try {{
-                                    await video.play();
-                                }} catch (e) {{
-                                    if (e.name === 'NotAllowedError') {{
-                                        return "blocked";
-                                    }}
-                                    return "error:" + (e.message || "Autoplay failed");
-                                }}
-                            }}
-
-                            return "success";
-                        }} catch (e) {{
-                            console.error('[Live] Player setup error:', e);
-                            return "error:" + (e.message || "Unknown error");
+                    let backend = 'native';
+                    if (!isHls) {{
+                        if (video.dataset.streamToken !== initToken) {{
+                            return "cancelled";
                         }}
-                    }})();
-                "#,
+                        video.removeAttribute('src');
+                        video.load();
+                        video.src = url;
+                    }} else if (window.hlsManager) {{
+                        let result = await window.hlsManager.attachToMedia(
+                            {video_id},
+                            url,
+                            {{ mode: {mode}, preferNative: {prefer_native} }}
+                        );
+                        if (video.dataset.streamToken !== initToken) {{
+                            return "cancelled";
+                        }}
+                        if (result && result.type === 'error') {{
+                            return "error:" + (result.error || "Failed to attach HLS stream");
+                        }}
+                        if (result && result.type === 'cancelled') {{
+                            return "cancelled";
+                        }}
+                        backend = (result && (result.backend || result.type)) || 'hls.js';
+                    }} else {{
+                        return "error:HLS manager unavailable";
+                    }}
+
+                    video.dataset.streamBackend = backend;
+
+                    if ({autoplay}) {{
+                        const playOutcome = await new Promise((resolve) => {{
+                            let settled = false;
+                            const finish = (val) => {{
+                                if (!settled) {{
+                                    settled = true;
+                                    clearTimeout(timer);
+                                    resolve(val);
+                                }}
+                            }};
+                            // Bound play() await so broken-PDT MSE streams never wedge the
+                            // loading spinner forever; the first-frame watchdog handles fallback.
+                            const timer = setTimeout(() => finish('pending'), 4000);
+                            Promise.resolve(video.play())
+                                .then(() => finish('playing'))
+                                .catch(async (e) => {{
+                                    if (e && e.name === 'NotAllowedError' && !video.muted) {{
+                                        video.muted = true;
+                                        try {{
+                                            await video.play();
+                                            finish('muted');
+                                        }} catch (_e2) {{
+                                            finish('blocked');
+                                        }}
+                                        return;
+                                    }}
+                                    if (e && e.name === 'NotAllowedError') {{
+                                        finish('blocked');
+                                        return;
+                                    }}
+                                    if (e && e.name === 'AbortError') {{
+                                        finish('aborted');
+                                        return;
+                                    }}
+                                    finish('error:' + ((e && e.message) || 'Autoplay failed'));
+                                }});
+                        }});
+                        if (video.dataset.streamToken !== initToken) {{
+                            return "cancelled";
+                        }}
+                        if (playOutcome.startsWith('error:')) {{
+                            return playOutcome;
+                        }}
+                        if (playOutcome === 'muted') {{
+                            return "muted:" + backend;
+                        }}
+                        if (playOutcome === 'blocked') {{
+                            return "blocked:" + backend;
+                        }}
+                        if (playOutcome === 'aborted') {{
+                            return "aborted:" + backend;
+                        }}
+                    }}
+
+                    return "success:" + backend;
+                }} catch (e) {{
+                    console.error('[Live] Player setup error:', e);
+                    return "error:" + (e.message || "Unknown error");
+                }}
+            }})();
+        "#,
         video_id = video_id_json,
         stream_url = stream_url_json,
         init_token = init_token_json,
-        autoplay = autoplay_str
+        mode = mode_json,
+        autoplay = autoplay_str,
+        muted = muted_str,
+        prefer_native = prefer_native_str,
     )
 }
 
-#[cfg(feature = "native")]
-fn parse_native_setup_result(val: serde_json::Value) -> String {
+fn parse_stream_setup_result(val: serde_json::Value) -> String {
     match val {
         serde_json::Value::String(result) => result,
         serde_json::Value::Null => {
-            log::warn!("[Live] Native stream setup returned null");
+            log::warn!("[Live] Stream setup returned null");
             "error:Stream setup returned no result".to_string()
         }
         other => {
-            log::warn!("[Live] Native stream setup returned unexpected result: {other}");
+            log::warn!("[Live] Stream setup returned unexpected result: {other}");
             "error:Stream setup returned unexpected result".to_string()
         }
     }
 }
 
-#[cfg(feature = "native")]
 #[derive(Clone, Copy)]
-struct NativeSetupState {
+struct StreamSetupState {
     init_gen: StaleGuard,
     mounted: Signal<bool>,
     error: Signal<Option<String>>,
     loading: Signal<bool>,
+    reconnecting: Signal<bool>,
     playback_blocked: Signal<bool>,
+    muted_autoplay: Signal<bool>,
+    quality_levels: Signal<Vec<HlsQualityLevel>>,
+    selected_quality: Signal<i32>,
 }
 
-#[cfg(feature = "native")]
 fn stream_requires_hls(stream_url: &str) -> bool {
     stream_url.to_ascii_lowercase().contains(".m3u8")
 }
 
-#[cfg(feature = "native")]
-async fn detach_native_stream(video_id: &str) {
+async fn detach_stream(video_id: &str) {
     let video_id_json = serde_json::to_string(video_id).unwrap_or_default();
     let _ = document::eval(&format!(
         r#"
         (() => {{
-            const video = document.getElementById({});
+            const video = document.getElementById({id});
+            if (window.__nostrLiveErrors) {{
+                delete window.__nostrLiveErrors[{id}];
+            }}
             if (window.hlsManager) {{
-                window.hlsManager.detach({});
+                window.hlsManager.detach({id});
             }}
             if (video) {{
                 try {{
                     video.pause();
                 }} catch (_e) {{}}
                 video.removeAttribute('src');
-                delete video.dataset.nativeStreamToken;
-                delete video.dataset.nativeStreamUrl;
+                delete video.dataset.streamToken;
+                delete video.dataset.streamUrl;
                 video.load();
             }}
             return true;
         }})()
         "#,
-        video_id_json, video_id_json
+        id = video_id_json
     ))
     .await;
 }
 
-#[cfg(feature = "native")]
-async fn detach_native_stream_if_current(video_id: &str, expected_token: &str) {
+async fn detach_stream_if_current(video_id: &str, expected_token: &str) {
     let video_id_json = serde_json::to_string(video_id).unwrap_or_default();
     let expected_token_json = serde_json::to_string(expected_token).unwrap_or_default();
     let _ = document::eval(&format!(
         r#"
         (() => {{
-            const video = document.getElementById({});
-            if (!video || video.dataset.nativeStreamToken !== {}) {{
+            const video = document.getElementById({id});
+            if (!video || video.dataset.streamToken !== {tok}) {{
                 return false;
             }}
             try {{
@@ -155,524 +246,643 @@ async fn detach_native_stream_if_current(video_id: &str, expected_token: &str) {
             }} catch (_e) {{}}
             video.src = '';
             video.removeAttribute('src');
-            delete video.dataset.nativeStreamToken;
-            delete video.dataset.nativeStreamUrl;
+            delete video.dataset.streamToken;
+            delete video.dataset.streamUrl;
             video.load();
             if (window.hlsManager) {{
-                window.hlsManager.detach({});
+                window.hlsManager.detach({id});
             }}
             return true;
         }})()
         "#,
-        video_id_json, expected_token_json, video_id_json
+        id = video_id_json,
+        tok = expected_token_json,
     ))
     .await;
 }
 
-#[cfg(feature = "native")]
-async fn run_native_setup(
+async fn fetch_quality_levels(video_id: &str) -> Vec<HlsQualityLevel> {
+    let id_json = serde_json::to_string(video_id).unwrap_or_default();
+    let script = format!(
+        r#"return (window.hlsManager && window.hlsManager.getQualityLevels) ? window.hlsManager.getQualityLevels({id}) : [];"#,
+        id = id_json
+    );
+    match document::eval(&script).await {
+        Ok(val) => serde_json::from_value(val).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamPlaybackOpts {
+    autoplay: bool,
+    is_live: bool,
+    muted: bool,
+    prefer_native: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachOutcome {
+    OkHlsJs,
+    OkOther,
+    Failed,
+}
+
+const STARTUP_WATCHDOG_MS: u32 = 10_000;
+const MAX_LIVE_AUTO_RECONNECTS: u32 = 3;
+
+async fn inspect_startup_stall_and_native_capable(video_id: &str, init_token: &str) -> bool {
+    let id_json = serde_json::to_string(video_id).unwrap_or_default();
+    let tok_json = serde_json::to_string(init_token).unwrap_or_default();
+    let script = format!(
+        r#"
+        (() => {{
+            const v = document.getElementById({id});
+            if (!v || v.dataset.streamToken !== {tok}) return false;
+            if (v.dataset.streamBackend !== 'hls.js') return false;
+            const hasBuffer = v.buffered && v.buffered.length > 0;
+            const stalled = v.readyState < 2 && !hasBuffer && (v.currentTime || 0) < 0.05 && !v.paused;
+            if (!stalled) return false;
+            return Boolean(window.hlsManager && window.hlsManager.canPlayNativeHls && window.hlsManager.canPlayNativeHls(v));
+        }})()
+        "#,
+        id = id_json,
+        tok = tok_json,
+    );
+    document::eval(&script)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+async fn read_video_element_error(video_id: &str) -> Option<String> {
+    let id_json = serde_json::to_string(video_id).unwrap_or_default();
+    let script = format!(
+        r#"
+        (() => {{
+            const v = document.getElementById({id});
+            if (!v || !v.dataset.streamToken) return null;
+            if (!v.error) return null;
+            const codeMap = {{
+                1: 'Playback aborted',
+                2: 'Network error while loading stream',
+                3: 'Media decode error',
+                4: 'Stream format or source unsupported'
+            }};
+            const base = codeMap[v.error.code] || 'Stream playback error';
+            return v.error.message ? (base + ' (' + v.error.message + ')') : base;
+        }})()
+        "#,
+        id = id_json,
+    );
+    document::eval(&script)
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+}
+
+async fn run_stream_setup(
     video_id: &str,
     stream_url: &str,
-    autoplay: bool,
-    gen: u64,
+    opts: StreamPlaybackOpts,
+    generation: u64,
     init_token: &str,
-    mut state: NativeSetupState,
-) {
-    if !*state.mounted.peek() || state.init_gen.current() != gen {
-        return;
+    mut state: StreamSetupState,
+) -> AttachOutcome {
+    if !*state.mounted.peek() || state.init_gen.current() != generation {
+        return AttachOutcome::Failed;
     }
 
-    if stream_requires_hls(stream_url) {
-        if let Err(e) = ensure_hls_manager().await {
-            log::error!("[Live] {}", e);
-            if state.init_gen.current() == gen && *state.mounted.peek() {
-                detach_native_stream(video_id).await;
-                state
-                    .error
-                    .set(Some(format!("Failed to load HLS support: {}", e)));
-                state.loading.set(false);
-            }
-            return;
+    if stream_requires_hls(stream_url)
+        && let Err(e) = crate::utils::audio::hls::ensure_hls_manager().await
+    {
+        log::error!("[Live] {}", e);
+        if state.init_gen.current() == generation && *state.mounted.peek() {
+            detach_stream(video_id).await;
+            state
+                .error
+                .set(Some(format!("Failed to load HLS support: {}", e)));
+            state.loading.set(false);
+            state.reconnecting.set(false);
         }
+        return AttachOutcome::Failed;
     }
 
-    if !*state.mounted.peek() || state.init_gen.current() != gen {
-        return;
+    if !*state.mounted.peek() || state.init_gen.current() != generation {
+        return AttachOutcome::Failed;
     }
 
-    let setup_script = build_native_setup_script(video_id, stream_url, autoplay, init_token);
+    let setup_script = build_stream_setup_script(
+        video_id,
+        stream_url,
+        opts.autoplay,
+        opts.is_live,
+        opts.muted,
+        opts.prefer_native,
+        init_token,
+    );
     match document::eval(&setup_script).await {
         Ok(val) => {
-            if !*state.mounted.peek() || state.init_gen.current() != gen {
-                detach_native_stream_if_current(video_id, init_token).await;
-                return;
+            if !*state.mounted.peek() || state.init_gen.current() != generation {
+                detach_stream_if_current(video_id, init_token).await;
+                return AttachOutcome::Failed;
             }
-            let result = parse_native_setup_result(val);
-            if let Some(err_msg) = result.strip_prefix("error:") {
+            let result = parse_stream_setup_result(val);
+            let outcome = if let Some(err_msg) = result.strip_prefix("error:") {
                 state.error.set(Some(err_msg.to_string()));
                 state.playback_blocked.set(false);
+                state.muted_autoplay.set(false);
+                AttachOutcome::Failed
             } else if result == "cancelled" {
-                state
-                    .error
-                    .set(Some("Stream setup was cancelled".to_string()));
                 state.playback_blocked.set(false);
-            } else if result == "blocked" {
+                state.muted_autoplay.set(false);
+                AttachOutcome::Failed
+            } else if let Some(backend) = result.strip_prefix("blocked:") {
                 state.error.set(None);
                 state.playback_blocked.set(true);
+                state.muted_autoplay.set(false);
+                if backend == "hls.js" {
+                    AttachOutcome::OkHlsJs
+                } else {
+                    AttachOutcome::OkOther
+                }
+            } else if let Some(backend) = result.strip_prefix("muted:") {
+                state.error.set(None);
+                state.playback_blocked.set(false);
+                state.muted_autoplay.set(true);
+                if backend == "hls.js" {
+                    AttachOutcome::OkHlsJs
+                } else {
+                    AttachOutcome::OkOther
+                }
+            } else if let Some(backend) = result
+                .strip_prefix("aborted:")
+                .or_else(|| result.strip_prefix("success:"))
+            {
+                state.error.set(None);
+                state.playback_blocked.set(false);
+                state.muted_autoplay.set(false);
+                if backend == "hls.js" {
+                    AttachOutcome::OkHlsJs
+                } else {
+                    AttachOutcome::OkOther
+                }
             } else {
                 state.error.set(None);
                 state.playback_blocked.set(false);
+                state.muted_autoplay.set(false);
+                AttachOutcome::OkOther
+            };
+
+            if outcome == AttachOutcome::OkHlsJs && stream_requires_hls(stream_url) {
+                let levels = fetch_quality_levels(video_id).await;
+                if state.init_gen.current() == generation && *state.mounted.peek() {
+                    state.quality_levels.set(levels);
+                    state.selected_quality.set(-1);
+                }
             }
             state.loading.set(false);
+            state.reconnecting.set(false);
+            outcome
         }
         Err(e) => {
-            if !*state.mounted.peek() || state.init_gen.current() != gen {
-                detach_native_stream_if_current(video_id, init_token).await;
-                return;
+            if !*state.mounted.peek() || state.init_gen.current() != generation {
+                detach_stream_if_current(video_id, init_token).await;
+                return AttachOutcome::Failed;
             }
             state
                 .error
                 .set(Some(format!("Failed to setup stream: {:?}", e)));
             state.loading.set(false);
+            state.reconnecting.set(false);
+            AttachOutcome::Failed
         }
     }
 }
 
-#[cfg(feature = "native")]
-async fn ensure_hls_manager() -> Result<(), String> {
-    let hls_js = include_str!("../../../public/hls-manager.js");
-    let inject_script = format!(
-        r#"
-        if (window.hlsManager) {{
-            return true;
-        }}
-        if (!window.hlsManagerInit) {{
-            window.hlsManagerInit = (async () => {{
-                try {{
-                    {}
-                    return true;
-                }} finally {{
-                    window.hlsManagerInit = null;
-                }}
-            }})();
-        }}
-        await window.hlsManagerInit;
-        return typeof window.hlsManager !== 'undefined';
-        "#,
-        hls_js
-    );
-    log::info!("[Live] Ensuring HLS manager is available in WebView");
-    let ready = document::eval(&inject_script)
-        .await
-        .map_err(|e| format!("Failed to inject HLS manager: {:?}", e))?;
-    if ready.as_bool().unwrap_or(false) {
-        Ok(())
-    } else {
-        Err("HLS manager unavailable after initialization".to_string())
+async fn attach_candidate_list(
+    video_id: &str,
+    urls: &[String],
+    opts: StreamPlaybackOpts,
+    generation: u64,
+    mut state: StreamSetupState,
+) {
+    for (idx, url) in urls.iter().enumerate() {
+        if state.init_gen.current() != generation || !*state.mounted.peek() {
+            return;
+        }
+        let init_token = format!("{}-{}-{}", video_id, generation, idx);
+        let outcome = run_stream_setup(video_id, url, opts, generation, &init_token, state).await;
+        if outcome != AttachOutcome::Failed {
+            // Startup first-frame watchdog for hls.js MSE: if the server publishes skewed
+            // audio/video playlists that stall MSE with an empty buffer, fall back cleanly
+            // to native HLS once when supported by the browser.
+            if outcome == AttachOutcome::OkHlsJs && !opts.prefer_native && stream_requires_hls(url)
+            {
+                let vid = video_id.to_string();
+                let url_fb = url.clone();
+                let tok = init_token.clone();
+                spawn(async move {
+                    crate::platform::timer::sleep_ms(STARTUP_WATCHDOG_MS).await;
+                    if state.init_gen.current() != generation || !*state.mounted.peek() {
+                        return;
+                    }
+                    if inspect_startup_stall_and_native_capable(&vid, &tok).await {
+                        log::warn!(
+                            "[Live] hls.js stalled with empty buffer after {}ms; trying native HLS fallback",
+                            STARTUP_WATCHDOG_MS
+                        );
+                        let fb_token = format!("{}-native", tok);
+                        let fb_opts = StreamPlaybackOpts {
+                            prefer_native: true,
+                            ..opts
+                        };
+                        let _ = run_stream_setup(
+                            &vid,
+                            &url_fb,
+                            fb_opts,
+                            generation,
+                            &fb_token,
+                            state,
+                        )
+                        .await;
+                    }
+                });
+            }
+            return;
+        }
+        if idx + 1 < urls.len() {
+            log::info!(
+                "[Live] Primary stream URL failed, trying fallback #{}",
+                idx + 1
+            );
+            state.error.set(None);
+            state.loading.set(true);
+        }
     }
 }
-/// Cleanup guard that destroys player on drop
-///
-/// Note: `video_id` is marked #[allow(dead_code)] because native cleanup requires
-/// async `document::eval` which cannot be performed in a synchronous `Drop` implementation.
-/// Native cleanup is handled separately in the `use_drop` logic (see `use_drop` around
-/// lines 418-431) while the `Drop` impl only runs web-specific `destroy_video_js_player` calls.
-/// This intentional runtime split ensures proper cleanup on both platforms.
-#[derive(Clone)]
-struct CleanupGuard {
-    #[allow(dead_code)]
-    video_id: String,
-}
-impl Drop for CleanupGuard {
-    fn drop(&mut self) {
-        #[cfg(feature = "web")]
-        destroy_video_js_player(&self.video_id);
-    }
-}
+
 /// Props for the LiveStreamPlayer component
 #[derive(Props, Clone, PartialEq)]
 pub struct LiveStreamPlayerProps {
-    /// The stream URL (HLS, MP4, WebM, etc.)
+    /// Primary stream URL (HLS, MP4, WebM, etc.)
     pub stream_url: String,
+    /// Optional fallback URLs tried automatically if primary attach fails
+    #[props(default)]
+    pub fallback_urls: Vec<String>,
     /// Optional poster image URL
     #[props(default = None)]
     pub poster: Option<String>,
     /// Auto-play the stream (default: true)
     #[props(default = true)]
     pub autoplay: bool,
-}
-#[cfg(feature = "web")]
-#[wasm_bindgen(inline_js = r#"
-// Store for Video.js player instances
-window.videojsPlayers = window.videojsPlayers || new Map();
-
-// Load Video.js from CDN if not already loaded
-export async function loadVideoJs() {
-    if (window.videojs) {
-        return;
-    }
-
-    return new Promise((resolve, reject) => {
-        // Load CSS with SRI
-        const link = document.createElement('link');
-        link.rel = 'stylesheet';
-        link.href = 'https://vjs.zencdn.net/8.23.4/video-js.css';
-        link.integrity = 'sha384-FTL3/NcK7fyX2Wjq1fJtFmQq0ZrBsTOYLSLybPXwARdpRxVO44w30lMGxfg/9lpp';
-        link.crossOrigin = 'anonymous';
-        link.onerror = () => reject(new Error('Failed to load Video.js CSS'));
-        document.head.appendChild(link);
-
-        // Load JS with SRI
-        const script = document.createElement('script');
-        script.src = 'https://vjs.zencdn.net/8.23.4/video.min.js';
-        script.integrity = 'sha384-GK0UA/tBku6A4JblKlmFXkAtBuKfr8BbYGvrdgqmSkNbVQ1M7VfSRCZO75VUS/O6';
-        script.crossOrigin = 'anonymous';
-        script.onload = () => {
-            console.log('Video.js loaded successfully');
-            resolve();
-        };
-        script.onerror = () => reject(new Error('Failed to load Video.js'));
-        document.head.appendChild(script);
-    });
+    /// Whether this is a live broadcast (`true`) or a recorded VOD replay (`false`)
+    #[props(default = true)]
+    pub is_live: bool,
+    /// Start muted (useful for previews and floating mini-player)
+    #[props(default = false)]
+    pub muted: bool,
+    /// Compact mode omits top-bar overlay buttons (used in the floating mini-player)
+    #[props(default = false)]
+    pub compact: bool,
+    /// Optional callback to pop the stream into the persistent floating mini-player
+    #[props(default = None)]
+    pub on_minimize: Option<EventHandler<()>>,
+    /// Optional callback to toggle Theater Mode
+    #[props(default = None)]
+    pub on_toggle_theater: Option<EventHandler<()>>,
+    /// Whether Theater Mode is currently active
+    #[props(default = false)]
+    pub theater_mode: bool,
 }
 
-// Detect MIME type from URL
-function detectSourceType(url) {
-    const urlLower = url.toLowerCase();
-
-    if (urlLower.includes('.m3u8')) {
-        return 'application/x-mpegURL';
-    } else if (urlLower.includes('.mpd')) {
-        return 'application/dash+xml';
-    } else if (urlLower.includes('.mp4')) {
-        return 'video/mp4';
-    } else if (urlLower.includes('.webm')) {
-        return 'video/webm';
-    } else if (urlLower.includes('.ogg')) {
-        return 'video/ogg';
-    }
-
-    // Default to mp4
-    return 'video/mp4';
-}
-
-// Initialize Video.js player
-export async function initVideoJsPlayer(videoId, url, autoplay, initToken) {
-    const videoElement = document.getElementById(videoId);
-    if (!videoElement) {
-        throw new Error('Video element not found: ' + videoId);
-    }
-
-    videoElement.dataset.liveInitToken = initToken;
-
-    // Clean up any existing player
-    destroyVideoJsPlayer(videoId);
-
-    // Load Video.js library
-    await loadVideoJs();
-
-    if (videoElement.dataset.liveInitToken !== initToken) {
-        return null;
-    }
-
-    if (!window.videojs) {
-        throw new Error('Video.js failed to load');
-    }
-
-    console.log('Initializing Video.js player for:', url);
-
-    // Initialize Video.js with options
-    const player = window.videojs(videoId, {
-        controls: true,
-        autoplay: autoplay,
-        preload: 'auto',
-        fluid: true,
-        responsive: true,
-        html5: {
-            vhs: {
-                // Video.js HTTP Streaming (VHS) options for HLS
-                enableLowInitialPlaylist: true,
-                smoothQualityChange: true,
-                overrideNative: !window.videojs.browser.IS_SAFARI,
-            },
-            nativeAudioTracks: false,
-            nativeVideoTracks: false,
-        },
-        liveui: true,
-    });
-
-    // Set source
-    if (videoElement.dataset.liveInitToken !== initToken) {
-        player.dispose();
-        return null;
-    }
-    player.src({
-        src: url,
-        type: detectSourceType(url),
-    });
-
-    // Error handling
-    player.on('error', function() {
-        const error = player.error();
-        console.error('Video.js player error:', error);
-    });
-
-    // Ready event
-    player.on('ready', function() {
-        console.log('Video.js player ready');
-    });
-
-    // Store player instance
-    if (videoElement.dataset.liveInitToken !== initToken) {
-        player.dispose();
-        return null;
-    }
-    window.videojsPlayers.set(videoId, player);
-
-    return player;
-}
-
-// Destroy Video.js player
-export function destroyVideoJsPlayer(videoId) {
-    const player = window.videojsPlayers.get(videoId);
-
-    if (player) {
-        console.log('Destroying Video.js player:', videoId);
-        try {
-            player.dispose();
-        } catch (e) {
-            console.warn('Error disposing player:', e);
-        }
-        window.videojsPlayers.delete(videoId);
-    }
-}
-
-export function destroyVideoJsPlayerIfToken(videoId, expectedToken) {
-    const videoElement = document.getElementById(videoId);
-    if (!videoElement || videoElement.dataset.liveInitToken !== expectedToken) {
-        return;
-    }
-    destroyVideoJsPlayer(videoId);
-}
-"#)]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = "initVideoJsPlayer")]
-    async fn init_video_js_player(
-        video_id: &str,
-        url: &str,
-        autoplay: bool,
-        init_token: &str,
-    ) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(js_name = "destroyVideoJsPlayer")]
-    fn destroy_video_js_player(video_id: &str);
-    #[wasm_bindgen(js_name = "destroyVideoJsPlayerIfToken")]
-    fn destroy_video_js_player_if_token(video_id: &str, expected_token: &str);
-}
-/// LiveStreamPlayer component - Universal video player using Video.js
-///
-/// Supports HLS, DASH, MP4, WebM, and more
 #[component]
 pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
-    let stream_url = props.stream_url.clone();
-    let poster = props.poster.clone();
-    let autoplay = props.autoplay;
-    let url_valid = validate_stream_url(&stream_url);
+    let mut candidate_urls: Vec<String> = Vec::with_capacity(1 + props.fallback_urls.len());
+    if validate_stream_url(&props.stream_url) {
+        candidate_urls.push(props.stream_url.clone());
+    }
+    for fb in &props.fallback_urls {
+        if validate_stream_url(fb) && !candidate_urls.contains(fb) {
+            candidate_urls.push(fb.clone());
+        }
+    }
+
+    let url_valid = !candidate_urls.is_empty();
     let instance_id = use_signal(|| {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(1);
         COUNTER.fetch_add(1, Ordering::Relaxed)
     });
-    let video_id = format!("videojs-player-{}", instance_id());
+    let video_id = format!("live-stream-player-{}", instance_id());
     let mut error = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
+    let mut reconnecting = use_signal(|| false);
+    let mut auto_reconnect_attempts = use_signal(|| 0u32);
     let mut mounted = use_signal(|| false);
-    #[allow(unused_mut)]
+    let mut dom_mounted = use_signal(|| false);
     let mut playback_blocked = use_signal(|| false);
-    #[allow(unused_mut, unused_variables)]
-    let mut cleanup_guard = use_signal(|| None::<CleanupGuard>);
+    let mut muted_autoplay = use_signal(|| false);
+    let mut quality_levels = use_signal(Vec::<HlsQualityLevel>::new);
+    let mut selected_quality = use_signal(|| -1i32);
+    let mut show_quality_menu = use_signal(|| false);
+    let mut live_lag_secs = use_signal(|| 0u64);
     let init_gen = use_stale_guard();
-    let video_id_str = video_id.clone();
-    let stream_url_for_effect = stream_url.clone();
-    let video_id_for_rsx = video_id.clone();
-    use_effect(use_reactive(
-        (&stream_url_for_effect, &autoplay),
-        move |(stream_url_prop, autoplay_prop)| {
-            let video_id = video_id_str.clone();
-            let _stream_url = stream_url_prop.clone();
-            let url_valid = validate_stream_url(&_stream_url);
-            let gen = init_gen.bump();
-            error.set(None);
-            loading.set(url_valid);
-            playback_blocked.set(false);
-            if url_valid {
-                cleanup_guard.set(None);
-                mounted.set(true);
-                #[cfg(feature = "web")]
-                {
-                    let stream_url = _stream_url;
-                    spawn(async move {
-                        crate::platform::timer::sleep_ms(300).await;
-                        let init_token = format!("{}-{}", video_id, gen);
-                        if !*mounted.peek() {
-                            return;
-                        }
-                        if init_gen.current() != gen {
-                            return;
-                        }
-                        match init_video_js_player(
-                            &video_id,
-                            &stream_url,
-                            autoplay_prop,
-                            &init_token,
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                if init_gen.current() == gen {
-                                    loading.set(false);
-                                    error.set(None);
-                                    cleanup_guard.set(Some(CleanupGuard {
-                                        video_id: video_id.clone(),
-                                    }));
-                                } else {
-                                    destroy_video_js_player_if_token(&video_id, &init_token);
-                                }
-                            }
-                            Err(e) => {
-                                if init_gen.current() == gen {
-                                    let error_msg = format!("Failed to load stream: {:?}", e);
-                                    log::error!("{}", error_msg);
-                                    error.set(Some(error_msg));
-                                    loading.set(false);
-                                }
-                            }
-                        }
-                    });
-                }
-                #[cfg(feature = "native")]
-                {
-                    let stream_url = _stream_url;
-                    spawn(async move {
-                        crate::platform::timer::sleep_ms(300).await;
-                        let init_token = format!("{}-{}", video_id, gen);
-                        run_native_setup(
-                            &video_id,
-                            &stream_url,
-                            autoplay_prop,
-                            gen,
-                            &init_token,
-                            NativeSetupState {
-                                init_gen,
-                                mounted,
-                                error,
-                                loading,
-                                playback_blocked,
-                            },
-                        )
-                        .await;
-                    });
-                }
-            } else {
-                cleanup_guard.set(None);
-                mounted.set(false);
-                #[cfg(feature = "native")]
-                {
-                    let video_id_clone = video_id.clone();
-                    let task_gen = gen;
-                    spawn(async move {
-                        if init_gen.current() != task_gen {
-                            return;
-                        }
-                        detach_native_stream(&video_id_clone).await;
-                    });
-                }
-                error.set(Some("Invalid stream URL".to_string()));
-                loading.set(false);
-            }
-        },
-    ));
-    // Cleanup HLS on unmount for native platforms.
-    // Can't use struct Drop (document::eval becomes NoOp there).
-    // use_drop runs while the Dioxus runtime is still active.
-    #[cfg(feature = "native")]
+    let poll_guard = use_stale_guard();
+
+    let is_live = props.is_live;
+    let autoplay = props.autoplay;
+    let muted = props.muted;
+    let compact = props.compact;
+
+    // Attach / re-attach whenever primary stream URL, DOM mount state, or live mode changes.
     {
-        let video_id_for_cleanup = video_id.clone();
-        use_drop(move || {
-            crate::platform::spawn::spawn_forever_catch_unwind("live_player_cleanup", async move {
-                detach_native_stream(&video_id_for_cleanup).await;
-            });
-        });
-    }
-    let handle_retry = move |_| {
-        if *loading.peek() {
-            return;
-        } // Guard: already loading
-        let gen = init_gen.bump();
-        error.set(None);
-        playback_blocked.set(false);
-        loading.set(true);
-        cleanup_guard.set(None);
-        let _video_id = video_id.clone();
-        let _stream_url = stream_url.clone();
-        #[cfg(feature = "web")]
-        {
-            let video_id = _video_id;
-            let stream_url = _stream_url;
-            spawn(async move {
-                crate::platform::timer::sleep_ms(100).await;
-                let init_token = format!("{}-{}", video_id, gen);
-                if init_gen.current() != gen {
+        let video_id_str = video_id.clone();
+        let candidates_for_effect = candidate_urls.clone();
+        let dom_ready = *dom_mounted.read();
+        use_effect(use_reactive(
+            (&candidates_for_effect, &autoplay, &is_live, &dom_ready),
+            move |(urls, autoplay_prop, is_live_prop, ready)| {
+                if !ready {
                     return;
                 }
-                match init_video_js_player(&video_id, &stream_url, autoplay, &init_token).await {
-                    Ok(_) => {
-                        if init_gen.current() == gen {
-                            loading.set(false);
-                            error.set(None);
-                            cleanup_guard.set(Some(CleanupGuard {
-                                video_id: video_id.clone(),
-                            }));
-                        } else {
-                            destroy_video_js_player_if_token(&video_id, &init_token);
+                let video_id = video_id_str.clone();
+                let generation = init_gen.bump();
+                error.set(None);
+                reconnecting.set(false);
+                auto_reconnect_attempts.set(0);
+                playback_blocked.set(false);
+                muted_autoplay.set(false);
+                quality_levels.set(Vec::new());
+                selected_quality.set(-1);
+                live_lag_secs.set(0);
+
+                if urls.is_empty() {
+                    mounted.set(false);
+                    loading.set(false);
+                    error.set(Some("Invalid stream URL".to_string()));
+                    spawn(async move {
+                        if init_gen.current() == generation {
+                            detach_stream(&video_id).await;
                         }
-                    }
-                    Err(e) => {
-                        if init_gen.current() == gen {
-                            let error_msg = format!("Failed to load stream: {:?}", e);
-                            log::error!("{}", error_msg);
-                            error.set(Some(error_msg));
-                            loading.set(false);
-                        }
-                    }
+                    });
+                    return;
                 }
-            });
-        }
-        #[cfg(feature = "native")]
-        {
-            let video_id = _video_id;
-            let stream_url = _stream_url;
-            let init_gen = init_gen;
-            spawn(async move {
-                crate::platform::timer::sleep_ms(100).await;
-                let init_token = format!("{}-{}", video_id, gen);
-                run_native_setup(
-                    &video_id,
-                    &stream_url,
-                    autoplay,
-                    gen,
-                    &init_token,
-                    NativeSetupState {
+
+                loading.set(true);
+                mounted.set(true);
+                spawn(async move {
+                    let state = StreamSetupState {
                         init_gen,
                         mounted,
                         error,
                         loading,
+                        reconnecting,
                         playback_blocked,
-                    },
-                )
-                .await;
+                        muted_autoplay,
+                        quality_levels,
+                        selected_quality,
+                    };
+                    let opts = StreamPlaybackOpts {
+                        autoplay: autoplay_prop,
+                        is_live: is_live_prop,
+                        muted,
+                        prefer_native: false,
+                    };
+                    attach_candidate_list(&video_id, &urls, opts, generation, state).await;
+                });
+            },
+        ));
+    }
+
+    // Keep candidate URLs in a reactive signal so mid-stream recovery never reconnects
+    // to stale render-#1 URLs when the stream switches or updates.
+    let mut latest_candidate_urls = use_signal(|| candidate_urls.clone());
+    if *latest_candidate_urls.peek() != candidate_urls {
+        latest_candidate_urls.set(candidate_urls.clone());
+    }
+
+    // Helper closure to trigger bounded auto-reconnect for live streams before surfacing a fatal error.
+    let trigger_mid_stream_recovery = {
+        let video_id = video_id.clone();
+        move |err_detail: String| {
+            let urls = latest_candidate_urls.peek().clone();
+            if !*mounted.peek() || error.peek().is_some() || *reconnecting.peek() || urls.is_empty()
+            {
+                return;
+            }
+            let attempt = *auto_reconnect_attempts.peek();
+            if is_live && attempt < MAX_LIVE_AUTO_RECONNECTS {
+                let next_attempt = attempt + 1;
+                auto_reconnect_attempts.set(next_attempt);
+                reconnecting.set(true);
+                let generation = init_gen.bump();
+                let backoff_ms: u32 = match next_attempt {
+                    1 => 2000,
+                    2 => 5000,
+                    _ => 10_000,
+                };
+                log::warn!(
+                    "[Live] Stream interrupted ({}); auto-reconnecting ({}/{}) in {}ms",
+                    err_detail,
+                    next_attempt,
+                    MAX_LIVE_AUTO_RECONNECTS,
+                    backoff_ms
+                );
+                let vid = video_id.clone();
+                let urls_retry = urls;
+                spawn(async move {
+                    crate::platform::timer::sleep_ms(backoff_ms).await;
+                    if init_gen.current() != generation || !*mounted.peek() {
+                        return;
+                    }
+                    let state = StreamSetupState {
+                        init_gen,
+                        mounted,
+                        error,
+                        loading,
+                        reconnecting,
+                        playback_blocked,
+                        muted_autoplay,
+                        quality_levels,
+                        selected_quality,
+                    };
+                    let opts = StreamPlaybackOpts {
+                        autoplay,
+                        is_live,
+                        muted,
+                        prefer_native: false,
+                    };
+                    attach_candidate_list(&vid, &urls_retry, opts, generation, state).await;
+                });
+            } else {
+                reconnecting.set(false);
+                error.set(Some(format!("Stream interrupted: {err_detail}")));
+            }
+        }
+    };
+
+    // Monitor mid-stream fatal errors & live-edge lag while video is active (StaleGuard-protected).
+    {
+        let video_id_poll = video_id.clone();
+        let is_live_poll = is_live;
+        let dom_ready = *dom_mounted.read();
+        let recover = trigger_mid_stream_recovery.clone();
+        use_effect(use_reactive(
+            (&dom_ready, &is_live_poll, &candidate_urls),
+            move |(ready, live_flag, urls)| {
+                let poll_stamp = poll_guard.bump();
+                if !ready || urls.is_empty() {
+                    return;
+                }
+                let vid = video_id_poll.clone();
+                let mut recover_task = recover.clone();
+                spawn(async move {
+                    let id_json = serde_json::to_string(&vid).unwrap_or_default();
+                    let poll_script = format!(
+                        r#"
+                        (() => {{
+                            const err = (window.__nostrLiveErrors && window.__nostrLiveErrors[{id}]) || null;
+                            if (err && window.__nostrLiveErrors) {{
+                                delete window.__nostrLiveErrors[{id}];
+                            }}
+                            const lag = (window.hlsManager && window.hlsManager.getLiveLagSeconds)
+                                ? window.hlsManager.getLiveLagSeconds({id})
+                                : 0;
+                            return {{ err, lag }};
+                        }})()
+                        "#,
+                        id = id_json
+                    );
+                    loop {
+                        crate::platform::timer::sleep_ms(3000).await;
+                        if poll_guard.is_stale(poll_stamp) || !*mounted.peek() {
+                            break;
+                        }
+                        if let Ok(val) = document::eval(&poll_script).await {
+                            if poll_guard.is_stale(poll_stamp) || !*mounted.peek() {
+                                break;
+                            }
+                            if let Some(err_str) = val.get("err").and_then(|v| v.as_str()) {
+                                recover_task(err_str.to_string());
+                            }
+                            if live_flag
+                                && let Some(lag) = val.get("lag").and_then(|v| v.as_u64())
+                                && *live_lag_secs.peek() != lag
+                            {
+                                live_lag_secs.set(lag);
+                            }
+                        }
+                    }
+                });
+            },
+        ));
+    }
+
+    // Cleanup HLS / video element on unmount across all platforms.
+    {
+        let video_id_for_cleanup = video_id.clone();
+        use_drop(move || {
+            mounted.set(false);
+            crate::platform::spawn::spawn_forever_catch_unwind("live_player_cleanup", async move {
+                detach_stream(&video_id_for_cleanup).await;
+            });
+        });
+    }
+
+    let handle_retry = {
+        let video_id = video_id.clone();
+        let urls = candidate_urls.clone();
+        move |_| {
+            if *loading.peek() || urls.is_empty() {
+                return;
+            }
+            let generation = init_gen.bump();
+            error.set(None);
+            reconnecting.set(false);
+            auto_reconnect_attempts.set(0);
+            playback_blocked.set(false);
+            muted_autoplay.set(false);
+            loading.set(true);
+            let video_id = video_id.clone();
+            let urls = urls.clone();
+            spawn(async move {
+                let state = StreamSetupState {
+                    init_gen,
+                    mounted,
+                    error,
+                    loading,
+                    reconnecting,
+                    playback_blocked,
+                    muted_autoplay,
+                    quality_levels,
+                    selected_quality,
+                };
+                let opts = StreamPlaybackOpts {
+                    autoplay,
+                    is_live,
+                    muted,
+                    prefer_native: false,
+                };
+                attach_candidate_list(&video_id, &urls, opts, generation, state).await;
             });
         }
     };
+
+    let video_id_for_unmute = video_id.clone();
+    let handle_unmute = move |_| {
+        muted_autoplay.set(false);
+        let id_json = serde_json::to_string(&video_id_for_unmute).unwrap_or_default();
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "(() => {{ const v = document.getElementById({id_json}); if (v) {{ v.muted = false; v.play().catch(()=>{{}}); }} }})()"
+            ))
+            .await;
+        });
+    };
+
+    let video_id_for_manual_play = video_id.clone();
+    let handle_manual_play = move |_| {
+        playback_blocked.set(false);
+        let id_json = serde_json::to_string(&video_id_for_manual_play).unwrap_or_default();
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "(() => {{ const v = document.getElementById({id_json}); if (v) v.play().catch(()=>{{}}); }})()"
+            ))
+            .await;
+        });
+    };
+
+    let video_id_for_err = video_id.clone();
+    let recover_on_video_error = trigger_mid_stream_recovery;
+
+    let video_id_for_jump = video_id.clone();
+    let handle_jump_live = move |_| {
+        let id_json = serde_json::to_string(&video_id_for_jump).unwrap_or_default();
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "window.hlsManager && window.hlsManager.jumpToLive({id_json});"
+            ))
+            .await;
+            live_lag_secs.set(0);
+        });
+    };
+
+    let video_id_for_pip = video_id.clone();
+    let handle_native_pip = move |_| {
+        let id_json = serde_json::to_string(&video_id_for_pip).unwrap_or_default();
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "window.hlsManager && window.hlsManager.togglePiP({id_json});"
+            ))
+            .await;
+        });
+    };
+
+    let video_id_for_keys = video_id.clone();
+    let on_toggle_theater_key = props.on_toggle_theater;
+
     if !url_valid {
         return rsx! {
             div { class: "relative w-full aspect-video bg-black rounded-lg overflow-hidden flex items-center justify-center",
@@ -682,50 +892,284 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             }
         };
     }
+
+    let levels = quality_levels.read().clone();
+    let cur_quality = *selected_quality.read();
+    let lag = *live_lag_secs.read();
+
     rsx! {
-        div { class: "relative w-full aspect-video bg-black rounded-lg overflow-hidden",
-            video {
-                id: "{video_id_for_rsx}",
-                class: "video-js vjs-big-play-centered vjs-fluid",
-                poster: poster.as_deref().unwrap_or(""),
-                playsinline: true,
-                controls: cfg!(feature = "native"),
-                onplay: move |_| playback_blocked.set(false),
-                onplaying: move |_| playback_blocked.set(false),
-                p { class: "vjs-no-js",
-                    "To view this video please enable JavaScript, and consider upgrading to a web browser that supports HTML5 video"
-                }
-            }
-            if *loading.read() && error.read().is_none() {
-                div { class: "absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm pointer-events-none z-10",
-                    div { class: "flex flex-col items-center gap-4",
-                        div { class: "w-12 h-12 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
-                        p { class: "text-white text-lg", "Loading stream..." }
+        div {
+            class: "relative w-full aspect-video bg-black rounded-lg overflow-hidden group/player focus:outline-hidden",
+            tabindex: "0",
+            onkeydown: move |evt: KeyboardEvent| {
+                let id_json = serde_json::to_string(&video_id_for_keys).unwrap_or_default();
+                match evt.key() {
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("m") => {
+                        evt.prevent_default();
+                        spawn(async move {
+                            let _ = document::eval(&format!(
+                                "(() => {{ const v = document.getElementById({id_json}); if (v) v.muted = !v.muted; }})()"
+                            ))
+                            .await;
+                        });
                     }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("f") => {
+                        evt.prevent_default();
+                        spawn(async move {
+                            let _ = document::eval(&format!(
+                                "(() => {{ const v = document.getElementById({id_json}); if (!v) return; if (document.fullscreenElement) document.exitFullscreen().catch(()=>{{}}); else if (v.requestFullscreen) v.requestFullscreen().catch(()=>{{}}); }})()"
+                            ))
+                            .await;
+                        });
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("t") => {
+                        if let Some(ref handler) = on_toggle_theater_key {
+                            evt.prevent_default();
+                            handler.call(());
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("j") && is_live => {
+                        evt.prevent_default();
+                        spawn(async move {
+                            let _ = document::eval(&format!(
+                                "window.hlsManager && window.hlsManager.jumpToLive({id_json});"
+                            ))
+                            .await;
+                            live_lag_secs.set(0);
+                        });
+                    }
+                    _ => {}
                 }
+            },
+            video {
+                id: "{video_id}",
+                class: "w-full h-full",
+                poster: props.poster.as_deref().unwrap_or(""),
+                playsinline: true,
+                controls: true,
+                muted: muted,
+                onmounted: move |_| dom_mounted.set(true),
+                onplay: move |_| playback_blocked.set(false),
+                onplaying: move |_| {
+                    playback_blocked.set(false);
+                    reconnecting.set(false);
+                    auto_reconnect_attempts.set(0);
+                },
+                onerror: move |_| {
+                    if !*mounted.peek() || *loading.peek() || error.peek().is_some() {
+                        return;
+                    }
+                    let vid = video_id_for_err.clone();
+                    let stamp = init_gen.current();
+                    let mut recover = recover_on_video_error.clone();
+                    spawn(async move {
+                        if let Some(detail) = read_video_element_error(&vid).await
+                            && init_gen.current() == stamp
+                            && *mounted.peek()
+                        {
+                            recover(detail);
+                        }
+                    });
+                },
             }
-            if let Some(error_msg) = error.read().as_ref() {
-                div { class: "absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-sm z-10",
-                    div { class: "flex flex-col items-center gap-4 p-6 max-w-md text-center",
-                        crate::components::icons::WarningTriangleAltIcon { class: "w-16 h-16 text-red-500".to_string() }
-                        h3 { class: "text-xl font-bold text-white", "Stream Unavailable" }
-                        p { class: "text-gray-300 text-sm", "{error_msg}" }
-                        button {
-                            class: "px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition-colors",
-                            onclick: handle_retry,
-                            "Retry"
+
+            // Top-right player controls overlay (Live Edge, Quality Picker, PiP, Mini-Player, Theater)
+            if !compact && error.read().is_none() && !*loading.read() {
+                div { class: "absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5 opacity-90 sm:opacity-0 sm:group-hover/player:opacity-100 focus-within:opacity-100 transition-opacity",
+                    if is_live {
+                        if lag > 12 {
+                            button {
+                                r#type: "button",
+                                class: "px-2 py-1 rounded bg-amber-500/90 hover:bg-amber-500 text-black text-[11px] font-bold transition shadow cursor-pointer",
+                                title: "Jump to live edge (J)",
+                                onclick: handle_jump_live,
+                                "-{lag}s · Jump to Live"
+                            }
+                        } else {
+                            span { class: "px-2 py-1 rounded bg-red-600/90 text-white text-[11px] font-bold flex items-center gap-1 shadow",
+                                span { class: "w-1.5 h-1.5 rounded-full bg-white animate-pulse" }
+                                "LIVE"
+                            }
+                        }
+                    }
+
+                    // HLS Quality Picker
+                    if levels.len() > 1 {
+                        div { class: "relative",
+                            button {
+                                r#type: "button",
+                                class: "px-2 py-1 rounded bg-black/75 hover:bg-black/90 text-white text-[11px] font-semibold backdrop-blur-xs transition cursor-pointer",
+                                title: "Video Quality",
+                                onclick: move |_| show_quality_menu.toggle(),
+                                if cur_quality < 0 {
+                                    "Auto"
+                                } else {
+                                    {
+                                        levels
+                                            .iter()
+                                            .find(|l| l.index == cur_quality)
+                                            .map(|l| l.name.as_str())
+                                            .unwrap_or("Auto")
+                                    }
+                                }
+                            }
+                            if *show_quality_menu.read() {
+                                div { class: "absolute right-0 mt-1 w-28 rounded-lg bg-zinc-900/95 border border-white/15 py-1 shadow-xl z-20",
+                                    {
+                                        let vid_auto = video_id.clone();
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                class: if cur_quality == -1 {
+                                                    "w-full text-left px-3 py-1.5 text-xs font-bold text-primary bg-white/10"
+                                                } else {
+                                                    "w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10"
+                                                },
+                                                onclick: move |_| {
+                                                    selected_quality.set(-1);
+                                                    show_quality_menu.set(false);
+                                                    let id_json = serde_json::to_string(&vid_auto).unwrap_or_default();
+                                                    spawn(async move {
+                                                        let _ = document::eval(&format!(
+                                                            "window.hlsManager && window.hlsManager.setQualityLevel({id_json}, -1);"
+                                                        ))
+                                                        .await;
+                                                    });
+                                                },
+                                                "Auto"
+                                            }
+                                        }
+                                    }
+                                    for lvl in levels.iter().rev() {
+                                        {
+                                            let lvl_idx = lvl.index;
+                                            let vid_lvl = video_id.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "q-{lvl_idx}",
+                                                    r#type: "button",
+                                                    class: if cur_quality == lvl_idx {
+                                                        "w-full text-left px-3 py-1.5 text-xs font-bold text-primary bg-white/10"
+                                                    } else {
+                                                        "w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10"
+                                                    },
+                                                    onclick: move |_| {
+                                                        selected_quality.set(lvl_idx);
+                                                        show_quality_menu.set(false);
+                                                        let id_json = serde_json::to_string(&vid_lvl).unwrap_or_default();
+                                                        spawn(async move {
+                                                            let _ = document::eval(&format!(
+                                                                "window.hlsManager && window.hlsManager.setQualityLevel({id_json}, {lvl_idx});"
+                                                            ))
+                                                            .await;
+                                                        });
+                                                    },
+                                                    "{lvl.name}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Native browser PiP button
+                    button {
+                        r#type: "button",
+                        class: "px-2 py-1 rounded bg-black/75 hover:bg-black/90 text-white text-[11px] font-semibold backdrop-blur-xs transition cursor-pointer",
+                        title: "Picture-in-Picture",
+                        onclick: handle_native_pip,
+                        "PiP"
+                    }
+
+                    // In-app persistent floating mini-player button
+                    if let Some(ref on_min) = props.on_minimize {
+                        {
+                            let on_min = *on_min;
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "px-2 py-1 rounded bg-black/75 hover:bg-black/90 text-white text-[11px] font-semibold backdrop-blur-xs transition cursor-pointer",
+                                    title: "Keep watching in Mini-Player",
+                                    onclick: move |_| on_min.call(()),
+                                    "Mini"
+                                }
+                            }
+                        }
+                    }
+
+                    // Theater Mode button
+                    if let Some(ref on_theater) = props.on_toggle_theater {
+                        {
+                            let on_theater = *on_theater;
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "hidden lg:inline-flex px-2 py-1 rounded bg-black/75 hover:bg-black/90 text-white text-[11px] font-semibold backdrop-blur-xs transition cursor-pointer",
+                                    title: "Toggle Theater Mode (T)",
+                                    onclick: move |_| on_theater.call(()),
+                                    if props.theater_mode { "Standard" } else { "Theater" }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if cfg!(feature = "native") && *playback_blocked.read() && error.read().is_none() {
-                div { class: "absolute bottom-4 left-1/2 -translate-x-1/2 z-10 rounded-lg bg-black/75 px-4 py-2 text-center text-sm text-white",
-                    "Autoplay was blocked. Use the player controls to start playback."
+
+            if *loading.read() && error.read().is_none() {
+                div { class: "absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm pointer-events-none z-10",
+                    div { class: "flex flex-col items-center gap-3",
+                        div { class: "w-10 h-10 border-4 border-primary border-t-transparent rounded-full animate-spin" }
+                        p { class: "text-white text-sm font-medium", "Loading stream..." }
+                    }
+                }
+            }
+
+            if let Some(error_msg) = error.read().as_ref() {
+                div { class: "absolute inset-0 flex items-center justify-center bg-black/85 backdrop-blur-sm z-10",
+                    div { class: "flex flex-col items-center gap-3 p-6 max-w-md text-center",
+                        crate::components::icons::WarningTriangleAltIcon { class: "w-12 h-12 text-red-500".to_string() }
+                        h3 { class: "text-lg font-bold text-white", "Stream Unavailable" }
+                        p { class: "text-gray-300 text-xs", "{error_msg}" }
+                        button {
+                            r#type: "button",
+                            class: "px-5 py-2 bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-semibold rounded-lg transition-colors cursor-pointer",
+                            onclick: handle_retry,
+                            "Reconnect"
+                        }
+                    }
+                }
+            }
+
+            if *reconnecting.read() && error.read().is_none() && !*loading.read() {
+                div { class: "absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-2 rounded-full bg-black/80 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-xs pointer-events-none",
+                    span { class: "w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin" }
+                    "Reconnecting…"
+                }
+            }
+
+            if *muted_autoplay.read() && error.read().is_none() && !*loading.read() {
+                button {
+                    r#type: "button",
+                    class: "absolute bottom-14 left-3 z-10 inline-flex items-center gap-1.5 rounded-full bg-black/80 hover:bg-black/95 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-xs transition cursor-pointer shadow",
+                    onclick: handle_unmute,
+                    "Muted · Click to unmute"
+                }
+            }
+
+            if *playback_blocked.read() && error.read().is_none() {
+                button {
+                    r#type: "button",
+                    class: "absolute bottom-14 left-1/2 -translate-x-1/2 z-10 rounded-full bg-black/85 hover:bg-black px-4 py-2 text-center text-xs font-semibold text-white cursor-pointer shadow transition",
+                    onclick: handle_manual_play,
+                    "Autoplay was blocked — Click to Play"
                 }
             }
         }
     }
 }
+
 /// Validates a stream URL
 fn validate_stream_url(url_str: &str) -> bool {
     if url_str.is_empty() {
@@ -737,7 +1181,7 @@ fn validate_stream_url(url_str: &str) -> bool {
             if scheme != "http" && scheme != "https" {
                 return false;
             }
-            if url.username() != "" || url.password().is_some() {
+            if !url.username().is_empty() || url.password().is_some() {
                 return false;
             }
             true

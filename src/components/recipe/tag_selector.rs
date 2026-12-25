@@ -69,7 +69,7 @@ pub fn RecipeTagSelector(
                         onfocus: move |_| show_suggestions.set(true),
                     }
                     if *show_suggestions.read() && !results.is_empty() {
-                        div { class: "absolute z-50 w-full mt-1 py-1 bg-popover border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                        div { class: "absolute z-50 w-full mt-1 py-1 bg-popover border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto scrollbar-styled",
                             for tag in results.iter() {
                                 {
                                     let tag_name = tag.name.to_string();
@@ -117,7 +117,7 @@ pub fn RecipeTagSelector(
                 }
             }
             if *show_browse.read() && can_add {
-                div { class: "border border-border rounded-lg p-4 space-y-4 max-h-80 overflow-y-auto",
+                div { class: "border border-border rounded-lg p-4 space-y-4 max-h-80 overflow-y-auto scrollbar-styled",
                     for section in CURATED_TAG_SECTIONS.iter() {
                         {
                             let section_tags = get_section_tags(section.title).unwrap_or_default();

@@ -21,6 +21,7 @@ use std::cmp::Ordering;
 use nostr::types::time::Timestamp;
 
 use crate::utils::repost::FeedItem;
+#[cfg(test)]
 use nostr::event::FinalizeEvent;
 
 /// Compare two feed items for feed ordering: newest first by sort timestamp,
@@ -63,13 +64,6 @@ pub fn sort_feed_items(items: &mut [FeedItem]) {
     items.clone_from_slice(&sorted);
 }
 
-/// Return the sort key for an item as `(timestamp_secs, id_hex_lower)`.
-/// Useful for tests and external callers that want to compare without
-/// constructing full events.
-pub fn sort_key(item: &FeedItem) -> (u64, String) {
-    (item.sort_timestamp().as_secs(), item.event().id.to_hex())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,7 +76,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .unwrap();
-        FeedItem::OriginalPost(event)
+        FeedItem::original(event)
     }
 
     fn ts_of(item: &FeedItem) -> u64 {

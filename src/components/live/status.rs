@@ -1,30 +1,53 @@
 use nostr::nips::nip53::LiveEventStatus;
 use nostr::types::time::Timestamp;
-#[derive(Copy, Clone, Debug, PartialEq)]
+use nostrblue_protocol::nips::nip53::{effective_stream_status, LiveStatus};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StreamStatus {
     Planned,
     Live,
     Ended,
 }
+
 impl StreamStatus {
-    /// Get effective status accounting for stale "live" streams.
-    ///
-    /// Per NIP-53: Clients MAY choose to consider `status=live` events after 1hr
-    /// without any update as `ended`.
-    ///
-    /// This function checks if a "live" stream hasn't been updated in over an hour
-    /// and returns `Ended` in that case.
+    /// Get effective status accounting for stale "live" streams (NIP-53 1hr rule).
     pub fn effective_status(status: Self, last_updated: Timestamp) -> Self {
-        if status == StreamStatus::Live {
-            let now = Timestamp::now();
-            let age_secs = now.as_secs().saturating_sub(last_updated.as_secs());
-            if age_secs > 3600 {
-                return StreamStatus::Ended;
-            }
-        }
-        status
+        Self::effective_status_full(status, last_updated.as_secs(), None, None)
+    }
+
+    /// Get effective status accounting for `starts`, `ends`, and NIP-53 staleness rules
+    /// on the sanctioned platform clock.
+    pub fn effective_status_full(
+        status: Self,
+        last_updated_secs: u64,
+        starts: Option<u64>,
+        ends: Option<u64>,
+    ) -> Self {
+        let now = crate::platform::timestamp::now_secs();
+        effective_stream_status(status.into(), last_updated_secs, starts, ends, now).into()
     }
 }
+
+impl From<LiveStatus> for StreamStatus {
+    fn from(status: LiveStatus) -> Self {
+        match status {
+            LiveStatus::Planned => Self::Planned,
+            LiveStatus::Live => Self::Live,
+            LiveStatus::Ended => Self::Ended,
+        }
+    }
+}
+
+impl From<StreamStatus> for LiveStatus {
+    fn from(status: StreamStatus) -> Self {
+        match status {
+            StreamStatus::Planned => Self::Planned,
+            StreamStatus::Live => Self::Live,
+            StreamStatus::Ended => Self::Ended,
+        }
+    }
+}
+
 impl From<&LiveEventStatus> for StreamStatus {
     fn from(status: &LiveEventStatus) -> Self {
         match status {

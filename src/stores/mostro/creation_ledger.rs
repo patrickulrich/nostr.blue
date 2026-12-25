@@ -32,9 +32,13 @@ pub struct CreationLedgerEntry {
     #[serde(default)]
     pub kind: String,
     /// NIP-06 trade-index the user used (to re-derive the trade key).
-    /// `None` in privacy mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trade_index: Option<u32>,
+    /// True if this order was opened in Full Privacy mode (`event.identity == event.sender`,
+    /// not associated with the user's master identity on `mostrod` and must never be
+    /// queried via `Action::Orders` under the master identity key).
+    #[serde(default)]
+    pub privacy_mode: bool,
     /// The user's trade pubkey for this order (if known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_trade_pubkey: Option<String>,
@@ -50,13 +54,11 @@ pub struct CreationLedgerEntry {
 
 /// Global reactive ledger. Read with `CREATION_LEDGER()`. Bounded to
 /// [`MAX_LEDGER_ENTRIES`] (newest first).
-#[allow(dead_code)]
 pub static CREATION_LEDGER: GlobalSignal<Vec<CreationLedgerEntry>> = Signal::global(Vec::new);
 
 /// Monotonic version bumped on every mutation, so reactive consumers (the
 /// app-shell persistence watcher) can subscribe without cloning the Vec.
 /// Mirrors `trade_store::TRADES_VERSION`.
-#[allow(dead_code)]
 pub static CREATION_LEDGER_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn bump_version() {
@@ -76,66 +78,67 @@ pub fn reset() {
     *CREATION_LEDGER_VERSION.write() = 0;
 }
 
-/// Append or update a ledger entry. Dedup is by `(trade_index, role)` when
-/// the index is known (so a placeholder `maker-{N}` is migrated in-place to
-/// its real UUID on ACK), otherwise by `(order_id, role)`. Newest first;
-/// bounded to [`MAX_LEDGER_ENTRIES`].
-#[allow(dead_code)]
-pub fn append(entry: CreationLedgerEntry) {
-    let mut list = CREATION_LEDGER.write();
+/// True when two creation-ledger entries belong to the same daemon scope
+/// (either matching pubkeys or a legacy entry with an empty `daemon_pubkey`).
+pub(crate) fn same_daemon_scope(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b)
+}
+
+/// Pure ledger upsert (testable without a Dioxus runtime).
+/// Matches first by `(daemon_pubkey, order_id, role)` so maker pre-trade key
+/// rotation (`old_idx -> new_idx` on the same `order_id`) updates the existing
+/// row instead of creating a duplicate, then falls back to `(daemon_pubkey,
+/// trade_index, role)` for placeholder -> UUID migration.
+pub(crate) fn upsert_entry_in_vec(
+    list: &mut Vec<CreationLedgerEntry>,
+    entry: CreationLedgerEntry,
+) {
     let role = entry.role;
     let idx = entry.trade_index;
-    // Dedup: when a trade index is known, match only on (trade_index, role)
-    // so a placeholder→UUID migration lands on the right entry. When the
-    // index is unknown (placeholder), match on (order_id, role). Requiring
-    // both conditions when the index is present avoids a cross-index
-    // overwrite if the same order_id appears with different indices.
     if let Some(existing) = list.iter_mut().find(|e| {
-        if idx.is_some() {
-            e.trade_index == idx && e.role == role
-        } else {
-            e.order_id == entry.order_id && e.role == role
-        }
+        same_daemon_scope(&e.daemon_pubkey, &entry.daemon_pubkey)
+            && e.order_id == entry.order_id
+            && e.role == role
+    }) {
+        *existing = entry;
+    } else if let Some(existing) = list.iter_mut().find(|e| {
+        same_daemon_scope(&e.daemon_pubkey, &entry.daemon_pubkey)
+            && idx.is_some()
+            && e.trade_index == idx
+            && e.role == role
     }) {
         *existing = entry;
     } else {
         list.insert(0, entry);
     }
     list.truncate(MAX_LEDGER_ENTRIES);
+}
+
+/// Append or update a ledger entry. Dedup is scoped by
+/// `(daemon_pubkey, trade_index, role)` when the index is known, otherwise by
+/// `(daemon_pubkey, order_id, role)`. Newest first; bounded to [`MAX_LEDGER_ENTRIES`].
+pub fn append(entry: CreationLedgerEntry) {
+    let mut list = CREATION_LEDGER.write();
+    upsert_entry_in_vec(&mut list, entry);
     drop(list);
     bump_version();
 }
 
-/// Mark a (real-UUID) order as confirmed by the daemon. Migrates a matching
-/// placeholder entry's `order_id` to the real UUID and sets `confirmed`.
-#[allow(dead_code)]
-pub fn confirm(real_order_id: &str, trade_index: Option<u32>, role: TradeRole) {
+/// Remove ledger entries matching `order_id` (used to roll back pre-send inserts
+/// when `send_mostro_message` fails).
+pub fn remove_by_order_id(order_id: &str) {
     let mut list = CREATION_LEDGER.write();
-    // Match by (trade_index, role) when the index is known; otherwise by
-    // (order_id, role). Avoids the cross-index overwrite of the OR form.
-    let found = list.iter_mut().find(|e| {
-        if trade_index.is_some() {
-            e.trade_index == trade_index && e.role == role
-        } else {
-            e.order_id == real_order_id && e.role == role
-        }
-    });
-    let mut changed = false;
-    if let Some(existing) = found {
-        if !existing.confirmed || existing.order_id != real_order_id {
-            existing.order_id = real_order_id.to_string();
-            existing.confirmed = true;
-            changed = true;
-        }
-    }
+    let before = list.len();
+    list.retain(|e| e.order_id != order_id);
+    let changed = list.len() != before;
     drop(list);
     if changed {
         bump_version();
     }
 }
 
+
 /// All ledger entries for a given order id (any role).
-#[allow(dead_code)]
 pub fn entries_for_order(order_id: &str) -> Vec<CreationLedgerEntry> {
     CREATION_LEDGER
         .read()
@@ -155,6 +158,7 @@ mod tests {
             role: TradeRole::Maker,
             kind: "sell".to_string(),
             trade_index: Some(7),
+            privacy_mode: false,
             my_trade_pubkey: None,
             daemon_pubkey: "daemon".to_string(),
             created_at: 1,
@@ -180,5 +184,33 @@ mod tests {
             assert!(CREATION_LEDGER.peek().is_empty());
             assert_eq!(*CREATION_LEDGER_VERSION.peek(), 0);
         });
+    }
+
+    #[test]
+    fn upsert_entry_in_vec_isolates_trade_indices_across_daemons() {
+        let mut list = Vec::new();
+        let mut a = entry("order-a");
+        a.daemon_pubkey = "11".repeat(32);
+        a.trade_index = Some(3);
+        let mut b = entry("order-b");
+        b.daemon_pubkey = "22".repeat(32);
+        b.trade_index = Some(3);
+
+        upsert_entry_in_vec(&mut list, a);
+        upsert_entry_in_vec(&mut list, b);
+        assert_eq!(
+            list.len(),
+            2,
+            "same trade_index on different daemons must not overwrite each other"
+        );
+
+        let mut a_confirmed = entry("order-a-uuid");
+        a_confirmed.daemon_pubkey = "11".repeat(32);
+        a_confirmed.trade_index = Some(3);
+        a_confirmed.confirmed = true;
+        upsert_entry_in_vec(&mut list, a_confirmed);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|e| e.order_id == "order-a-uuid" && e.confirmed));
+        assert!(list.iter().any(|e| e.order_id == "order-b"));
     }
 }

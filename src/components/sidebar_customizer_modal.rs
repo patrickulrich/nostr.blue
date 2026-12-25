@@ -71,7 +71,7 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "p-6 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "p-6 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*saving.read() {
                 props.on_close.call(());
@@ -202,15 +202,15 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                             let coords = touch.client_coordinates();
                                             let x = coords.x;
                                             let y = coords.y;
-                                            if let Some(window) = web_sys::window() {
-                                                if let Some(document) = window.document() {
-                                                    if let Some(element) = document
+                                            if let Some(window) = web_sys::window()
+                                                && let Some(document) = window.document()
+                                                    && let Some(element) = document
                                                         .element_from_point(x as f32, y as f32)
                                                     {
                                                         let mut current = Some(element);
                                                         while let Some(el) = current {
-                                                            if let Some(id) = el.get_attribute("id") {
-                                                                if id.starts_with("sidebar-item-") {
+                                                            if let Some(id) = el.get_attribute("id")
+                                                                && id.starts_with("sidebar-item-") {
                                                                     if let Ok(target_idx) = id
                                                                         .replace("sidebar-item-", "")
                                                                         .parse::<usize>()
@@ -219,12 +219,9 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                                                     }
                                                                     break;
                                                                 }
-                                                            }
                                                             current = el.parent_element();
                                                         }
                                                     }
-                                                }
-                                            }
                                         }
                                     },
                                     ontouchend: move |_| {
@@ -234,11 +231,10 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                                         if let (Some(from_idx), Some(to_idx)) = (
                                             *touch_dragging_index.read(),
                                             *touch_over_index.read(),
-                                        ) {
-                                            if from_idx != to_idx {
+                                        )
+                                            && from_idx != to_idx {
                                                 reorder_items(from_idx, to_idx);
                                             }
-                                        }
                                         touch_dragging_index.set(None);
                                         touch_over_index.set(None);
                                         is_touch_dragging.set(false);
@@ -528,10 +524,10 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Radio => {
             rsx! {
-                span { class: "{class}", dangerous_inner_html: icons::RADIO }
+                icons::RadioIcon { class: "w-5 h-5 {class}" }
             }
         }
-        SidebarItem::Wallet => {
+        SidebarItem::Cashu => {
             {
                 #[cfg(feature = "cashu")]
                 {
@@ -555,6 +551,34 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                     }
                 }
                 #[cfg(not(feature = "cashu"))]
+                {
+                    rsx! { div {} }
+                }
+            }
+        }
+        SidebarItem::ScrupleWallet => {
+            {
+                #[cfg(feature = "scruple")]
+                {
+                    rsx! {
+                        icons::ScrupleIcon { class: "w-5 h-5 {class}" }
+                    }
+                }
+                #[cfg(not(feature = "scruple"))]
+                {
+                    rsx! { div {} }
+                }
+            }
+        }
+        SidebarItem::BchWallet => {
+            {
+                #[cfg(feature = "bch")]
+                {
+                    rsx! {
+                        icons::BchIcon { class: "w-5 h-5 {class}" }
+                    }
+                }
+                #[cfg(not(feature = "bch"))]
                 {
                     rsx! { div {} }
                 }
@@ -730,6 +754,25 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                     stroke_linejoin: "round",
                     circle { cx: "12", cy: "8", r: "6" }
                     path { d: "M15.477 12.89 17 22l-5-3-5 3 1.523-9.11" }
+                }
+            }
+        }
+        SidebarItem::Attestations => {
+            rsx! {
+                svg {
+                    "aria-hidden": "true",
+                    class: "{class}",
+                    xmlns: "http://www.w3.org/2000/svg",
+                    width: "24",
+                    height: "24",
+                    view_box: "0 0 24 24",
+                    fill: "none",
+                    stroke: "currentColor",
+                    stroke_width: "2",
+                    stroke_linecap: "round",
+                    stroke_linejoin: "round",
+                    path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }
+                    path { d: "m9 12 2 2 4-4" }
                 }
             }
         }
@@ -951,29 +994,26 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 }
             }
         }
-        SidebarItem::Bible => {
+        SidebarItem::Sites => {
             rsx! {
-                svg {
-                    "aria-hidden": "true",
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" }
-                    path { d: "M12 7v6" }
-                    path { d: "M9 10h6" }
-                }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Quran => {
-            rsx! {
-                crate::components::icons::QuranIcon { class: class.to_string() }
+        SidebarItem::Faith => {
+            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+            let faith = SETTINGS.resolve().faith().cloned();
+            if faith.is_bible_only() {
+                rsx! {
+                    crate::components::icons::BibleIcon { class: class.to_string() }
+                }
+            } else if faith.is_quran_only() {
+                rsx! {
+                    crate::components::icons::QuranIcon { class: class.to_string() }
+                }
+            } else {
+                rsx! {
+                    BookOpenIcon { class: class.to_string() }
+                }
             }
         }
         SidebarItem::Topics => {
@@ -1040,9 +1080,9 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MapPinIcon { class: class.to_string() }
             }
         }
-        SidebarItem::Deflock => {
+        SidebarItem::Maps => {
             rsx! {
-                crate::components::icons::EyeIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
     }

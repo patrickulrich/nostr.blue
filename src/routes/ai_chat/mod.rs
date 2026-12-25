@@ -1,42 +1,71 @@
+mod components;
 mod logic;
 #[cfg(test)]
 mod tests;
 mod types;
 
-use crate::components::icons::{CameraIcon, SendIcon, SettingsIcon, SparklesIcon, TrashIcon};
-use crate::components::{
-    ClientInitializing, ImageUploadDialog, PpqImportForm, Sheet, SheetContent,
-    SheetDescription, SheetFooter, SheetHeader, SheetSide, SheetTitle,
+use crate::components::icons::{
+    CameraIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, CpuIcon, EditIcon, FlagIcon,
+    GlobeIcon, ImageAltIcon, LockIcon, PanelsIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon,
+    SettingsIcon, ShieldIcon, SparklesIcon, StarFilledIcon, StarIcon, TrashIcon, XIcon, ZapIcon,
 };
+use crate::components::markdown_enhancements::enhance_markdown_dom;
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
+use crate::components::{
+    ClientInitializing, ImageUploadDialog, PpqImportForm, Sheet, SheetContent, SheetDescription,
+    SheetFooter, SheetHeader, SheetSide, SheetTitle,
+};
+#[cfg(feature = "direct_digital_payments")]
+use crate::components::LightningInvoicePanel;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::platform;
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::services::ai_chat::{
-    get_available_models, ChatModel, ChatModelKind,
+    get_available_models, ChatModel, ChatModelKind, StreamCancelHandle,
 };
 use crate::services::ppq;
 use crate::services::routstr;
 use crate::stores::ai_chat_seed_store;
 use crate::stores::ai_chat_store::{
-    self, PersistedChatMessage, PersistedChatState,
-    PersistedConversation,
+    self, PersistedAiContext, PersistedChatMessage, PersistedChatState, PersistedConversation,
 };
 use crate::stores::ai_provider_store::{
-    self, ppq_provider, resolve_providers, routstr_provider, AiProviderState, PpqAccountState,
-    PROVIDER_STATE_SAVE_EVENT,
+    self, ppq_provider, resolve_providers, routstr_provider, AiProviderKind, AiProviderState,
+    PpqAccountState, PROVIDER_STATE_SAVE_EVENT,
 };
 use crate::stores::nostr_client;
-use crate::utils::markdown::render_markdown;
+use crate::utils::markdown::render_markdown_no_images;
 use dioxus::document;
 use dioxus::prelude::*;
 
-use types::*;
 use logic::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::QrCodeSvg;
+use types::*;
+use components::*;
 
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New Chat";
 const AI_CHAT_HISTORY_LOAD_ENABLED: bool = true;
 const AI_CHAT_HISTORY_SAVE_ENABLED: bool = true;
 const AI_CHAT_HISTORY_SAVE_FAILURE_COOLDOWN_MS: u64 = 5_000;
+
+/// Shared sanitized Markdown renderer with automatic code-block copy buttons
+/// (used by both `/ai-chat` and `QuickAiDrawer`).
+#[component]
+pub fn AiMarkdownContent(content: String, root_id: String) -> Element {
+    let rendered = render_markdown_no_images(&content);
+    let id_for_effect = root_id.clone();
+    let len_key = content.len();
+    use_effect(use_reactive((&id_for_effect, &len_key), move |(rid, _)| {
+        enhance_markdown_dom(&rid);
+    }));
+    rsx! {
+        div {
+            id: "{root_id}",
+            class: "prose prose-sm max-w-none prose-neutral dark:prose-invert [&_p]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-muted [&_pre]:p-3.5 [&_pre]:pt-9 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1.5 [&_code]:py-0.5 [&_pre_code]:bg-transparent [&_pre_code]:p-0",
+            dangerous_inner_html: "{rendered}",
+        }
+    }
+}
 
 #[component]
 pub fn AIChat() -> Element {
@@ -45,16 +74,27 @@ pub fn AIChat() -> Element {
     let mut active_conversation_id = use_signal(|| None::<String>);
     let mut input = use_signal(String::new);
     let loading = use_signal(|| false);
+    let streaming_text = use_signal(String::new);
+    let streaming_reasoning = use_signal(String::new);
+    let streaming_tool_status = use_signal(|| None::<String>);
+    let mut cancel_handle = use_signal(|| None::<StreamCancelHandle>);
     let mut error = use_signal(|| None::<String>);
     let mut compose_notice = use_signal(|| None::<String>);
     let mut models = use_signal(Vec::<ChatModel>::new);
     let mut selected_model = use_signal(String::new);
     let mut pending_images = use_signal(Vec::<ChatImage>::new);
+    let mut pending_mcp_approval = use_signal(|| None::<PendingMcpApproval>);
     let mut show_image_upload = use_signal(|| false);
     let mut show_conversation_sheet = use_signal(|| false);
+    let mut show_desktop_rail = use_signal(|| true);
+    let mut show_model_picker = use_signal(|| false);
+    let mut show_provider_menu = use_signal(|| false);
+    let thread_search = use_signal(String::new);
     let mut editing_conversation_id = use_signal(|| None::<String>);
     let mut editing_conversation_title = use_signal(String::new);
     let mut confirm_delete_conversation_id = use_signal(|| None::<String>);
+    let mut editing_msg_id = use_signal(|| None::<String>);
+    let mut editing_msg_text = use_signal(String::new);
     let mut provider_state = use_signal(AiProviderState::default);
     let mut providers = use_signal(|| vec![ppq_provider(None)]);
     let mut provider_state_loaded = use_signal(|| false);
@@ -69,12 +109,16 @@ pub fn AIChat() -> Element {
     let mut persisted_messages_failed_snapshot = use_signal(|| None::<FailedHistorySnapshot>);
     let failed_snapshot_retry_generation = use_stale_guard();
     let provider_models_generation = use_stale_guard();
+    let balance_generation = use_stale_guard();
+    let mut balance_label = use_signal(|| None::<String>);
+    let mut balance_loading = use_signal(|| false);
     let mut initial_loaded_state = use_signal(PersistedChatState::default);
     let messages_container_id = use_signal(|| "ai-chat-messages".to_string());
     let mut last_account_key = use_signal(|| None::<String>);
     let mut pending_provider_save_snapshot = use_signal(|| None::<AiProviderState>);
     let mut pending_provider_save_min_event_id = use_signal(|| 0u64);
     let mut pending_provider_save_action = use_signal(PendingProviderSaveAction::default);
+
     let persisted_messages = use_memo(move || {
         messages
             .read()
@@ -90,6 +134,7 @@ pub fn AIChat() -> Element {
     let active_conversation_id_value = active_conversation_id.read().clone();
     let persisted_messages_value = persisted_messages.read().clone();
 
+    // Load provider state on mount
     use_effect(move || {
         if !AI_CHAT_PROVIDER_PERSISTENCE_ENABLED {
             provider_state_loaded.set(true);
@@ -124,6 +169,7 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Track async provider save acknowledgments
     use_effect(move || {
         let pending_snapshot = pending_provider_save_snapshot.read().clone();
         let Some(pending_snapshot) = pending_snapshot else {
@@ -158,8 +204,10 @@ pub fn AIChat() -> Element {
         }
     });
 
+    // Auto-scroll message canvas on new messages or streaming growth
     use_effect(move || {
         let _ = messages.read().len();
+        let _ = streaming_text.read().len() / 80;
         let id = messages_container_id.read().clone();
         spawn(async move {
             let script = format!(
@@ -170,19 +218,20 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Sync active conversation messages back into conversation list
     use_effect(use_reactive(
         (&active_conversation_id_value, &persisted_messages_value),
         move |(active_id, persisted_messages)| {
             if active_id.is_none() {
                 return;
             }
-
             conversations.with_mut(|items| {
                 sync_active_conversation_state(items, active_id.as_deref(), &persisted_messages);
             });
         },
     ));
 
+    // Clear pending images if switching to a non-vision model
     use_effect(move || {
         let selected = selected_model.read().clone();
         let active_model = current_model(&models.read(), &selected);
@@ -196,12 +245,20 @@ pub fn AIChat() -> Element {
         pending_images.set(Vec::new());
     });
 
+    // Reset local state when active Nostr account changes
     use_effect(move || {
         let account_key = ai_chat_store::current_account_key();
         if last_account_key.read().as_deref() == Some(account_key.as_str()) {
             return;
         }
         last_account_key.set(Some(account_key));
+        if let Some(h) = cancel_handle.write().take() {
+            h.cancel();
+        }
+        let pending = pending_mcp_approval.write().take();
+        if let Some(approval) = pending {
+            approval.resolve(false);
+        }
         messages.set(Vec::new());
         conversations.set(Vec::new());
         active_conversation_id.set(None);
@@ -219,6 +276,7 @@ pub fn AIChat() -> Element {
         chat_history_generation.bump();
     });
 
+    // Cooldown retry for failed history saves
     use_effect(move || {
         let failed_snapshot = persisted_messages_failed_snapshot.read().clone();
         let Some(failed_snapshot) = failed_snapshot else {
@@ -258,6 +316,7 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Load chat history for the active account
     use_effect(move || {
         if !AI_CHAT_HISTORY_LOAD_ENABLED {
             chat_history_loaded.set(true);
@@ -340,36 +399,42 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Consume a promoted QuickAiDrawer session as a clean pinned Context Card
+    // (zero unsent boilerplate user bubble!).
     use_effect(move || {
         if !*chat_history_loaded.read() {
             return;
         }
-
-        let Some(seed_payload) = ai_chat_seed_store::take_ai_chat_seed() else {
+        let Some(promoted) = ai_chat_seed_store::take_promoted_ai_session() else {
             return;
         };
+        let (context, initial_msgs, draft) =
+            (promoted.context, promoted.messages, promoted.draft_input);
 
         let merged = merged_conversations_snapshot(
             &conversations.read(),
             active_conversation_id.read().as_deref(),
             &persisted_messages.read(),
         );
-        let new_conversation =
-            seeded_conversation(seed_payload.title_hint.as_deref(), &seed_payload.message);
-        let next_messages = new_conversation
+        let next_conv = conversation_with_context(context, initial_msgs);
+        let next_messages: Vec<DisplayMessage> = next_conv
             .messages
             .iter()
             .cloned()
             .map(display_message_from_persisted)
-            .collect::<Vec<_>>();
-        let next_active_id = new_conversation.id.clone();
+            .collect();
+        let next_active_id = next_conv.id.clone();
         let mut next_conversations = merged;
-        next_conversations.push(new_conversation);
+        next_conversations.push(next_conv);
 
         conversations.set(next_conversations);
         active_conversation_id.set(Some(next_active_id));
+        let pending = pending_mcp_approval.write().take();
+        if let Some(approval) = pending {
+            approval.resolve(false);
+        }
         messages.set(next_messages);
-        input.set(String::new());
+        input.set(draft);
         pending_images.set(Vec::new());
         compose_notice.set(None);
         error.set(None);
@@ -380,6 +445,7 @@ pub fn AIChat() -> Element {
         persisted_messages_dirty.set(true);
     });
 
+    // Persist dirty chat history
     use_effect(move || {
         if !AI_CHAT_HISTORY_SAVE_ENABLED {
             return;
@@ -476,7 +542,6 @@ pub fn AIChat() -> Element {
                             persisted_messages_save_in_flight_signal.set(false);
                             return;
                         }
-
                         crate::platform::timer::sleep_ms((attempt + 1) * 100).await;
                     }
                 }
@@ -484,6 +549,7 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Discover available models whenever the selected provider changes
     use_effect(move || {
         let provider_state_ready = *provider_state_loaded.read();
         let selected_provider_id = provider_state.read().selected_provider_id.clone();
@@ -567,11 +633,75 @@ pub fn AIChat() -> Element {
         });
     });
 
+    // Live balance loader for PPQ & Routstr
+    let mut refresh_balance = move |st: AiProviderState| {
+        let stamp = balance_generation.bump();
+        let prov_id = st.selected_provider_id.clone();
+        if prov_id != ppq_provider(None).id && prov_id != routstr_provider(None).id {
+            balance_label.set(None);
+            balance_loading.set(false);
+            return;
+        }
+        balance_loading.set(true);
+        spawn(async move {
+            let label = if prov_id == ppq_provider(None).id {
+                if let Some(acct) = st.ppq_account.as_ref() {
+                    let res = if !acct.credit_id.trim().is_empty() {
+                        ppq::get_balance(&acct.credit_id).await
+                    } else {
+                        let key = acct
+                            .managed_api_key
+                            .as_deref()
+                            .filter(|k| !k.trim().is_empty())
+                            .unwrap_or(acct.api_key.as_str());
+                        ppq::get_balance_with_api_key(key).await
+                    };
+                    res.ok().and_then(|b| {
+                        b.amount.map(|amt| {
+                            if b.currency.eq_ignore_ascii_case("USD") {
+                                format!("${amt:.2}")
+                            } else {
+                                format!("{amt:.2} {}", b.currency)
+                            }
+                        })
+                    })
+                } else {
+                    None
+                }
+            } else if prov_id == routstr_provider(None).id {
+                if let Some(key) = st.routstr_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    routstr::get_balance_with_base(st.routstr_base_url.as_deref(), key)
+                        .await
+                        .ok()
+                        .and_then(|b| b.balance_msats.map(|m| format!("{} sats", m / 1000)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if balance_generation.current() == stamp {
+                balance_label.set(label);
+                balance_loading.set(false);
+            }
+        });
+    };
+
+    use_effect(move || {
+        if !*provider_state_loaded.read() {
+            return;
+        }
+        let st = provider_state.read().clone();
+        refresh_balance(st);
+    });
+
     if !*nostr_client::CLIENT_INITIALIZED.read() || !*provider_state_loaded.read() {
         return rsx! { ClientInitializing {} };
     }
 
-    let active_provider = current_provider(&providers.read(), &provider_state.read());
+    let current_state_snapshot = provider_state.read().clone();
+    let available_providers_snapshot = providers.read().clone();
+    let active_provider = current_provider(&available_providers_snapshot, &current_state_snapshot);
     let needs_setup = active_provider.requires_setup();
     let active_model = current_model(&models.read(), selected_model.read().as_str());
     let supports_image_attachments = active_model
@@ -591,21 +721,71 @@ pub fn AIChat() -> Element {
         None => false,
     };
     let conversation_items = sorted_conversations(&conversations.read());
-    let active_conversation_title = active_conversation_id
+    let active_conversation = active_conversation_id
         .read()
         .as_deref()
-        .and_then(|id| {
-            conversation_items
-                .iter()
-                .find(|conversation| conversation.id == id)
-        })
-        .map(|conversation| conversation.title.clone());
+        .and_then(|id| conversation_items.iter().find(|c| c.id == id))
+        .cloned();
+    let active_pinned_context = active_conversation
+        .as_ref()
+        .and_then(|c| c.context.clone());
+
+    let mut start_new_chat = move || {
+        if let Some(h) = cancel_handle.write().take() {
+            h.cancel();
+        }
+        let merged = merged_conversations_snapshot(
+            &conversations.read(),
+            active_conversation_id.read().as_deref(),
+            &persisted_messages.read(),
+        );
+        let conv = new_conversation();
+        let mut next_conversations = merged;
+        next_conversations.push(conv.clone());
+        conversations.set(next_conversations);
+        active_conversation_id.set(Some(conv.id));
+        if let Some(approval) = pending_mcp_approval.write().take() {
+            approval.resolve(false);
+        }
+        messages.set(Vec::new());
+        input.set(String::new());
+        pending_images.set(Vec::new());
+        compose_notice.set(None);
+        error.set(None);
+        editing_conversation_id.set(None);
+        editing_conversation_title.set(String::new());
+        confirm_delete_conversation_id.set(None);
+        persisted_messages_dirty.set(true);
+        show_conversation_sheet.set(false);
+    };
+
+    let active_model_label = active_model
+        .as_ref()
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| {
+            if needs_setup {
+                "Setup required".to_string()
+            } else {
+                "Select model".to_string()
+            }
+        });
 
     let provider_for_keydown = active_provider.clone();
     let provider_for_click = active_provider.clone();
+    let provider_for_chips = active_provider.clone();
+    let provider_for_regen = active_provider.clone();
+    let provider_for_edit = active_provider.clone();
+    let is_ppq_active = active_provider.provider_kind == AiProviderKind::Ppq;
+    let ppq_opts = current_state_snapshot.ppq_options.clone();
+    let pinned_for_provider = current_state_snapshot
+        .pinned_models_by_provider
+        .get(&active_provider.id)
+        .cloned()
+        .unwrap_or_default();
 
     rsx! {
-        div { class: "min-h-screen flex flex-col bg-background",
+        div { class: "flex-1 min-h-0 w-full flex flex-col bg-background overflow-hidden",
+            // Mobile Conversations Sheet (< lg)
             Sheet {
                 open: show_conversation_sheet(),
                 on_open_change: move |open| {
@@ -618,310 +798,216 @@ pub fn AIChat() -> Element {
                 },
                 SheetContent {
                     side: SheetSide::Left,
-                    class: "border-r border-border bg-background",
-                    SheetHeader {
+                    class: "w-[300px] max-w-[85vw] border-r border-border bg-background p-0 flex flex-col overflow-hidden".to_string(),
+                    style: "gap: 0;",
+                    SheetHeader { class: "px-4 pt-safe-top py-3 border-b border-border",
                         SheetTitle { "Conversations" }
                         SheetDescription {
                             if conversation_items.is_empty() {
-                                "Create separate chats for different topics and switch between them later."
+                                "Start separate threads for different topics."
                             } else {
-                                "{conversation_items.len()} saved conversation(s)"
+                                "{conversation_items.len()} saved thread(s)"
                             }
                         }
                     }
-                    div { class: "flex-1 overflow-y-auto px-3 pb-3",
-                        if conversation_items.is_empty() {
-                            div { class: "rounded-xl border border-dashed border-border bg-card/60 px-4 py-5 text-sm text-muted-foreground",
-                                "No saved conversations yet."
-                            }
-                        } else {
-                            for conversation in conversation_items.iter() {
-                                {
-                                    let is_active = active_conversation_id.read().as_deref()
-                                        == Some(conversation.id.as_str());
-                                    let is_editing = editing_conversation_id.read().as_deref()
-                                        == Some(conversation.id.as_str());
-                                    let confirm_delete = confirm_delete_conversation_id.read().as_deref()
-                                        == Some(conversation.id.as_str());
-                                    let preview = conversation_preview(conversation);
-                                    let timestamp = format_relative_timestamp(conversation.updated_at_ms);
-                                    let select_conversation_id = conversation.id.clone();
-                                    let rename_keydown_conversation_id = conversation.id.clone();
-                                    let rename_blur_conversation_id = conversation.id.clone();
-                                    let begin_rename_conversation_id = conversation.id.clone();
-                                    let begin_delete_conversation_id = conversation.id.clone();
-                                    let delete_conversation_id = conversation.id.clone();
-                                    let conversation_title = conversation.title.clone();
-                                    let conversation_messages = conversation.messages.clone();
-
-                                    rsx! {
-                                        div {
-                                            key: "{conversation.id}",
-                                            class: if is_active {
-                                                "mb-3 rounded-2xl border border-primary/30 bg-primary/5 p-3"
-                                            } else {
-                                                "mb-3 rounded-2xl border border-border bg-card p-3"
-                                            },
-                                            div { class: "flex items-start gap-3",
-                                                button {
-                                                    class: "min-w-0 flex-1 text-left",
-                                                    onclick: move |_| {
-                                                        let merged = merged_conversations_snapshot(
-                                                            &conversations.read(),
-                                                            active_conversation_id.read().as_deref(),
-                                                            &persisted_messages.read(),
-                                                        );
-                                                        let next_messages = conversation_messages
-                                                            .iter()
-                                                            .cloned()
-                                                            .map(display_message_from_persisted)
-                                                            .collect::<Vec<_>>();
-                                                        conversations.set(merged);
-                                                        active_conversation_id.set(Some(select_conversation_id.clone()));
-                                                        messages.set(next_messages);
-                                                        input.set(String::new());
-                                                        pending_images.set(Vec::new());
-                                                        compose_notice.set(None);
-                                                        error.set(None);
-                                                        persisted_messages_dirty.set(true);
-                                                        show_conversation_sheet.set(false);
-                                                        confirm_delete_conversation_id.set(None);
-                                                        editing_conversation_id.set(None);
-                                                        editing_conversation_title.set(String::new());
-                                                    },
-                                                    if is_editing {
-                                                        input {
-                                                            class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium text-foreground focus:outline-hidden",
-                                                            value: "{editing_conversation_title}",
-                                                            oninput: move |evt| editing_conversation_title.set(evt.value()),
-                                                            onkeydown: move |evt| {
-                                                                if evt.key() == Key::Enter {
-                                                                    evt.prevent_default();
-                                                                    rename_conversation(
-                                                                        conversations,
-                                                                        &rename_keydown_conversation_id,
-                                                                        editing_conversation_title.read().as_str(),
-                                                                    );
-                                                                    editing_conversation_id.set(None);
-                                                                    editing_conversation_title.set(String::new());
-                                                                    persisted_messages_dirty.set(true);
-                                                                } else if evt.key() == Key::Escape {
-                                                                    editing_conversation_id.set(None);
-                                                                    editing_conversation_title.set(String::new());
-                                                                }
-                                                            },
-                                                            onblur: move |_| {
-                                                                rename_conversation(
-                                                                    conversations,
-                                                                    &rename_blur_conversation_id,
-                                                                    editing_conversation_title.read().as_str(),
-                                                                );
-                                                                editing_conversation_id.set(None);
-                                                                editing_conversation_title.set(String::new());
-                                                                persisted_messages_dirty.set(true);
-                                                            },
-                                                        }
-                                                    } else {
-                                                        div { class: "flex items-center gap-2",
-                                                            p { class: "truncate text-sm font-medium text-foreground", "{conversation.title}" }
-                                                            if is_active {
-                                                                span { class: "rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary", "Active" }
-                                                            }
-                                                        }
-                                                        p { class: "mt-1 line-clamp-2 text-xs text-muted-foreground", "{preview}" }
-                                                        p { class: "mt-2 text-[11px] uppercase tracking-[0.08em] text-muted-foreground", "{timestamp}" }
-                                                    }
-                                                }
-                                                div { class: "flex shrink-0 items-center gap-2",
-                                                    button {
-                                                        class: "inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-accent",
-                                                        title: "Rename conversation",
-                                                        onclick: move |_| {
-                                                            editing_conversation_id.set(Some(begin_rename_conversation_id.clone()));
-                                                            editing_conversation_title.set(conversation_title.clone());
-                                                            confirm_delete_conversation_id.set(None);
-                                                        },
-                                                        "✎"
-                                                    }
-                                                    button {
-                                                        class: "inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-accent",
-                                                        title: "Delete conversation",
-                                                        onclick: move |_| {
-                                                            confirm_delete_conversation_id.set(Some(begin_delete_conversation_id.clone()));
-                                                            editing_conversation_id.set(None);
-                                                            editing_conversation_title.set(String::new());
-                                                        },
-                                                        TrashIcon { class: "h-4 w-4".to_string() }
-                                                    }
-                                                }
-                                            }
-                                            if confirm_delete {
-                                                div { class: "mt-3 flex items-center justify-between gap-3 rounded-xl border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400",
-                                                    span { "Delete this conversation?" }
-                                                    div { class: "flex items-center gap-2",
-                                                        button {
-                                                            class: "rounded-lg border border-red-500/30 px-2.5 py-1 font-medium transition hover:bg-red-500/10",
-                                                            onclick: move |_| {
-                                                                let (next_conversations, next_active_id, next_messages) = delete_conversation_state(
-                                                                    &merged_conversations_snapshot(
-                                                                        &conversations.read(),
-                                                                        active_conversation_id.read().as_deref(),
-                                                                        &persisted_messages.read(),
-                                                                    ),
-                                                                    &delete_conversation_id,
-                                                                );
-                                                                conversations.set(next_conversations);
-                                                                active_conversation_id.set(next_active_id);
-                                                                messages.set(next_messages);
-                                                                input.set(String::new());
-                                                                pending_images.set(Vec::new());
-                                                                compose_notice.set(None);
-                                                                error.set(None);
-                                                                confirm_delete_conversation_id.set(None);
-                                                                editing_conversation_id.set(None);
-                                                                editing_conversation_title.set(String::new());
-                                                                persisted_messages_dirty.set(true);
-                                                            },
-                                                            "Delete"
-                                                        }
-                                                        button {
-                                                            class: "rounded-lg border border-border px-2.5 py-1 text-foreground transition hover:bg-background",
-                                                            onclick: move |_| confirm_delete_conversation_id.set(None),
-                                                            "Cancel"
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    ConversationRailBody {
+                        conversation_items: conversation_items.clone(),
+                        active_conversation_id,
+                        thread_search,
+                        editing_conversation_id,
+                        editing_conversation_title,
+                        confirm_delete_conversation_id,
+                        conversations,
+                        persisted_messages,
+                        pending_mcp_approval,
+                        messages,
+                        input,
+                        pending_images,
+                        compose_notice,
+                        error,
+                        persisted_messages_dirty,
+                        show_conversation_sheet,
+                        cancel_handle,
                     }
-                    SheetFooter {
+                    SheetFooter { class: "p-3 border-t border-border",
                         button {
-                            class: "rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition hover:bg-primary/90",
-                            onclick: move |_| {
-                                let merged = merged_conversations_snapshot(
-                                    &conversations.read(),
-                                    active_conversation_id.read().as_deref(),
-                                    &persisted_messages.read(),
-                                );
-                                let new_conversation = new_conversation();
-                                let mut next_conversations = merged;
-                                next_conversations.push(new_conversation.clone());
-                                conversations.set(next_conversations);
-                                active_conversation_id.set(Some(new_conversation.id.clone()));
-                                messages.set(Vec::new());
-                                input.set(String::new());
-                                pending_images.set(Vec::new());
-                                compose_notice.set(None);
-                                error.set(None);
-                                editing_conversation_id.set(None);
-                                editing_conversation_title.set(String::new());
-                                confirm_delete_conversation_id.set(None);
-                                persisted_messages_dirty.set(true);
-                                show_conversation_sheet.set(false);
-                            },
+                            r#type: "button",
+                            class: "w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 cursor-pointer",
+                            onclick: move |_| start_new_chat(),
+                            PlusIcon { class: "w-4 h-4".to_string() }
                             "New Chat"
                         }
                     }
                 }
             }
 
-            div { class: "sticky top-0 z-20 border-b border-border bg-background/90 backdrop-blur-sm",
-                div { class: "mx-auto flex max-w-5xl flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between",
-                    div { class: "flex min-w-0 items-center gap-3",
+            // Unified 52px Frosted Header (handles both mobile & desktop cleanly)
+            header { class: "sticky top-0 z-20 border-b border-border bg-background/90 backdrop-blur-md pt-safe-top shrink-0",
+                div { class: "h-[52px] flex items-center justify-between gap-2 px-3 lg:px-4",
+                    // Left group: mobile menu / rail toggle + Provider Switcher
+                    div { class: "flex items-center gap-1.5 min-w-0",
+                        div { class: "lg:hidden shrink-0",
+                            MobileMenuAvatarTrigger {}
+                        }
                         button {
-                            class: "flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary transition hover:bg-primary/15",
-                            title: "Open conversations",
+                            r#type: "button",
+                            title: "Conversations",
+                            aria_label: "Toggle conversations",
+                            class: "inline-flex lg:hidden h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer shrink-0",
                             onclick: move |_| show_conversation_sheet.set(true),
-                            SparklesIcon { class: "w-5 h-5".to_string() }
+                            PanelsIcon { class: "w-4 h-4".to_string() }
                         }
-                        div { class: "min-w-0",
-                            h1 { class: "text-xl font-semibold", "AI Chat" }
-                            p { class: "truncate text-sm text-muted-foreground",
-                                if let Some(title) = active_conversation_title.as_ref() {
-                                    "{title} · Provider: {active_provider.name}"
-                                } else {
-                                    "Provider: {active_provider.name}"
-                                }
-                            }
-                        }
-                    }
-                    div { class: "flex w-full min-w-0 items-center gap-2 sm:w-auto sm:justify-end",
-                        select {
-                            key: "{active_provider.id}:{models.read().len()}:{selected_model}",
-                            class: "h-10 min-w-0 flex-1 rounded-lg border border-border bg-card px-3 text-sm text-foreground focus:outline-hidden sm:w-[18rem] sm:flex-none",
-                            value: "{selected_model}",
-                            disabled: models.read().is_empty() || *loading.read() || needs_setup,
-                            onchange: move |evt| {
-                                let value = evt.value();
-                                selected_model.set(value.clone());
-                                compose_notice.set(None);
-                                persist_selected_model(
-                                    active_provider.id.clone(),
-                                    value,
-                                    provider_state,
-                                    error,
-                                    pending_provider_save_snapshot,
-                                    pending_provider_save_min_event_id,
-                                    pending_provider_save_action,
-                                );
+                        button {
+                            r#type: "button",
+                            title: "Toggle history sidebar",
+                            aria_label: "Toggle history sidebar",
+                            class: "hidden lg:inline-flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer shrink-0",
+                            onclick: move |_| {
+                                let next = !*show_desktop_rail.read();
+                                show_desktop_rail.set(next);
                             },
-                            if models.read().is_empty() {
-                                option {
-                                    value: "",
-                                    selected: selected_model.read().is_empty(),
-                                    if needs_setup { "Set up provider or switch in AI settings" } else { "Loading models..." }
-                                }
-                            } else {
-                                for model in models.read().iter() {
-                                    {
-                                        let kind_label = match model.kind {
-                                            ChatModelKind::Chat => None,
-                                            ChatModelKind::Image => Some("🖼️"),
-                                        };
-                                        let label = match (kind_label, model.total_cost) {
-                                            (Some(kind), Some(0.0)) => {
-                                                format!("{} · {} · FREE", model.name, kind)
+                            PanelsIcon { class: "w-4 h-4".to_string() }
+                        }
+
+                        // Inline Provider Switcher pill
+                        div { class: "relative shrink-0",
+                            button {
+                                r#type: "button",
+                                disabled: *loading.read(),
+                                class: "inline-flex items-center gap-1.5 h-8 rounded-full border border-border bg-card px-2.5 text-xs font-semibold text-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    let next = !*show_provider_menu.read();
+                                    show_provider_menu.set(next);
+                                },
+                                SparklesIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                                span { class: "max-w-[92px] truncate", "{active_provider.name}" }
+                                ChevronDownIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
+                            }
+                            if *show_provider_menu.read() {
+                                crate::components::PopoverBackdrop {
+                                    on_close: move |_| show_provider_menu.set(false),
+                                    z_class: "z-30".to_string(),
+                                    stop_propagation: false,
+                                    div {
+                                        class: "fixed left-3 lg:left-[276px] top-[calc(var(--safe-area-top)+56px)] w-60 rounded-2xl border border-border bg-card shadow-xl p-1.5 space-y-0.5 z-40",
+                                        onclick: move |e| e.stop_propagation(),
+                                        for prov in available_providers_snapshot.iter() {
+                                            {
+                                                let pid = prov.id.clone();
+                                                let is_cur = prov.id == active_provider.id;
+                                                let needs = prov.requires_setup();
+                                                rsx! {
+                                                    button {
+                                                        key: "{prov.id}",
+                                                        r#type: "button",
+                                                        class: if is_cur {
+                                                            "w-full flex items-center justify-between gap-2 rounded-xl bg-primary/10 px-3 py-2 text-left text-xs font-semibold text-primary cursor-pointer"
+                                                        } else {
+                                                            "w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-accent transition cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            show_provider_menu.set(false);
+                                                            let mut next = provider_state.read().clone();
+                                                            next.selected_provider_id = pid.clone();
+                                                            persist_provider_state(
+                                                                next,
+                                                                provider_state,
+                                                                error,
+                                                                pending_provider_save_snapshot,
+                                                                pending_provider_save_min_event_id,
+                                                                pending_provider_save_action,
+                                                            );
+                                                        },
+                                                        span { class: "truncate", "{prov.name}" }
+                                                        if needs {
+                                                            span { class: "text-[10px] text-amber-600 dark:text-amber-400 shrink-0", "Setup" }
+                                                        } else if is_cur {
+                                                            CheckIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            (Some(kind), _) => format!("{} · {}", model.name, kind),
-                                            (None, Some(0.0)) => format!("{} · FREE", model.name),
-                                            (None, _) => model.name.clone(),
-                                        };
-                                        rsx! {
-                                            option {
-                                                key: "{model.id}",
-                                                value: "{model.id}",
-                                                selected: *selected_model.read() == model.id,
-                                                "{label}"
-                                            }
+                                        }
+                                        div { class: "my-1 border-t border-border" }
+                                        button {
+                                            r#type: "button",
+                                            class: "w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer",
+                                            onclick: move |_| {
+                                                show_provider_menu.set(false);
+                                                navigator().push(Route::SettingsAi {});
+                                            },
+                                            SettingsIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "AI Provider Settings..."
                                         }
                                     }
                                 }
                             }
                         }
+
+                        // Command Model Picker Pill
                         button {
-                            class: if messages.read().is_empty() {
-                                "shrink-0 flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground opacity-50"
+                            r#type: "button",
+                            disabled: models.read().is_empty() || *loading.read() || needs_setup,
+                            class: "inline-flex items-center gap-1.5 h-8 min-w-0 max-w-[165px] sm:max-w-[260px] rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| show_model_picker.set(true),
+                            if active_model.as_ref().is_some_and(|m| m.kind == ChatModelKind::Image) {
+                                ImageAltIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
                             } else {
-                                "shrink-0 flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-accent"
-                            },
-                            disabled: messages.read().is_empty() || *loading.read(),
-                            title: "Clear conversation",
-                            onclick: move |_| {
-                                messages.set(Vec::new());
-                                persisted_messages_dirty.set(true);
-                                error.set(None);
-                                compose_notice.set(None);
-                            },
-                            TrashIcon { class: "w-4 h-4".to_string() }
+                                CpuIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
+                            }
+                            span { class: "truncate", "{active_model_label}" }
+                            ChevronDownIcon { class: "w-3 h-3 text-muted-foreground shrink-0".to_string() }
+                        }
+                    }
+
+                    // Right group: Live Balance Pill + New Chat + Clear + Settings
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        if let Some(bal) = balance_label.read().as_ref() {
+                            div { class: "hidden sm:inline-flex items-center gap-1 h-8 rounded-full border border-border bg-card pl-2.5 pr-1 text-xs font-medium text-foreground",
+                                ZapIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
+                                span { "{bal}" }
+                                button {
+                                    r#type: "button",
+                                    title: "Refresh balance",
+                                    aria_label: "Refresh balance",
+                                    disabled: *balance_loading.read(),
+                                    class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                    onclick: move |_| refresh_balance(provider_state.read().clone()),
+                                    RefreshIcon { class: if *balance_loading.read() { "w-3 h-3 animate-spin".to_string() } else { "w-3 h-3".to_string() } }
+                                }
+                            }
                         }
                         button {
-                            class: "shrink-0 flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-accent",
+                            r#type: "button",
+                            title: "New chat",
+                            aria_label: "New chat",
                             disabled: *loading.read(),
+                            class: "inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| start_new_chat(),
+                            PlusIcon { class: "w-4 h-4".to_string() }
+                        }
+                        if !messages.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                title: "Clear messages",
+                                aria_label: "Clear messages",
+                                disabled: *loading.read(),
+                                class: "hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    messages.set(Vec::new());
+                                    persisted_messages_dirty.set(true);
+                                    error.set(None);
+                                    compose_notice.set(None);
+                                },
+                                TrashIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                        button {
+                            r#type: "button",
                             title: "AI settings",
+                            aria_label: "AI settings",
+                            disabled: *loading.read(),
+                            class: "inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
                                 navigator().push(Route::SettingsAi {});
                             },
@@ -931,262 +1017,604 @@ pub fn AIChat() -> Element {
                 }
             }
 
-            div {
-                id: "{messages_container_id}",
-                class: "flex-1 overflow-y-auto",
-                div { class: "mx-auto flex max-w-5xl flex-col gap-6 overflow-hidden px-4 py-6",
-                    if needs_setup {
-                        if active_provider.id == ppq_provider(None).id {
-                            PpqSetupGate {
-                                loading: ppq_bootstrap_loading,
-                                on_create_account: move |_| {
-                                    if *ppq_bootstrap_loading.read() {
-                                        return;
-                                    }
-                                    ppq_bootstrap_loading.set(true);
-                                    error.set(None);
-                                    spawn(async move {
-                                        match ppq::create_account().await {
-                                            Ok(account) => {
-                                                let mut next_state = provider_state.read().clone();
-                                                next_state.selected_provider_id = ppq_provider(None).id;
-                                                next_state.ppq_account = Some(PpqAccountState {
-                                                    credit_id: account.credit_id,
-                                                    api_key: account.api_key,
-                                                    managed_api_key: None,
-                                                    active_api_key_id: None,
-                                                });
-                                                if let Err(err) =
-                                                    ai_provider_store::cache_provider_state(&next_state)
-                                                {
-                                                    error.set(Some(err));
-                                                    ppq_bootstrap_loading.set(false);
-                                                    return;
-                                                }
-                                                providers.set(resolve_providers(&next_state));
-                                                provider_state.set(next_state.clone());
-                                                pending_provider_save_snapshot
-                                                    .set(Some(next_state.clone()));
-                                                pending_provider_save_min_event_id.set(
-                                                    PROVIDER_STATE_SAVE_EVENT
-                                                        .read()
-                                                        .as_ref()
-                                                        .map(|event| event.event_id)
-                                                        .unwrap_or(0),
-                                                );
-                                                pending_provider_save_action
-                                                    .set(PendingProviderSaveAction::BootstrapPpq);
-                                                ai_provider_store::schedule_provider_state_save(next_state);
-                                            }
-                                            Err(err) => {
-                                                error.set(Some(err));
-                                                ppq_bootstrap_loading.set(false);
-                                            }
-                                        }
-                                    });
-                                },
-                                on_import_account: move |account: PpqAccountState| {
-                                    let mut next_state = provider_state.read().clone();
-                                    next_state.selected_provider_id = ppq_provider(None).id;
-                                    next_state.ppq_account = Some(account);
-                                    if let Err(err) =
-                                        ai_provider_store::cache_provider_state(&next_state)
-                                    {
-                                        error.set(Some(err));
-                                        return;
-                                    }
-                                    providers.set(resolve_providers(&next_state));
-                                    provider_state.set(next_state.clone());
-                                    pending_provider_save_snapshot
-                                        .set(Some(next_state.clone()));
-                                    pending_provider_save_min_event_id.set(
-                                        PROVIDER_STATE_SAVE_EVENT
-                                            .read()
-                                            .as_ref()
-                                            .map(|event| event.event_id)
-                                            .unwrap_or(0),
-                                    );
-                                    ai_provider_store::schedule_provider_state_save(next_state);
-                                }
-                            }
-                        } else if active_provider.id == routstr_provider(None).id {
-                            RoutstrSetupGate {
-                                on_key_received: move |api_key: String| {
-                                    let mut next_state = provider_state.read().clone();
-                                    next_state.selected_provider_id = routstr_provider(None).id;
-                                    next_state.routstr_api_key = Some(api_key);
-                                    if let Err(err) =
-                                        ai_provider_store::cache_provider_state(&next_state)
-                                    {
-                                        error.set(Some(err));
-                                        return;
-                                    }
-                                    providers.set(resolve_providers(&next_state));
-                                    provider_state.set(next_state.clone());
-                                    pending_provider_save_snapshot
-                                        .set(Some(next_state.clone()));
-                                    pending_provider_save_min_event_id.set(
-                                        PROVIDER_STATE_SAVE_EVENT
-                                            .read()
-                                            .as_ref()
-                                            .map(|event| event.event_id)
-                                            .unwrap_or(0),
-                                    );
-                                    ai_provider_store::schedule_provider_state_save(next_state);
-                                },
-                            }
-                        } else {
-                            ProviderSetupGate { provider_name: active_provider.name.clone() }
-                        }
-                    } else if messages.read().is_empty() {
-                        EmptyState { provider_name: active_provider.name.clone() }
-                    } else {
-                        for message in messages.read().iter() {
-                            MessageBubble { key: "{message.id}", message: message.clone() }
-                        }
-                    }
-
-                    if *loading.read() {
-                        div { class: "max-w-3xl rounded-2xl border border-border bg-card px-4 py-3 text-sm text-muted-foreground shadow-sm",
-                            "Thinking..."
-                        }
-                    }
-
-                    if let Some(err) = error.read().as_ref() {
-                        div { class: "max-w-3xl rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-400",
-                            "{err}"
-                        }
-                    }
-
-                    if let Some(notice) = compose_notice.read().as_ref() {
-                        div { class: "max-w-3xl rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300",
-                            "{notice}"
-                        }
-                    }
-                }
-            }
-
-            div { class: "border-t border-border bg-background",
-                div { class: "mx-auto max-w-5xl px-4 py-4",
-                    div { class: "rounded-2xl border border-border bg-card p-3 shadow-sm",
-                        if !pending_images.read().is_empty() {
-                            div { class: "mb-3 flex flex-wrap gap-3",
-                                for (index, image) in pending_images.read().iter().enumerate() {
-                                    div {
-                                        key: "pending-image-{index}",
-                                        class: "relative overflow-hidden rounded-xl border border-border bg-background",
-                                        img {
-                                            src: "{image.url}",
-                                            alt: "{image.alt}",
-                                            title: "{image.title}",
-                                            class: "h-24 w-24 object-cover",
-                                        }
-                                        button {
-                                            class: "absolute right-1 top-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-background/90 text-foreground shadow-sm transition hover:bg-background",
-                                            title: "Remove image",
-                                            onclick: move |_| {
-                                                compose_notice.set(None);
-                                                pending_images.with_mut(|images| {
-                                                    if index < images.len() {
-                                                        images.remove(index);
-                                                    }
-                                                });
-                                            },
-                                            "×"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        textarea {
-                            class: "min-h-[96px] w-full resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden disabled:cursor-not-allowed disabled:opacity-60",
-                            placeholder: if needs_setup {
-                                "Complete provider setup or open AI settings to switch..."
-                            } else if active_model.as_ref().is_some_and(|model| model.kind == ChatModelKind::Image) {
-                                "Describe the image you want to generate..."
-                            } else if selected_model.read().is_empty() {
-                                "Select a model first..."
-                            } else {
-                                "Send a message..."
-                            },
-                            value: "{input}",
-                            disabled: selected_model.read().is_empty() || *loading.read() || needs_setup,
-                            oninput: move |evt| {
-                                compose_notice.set(None);
-                                input.set(evt.value());
-                            },
-                            onkeydown: move |evt| {
-                                if evt.key() == Key::Enter && !evt.modifiers().shift() {
-                                    evt.prevent_default();
-                                    submit_message(
-                                        input,
-                                        models,
-                                        selected_model,
-                                        pending_images,
-                                        loading,
-                                        error,
-                                        compose_notice,
-                                        messages,
-                                        conversations,
-                                        active_conversation_id,
-                                        persisted_messages_dirty,
-                                        provider_for_keydown.clone(),
-                                    );
-                                }
-                            },
-                        }
-                        div { class: "mt-3 flex items-center justify-between gap-3",
-                            div { class: "flex items-center gap-3",
-                                if supports_image_attachments {
-                                    button {
-                                        class: if selected_model.read().is_empty() || *loading.read() || needs_setup {
-                                            "inline-flex h-11 w-11 items-center justify-center rounded-xl border border-border text-muted-foreground opacity-50"
-                                        } else {
-                                            "inline-flex h-11 w-11 items-center justify-center rounded-xl border border-border text-muted-foreground transition hover:bg-accent"
-                                        },
-                                        title: "Attach image",
-                                        disabled: selected_model.read().is_empty() || *loading.read() || needs_setup,
-                                        onclick: move |_| show_image_upload.set(true),
-                                        CameraIcon { class: "w-4 h-4".to_string() }
-                                    }
-                                }
-                                p { class: "text-xs text-muted-foreground",
-                                    if active_model.as_ref().is_some_and(|model| model.kind == ChatModelKind::Image) {
-                                        "Enter to generate. Shift+Enter for newline."
-                                    } else {
-                                        "Enter to send. Shift+Enter for newline."
-                                    }
-                                }
-                            }
+            // Two-pane body
+            div { class: "flex-1 flex min-h-0 overflow-hidden",
+                // Desktop collapsible thread sidebar (>= lg)
+                if *show_desktop_rail.read() {
+                    aside { class: "hidden lg:flex w-[280px] xl:w-[300px] shrink-0 border-r border-border bg-card/30 flex-col overflow-hidden",
+                        div { class: "p-3 border-b border-border/60 shrink-0",
                             button {
-                                class: if !can_submit || selected_model.read().is_empty() || *loading.read() || needs_setup {
-                                    "inline-flex h-11 w-11 items-center justify-center rounded-xl bg-muted text-muted-foreground cursor-not-allowed"
+                                r#type: "button",
+                                disabled: *loading.read(),
+                                class: "w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
+                                onclick: move |_| start_new_chat(),
+                                PlusIcon { class: "w-4 h-4".to_string() }
+                                "New Chat"
+                            }
+                        }
+                        ConversationRailBody {
+                            conversation_items: conversation_items.clone(),
+                            active_conversation_id,
+                            thread_search,
+                            editing_conversation_id,
+                            editing_conversation_title,
+                            confirm_delete_conversation_id,
+                            conversations,
+                            persisted_messages,
+                            pending_mcp_approval,
+                            messages,
+                            input,
+                            pending_images,
+                            compose_notice,
+                            error,
+                            persisted_messages_dirty,
+                            show_conversation_sheet,
+                            cancel_handle,
+                        }
+                    }
+                }
+
+                // Main reading canvas + glass composer dock
+                div { class: "flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden",
+                    div {
+                        id: "{messages_container_id}",
+                        class: "flex-1 overflow-y-auto scrollbar-minimal",
+                        div { class: "mx-auto flex min-h-full w-full max-w-4xl flex-col gap-5 px-4 sm:px-6 lg:px-8 py-6",
+                            if needs_setup {
+                                if active_provider.id == ppq_provider(None).id {
+                                    PpqSetupGate {
+                                        loading: ppq_bootstrap_loading,
+                                        on_create_account: move |_| {
+                                            if *ppq_bootstrap_loading.read() {
+                                                return;
+                                            }
+                                            ppq_bootstrap_loading.set(true);
+                                            error.set(None);
+                                            spawn(async move {
+                                                match ppq::create_account().await {
+                                                    Ok(account) => {
+                                                        let mut next_state = provider_state.read().clone();
+                                                        next_state.selected_provider_id = ppq_provider(None).id;
+                                                        next_state.ppq_account = Some(PpqAccountState {
+                                                            credit_id: account.credit_id,
+                                                            api_key: account.api_key,
+                                                            managed_api_key: None,
+                                                            active_api_key_id: None,
+                                                        });
+                                                        if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
+                                                            error.set(Some(err));
+                                                            ppq_bootstrap_loading.set(false);
+                                                            return;
+                                                        }
+                                                        providers.set(resolve_providers(&next_state));
+                                                        provider_state.set(next_state.clone());
+                                                        pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                                        pending_provider_save_min_event_id.set(
+                                                            PROVIDER_STATE_SAVE_EVENT
+                                                                .read()
+                                                                .as_ref()
+                                                                .map(|e| e.event_id)
+                                                                .unwrap_or(0),
+                                                        );
+                                                        pending_provider_save_action.set(PendingProviderSaveAction::BootstrapPpq);
+                                                        ai_provider_store::schedule_provider_state_save(next_state);
+                                                    }
+                                                    Err(err) => {
+                                                        error.set(Some(err));
+                                                        ppq_bootstrap_loading.set(false);
+                                                    }
+                                                }
+                                            });
+                                        },
+                                        on_import_account: move |account: PpqAccountState| {
+                                            let mut next_state = provider_state.read().clone();
+                                            next_state.selected_provider_id = ppq_provider(None).id;
+                                            next_state.ppq_account = Some(account);
+                                            if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
+                                                error.set(Some(err));
+                                                return;
+                                            }
+                                            providers.set(resolve_providers(&next_state));
+                                            provider_state.set(next_state.clone());
+                                            pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                            pending_provider_save_min_event_id.set(
+                                                PROVIDER_STATE_SAVE_EVENT
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|e| e.event_id)
+                                                    .unwrap_or(0),
+                                            );
+                                            ai_provider_store::schedule_provider_state_save(next_state);
+                                        },
+                                    }
+                                } else if active_provider.id == routstr_provider(None).id {
+                                    RoutstrSetupGate {
+                                        base_url: current_state_snapshot.routstr_base_url.clone(),
+                                        on_key_received: move |api_key: String| {
+                                            let mut next_state = provider_state.read().clone();
+                                            next_state.selected_provider_id = routstr_provider(None).id;
+                                            next_state.routstr_api_key = Some(api_key);
+                                            if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
+                                                error.set(Some(err));
+                                                return;
+                                            }
+                                            providers.set(resolve_providers(&next_state));
+                                            provider_state.set(next_state.clone());
+                                            pending_provider_save_snapshot.set(Some(next_state.clone()));
+                                            pending_provider_save_min_event_id.set(
+                                                PROVIDER_STATE_SAVE_EVENT
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|e| e.event_id)
+                                                    .unwrap_or(0),
+                                            );
+                                            ai_provider_store::schedule_provider_state_save(next_state);
+                                        },
+                                    }
                                 } else {
-                                    "inline-flex h-11 w-11 items-center justify-center rounded-xl bg-primary text-primary-foreground transition hover:bg-primary/90"
-                                },
-                                disabled: !can_submit || selected_model.read().is_empty() || *loading.read() || needs_setup,
-                                onclick: move |_| {
-                                    submit_message(
-                                        input,
-                                        models,
-                                        selected_model,
-                                        pending_images,
-                                        loading,
-                                        error,
-                                        compose_notice,
-                                        messages,
-                                        conversations,
-                                        active_conversation_id,
-                                        persisted_messages_dirty,
-                                        provider_for_click.clone(),
-                                    )
-                                },
-                                SendIcon { class: "w-4 h-4".to_string() }
+                                    ProviderSetupGate { provider_name: active_provider.name.clone() }
+                                }
+                            } else {
+                                // Pinned Context Card (if conversation was promoted or seeded)
+                                if let Some(ctx) = active_pinned_context.as_ref() {
+                                    PinnedContextCard {
+                                        context: ctx.clone(),
+                                        show_chips: messages.read().is_empty() && !*loading.read(),
+                                        disabled: selected_model.read().is_empty() || *loading.read(),
+                                        on_pick_prompt: move |prompt: String| {
+                                            submit_message(
+                                                input,
+                                                Some(prompt),
+                                                models,
+                                                selected_model,
+                                                pending_images,
+                                                loading,
+                                                streaming_text,
+                                                streaming_reasoning,
+                                                streaming_tool_status,
+                                                cancel_handle,
+                                                error,
+                                                compose_notice,
+                                                messages,
+                                                conversations,
+                                                active_conversation_id,
+                                                persisted_messages_dirty,
+                                                pending_mcp_approval,
+                                                provider_for_chips.clone(),
+                                                provider_state.read().clone(),
+                                                false,
+                                            );
+                                        },
+                                    }
+                                }
+
+                                if messages.read().is_empty() && active_pinned_context.is_none() {
+                                    EmptyState {
+                                        provider_name: active_provider.name.clone(),
+                                        model_name: active_model_label.clone(),
+                                    }
+                                } else {
+                                    {
+                                        let msg_list = messages.read().clone();
+                                        let last_idx = msg_list.len().saturating_sub(1);
+                                        rsx! {
+                                            for (idx, message) in msg_list.into_iter().enumerate() {
+                                                {
+                                                    let is_last_assistant =
+                                                        idx == last_idx && message.role == DisplayRole::Assistant;
+                                                    let is_editing_this =
+                                                        editing_msg_id.read().as_deref() == Some(message.id.as_str());
+                                                    let msg_id_for_edit = message.id.clone();
+                                                    let msg_content_for_edit = message.content.clone();
+                                                    let prov_regen = provider_for_regen.clone();
+                                                    let prov_edit = provider_for_edit.clone();
+                                                    rsx! {
+                                                        MessageBubble {
+                                                            key: "{message.id}",
+                                                            message,
+                                                            can_regenerate: is_last_assistant && !*loading.read(),
+                                                            is_editing: is_editing_this,
+                                                            editing_text: editing_msg_text,
+                                                            on_start_edit: move |_| {
+                                                                editing_msg_id.set(Some(msg_id_for_edit.clone()));
+                                                                editing_msg_text.set(msg_content_for_edit.clone());
+                                                            },
+                                                            on_cancel_edit: move |_| {
+                                                                editing_msg_id.set(None);
+                                                                editing_msg_text.set(String::new());
+                                                            },
+                                                            on_submit_edit: move |_| {
+                                                                let edited = editing_msg_text.read().trim().to_string();
+                                                                if edited.is_empty() || *loading.read() {
+                                                                    return;
+                                                                }
+                                                                let mut trimmed_msgs: Vec<DisplayMessage> =
+                                                                    messages.read().iter().take(idx).cloned().collect();
+                                                                if let Some(orig) = messages.read().get(idx) {
+                                                                    let mut updated = orig.clone();
+                                                                    updated.content = edited;
+                                                                    trimmed_msgs.push(updated);
+                                                                }
+                                                                messages.set(trimmed_msgs);
+                                                                persisted_messages_dirty.set(true);
+                                                                editing_msg_id.set(None);
+                                                                editing_msg_text.set(String::new());
+                                                                submit_message(
+                                                                    input,
+                                                                    None,
+                                                                    models,
+                                                                    selected_model,
+                                                                    pending_images,
+                                                                    loading,
+                                                                    streaming_text,
+                                                                    streaming_reasoning,
+                                                                    streaming_tool_status,
+                                                                    cancel_handle,
+                                                                    error,
+                                                                    compose_notice,
+                                                                    messages,
+                                                                    conversations,
+                                                                    active_conversation_id,
+                                                                    persisted_messages_dirty,
+                                                                    pending_mcp_approval,
+                                                                    prov_edit.clone(),
+                                                                    provider_state.read().clone(),
+                                                                    true,
+                                                                );
+                                                            },
+                                                            on_regenerate: move |_| {
+                                                                if *loading.read() {
+                                                                    return;
+                                                                }
+                                                                let mut next = messages.read().clone();
+                                                                while next.last().is_some_and(|m| m.role == DisplayRole::Assistant) {
+                                                                    next.pop();
+                                                                }
+                                                                if next.is_empty() {
+                                                                    return;
+                                                                }
+                                                                messages.set(next);
+                                                                persisted_messages_dirty.set(true);
+                                                                submit_message(
+                                                                    input,
+                                                                    None,
+                                                                    models,
+                                                                    selected_model,
+                                                                    pending_images,
+                                                                    loading,
+                                                                    streaming_text,
+                                                                    streaming_reasoning,
+                                                                    streaming_tool_status,
+                                                                    cancel_handle,
+                                                                    error,
+                                                                    compose_notice,
+                                                                    messages,
+                                                                    conversations,
+                                                                    active_conversation_id,
+                                                                    persisted_messages_dirty,
+                                                                    pending_mcp_approval,
+                                                                    prov_regen.clone(),
+                                                                    provider_state.read().clone(),
+                                                                    true,
+                                                                );
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Isolated live streaming bubble
+                            if *loading.read() {
+                                StreamingBubble {
+                                    streaming_text,
+                                    streaming_reasoning,
+                                    streaming_tool_status,
+                                }
+                            }
+
+                            if let Some(err) = error.read().as_ref() {
+                                div { class: "rounded-2xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive",
+                                    "{err}"
+                                }
+                            }
+
+                            if let Some(notice) = compose_notice.read().as_ref() {
+                                div { class: "rounded-2xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300",
+                                    "{notice}"
+                                }
+                            }
+                        }
+                    }
+
+                    // Glass Composer Dock
+                    div { class: "border-t border-border bg-background/95 backdrop-blur-md shrink-0",
+                        div { class: "mx-auto w-full max-w-4xl px-3 sm:px-6 lg:px-8 py-3 space-y-2",
+                            // PPQ per-request privacy / search / auto-route toggles
+                            if is_ppq_active && !needs_setup {
+                                div { class: "flex flex-wrap items-center gap-1.5",
+                                    PpqTogglePill {
+                                        label: "Web Search",
+                                        active: ppq_opts.web_search,
+                                        disabled: *loading.read(),
+                                        on_toggle: move |_| {
+                                            let mut next = provider_state.read().clone();
+                                            next.ppq_options.web_search = !next.ppq_options.web_search;
+                                            persist_provider_state(
+                                                next,
+                                                provider_state,
+                                                error,
+                                                pending_provider_save_snapshot,
+                                                pending_provider_save_min_event_id,
+                                                pending_provider_save_action,
+                                            );
+                                        },
+                                        GlobeIcon { class: "w-3 h-3".to_string() }
+                                    }
+                                    PpqTogglePill {
+                                        label: "ZDR",
+                                        active: ppq_opts.zdr,
+                                        disabled: *loading.read(),
+                                        on_toggle: move |_| {
+                                            let mut next = provider_state.read().clone();
+                                            next.ppq_options.zdr = !next.ppq_options.zdr;
+                                            persist_provider_state(
+                                                next,
+                                                provider_state,
+                                                error,
+                                                pending_provider_save_snapshot,
+                                                pending_provider_save_min_event_id,
+                                                pending_provider_save_action,
+                                            );
+                                        },
+                                        ShieldIcon { class: "w-3 h-3".to_string() }
+                                    }
+                                    PpqTogglePill {
+                                        label: "PII Redact",
+                                        active: ppq_opts.pii_redaction,
+                                        disabled: *loading.read(),
+                                        on_toggle: move |_| {
+                                            let mut next = provider_state.read().clone();
+                                            next.ppq_options.pii_redaction = !next.ppq_options.pii_redaction;
+                                            persist_provider_state(
+                                                next,
+                                                provider_state,
+                                                error,
+                                                pending_provider_save_snapshot,
+                                                pending_provider_save_min_event_id,
+                                                pending_provider_save_action,
+                                            );
+                                        },
+                                        LockIcon { class: "w-3 h-3".to_string() }
+                                    }
+                                    PpqTogglePill {
+                                        label: "Auto-Route",
+                                        active: ppq_opts.auto_route,
+                                        disabled: *loading.read(),
+                                        on_toggle: move |_| {
+                                            let mut next = provider_state.read().clone();
+                                            next.ppq_options.auto_route = !next.ppq_options.auto_route;
+                                            persist_provider_state(
+                                                next,
+                                                provider_state,
+                                                error,
+                                                pending_provider_save_snapshot,
+                                                pending_provider_save_min_event_id,
+                                                pending_provider_save_action,
+                                            );
+                                        },
+                                        SparklesIcon { class: "w-3 h-3".to_string() }
+                                    }
+                                }
+                            }
+
+                            div { class: "rounded-2xl border border-border bg-card p-3 shadow-sm",
+                                if !pending_images.read().is_empty() {
+                                    div { class: "mb-3 flex flex-wrap gap-2.5",
+                                        for (index, image) in pending_images.read().iter().enumerate() {
+                                            div {
+                                                key: "pending-image-{index}",
+                                                class: "relative overflow-hidden rounded-xl border border-border bg-background",
+                                                img {
+                                                    src: "{image.url}",
+                                                    alt: "{image.alt}",
+                                                    title: "{image.title}",
+                                                    class: "h-20 w-20 object-cover",
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Remove image",
+                                                    class: "absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-full bg-background/90 text-foreground shadow-sm transition hover:bg-background cursor-pointer",
+                                                    onclick: move |_| {
+                                                        compose_notice.set(None);
+                                                        pending_images.with_mut(|images| {
+                                                            if index < images.len() {
+                                                                images.remove(index);
+                                                            }
+                                                        });
+                                                    },
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                textarea {
+                                    class: "min-h-[64px] max-h-40 w-full resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden disabled:cursor-not-allowed disabled:opacity-60",
+                                    placeholder: if needs_setup {
+                                        "Complete provider setup or switch providers above..."
+                                    } else if active_model.as_ref().is_some_and(|model| model.kind == ChatModelKind::Image) {
+                                        "Describe the image you want to generate..."
+                                    } else if selected_model.read().is_empty() {
+                                        "Select a model to start..."
+                                    } else {
+                                        "Message Nostrich..."
+                                    },
+                                    value: "{input}",
+                                    disabled: selected_model.read().is_empty() || *loading.read() || needs_setup,
+                                    oninput: move |evt| {
+                                        compose_notice.set(None);
+                                        input.set(evt.value());
+                                    },
+                                    onkeydown: move |evt| {
+                                        if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                                            evt.prevent_default();
+                                            submit_message(
+                                                input,
+                                                None,
+                                                models,
+                                                selected_model,
+                                                pending_images,
+                                                loading,
+                                                streaming_text,
+                                                streaming_reasoning,
+                                                streaming_tool_status,
+                                                cancel_handle,
+                                                error,
+                                                compose_notice,
+                                                messages,
+                                                conversations,
+                                                active_conversation_id,
+                                                persisted_messages_dirty,
+                                                pending_mcp_approval,
+                                                provider_for_keydown.clone(),
+                                                provider_state.read().clone(),
+                                                false,
+                                            );
+                                        }
+                                    },
+                                }
+                                div { class: "mt-2 flex items-center justify-between gap-3",
+                                    div { class: "flex items-center gap-2",
+                                        if supports_image_attachments {
+                                            button {
+                                                r#type: "button",
+                                                class: "inline-flex h-9 w-9 items-center justify-center rounded-xl border border-border text-muted-foreground transition hover:bg-accent hover:text-foreground cursor-pointer disabled:opacity-50",
+                                                title: "Attach image",
+                                                aria_label: "Attach image",
+                                                disabled: selected_model.read().is_empty() || *loading.read() || needs_setup,
+                                                onclick: move |_| show_image_upload.set(true),
+                                                CameraIcon { class: "w-4 h-4".to_string() }
+                                            }
+                                        }
+                                        p { class: "text-[11px] text-muted-foreground hidden sm:block",
+                                            if active_model.as_ref().is_some_and(|model| model.kind == ChatModelKind::Image) {
+                                                "Enter to generate · Shift+Enter for newline"
+                                            } else {
+                                                "Enter to send · Shift+Enter for newline"
+                                            }
+                                        }
+                                    }
+                                    if *loading.read() {
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex h-9 items-center gap-1.5 rounded-xl bg-destructive px-3.5 text-xs font-semibold text-destructive-foreground transition hover:bg-destructive/90 cursor-pointer",
+                                            onclick: move |_| {
+                                                if let Some(h) = cancel_handle.write().take() {
+                                                    h.cancel();
+                                                }
+                                            },
+                                            span { class: "w-2.5 h-2.5 rounded-xs bg-current" }
+                                            "Stop"
+                                        }
+                                    } else {
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Send message",
+                                            class: if !can_submit || selected_model.read().is_empty() || needs_setup {
+                                                "inline-flex h-9 w-9 items-center justify-center rounded-xl bg-muted text-muted-foreground cursor-not-allowed"
+                                            } else {
+                                                "inline-flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground transition hover:bg-primary/90 cursor-pointer"
+                                            },
+                                            disabled: !can_submit || selected_model.read().is_empty() || needs_setup,
+                                            onclick: move |_| {
+                                                submit_message(
+                                                    input,
+                                                    None,
+                                                    models,
+                                                    selected_model,
+                                                    pending_images,
+                                                    loading,
+                                                    streaming_text,
+                                                    streaming_reasoning,
+                                                    streaming_tool_status,
+                                                    cancel_handle,
+                                                    error,
+                                                    compose_notice,
+                                                    messages,
+                                                    conversations,
+                                                    active_conversation_id,
+                                                    persisted_messages_dirty,
+                                                    pending_mcp_approval,
+                                                    provider_for_click.clone(),
+                                                    provider_state.read().clone(),
+                                                    false,
+                                                );
+                                            },
+                                            SendIcon { class: "w-4 h-4".to_string() }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+
+            // Command Model Picker Modal
+            if *show_model_picker.read() {
+                {
+                    let provider_id_for_select = active_provider.id.clone();
+                    let provider_id_for_pin = active_provider.id.clone();
+                    rsx! {
+                        ModelPickerModal {
+                            open: show_model_picker,
+                            models: models.read().clone(),
+                            selected_model_id: selected_model.read().clone(),
+                            pinned_ids: pinned_for_provider,
+                            provider_name: active_provider.name.clone(),
+                            on_select: move |model_id: String| {
+                                selected_model.set(model_id.clone());
+                                compose_notice.set(None);
+                                show_model_picker.set(false);
+                                persist_selected_model(
+                                    provider_id_for_select.clone(),
+                                    model_id,
+                                    provider_state,
+                                    error,
+                                    pending_provider_save_snapshot,
+                                    pending_provider_save_min_event_id,
+                                    pending_provider_save_action,
+                                );
+                            },
+                            on_toggle_pin: move |model_id: String| {
+                                let mut next = provider_state.read().clone();
+                                let entry = next
+                                    .pinned_models_by_provider
+                                    .entry(provider_id_for_pin.clone())
+                                    .or_default();
+                                if let Some(pos) = entry.iter().position(|id| id == &model_id) {
+                                    entry.remove(pos);
+                                } else {
+                                    entry.push(model_id);
+                                }
+                                persist_provider_state(
+                                    next,
+                                    provider_state,
+                                    error,
+                                    pending_provider_save_snapshot,
+                                    pending_provider_save_min_event_id,
+                                    pending_provider_save_action,
+                                );
+                            },
+                        }
+                    }
+                }
+            }
+
             ImageUploadDialog {
                 open: show_image_upload,
                 on_insert: move |data: crate::components::ImageInsertData| {
@@ -1194,334 +1622,13 @@ pub fn AIChat() -> Element {
                     pending_images.with_mut(|images| images.push(data.into()));
                 },
             }
-        }
-    }
-}
-
-#[component]
-fn PpqSetupGate(
-    loading: Signal<bool>,
-    on_create_account: EventHandler<MouseEvent>,
-    on_import_account: EventHandler<PpqAccountState>,
-) -> Element {
-    let mut show_import = use_signal(|| false);
-
-    rsx! {
-        div { class: "flex min-h-[50vh] items-center justify-center p-6",
-            div { class: "max-w-md w-full rounded-2xl border border-border bg-card p-8 text-center shadow-sm",
-                div { class: "mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary",
-                    SparklesIcon { class: "w-7 h-7".to_string() }
-                }
-                h2 { class: "text-2xl font-semibold", "Set Up PPQ to Use AI Chat" }
-                p { class: "mt-2 text-sm text-muted-foreground",
-                    "PPQ is the default built-in AI provider. Create a PPQ account here, import an existing Credit ID, or open AI settings and switch to your own custom OpenAI-compatible provider."
-                }
-                if *show_import.read() {
-                    div { class: "mt-5 space-y-4",
-                        PpqImportForm {
-                            replace_mode: false,
-                            on_imported: move |account: PpqAccountState| {
-                                on_import_account.call(account);
-                            },
-                        }
-                        button {
-                            class: "text-sm text-muted-foreground underline transition hover:text-foreground disabled:opacity-60",
-                            disabled: *loading.read(),
-                            onclick: move |_| show_import.set(false),
-                            "Back to account creation"
-                        }
-                    }
-                } else {
-                    div { class: "mt-5 flex flex-col gap-3 sm:flex-row sm:justify-center",
-                        button {
-                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                            disabled: *loading.read(),
-                            onclick: move |evt| on_create_account.call(evt),
-                            if *loading.read() { "Creating PPQ Account..." } else { "Create PPQ Account" }
-                        }
-                        button {
-                            class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent",
-                            onclick: move |_| {
-                                navigator().push(Route::SettingsAi {});
-                            },
-                            "Use Custom Provider Instead"
-                        }
-                    }
-                    button {
-                        class: "mt-3 text-sm text-muted-foreground underline transition hover:text-foreground",
-                        onclick: move |_| show_import.set(true),
-                        "Already have a PPQ Credit ID? Import it"
-                    }
+            if let Some(approval) = pending_mcp_approval.read().clone() {
+                McpApprovalModal {
+                    approval,
+                    on_done: move |_| pending_mcp_approval.set(None),
                 }
             }
         }
     }
 }
 
-#[component]
-fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
-    use crate::services::routstr::RoutstrLightningInvoice;
-    use crate::platform;
-
-    let mut amount_input = use_signal(|| "1000".to_string());
-    let mut invoice = use_signal(|| None::<RoutstrLightningInvoice>);
-    let mut creating = use_signal(|| false);
-    let mut gate_error = use_signal(|| None::<String>);
-
-    // Auto-poll for payment
-    {
-        let on_key = on_key_received;
-        use_future(move || {
-            let on_key = on_key;
-            async move {
-                let mut attempts = 0u32;
-                loop {
-                    crate::platform::timer::sleep_ms(5000).await;
-                    let current = invoice.read().clone();
-                    let Some(inv) = current else {
-                        attempts = 0;
-                        continue;
-                    };
-                    attempts += 1;
-                    if attempts > 60 {
-                        gate_error.set(Some("Payment polling timed out.".to_string()));
-                        invoice.set(None);
-                        attempts = 0;
-                        continue;
-                    }
-                    if let Ok(status) = routstr::get_lightning_invoice_status(&inv.invoice_id).await {
-                            if status.status.as_deref() == Some("paid") {
-                                invoice.set(None);
-                                if let Some(api_key) = status.api_key {
-                                    on_key.call(api_key);
-                                }
-                                attempts = 0;
-                            }
-                            if status.status.as_deref() == Some("expired") {
-                                gate_error.set(Some("Invoice expired.".to_string()));
-                                invoice.set(None);
-                                attempts = 0;
-                            }
-                        }
-                }
-            }
-        });
-    }
-
-    let invoice_display = invoice.read().clone();
-
-    rsx! {
-        div { class: "flex min-h-[50vh] items-center justify-center p-6",
-            div { class: "max-w-md w-full rounded-2xl border border-border bg-card p-8 text-center shadow-sm",
-                div { class: "mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary",
-                    SparklesIcon { class: "w-7 h-7".to_string() }
-                }
-                h2 { class: "text-2xl font-semibold", "Set Up Routstr" }
-                p { class: "mt-2 text-sm text-muted-foreground",
-                    "Decentralized AI inference paid with Bitcoin via Lightning. Fund a session below or open AI settings to paste an existing key."
-                }
-                if invoice_display.is_none() {
-                    div { class: "mt-5 space-y-3",
-                        div { class: "flex justify-center gap-2",
-                            input {
-                                r#type: "number",
-                                class: "w-32 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                                placeholder: "sats",
-                                value: "{amount_input}",
-                                oninput: move |e| { amount_input.set(e.value()); },
-                            }
-                            button {
-                                class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
-                                disabled: *creating.read(),
-                                onclick: move |_| {
-                                    let amount = match amount_input.read().trim().parse::<u64>() {
-                                        Ok(a) if a > 0 => a,
-                                        _ => {
-                                            gate_error.set(Some("Enter a valid amount in sats".to_string()));
-                                            return;
-                                        }
-                                    };
-                                    creating.set(true);
-                                    gate_error.set(None);
-                                    spawn(async move {
-                                        match routstr::create_lightning_invoice(amount, "create", None).await {
-                                            Ok(inv) => { invoice.set(Some(inv)); }
-                                            Err(err) => { gate_error.set(Some(err)); }
-                                        }
-                                        creating.set(false);
-                                    });
-                                },
-                                if *creating.read() { "Creating..." } else { "Create Session" }
-                            }
-                        }
-                        p { class: "text-xs text-muted-foreground", "Minimum 1000 sats recommended" }
-                    }
-                }
-                if let Some(err) = gate_error.read().as_ref() {
-                    p { class: "mt-3 text-xs text-red-600 dark:text-red-400", "{err}" }
-                }
-                if invoice_display.is_some() {
-                    if let Some(bolt11) = invoice.read().as_ref().and_then(|inv| inv.bolt11.as_ref()) {
-                        div { class: "mt-5 space-y-3",
-                            p { class: "text-sm font-medium text-foreground", "Pay to Activate" }
-                            div {
-                                class: "flex justify-center rounded-lg bg-white p-4",
-                                QrCodeSvg {
-                                    value: bolt11.trim().to_uppercase(),
-                                    label: "A QR code with the invoice to pay".to_string(),
-                                    class: "w-[220px] h-[220px]".to_string(),
-                                }
-                            }
-                            div { class: "flex justify-center gap-2",
-                                button {
-                                    class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                    onclick: move |_| {
-                                        let bolt11 = invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                        spawn(async move {
-                                            let _ = platform::clipboard::copy_to_clipboard(&bolt11).await;
-                                        });
-                                    },
-                                    "Copy Invoice"
-                                }
-                                button {
-                                    class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                    onclick: move |_| {
-                                        let bolt11 = invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                        spawn(async move {
-                                            let _ = platform::open_lightning_invoice(&bolt11).await;
-                                        });
-                                    },
-                                    "Open Wallet"
-                                }
-                            }
-                            p { class: "text-xs text-muted-foreground", "Waiting for payment..." }
-                        }
-                    }
-                }
-                div { class: "mt-5",
-                    button {
-                        class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent",
-                        onclick: move |_| {
-                            navigator().push(Route::SettingsAi {});
-                        },
-                        "Open AI Settings"
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn ProviderSetupGate(provider_name: String) -> Element {
-    rsx! {
-        div { class: "flex min-h-[50vh] items-center justify-center p-6",
-            div { class: "max-w-md w-full rounded-2xl border border-border bg-card p-8 text-center shadow-sm",
-                div { class: "mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary",
-                    SparklesIcon { class: "w-7 h-7".to_string() }
-                }
-                h2 { class: "text-2xl font-semibold", "Configure {provider_name}" }
-                p { class: "mt-2 text-sm text-muted-foreground",
-                    "This provider needs configuration. Open AI settings to enter your API key."
-                }
-                div { class: "mt-5",
-                    button {
-                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90",
-                        onclick: move |_| {
-                            navigator().push(Route::SettingsAi {});
-                        },
-                        "Open AI Settings"
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn EmptyState(provider_name: String) -> Element {
-    rsx! {
-        div { class: "flex min-h-[50vh] items-center justify-center",
-            div { class: "max-w-2xl text-center",
-                div { class: "mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-3xl bg-primary/10 text-primary",
-                    SparklesIcon { class: "w-8 h-8".to_string() }
-                }
-                h2 { class: "text-3xl font-semibold tracking-tight", "AI Chat" }
-                p { class: "mt-3 text-base text-muted-foreground",
-                    "Ask questions, iterate on ideas, or switch the app between light, dark, and system theme. Current provider: {provider_name}."
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn MessageBubble(message: DisplayMessage) -> Element {
-    let is_user = message.role == DisplayRole::User;
-    let html_content = if is_user {
-        None
-    } else {
-        Some(render_markdown(&message.content))
-    };
-
-    rsx! {
-        div { class: if is_user { "flex min-w-0 justify-end" } else { "flex min-w-0 justify-start" },
-            div { class: if is_user {
-                    "max-w-3xl min-w-0 overflow-hidden rounded-2xl bg-primary px-4 py-3 text-sm text-primary-foreground shadow-sm"
-                } else {
-                    "max-w-3xl min-w-0 overflow-hidden rounded-2xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-sm"
-                },
-                if is_user {
-                    p { class: "whitespace-pre-wrap break-words", "{message.content}" }
-                } else if let Some(rendered) = html_content {
-                    div {
-                        class: "prose prose-sm max-w-none prose-neutral dark:prose-invert [&_p]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-muted [&_pre]:p-3 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5",
-                        dangerous_inner_html: "{rendered}",
-                    }
-                }
-                if !message.images.is_empty() {
-                    div { class: if message.content.is_empty() { "space-y-3" } else { "mt-3 space-y-3" },
-                        for (index, image) in message.images.iter().enumerate() {
-                            if let Some(href) = crate::utils::validation::safe_external_href(&image.url) {
-                                a {
-                                    key: "{message.id}-image-{index}",
-                                    href: "{href}",
-                                    target: "_blank",
-                                    rel: "noreferrer noopener",
-                                    class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
-                                    img {
-                                        src: "{image.url}",
-                                        alt: "{image.alt}",
-                                        title: "{image.title}",
-                                        class: "max-h-96 w-full object-contain bg-background",
-                                    }
-                                }
-                            } else {
-                                // Not linkable (a locally generated `data:`/`blob:`
-                                // image or a non-http(s) URL): keep the picture,
-                                // drop the anchor.
-                                img {
-                                    key: "{message.id}-image-{index}",
-                                    src: "{image.url}",
-                                    alt: "{image.alt}",
-                                    title: "{image.title}",
-                                    class: "max-h-96 w-full object-contain bg-background rounded-xl border border-border",
-                                }
-                            }
-                        }
-                    }
-                }
-                if !message.tool_calls.is_empty() {
-                    div { class: "mt-4 space-y-2 border-t border-border pt-3",
-                        for call in message.tool_calls.iter() {
-                            div { key: "{call.id}", class: "overflow-x-auto max-h-64 overflow-y-auto rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground",
-                                p { class: "font-medium text-foreground", "Tool: {call.name}" }
-                                p { class: "mt-1 whitespace-pre-wrap break-words", "{call.result}" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}

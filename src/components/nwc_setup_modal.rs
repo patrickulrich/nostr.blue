@@ -1,4 +1,4 @@
-use crate::components::icons::CheckIcon;
+use crate::components::icons::{CheckIcon, LockIcon, XIcon, ZapIcon};
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
@@ -42,39 +42,39 @@ pub fn NwcSetupModal(
         Modal {
             open: open,
             size: ModalSize::Md,
-            class: "bg-white dark:bg-gray-800 p-6".to_string(),
+            class: "p-6".to_string(),
             on_close: Some(EventHandler::new(move |_| on_close.call(()))),
             div { class: "flex items-center justify-between mb-4",
-                DialogTitle { class: "text-xl font-bold text-gray-900 dark:text-white",
-                    "⚡ Connect Nostr Wallet"
+                DialogTitle { class: "text-xl font-bold text-foreground flex items-center gap-2",
+                    ZapIcon { class: "w-5 h-5 text-amber-500".to_string() }
+                    "Connect Nostr Wallet"
                 }
                 button {
-                    class: "text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 text-2xl",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "mb-4 text-sm text-gray-600 dark:text-gray-400",
+            div { class: "mb-4 text-sm text-muted-foreground",
                 p { class: "mb-2",
                     "Paste your Nostr Wallet Connect URI to enable lightning payments."
                 }
                 p { class: "mb-2",
                     "Get your connection URI from wallets like "
-                    strong { "Alby" }
+                    strong { class: "text-foreground", "Alby" }
                     ", "
-                    strong { "Mutiny" }
+                    strong { class: "text-foreground", "Mutiny" }
                     ", or other NWC-compatible wallets."
                 }
             }
             div { class: "mb-4",
-                label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                label { class: "block text-sm font-medium text-foreground mb-2",
                     "Connection URI"
                 }
                 textarea {
-                    class: "w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
-                            bg-white dark:bg-gray-700 text-gray-900 dark:text-white
-                            focus:outline-hidden focus:ring-2 focus:ring-purple-500
-                            font-mono text-sm",
+                    class: "w-full px-3 py-2 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-purple-500 font-mono text-sm",
                     rows: 4,
                     placeholder: "nostr+walletconnect://...",
                     value: "{nwc_uri}",
@@ -83,49 +83,45 @@ pub fn NwcSetupModal(
                 }
             }
             if let Some(error) = connection_error() {
-                div { class: "mb-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200
-                            dark:border-red-800 rounded-lg",
-                    p { class: "text-sm text-red-800 dark:text-red-200", "{error}" }
+                div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/25 rounded-xl",
+                    p { class: "text-sm text-destructive", "{error}" }
                 }
             }
             if connection_success() {
-                div { class: "mb-4 p-3 bg-green-50 dark:bg-green-900/30 border border-green-200
-                            dark:border-green-800 rounded-lg flex items-center gap-2",
-                    CheckIcon { class: "w-5 h-5 text-green-600 dark:text-green-400" }
-                    p { class: "text-sm text-green-800 dark:text-green-200",
+                div { class: "mb-4 p-3 bg-emerald-500/10 border border-emerald-500/25 rounded-xl flex items-center gap-2",
+                    CheckIcon { class: "w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0".to_string() }
+                    p { class: "text-sm text-emerald-700 dark:text-emerald-300",
                         "Wallet connected successfully!"
                     }
                 }
             }
             div { class: "flex gap-3",
                 button {
-                    class: "flex-1 px-4 py-2 border border-gray-300 dark:border-gray-600
-                            rounded-lg text-gray-700 dark:text-gray-300
-                            hover:bg-gray-50 dark:hover:bg-gray-700
-                            transition-colors",
+                    r#type: "button",
+                    class: "flex-1 px-4 py-2 border border-border rounded-full text-foreground hover:bg-accent transition-colors cursor-pointer disabled:opacity-50",
                     onclick: move |_| on_close.call(()),
                     disabled: is_connecting(),
                     "Cancel"
                 }
                 button {
-                    class: "flex-1 px-4 py-2 bg-purple-600 text-white rounded-lg
-                            hover:bg-purple-700 disabled:bg-gray-400 disabled:cursor-not-allowed
-                            transition-colors font-medium",
+                    r#type: "button",
+                    class: "flex-1 px-4 py-2 bg-purple-600 text-white rounded-full hover:bg-purple-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer",
                     onclick: handle_connect,
                     disabled: is_connecting() || nwc_uri.read().trim().is_empty() || connection_success(),
                     if is_connecting() {
                         span { "Connecting..." }
                     } else if connection_success() {
-                        span { "Connected ✓" }
+                        CheckIcon { class: "w-4 h-4".to_string() }
+                        span { "Connected" }
                     } else {
                         span { "Connect Wallet" }
                     }
                 }
             }
-            div { class: "mt-4 p-3 bg-blue-50 dark:bg-blue-900/30 border border-blue-200
-                        dark:border-blue-800 rounded-lg",
-                p { class: "text-xs text-blue-800 dark:text-blue-200",
-                    "🔒 Your wallet connection is stored on this device for future sessions and is never sent to our servers. It will remain until you disconnect it or sign out."
+            div { class: "mt-4 p-3 bg-blue-500/10 border border-blue-500/20 rounded-xl flex items-start gap-2",
+                LockIcon { class: "w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5".to_string() }
+                p { class: "text-xs text-blue-700 dark:text-blue-300",
+                    "Your wallet connection is stored on this device for future sessions and is never sent to our servers. It will remain until you disconnect it or sign out."
                 }
             }
         }

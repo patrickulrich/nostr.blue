@@ -1,17 +1,19 @@
 #![allow(non_snake_case)]
 use dioxus::prelude::*;
 use stores::{
-    auth_store, feed_cache, music_player, nostr_client, nwc_store, reactions_store, relay,
-    settings_store, shop_store, sidebar_store, theme_store,
+    auth_store, music_player, nostr_client, nwc_store, reactions_store, relay,
+    settings_store, sidebar_store, theme_store,
 };
+#[cfg(feature = "marketplace")]
+use stores::shop_store;
+#[cfg(feature = "mostro")]
 use stores::mostro;
 
 mod components;
-mod context;
 mod error;
 mod feeds;
 mod hooks;
-pub mod platform;
+pub use nostrblue_platform as platform;
 mod routes;
 mod services;
 mod stores;
@@ -23,6 +25,7 @@ fn main() {
     {
         install_web_panic_hook();
         crate::platform::logging::init();
+        crate::stores::relay::e2e_override::init_from_location();
     }
     #[cfg(feature = "native")]
     {
@@ -31,17 +34,54 @@ fn main() {
         // panic when multiple provider features get unified onto rustls
         // (issue #381). Idempotent and race-safe: errors are ignored if a
         // provider was already installed.
+        // rustls 0.23.49 deprecated `ring::default_provider` in favor of
+        // post-quantum aws-lc-rs, which violates our ring-only TLS policy (#381).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _ = env_logger::Builder::from_default_env()
             .filter_level(log::LevelFilter::Info)
             .try_init();
-        // Route tracing (nostr-sdk diagnostics) into the log facade before
-        // dioxus::launch tries to install its own subscriber — see
-        // platform::logging module docs.
-        crate::platform::logging::init_tracing_bridge();
     }
     log::info!("Starting nostr.blue Rust client");
-    dioxus::launch(App);
+    #[cfg(feature = "desktop")]
+    {
+        let cfg = dioxus::desktop::Config::default()
+            .with_navigation_handler(|url| {
+                // Dioxus's built-in handler already intercepts `dioxus://`, `http://`,
+                // `https://`, and `mailto:` before invoking this fallback. Restrict
+                // remaining custom-scheme navigations (iframes) strictly to active
+                // nsite hosts and benign internal iframe schemes (`about:blank`, `blob:`).
+                if url == "about:blank" || url.starts_with("blob:") {
+                    return true;
+                }
+                if let Some(rest) = url.strip_prefix("nsite://") {
+                    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    return host.starts_with("s-")
+                        && host.len() == 34
+                        && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                        && stores::nsite::manifests::get_active_manifest_for_site_key(host)
+                            .is_some();
+                }
+                false
+            })
+            .with_asynchronous_custom_protocol(
+                "nsite",
+                services::nsite::protocol_handler::handle_nsite_protocol_request,
+            );
+        dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        let cfg = dioxus::mobile::Config::default().with_asynchronous_custom_protocol(
+            "nsite",
+            services::nsite::protocol_handler::handle_nsite_protocol_request,
+        );
+        dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+    }
+    #[cfg(not(any(feature = "desktop", feature = "mobile_platform")))]
+    {
+        dioxus::launch(App);
+    }
 }
 
 /// WASM time provider for nostr/nostr-sdk 0.45 (universal-time crate).
@@ -180,11 +220,15 @@ const PREFS_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(9
 /// later interactive login gets a fresh `run_post_login_init`.
 fn spawn_unified_prefs_load_retry() {
     use crate::stores::ui::sidebar_store::Nip78LoadState;
-    use crate::stores::user_prefs::{MOSTRO_PREFS_LOAD_STATE, USER_PREFS_STATE};
+    #[cfg(feature = "mostro")]
+    use crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE;
+    use crate::stores::user_prefs::USER_PREFS_STATE;
     crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
         const POLL_MS: u32 = 500;
-        let started = instant::Instant::now();
-        let (mut retried_main, mut retried_mostro) = (false, false);
+        let started = universal_time::Instant::now();
+        let mut retried_main = false;
+        #[cfg(feature = "mostro")]
+        let mut retried_mostro = false;
         loop {
             // Read-only / logged-out restore: `load_*` are no-ops there.
             if !auth_store::is_authenticated() {
@@ -197,6 +241,7 @@ fn spawn_unified_prefs_load_retry() {
                 log::info!("Retrying failed unified prefs load (nostr.blue/prefs, once)");
                 let _ = crate::stores::user_prefs::load::load_user_prefs().await;
             }
+            #[cfg(feature = "mostro")]
             if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
                 retried_mostro = true;
                 log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
@@ -207,17 +252,23 @@ fn spawn_unified_prefs_load_retry() {
                     &*USER_PREFS_STATE.peek(),
                     Nip78LoadState::Pending | Nip78LoadState::Loading
                 );
+            #[cfg(feature = "mostro")]
             let mostro_done = retried_mostro
                 || !matches!(
                     &*MOSTRO_PREFS_LOAD_STATE.peek(),
                     Nip78LoadState::Pending | Nip78LoadState::Loading
                 );
+            #[cfg(not(feature = "mostro"))]
+            let mostro_done = true;
             if main_done && mostro_done {
                 return;
             }
             if started.elapsed() > PREFS_RETRY_WINDOW {
                 let main_state = USER_PREFS_STATE.peek().clone();
+                #[cfg(feature = "mostro")]
                 let p2p_state = MOSTRO_PREFS_LOAD_STATE.peek().clone();
+                #[cfg(not(feature = "mostro"))]
+                let p2p_state = Nip78LoadState::LoadedDefaults;
                 log::info!(
                     "Unified prefs load retry: window elapsed (main={main_state:?}, p2p={p2p_state:?}), giving up"
                 );
@@ -246,6 +297,7 @@ fn App() -> Element {
         if INIT.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        stores::nostr_client::set_blossom_servers_provider(stores::blossom_store::get_servers);
         // Main-thread stall detector: tasks are polled on the event-loop
         // thread on native, so a slipped heartbeat means the UI was blocked
         // (frozen interactions) for that long. Gives future freezes a
@@ -264,13 +316,13 @@ fn App() -> Element {
                 const SPIKE_MS: u64 = 2_000;
                 const WINDOW_TICKS: u32 = 20; // 10s at 500ms
                 const WINDOW_BUDGET_MS: u64 = 1_000;
-                let mut last_tick = instant::Instant::now();
+                let mut last_tick = universal_time::Instant::now();
                 let mut window_tick: u32 = 0;
                 let mut window_slip_ms: u64 = 0;
                 loop {
                     crate::platform::timer::sleep_ms(TICK_MS as u32).await;
                     let elapsed = last_tick.elapsed();
-                    last_tick = instant::Instant::now();
+                    last_tick = universal_time::Instant::now();
                     let slip_ms =
                         elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
                     window_slip_ms = window_slip_ms.saturating_add(slip_ms);
@@ -301,35 +353,79 @@ fn App() -> Element {
         auth_store::init_auth();
         music_player::init_player();
         stores::downloads::store::init_downloads();
-        sidebar_store::init_sidebar_from_cache();
-        reactions_store::init_reactions_from_cache();
+        stores::downloads::maps::init_map_packs();
+        nostrblue_platform::map::register_offline_pack_resolver(
+            stores::downloads::maps::resolve_pack_url,
+        );
+        #[cfg(feature = "weather")]
+        {
+            stores::weather::location_store::init_from_cache();
+            stores::weather::weather_store::init_from_cache();
+            stores::weather::weather_settings::init_settings();
+        }
+        if !stores::user_prefs::blob::init_main_prefs_from_cache() {
+            sidebar_store::init_sidebar_from_cache();
+            reactions_store::init_reactions_from_cache();
+            settings_store::init_settings_from_cache();
+        }
+        #[cfg(feature = "weather")]
+        {
+            nostrblue_weather::register_prefs_change_hook(|| {
+                crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+                if crate::stores::auth_store::is_authenticated() {
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "weather_prefs_sync",
+                        async move {
+                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                        },
+                    );
+                }
+            });
+        }
         relay::init_local_relays_from_cache();
-        settings_store::init_settings_from_cache();
-        stores::code_store::load_watched_repos();
-        stores::code_store::load_forked_repos();
-        stores::weather::location_store::init_from_cache();
-        stores::weather::weather_store::init_from_cache();
-        stores::weather::weather_settings::init_settings();
-        mostro::init_node_config_from_cache();
-        mostro::init();
-        mostro::init_trades_from_cache();
-        mostro::init_restore_from_cache();
-        stores::ui::p2p_settings::init_from_cache();
-        // Phase 12: detect browser locale for P2P i18n.
-        stores::mostro::i18n::detect_locale();
+        #[cfg(feature = "code_hosting")]
+        {
+            stores::code_store::load_watched_repos();
+        }
+        #[cfg(feature = "mostro")]
+        {
+            mostro::init_node_config_from_cache();
+            mostro::init_trades_from_cache();
+            mostro::init_restore_from_cache();
+            stores::ui::p2p_settings::init_from_cache();
+        }
+        // Initialize app-wide display locale (saved preference or system/browser auto-detect).
+        stores::ui::i18n::init_locale();
         spawn(async move {
+            let vault_status = crate::platform::secure_storage::init_web_vault().await;
+            let vault_locked = vault_status
+                == crate::platform::secure_storage::WebVaultInitStatus::LockedPassphrase;
+            // Record deferred boot restore BEFORE surfacing the unlock modal so an
+            // immediate unlock cannot race `initialize_client()` and miss restore.
+            if vault_locked {
+                log::info!("Web vault is locked; waiting for passphrase/PIN unlock before restoring session");
+                components::web_vault_modal::mark_boot_restore_deferred();
+            }
+            components::web_vault_modal::refresh_web_vault_signals();
+            // Hydrate Mostro keys only after WebCrypto vault init (and only when
+            // unlocked; if locked, `WebVaultUnlockModal` calls `mostro::init()`
+            // after unlock).
+            if !vault_locked {
+                #[cfg(feature = "mostro")]
+                mostro::init();
+            }
             match nostr_client::initialize_client().await {
                 Ok(_) => {
                     log::info!("Nostr client initialized");
-                    if let Some(client) = nostr_client::get_client() {
-                        relay::coverage::start_provenance_recorder(client);
+                    if !vault_locked {
+                        auth_store::restore_session_async().await;
+                        // The boot-time restore has returned on every path
+                        // (signer attached, password prompt raised, or restore
+                        // failed): pre-signer waits may now conclude "no
+                        // signer" without racing the restore.
+                        *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                        nostr_client::notify_readiness_gates();
                     }
-                    auth_store::restore_session_async().await;
-                    // The boot-time restore has returned on every path
-                    // (signer attached, password prompt raised, or restore
-                    // failed): pre-signer waits may now conclude "no
-                    // signer" without racing the restore.
-                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
                     spawn_unified_prefs_load_retry();
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit
@@ -337,15 +433,18 @@ fn App() -> Element {
                     // relay-pool population in `set_signer` and could return false
                     // negatives on NIP-46/55 logins, forcing a re-prompt.
                     futures::join!(
-                        nwc_store::restore_connection(),
                         async {
-                            if let Err(e) = shop_store::init_shop_store().await {
-                                log::warn!("Failed to initialize shop store: {}", e);
+                            if !vault_locked
+                                && auth_store::is_authenticated()
+                                && *nostr_client::HAS_SIGNER.peek()
+                            {
+                                nwc_store::restore_connection().await;
                             }
                         },
                         async {
-                            if let Err(e) = feed_cache::init_feed_cache().await {
-                                log::warn!("Failed to initialize feed cache: {}", e);
+                            #[cfg(feature = "marketplace")]
+                            if let Err(e) = shop_store::init_shop_store().await {
+                                log::warn!("Failed to initialize shop store: {}", e);
                             }
                         },
                     );
@@ -356,6 +455,7 @@ fn App() -> Element {
                     // No session can be restored without a client: release
                     // the boot-time pre-signer waiters.
                     *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                    nostr_client::notify_readiness_gates();
                 }
             }
         });
@@ -405,9 +505,24 @@ fn App() -> Element {
             Router::<routes::Route> {}
         }
         components::password_modal::PasswordModal {}
+        components::web_vault_modal::WebVaultUnlockModal {}
+        components::FundsKeyModal {}
+        components::nip46_overlay::Nip46Overlay {}
         components::MediaLightbox {}
         components::GlobalToastDrainer {}
-        components::mostro::MostroBackgroundUpkeep {}
-        components::mostro_deeplink_handler::MostroDeepLinkHandler {}
+        if cfg!(feature = "mostro") {
+            {
+                #[cfg(feature = "mostro")]
+                {
+                    rsx! {
+                        components::mostro::MostroBackgroundUpkeep {}
+                    }
+                }
+                #[cfg(not(feature = "mostro"))]
+                {
+                    rsx! {}
+                }
+            }
+        }
     }
 }

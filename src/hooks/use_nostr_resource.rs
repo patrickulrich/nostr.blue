@@ -109,29 +109,27 @@ fn lazy_fetcher<F>(fetcher: impl FnMut() -> F + 'static) -> LazyFetcher<F> {
     Arc::new(Mutex::new(Box::new(fetcher)))
 }
 
-/// Body of the resource future once the gate signals have been read: resolve
-/// the gate's state, or construct and run the fetcher. Shared by both hook
-/// variants so neither can construct the fetch future before its gates pass.
-async fn run_gated<T, F>(gate: ResourceGate, fetcher: &LazyFetcher<F>) -> NostrResourceState<T>
+/// Body of the resource future once the gate signals have been evaluated
+/// synchronously inside `use_resource`'s outer closure. Constructing `fut`
+/// synchronously when `gate == ResourceGate::Fetch` ensures reactive reads
+/// inside `fetcher` (such as `use_fetcher_for`'s `latest()`) subscribe the
+/// resource to dependency updates.
+async fn run_gated<T, F>(gate: ResourceGate, fut: Option<F>) -> NostrResourceState<T>
 where
     T: 'static,
     F: Future<Output = Result<T, String>>,
 {
-    match gate {
-        ResourceGate::Fetch => {}
-        ResourceGate::Initializing => return NostrResourceState::Initializing,
-        ResourceGate::AuthRequired => return NostrResourceState::AuthRequired,
-        ResourceGate::Loading => return NostrResourceState::Loading,
-    }
-    // Lazy: the fetch future is constructed only after the gates pass.
-    let fut = (fetcher.lock().unwrap_or_else(|e| e.into_inner()))();
-    match fut.await {
-        Ok(d) => NostrResourceState::Loaded(d),
-        Err(e) => NostrResourceState::Error(e),
+    match (gate, fut) {
+        (ResourceGate::Fetch, Some(fut)) => match fut.await {
+            Ok(d) => NostrResourceState::Loaded(d),
+            Err(e) => NostrResourceState::Error(e),
+        },
+        (ResourceGate::Initializing, _) => NostrResourceState::Initializing,
+        (ResourceGate::AuthRequired, _) => NostrResourceState::AuthRequired,
+        (ResourceGate::Loading, _) | (ResourceGate::Fetch, None) => NostrResourceState::Loading,
     }
 }
 
-#[allow(dead_code)]
 pub fn use_nostr_resource<T, F>(
     fetcher: impl FnMut() -> F + 'static,
 ) -> UseNostrResource<T>
@@ -145,8 +143,12 @@ where
         // old task, which drops the in-flight fetch future).
         let (client_ready, has_signer, auth_restoring, relays_applied) = read_gate_signals();
         let gate = resource_gate(client_ready, has_signer, auth_restoring, relays_applied);
-        let fetcher = fetcher.clone();
-        async move { run_gated(gate, &fetcher).await }
+        let fut = if gate == ResourceGate::Fetch {
+            Some((fetcher.lock().unwrap_or_else(|e| e.into_inner()))())
+        } else {
+            None
+        };
+        async move { run_gated(gate, fut).await }
     });
     use_resource_state(resource)
 }
@@ -161,8 +163,12 @@ where
     let fetcher = lazy_fetcher(fetcher);
     let resource = use_resource(move || {
         let gate = public_resource_gate(*nostr_client::CLIENT_INITIALIZED.read());
-        let fetcher = fetcher.clone();
-        async move { run_gated(gate, &fetcher).await }
+        let fut = if gate == ResourceGate::Fetch {
+            Some((fetcher.lock().unwrap_or_else(|e| e.into_inner()))())
+        } else {
+            None
+        };
+        async move { run_gated(gate, fut).await }
     });
     use_resource_state(resource)
 }
@@ -322,5 +328,49 @@ mod tests {
         vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(SEEN.with_borrow(|seen| seen.clone()), ["a", "b"], "a changed prop is fetched for");
+    }
+
+    #[component]
+    fn PublicForProbe(id: String) -> Element {
+        let fetched = super::use_nostr_resource_public_for(&id, |id: String| async move {
+            SEEN.with_borrow_mut(|seen| seen.push(id.clone()));
+            Ok(id)
+        });
+        rsx! {
+            div { "{fetched.state():?} {id}" }
+        }
+    }
+
+    fn PublicForApp() -> Element {
+        let id = use_signal(|| "first".to_string());
+        ID.with(|slot| slot.set(Some(id)));
+        rsx! {
+            PublicForProbe { id: id() }
+        }
+    }
+
+    /// Regression test (C-16): `use_nostr_resource_public_for` must construct
+    /// the fetcher synchronously inside `use_resource`'s outer closure so
+    /// changing route-parameter props restarts the fetch.
+    #[test]
+    fn public_for_refetches_when_route_param_changes() {
+        SEEN.with_borrow_mut(|seen| seen.clear());
+        let mut vdom = VirtualDom::new(PublicForApp);
+        vdom.in_runtime(|| {
+            *crate::stores::nostr_client::CLIENT_INITIALIZED.write() = true;
+        });
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert_eq!(SEEN.with_borrow(|seen| seen.clone()), ["first"]);
+
+        ID.with(|slot| slot.get().unwrap().set("second".to_string()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert_eq!(
+            SEEN.with_borrow(|seen| seen.clone()),
+            ["first", "second"],
+            "use_nostr_resource_public_for must re-run when dependency changes"
+        );
     }
 }

@@ -1,0 +1,1066 @@
+use super::*;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
+use crate::stores::auth_store;
+use dioxus::signals::ReadableExt;
+use nostr::prelude::{EventId, PublicKey, Timestamp, UnsignedEvent};
+use std::collections::HashMap;
+
+/// Maximum number of per-room `last_read` timestamps persisted inside the
+/// encrypted NIP-78 `UserPrefsBlob` (keeps relay `max_content_length` flat).
+pub const MAX_SYNCED_DM_READ_ROOMS: usize = 250;
+
+/// Minimum quiet interval (seconds) between automatic remote `UserPrefsBlob`
+/// syncs triggered solely by `last_read` cursor advances on local-key signers.
+const LOCAL_SIGNER_READ_SYNC_INTERVAL_SECS: u64 = 60;
+
+/// Persisted DM preferences embedded inside encrypted NIP-78 `UserPrefsBlob`
+/// (`nostr.blue/prefs`) and mirrored locally per signed-in account.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DmPrefsData {
+    /// Per-room last-read unix seconds (capped to the 250 most-recently-read
+    /// rooms when snapshotted for remote sync; merged monotonically via `max`).
+    #[serde(default)]
+    pub last_read: HashMap<String, u64>,
+    /// Canonical conversation keys (or `mls:<group_id>`) pinned to top.
+    #[serde(default)]
+    pub pinned_rooms: Vec<String>,
+    /// Canonical conversation keys (or `mls:<group_id>`) muted for alerts/badges.
+    #[serde(default)]
+    pub muted_rooms: Vec<String>,
+    /// Canonical conversation keys (or `mls:<group_id>`) filed under Archived.
+    #[serde(default)]
+    pub archived_rooms: Vec<String>,
+    /// Non-followed conversation keys explicitly accepted from Requests → Known.
+    #[serde(default)]
+    pub accepted_requests: Vec<String>,
+    /// Auto-decrypt NIP-17 encrypted media inside Known conversations
+    /// (Message Requests always stay click-to-decrypt behind blurhash/thumbhash).
+    #[serde(default = "default_auto_decrypt_known_media")]
+    pub auto_decrypt_known_media: bool,
+}
+
+fn default_auto_decrypt_known_media() -> bool {
+    true
+}
+
+impl Default for DmPrefsData {
+    fn default() -> Self {
+        Self {
+            last_read: HashMap::new(),
+            pinned_rooms: Vec::new(),
+            muted_rooms: Vec::new(),
+            archived_rooms: Vec::new(),
+            accepted_requests: Vec::new(),
+            auto_decrypt_known_media: true,
+        }
+    }
+}
+
+impl DmPrefsData {
+    /// Cap a `last_read` map to the `MAX_SYNCED_DM_READ_ROOMS` most-recently-read
+    /// entries so NIP-78 blobs stay bounded.
+    pub fn cap_last_read(map: &HashMap<String, u64>) -> HashMap<String, u64> {
+        if map.len() <= MAX_SYNCED_DM_READ_ROOMS {
+            return map.clone();
+        }
+        let mut pairs: Vec<(&String, &u64)> = map.iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        pairs
+            .into_iter()
+            .take(MAX_SYNCED_DM_READ_ROOMS)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    }
+
+    /// Monotonic merge of `local` and `remote` DM preferences:
+    /// - `last_read` takes per-key `max(local, remote)` and caps to 250 newest.
+    /// - `remote` governs explicit list toggles (`pinned`, `muted`, `archived`,
+    ///   `accepted_requests`, `auto_decrypt_known_media`), while empty remote
+    ///   lists preserve local entries only when remote had none of its own.
+    pub fn merge(local: &Self, remote: &Self) -> Self {
+        let mut combined_read = local.last_read.clone();
+        for (k, &v) in &remote.last_read {
+            let entry = combined_read.entry(k.clone()).or_insert(0);
+            if v > *entry {
+                *entry = v;
+            }
+        }
+        Self {
+            last_read: Self::cap_last_read(&combined_read),
+            pinned_rooms: remote.pinned_rooms.clone(),
+            muted_rooms: remote.muted_rooms.clone(),
+            archived_rooms: remote.archived_rooms.clone(),
+            accepted_requests: remote.accepted_requests.clone(),
+            auto_decrypt_known_media: remote.auto_decrypt_known_media,
+        }
+    }
+}
+
+/// O(1) per-conversation and per-MLS-group last-read timestamps (unix seconds),
+/// persisted locally to `platform::storage` and coarsely synced via `UserPrefsBlob`.
+pub static DM_LAST_READ: GlobalEntityStore<String, u64> = Global::new(|| EntityMap::new(1024));
+
+/// O(1) per-conversation unsent draft text (survives thread switches, cleared on logout).
+pub static DM_DRAFTS: GlobalEntityStore<String, String> = Global::new(|| EntityMap::new(256));
+
+/// Reactive DM room organization preferences (pinned, muted, archived, accepted, media).
+pub static DM_PREFS: GlobalSignal<DmPrefsData> = Signal::global(DmPrefsData::default);
+
+/// Timestamp of the last coarse remote `last_read` sync (non-reactive throttle).
+static LAST_REMOTE_READ_SYNC_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Currently active DM conversation key (when `/dms` has a thread open),
+/// so background live delivery marks incoming messages read immediately
+/// instead of incrementing unread badges or firing OS notifications.
+pub static ACTIVE_DM_CONVERSATION: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// Pre-select a DM partner pubkey so navigating to `Route::DMs {}` opens
+/// directly into that conversation thread.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
+pub fn open_conversation_with(pubkey: String) {
+    *ACTIVE_DM_CONVERSATION.write() = Some(pubkey);
+}
+
+/// Delivery state of an outgoing NIP-17 DM rumor sent during this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DmDeliveryStatus {
+    Sending,
+    Sent { relay_count: usize },
+    Partial { ok: usize, total: usize },
+    Failed(String),
+}
+
+/// Outgoing delivery metadata keyed by rumor `EventId` for delivery ticks,
+/// relay inspection modals, and 1-tap retry without losing message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmDeliveryRecord {
+    pub status: DmDeliveryStatus,
+    pub relays: Vec<String>,
+    pub conversation_key: String,
+    pub content: String,
+    pub reply_to: Option<EventId>,
+    pub subject: Option<String>,
+    pub expiration_secs: Option<u64>,
+    /// Preserved original rumor (including kind-15 encrypted media tags & URL)
+    /// so `retry_dm` re-sends the exact rumor rather than downgrading media to text.
+    pub rumor: Option<UnsignedEvent>,
+    /// Number of distinct recipient gift wraps expected (`0` for note-to-self).
+    pub expected_recipient_wraps: usize,
+    /// Outer gift-wrap `event_id` hexes belonging to the CURRENT send/retry
+    /// attempt for recipients. Stale callbacks from superseded attempts are
+    /// ignored so `retry_dm` cannot be polluted by an old wrap's failure/OK.
+    pub expected_wrap_ids: std::collections::HashSet<String>,
+    /// Outer gift-wrap `event_id` hex for the sender's self-copy in the current attempt.
+    pub expected_self_wrap_id: Option<String>,
+    /// Per-wrap relay delivery outcomes keyed by outer gift-wrap `event_id` hex
+    /// (`true` = accepted by >= 1 target relay, `false` = terminal failure).
+    pub recipient_wrap_outcomes: HashMap<String, bool>,
+    /// Outcome of the sender's own self-copy wrap (used for note-to-self DMs).
+    pub self_wrap_succeeded: Option<bool>,
+    /// Unique relay URLs that actually confirmed `OK` for this rumor's wraps.
+    pub accepted_relays: Vec<String>,
+}
+
+/// Session-local outgoing DM delivery tracking keyed by rumor `EventId`.
+pub static DM_DELIVERY_STATUS: crate::stores::entity_store::GlobalEntityStore<EventId, DmDeliveryRecord> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(1024));
+
+/// Update outgoing [`DM_DELIVERY_STATUS`] from a real `publish_queue` relay
+/// outcome for a single NIP-17 gift wrap (`A6`).
+///
+/// Self-copy wraps alone never flip a 1:1 or group DM to `Sent` — `Sent` is
+/// reported only once every expected recipient wrap has been accepted by at
+/// least one target inbox relay.
+pub fn record_wrap_delivery_outcome(
+    rumor_id: EventId,
+    wrap_event_id: String,
+    is_recipient_wrap: bool,
+    succeeded: bool,
+    accepted_relays: Vec<String>,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    if !auth_store::session_current(session_gen)
+        || dioxus_core::Runtime::try_current().is_none()
+    {
+        return;
+    }
+    let store = DM_DELIVERY_STATUS.resolve();
+    let Some(mut rec) = store.peek_entry(&rumor_id) else {
+        return;
+    };
+    if is_recipient_wrap {
+        if !rec.expected_wrap_ids.is_empty() && !rec.expected_wrap_ids.contains(&wrap_event_id) {
+            return;
+        }
+    } else if rec
+        .expected_self_wrap_id
+        .as_deref()
+        .is_some_and(|expected| expected != wrap_event_id)
+    {
+        return;
+    }
+    for url in accepted_relays {
+        if !rec.accepted_relays.contains(&url) {
+            rec.accepted_relays.push(url);
+        }
+    }
+    if is_recipient_wrap {
+        rec.recipient_wrap_outcomes.insert(wrap_event_id, succeeded);
+    } else {
+        rec.self_wrap_succeeded = Some(succeeded);
+    }
+    rec.status = if rec.expected_recipient_wraps == 0 {
+        match rec.self_wrap_succeeded {
+            Some(true) => DmDeliveryStatus::Sent {
+                relay_count: rec.accepted_relays.len().max(1),
+            },
+            Some(false) => DmDeliveryStatus::Failed(
+                error.unwrap_or_else(|| "Failed to deliver message to your inbox relays".to_string()),
+            ),
+            None => DmDeliveryStatus::Sending,
+        }
+    } else {
+        let resolved = rec.recipient_wrap_outcomes.len();
+        let ok = rec.recipient_wrap_outcomes.values().filter(|&&v| v).count();
+        if resolved < rec.expected_recipient_wraps {
+            DmDeliveryStatus::Sending
+        } else if ok == rec.expected_recipient_wraps {
+            DmDeliveryStatus::Sent {
+                relay_count: rec.accepted_relays.len().max(1),
+            }
+        } else if ok > 0 {
+            DmDeliveryStatus::Partial {
+                ok,
+                total: rec.expected_recipient_wraps,
+            }
+        } else {
+            DmDeliveryStatus::Failed(
+                error.unwrap_or_else(|| "Recipient inbox relays rejected the message".to_string()),
+            )
+        }
+    };
+    store.insert_entry(rumor_id, rec);
+}
+
+pub(super) fn read_state_storage_key(pubkey_hex: &str) -> String {
+    format!("nb_dm_last_read_v1:{}", pubkey_hex.to_ascii_lowercase())
+}
+
+pub(super) fn dm_prefs_storage_key(pubkey_hex: &str) -> String {
+    format!("nb_dm_prefs_v1:{}", pubkey_hex.to_ascii_lowercase())
+}
+
+pub fn mls_read_key(mls_group_id_hex: &str) -> String {
+    format!("mls:{}", mls_group_id_hex.to_ascii_lowercase())
+}
+
+pub(super) fn persist_read_state(map: &HashMap<String, u64>) {
+    if let Some(pk) = auth_store::get_pubkey() {
+        let _ = crate::platform::storage::set(&read_state_storage_key(&pk), map);
+    }
+}
+
+fn persist_dm_prefs_local(prefs: &DmPrefsData) {
+    if let Some(pk) = auth_store::get_pubkey() {
+        let _ = crate::platform::storage::set(&dm_prefs_storage_key(&pk), prefs);
+    }
+}
+
+/// True only when the unified NIP-78 preference blob has authoritatively loaded
+/// from relays (preventing boot-time DM interactions from overwriting remote prefs).
+fn prefs_blob_loaded() -> bool {
+    matches!(
+        *crate::stores::user_prefs::USER_PREFS_STATE.peek(),
+        crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+    )
+}
+
+fn enqueue_dm_prefs_remote_if_safe() {
+    crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+    if auth_store::is_authenticated() && prefs_blob_loaded() {
+        crate::platform::spawn::spawn_forever_catch_unwind("dm_prefs_remote_sync", async {
+            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+        });
+    }
+}
+
+/// Coarsely sync `last_read` to `UserPrefsBlob`:
+/// - Always persists locally immediately (caller already called `persist_read_state`).
+/// - Remote NIP-78 enqueue only fires when `USER_PREFS_STATE` is `Loaded`, AND
+///   either `force_sync` is true (`Mark all read`) or the active signer is local
+///   and at least `LOCAL_SIGNER_READ_SYNC_INTERVAL_SECS` have elapsed (never
+///   hammering NIP-07/46/55 remote signers on every thread click).
+pub(super) fn maybe_sync_read_state_remote(force_sync: bool) {
+    if !auth_store::is_authenticated() || !prefs_blob_loaded() {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs();
+    if !force_sync {
+        if !crate::stores::signer::is_active_signer_local() {
+            return;
+        }
+        let prev = LAST_REMOTE_READ_SYNC_SECS.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(prev) < LOCAL_SIGNER_READ_SYNC_INTERVAL_SECS {
+            return;
+        }
+    }
+    LAST_REMOTE_READ_SYNC_SECS.store(now, std::sync::atomic::Ordering::Relaxed);
+    enqueue_dm_prefs_remote_if_safe();
+}
+
+/// Snapshot current DM preferences + 250-room-capped `last_read` for `UserPrefsBlob`.
+pub fn snapshot_dm_prefs() -> Option<DmPrefsData> {
+    let mut prefs = DM_PREFS.peek().clone();
+    let read_map = DM_LAST_READ.resolve().snapshot_entries();
+    prefs.last_read = DmPrefsData::cap_last_read(&read_map);
+    let is_default = prefs.last_read.is_empty()
+        && prefs.pinned_rooms.is_empty()
+        && prefs.muted_rooms.is_empty()
+        && prefs.archived_rooms.is_empty()
+        && prefs.accepted_requests.is_empty()
+        && prefs.auto_decrypt_known_media;
+    if is_default {
+        None
+    } else {
+        Some(prefs)
+    }
+}
+
+/// Apply synced `DmPrefsData` from `UserPrefsBlob`, merging `last_read`
+/// monotonically (`max(local, remote)`) and recomputing conversation unreads.
+pub fn apply_dm_prefs(remote: &DmPrefsData) {
+    let store = DM_LAST_READ.resolve();
+    let mut merged_read = store.snapshot_entries();
+    let mut read_changed = false;
+    for (k, &remote_ts) in &remote.last_read {
+        let local_ts = merged_read.get(k).copied().unwrap_or(0);
+        if remote_ts > local_ts {
+            store.insert_entry(k.clone(), remote_ts);
+            merged_read.insert(k.clone(), remote_ts);
+            read_changed = true;
+        }
+    }
+    if read_changed {
+        persist_read_state(&merged_read);
+    }
+
+    let mut next_prefs = remote.clone();
+    next_prefs.last_read = DmPrefsData::cap_last_read(&merged_read);
+    *DM_PREFS.write() = next_prefs.clone();
+    persist_dm_prefs_local(&next_prefs);
+
+    if let Some(pk) = auth_store::get_pubkey() {
+        recompute_all_conversation_unreads(&pk.to_ascii_lowercase(), &merged_read);
+    }
+}
+
+pub fn get_dm_draft_peek(room_key: &str) -> String {
+    DM_DRAFTS
+        .resolve()
+        .peek_entry(room_key)
+        .unwrap_or_default()
+}
+
+pub fn get_dm_draft_tracked(room_key: &str) -> String {
+    DM_DRAFTS
+        .resolve()
+        .get_tracked(room_key)
+        .unwrap_or_default()
+}
+
+pub fn set_dm_draft(room_key: &str, text: String) {
+    if text.trim().is_empty() {
+        DM_DRAFTS.resolve().remove_entry(room_key);
+    } else {
+        DM_DRAFTS.resolve().insert_entry(room_key.to_string(), text);
+    }
+}
+
+pub fn is_room_pinned(room_key: &str) -> bool {
+    DM_PREFS
+        .read()
+        .pinned_rooms
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn is_room_muted(room_key: &str) -> bool {
+    DM_PREFS
+        .read()
+        .muted_rooms
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn is_room_muted_peek(room_key: &str) -> bool {
+    DM_PREFS
+        .peek()
+        .muted_rooms
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn is_room_archived(room_key: &str) -> bool {
+    DM_PREFS
+        .read()
+        .archived_rooms
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn is_room_archived_peek(room_key: &str) -> bool {
+    DM_PREFS
+        .peek()
+        .archived_rooms
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn is_request_accepted(room_key: &str) -> bool {
+    DM_PREFS
+        .read()
+        .accepted_requests
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(room_key))
+}
+
+pub fn auto_decrypt_known_media_enabled() -> bool {
+    DM_PREFS.read().auto_decrypt_known_media
+}
+
+fn mutate_dm_prefs(f: impl FnOnce(&mut DmPrefsData)) {
+    let mut next = DM_PREFS.peek().clone();
+    f(&mut next);
+    *DM_PREFS.write() = next.clone();
+    persist_dm_prefs_local(&next);
+    enqueue_dm_prefs_remote_if_safe();
+}
+
+pub fn toggle_pin_room(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if let Some(pos) = p
+            .pinned_rooms
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.pinned_rooms.remove(pos);
+        } else {
+            p.pinned_rooms.push(key.clone());
+            p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+        }
+    });
+}
+
+pub fn toggle_mute_room(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if let Some(pos) = p
+            .muted_rooms
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.muted_rooms.remove(pos);
+        } else {
+            p.muted_rooms.push(key);
+        }
+    });
+}
+
+/// Idempotently mute AND archive a conversation in a single persisted update.
+pub fn mute_and_archive_room(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if !p.muted_rooms.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            p.muted_rooms.push(key.clone());
+        }
+        if !p
+            .archived_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.archived_rooms.push(key.clone());
+        }
+        p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+    });
+}
+
+pub fn toggle_archive_room(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if let Some(pos) = p
+            .archived_rooms
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.archived_rooms.remove(pos);
+        } else {
+            p.archived_rooms.push(key.clone());
+            p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+        }
+    });
+}
+
+pub fn accept_message_request(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if !p
+            .accepted_requests
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.accepted_requests.push(key.clone());
+        }
+        p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+    });
+}
+
+pub fn set_auto_decrypt_known_media(enabled: bool) {
+    mutate_dm_prefs(|p| {
+        p.auto_decrypt_known_media = enabled;
+    });
+}
+
+fn recompute_all_conversation_unreads(our_hex: &str, read_map: &HashMap<String, u64>) {
+    let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
+    let convo_store = CONVERSATIONS.resolve();
+    let snapshot = convo_store.snapshot_entries();
+    let mut any_changed = false;
+    for (key, mut convo) in snapshot {
+        let next_unread = if active_key.as_deref() == Some(convo.pubkey.as_str()) {
+            0
+        } else {
+            let last_read = read_map.get(&convo.pubkey).copied().unwrap_or(0);
+            compute_unread_for_messages(&convo.messages, our_hex, last_read)
+        };
+        if convo.unread_count != next_unread {
+            convo.unread_count = next_unread;
+            convo_store.insert_entry(key, convo);
+            any_changed = true;
+        }
+    }
+    if any_changed {
+        bump_conversations_revision();
+    }
+}
+
+/// True when `DM_LAST_READ` has not yet been hydrated for this session.
+pub fn read_state_is_empty() -> bool {
+    DM_LAST_READ.resolve().snapshot_entries().is_empty()
+}
+
+/// Maximum future clock skew honored when advancing local read cursors (5 min).
+pub(super) const MAX_CURSOR_FUTURE_SKEW_SECS: u64 = 300;
+/// Messages timestamped further than 15 minutes in the future are ignored when
+/// computing unread badge counts so spoofed future rumors cannot pin an
+/// un-clearable unread badge after clamping read cursors.
+pub(super) const MAX_UNREAD_FUTURE_SKEW_SECS: u64 = 900;
+
+pub(super) fn clamp_read_cursor(now: u64, newest_ts: u64) -> u64 {
+    now.max(newest_ts.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS)))
+}
+
+pub(super) fn is_countable_unread_ts(msg_ts: u64, last_read: u64, now: u64) -> bool {
+    msg_ts > last_read && msg_ts <= now.saturating_add(MAX_UNREAD_FUTURE_SKEW_SECS)
+}
+
+pub(super) fn compute_unread_for_messages(
+    messages: &[ConversationMessage],
+    our_pubkey_hex: &str,
+    last_read: u64,
+) -> usize {
+    let now = crate::platform::timestamp::now_secs();
+    messages
+        .iter()
+        .filter(|m| {
+            !m.sender().to_hex().eq_ignore_ascii_case(our_pubkey_hex)
+                && is_countable_unread_ts(m.created_at().as_secs(), last_read, now)
+        })
+        .count()
+}
+
+/// Load persisted per-conversation last-read cursors and DM prefs for `pubkey_hex`,
+/// recomputing unread counts on any already-loaded conversations.
+pub fn load_read_state(pubkey_hex: &str) {
+    let loaded = crate::platform::storage::get::<HashMap<String, u64>>(
+        &read_state_storage_key(pubkey_hex),
+    )
+    .unwrap_or_default();
+    let read_store = DM_LAST_READ.resolve();
+    for (k, v) in &loaded {
+        let prev = read_store.peek_entry(k).unwrap_or(0);
+        if *v > prev {
+            read_store.insert_entry(k.clone(), *v);
+        }
+    }
+    if let Ok(local_prefs) =
+        crate::platform::storage::get::<DmPrefsData>(&dm_prefs_storage_key(pubkey_hex))
+    {
+        for (k, v) in &local_prefs.last_read {
+            let prev = read_store.peek_entry(k).unwrap_or(0);
+            if *v > prev {
+                read_store.insert_entry(k.clone(), *v);
+            }
+        }
+        // Only let in-memory `DM_PREFS` govern explicit room lists if remote
+        // `UserPrefsBlob` has already loaded; on cold boot `DM_PREFS` is still
+        // default-empty, so `local_prefs` must hydrate it rather than be wiped.
+        let current = DM_PREFS.peek().clone();
+        let merged = if prefs_blob_loaded() {
+            DmPrefsData::merge(&local_prefs, &current)
+        } else {
+            DmPrefsData::merge(&current, &local_prefs)
+        };
+        *DM_PREFS.write() = merged;
+    }
+    let snapshot = read_store.snapshot_entries();
+    recompute_all_conversation_unreads(&pubkey_hex.to_ascii_lowercase(), &snapshot);
+}
+
+/// Mark a single DM conversation read up to `max(now, newest_message_ts)`.
+pub fn mark_conversation_read(conversation_key: &str) {
+    let convo_store = CONVERSATIONS.resolve();
+    let newest_ts = convo_store
+        .peek_entry(conversation_key)
+        .and_then(|c| c.messages.last().map(|m| m.created_at().as_secs()))
+        .unwrap_or(0);
+    let cursor = clamp_read_cursor(crate::platform::timestamp::now_secs(), newest_ts);
+    let read_store = DM_LAST_READ.resolve();
+    let prev = read_store.peek_entry(conversation_key).unwrap_or(0);
+    let advanced = cursor > prev;
+    if advanced {
+        read_store.insert_entry(conversation_key.to_string(), cursor);
+    }
+    if let Some(mut convo) = convo_store.peek_entry(conversation_key)
+        && convo.unread_count != 0
+    {
+        convo.unread_count = 0;
+        convo_store.insert_entry(conversation_key.to_string(), convo);
+        bump_conversations_revision();
+    }
+    if advanced {
+        persist_read_state(&read_store.snapshot_entries());
+        maybe_sync_read_state_remote(false);
+    }
+}
+
+/// Mark all DM conversations and active MLS groups read.
+pub fn mark_all_conversations_read() {
+    let now = crate::platform::timestamp::now_secs();
+    let read_store = DM_LAST_READ.resolve();
+    {
+        let convo_store = CONVERSATIONS.resolve();
+        let snapshot = convo_store.snapshot_entries();
+        let mut any_changed = false;
+        for (key, mut convo) in snapshot {
+            let newest = convo
+                .messages
+                .last()
+                .map(|m| m.created_at().as_secs())
+                .unwrap_or(0);
+            let cursor = clamp_read_cursor(now, newest);
+            let prev = read_store.peek_entry(&key).unwrap_or(0);
+            if cursor > prev {
+                read_store.insert_entry(key.clone(), cursor);
+            }
+            if convo.unread_count != 0 {
+                convo.unread_count = 0;
+                convo_store.insert_entry(key, convo);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            bump_conversations_revision();
+        }
+    }
+    for group in crate::stores::social::marmot_store::MARMOT_GROUPS.peek().iter() {
+        let newest = crate::stores::social::marmot_store::peek_group_messages(
+            &group.mls_group_id_hex,
+        )
+        .last()
+        .map(|m| m.created_at)
+        .unwrap_or(0);
+        let cursor = clamp_read_cursor(now, newest);
+        let key = mls_read_key(&group.mls_group_id_hex);
+        let prev = read_store.peek_entry(&key).unwrap_or(0);
+        if cursor > prev {
+            read_store.insert_entry(key, cursor);
+        }
+    }
+    persist_read_state(&read_store.snapshot_entries());
+    maybe_sync_read_state_remote(true);
+}
+
+/// Mark a Marmot MLS group read up to `max(now, newest_message_ts)`.
+pub fn mark_mls_group_read(mls_group_id_hex: &str) {
+    let newest = crate::stores::social::marmot_store::peek_group_messages(mls_group_id_hex)
+        .last()
+        .map(|m| m.created_at)
+        .unwrap_or(0);
+    let cursor = clamp_read_cursor(crate::platform::timestamp::now_secs(), newest);
+    let key = mls_read_key(mls_group_id_hex);
+    let read_store = DM_LAST_READ.resolve();
+    let prev = read_store.peek_entry(&key).unwrap_or(0);
+    if cursor > prev {
+        read_store.insert_entry(key, cursor);
+        persist_read_state(&read_store.snapshot_entries());
+        maybe_sync_read_state_remote(false);
+    }
+}
+
+/// Unread message count for a single Marmot MLS group (O(1) per-group tracking).
+pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
+    let our_hex = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let key = mls_read_key(mls_group_id_hex);
+    let last_read = DM_LAST_READ
+        .resolve()
+        .get_tracked(&key)
+        .unwrap_or(0);
+    let now = crate::platform::timestamp::now_secs();
+    crate::stores::social::marmot_store::get_group_messages_tracked(mls_group_id_hex)
+        .iter()
+        .filter(|m| {
+            !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex)
+                && is_countable_unread_ts(m.created_at, last_read, now)
+        })
+        .count()
+}
+
+/// Total unread count across non-muted, non-archived DM conversations, pending
+/// MLS Welcomes, and unread MLS group messages. Drives navigation badges across
+/// desktop, tablet, and mobile shells.
+pub fn total_unread_count() -> usize {
+    let _rev = *CONVERSATIONS_REVISION.read();
+    let prefs = DM_PREFS.read();
+    let dm_unread: usize = CONVERSATIONS
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .filter(|c| {
+            !prefs
+                .muted_rooms
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&c.pubkey))
+                && !prefs
+                    .archived_rooms
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&c.pubkey))
+        })
+        .map(|c| c.unread_count)
+        .sum();
+    let pending_welcomes = crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+        .read()
+        .len();
+    let our_hex = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let read_store = DM_LAST_READ.resolve();
+    let groups = crate::stores::social::marmot_store::MARMOT_GROUPS.read();
+    let now = crate::platform::timestamp::now_secs();
+    let mls_unread: usize = groups
+        .iter()
+        .filter(|g| {
+            let rk = mls_read_key(&g.mls_group_id_hex);
+            !prefs
+                .muted_rooms
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&rk))
+                && !prefs
+                    .archived_rooms
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&rk))
+        })
+        .map(|group| {
+            let last_read = read_store
+                .get_tracked(&mls_read_key(&group.mls_group_id_hex))
+                .unwrap_or(0);
+            crate::stores::social::marmot_store::get_group_messages_tracked(
+                &group.mls_group_id_hex,
+            )
+            .iter()
+            .filter(|m| {
+                !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex)
+                    && is_countable_unread_ts(m.created_at, last_read, now)
+            })
+            .count()
+        })
+        .sum();
+    dm_unread
+        .saturating_add(pending_welcomes)
+        .saturating_add(mls_unread)
+}
+
+/// Normalize one or more comma/whitespace-separated recipient pubkeys (`npub1…`
+/// or 64-char hex) into the canonical sorted lowercase hex conversation key
+/// `(conversation_key, sorted_peer_hexes)` matching [`classify_nip17_conversation`].
+pub fn canonical_conversation_key(
+    raw: &str,
+    our_pubkey: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    let our_hex = our_pubkey.and_then(|pk| PublicKey::parse(pk).ok().map(|p| p.to_hex()));
+    let mut parsed: Vec<String> = Vec::new();
+    for token in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pk = PublicKey::parse(token)
+            .map_err(|e| format!("Invalid recipient pubkey '{}': {}", token, e))?;
+        let hex = pk.to_hex();
+        if !parsed.contains(&hex) {
+            parsed.push(hex);
+        }
+    }
+    if parsed.is_empty() {
+        return Err("At least one valid recipient pubkey is required".to_string());
+    }
+    let mut peers: Vec<String> = match our_hex {
+        Some(ref me) => {
+            let without_me: Vec<String> = parsed.iter().filter(|p| *p != me).cloned().collect();
+            if without_me.is_empty() {
+                vec![me.clone()]
+            } else {
+                without_me
+            }
+        }
+        None => parsed,
+    };
+    peers.sort();
+    peers.dedup();
+    let key = peers.join(",");
+    Ok((key, peers))
+}
+
+/// True once at least one DM sync has completed in this session.
+pub fn has_synced() -> bool {
+    LAST_DM_SYNC.resolve().data().peek().as_secs() > 0
+}
+
+/// Clear DM caches (called on logout/account switch)
+pub fn clear_caches() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        CONVERSATIONS.resolve().clear_entries();
+        *CONVERSATIONS_REVISION.write() = 0;
+        DECRYPTED_BY_PARTNER.resolve().clear_entries();
+        DM_DELIVERY_STATUS.resolve().clear_entries();
+        DM_LAST_READ.resolve().clear_entries();
+        DM_DRAFTS.resolve().clear_entries();
+    }
+    *LAST_DM_SYNC.resolve().data().write() = Timestamp::from(0);
+    *DM_OLDEST_WRAP_TS.write() = None;
+    *DM_HAS_MORE_HISTORY.write() = false;
+    DM_RELAY_HISTORY.write().clear();
+    *DM_PREFS.write() = DmPrefsData::default();
+    LAST_REMOTE_READ_SYNC_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+    clear_seen_dm_wraps();
+    *ACTIVE_DM_CONVERSATION.write() = None;
+    get_decrypt_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    get_gift_wrap_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    fn blank_record(expected_recipient_wraps: usize) -> DmDeliveryRecord {
+        DmDeliveryRecord {
+            status: DmDeliveryStatus::Sending,
+            relays: vec!["wss://inbox.example.com".to_string()],
+            conversation_key: "peer".to_string(),
+            content: "hi".to_string(),
+            reply_to: None,
+            subject: None,
+            expiration_secs: None,
+            rumor: None,
+            expected_recipient_wraps,
+            expected_wrap_ids: std::collections::HashSet::new(),
+            expected_self_wrap_id: None,
+            recipient_wrap_outcomes: HashMap::new(),
+            self_wrap_succeeded: None,
+            accepted_relays: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn self_wrap_alone_never_marks_recipient_dm_sent() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let session_gen = auth_store::session_generation();
+            let rid = EventId::from_byte_array([0x11; 32]);
+            DM_DELIVERY_STATUS
+                .resolve()
+                .insert_entry(rid, blank_record(2));
+
+            // Self-copy succeeds first -> MUST stay Sending!
+            record_wrap_delivery_outcome(
+                rid,
+                "self-wrap".to_string(),
+                false,
+                true,
+                vec!["wss://own.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Sending
+            );
+
+            // First recipient wrap succeeds -> still waiting on second recipient.
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-1".to_string(),
+                true,
+                true,
+                vec!["wss://bob.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Sending
+            );
+
+            // Second recipient wrap fails -> Partial { ok: 1, total: 2 }.
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-2".to_string(),
+                true,
+                false,
+                Vec::new(),
+                Some("timeout".to_string()),
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Partial { ok: 1, total: 2 }
+            );
+
+            // Second recipient succeeds on retry -> Sent!
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-2".to_string(),
+                true,
+                true,
+                vec!["wss://carol.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Sent { relay_count: 3 }
+            );
+            DM_DELIVERY_STATUS.resolve().clear_entries();
+        });
+    }
+
+    #[test]
+    fn dm_prefs_merge_is_monotonic_and_caps_at_250_rooms() {
+        let mut local_read = HashMap::new();
+        let mut remote_read = HashMap::new();
+        for i in 0..300u64 {
+            local_read.insert(format!("room-{i:03}"), 1000 + i);
+        }
+        remote_read.insert("room-010".to_string(), 9_999);
+        remote_read.insert("room-299".to_string(), 500); // older than local -> local must win
+
+        let local = DmPrefsData {
+            last_read: local_read,
+            ..Default::default()
+        };
+        let remote = DmPrefsData {
+            last_read: remote_read,
+            pinned_rooms: vec!["room-010".to_string()],
+            muted_rooms: vec!["room-020".to_string()],
+            archived_rooms: vec!["room-030".to_string()],
+            accepted_requests: vec!["room-040".to_string()],
+            auto_decrypt_known_media: false,
+        };
+        let merged = DmPrefsData::merge(&local, &remote);
+        assert_eq!(merged.last_read.len(), MAX_SYNCED_DM_READ_ROOMS);
+        assert_eq!(merged.last_read.get("room-010").copied(), Some(9_999));
+        assert_eq!(merged.last_read.get("room-299").copied(), Some(1_299));
+        assert_eq!(merged.pinned_rooms, vec!["room-010".to_string()]);
+        assert!(!merged.auto_decrypt_known_media);
+    }
+
+    #[test]
+    fn unreachable_group_peer_marks_delivery_partial_not_sent() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let session_gen = auth_store::session_generation();
+            let rid = EventId::from_byte_array([0x22; 32]);
+            let mut rec = blank_record(3);
+            rec.recipient_wrap_outcomes
+                .insert("unreachable-peer-3".to_string(), false);
+            DM_DELIVERY_STATUS.resolve().insert_entry(rid, rec);
+
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-1".to_string(),
+                true,
+                true,
+                vec!["wss://a.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-2".to_string(),
+                true,
+                true,
+                vec!["wss://b.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Partial { ok: 2, total: 3 }
+            );
+            DM_DELIVERY_STATUS.resolve().clear_entries();
+        });
+    }
+
+    #[test]
+    fn idempotent_mute_and_archive_never_toggles_off() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            *DM_PREFS.write() = DmPrefsData::default();
+            toggle_pin_room("room-a");
+            toggle_mute_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            mute_and_archive_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            assert!(is_room_archived_peek("room-a"));
+            assert!(!is_room_pinned("room-a"));
+            // Second call must remain idempotent and never toggle off.
+            mute_and_archive_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            assert!(is_room_archived_peek("room-a"));
+            *DM_PREFS.write() = DmPrefsData::default();
+        });
+    }
+}
+

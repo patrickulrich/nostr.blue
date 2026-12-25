@@ -24,12 +24,78 @@ pub fn LightningInvoicePanel(
 ) -> Element {
     let mut paying = use_signal(|| false);
     let has_webln = lightning::webln_available();
+
+    // Upfront cryptographic BOLT11 validation before rendering QR, Copy, Open in Wallet, or WebLN.
+    let validation_result = {
+        let exp_res = match expected_sats {
+            Some(sats) => crate::utils::bolt11::InvoiceExpectation::for_sats(sats),
+            None => Ok(crate::utils::bolt11::InvoiceExpectation::default()),
+        };
+        exp_res.and_then(|expected| crate::utils::bolt11::validate_invoice(&invoice, expected))
+    };
+    let decoded_invoice = match validation_result {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return rsx! {
+                div { class: "p-4 rounded-xl bg-destructive/10 border border-destructive/30 space-y-1.5 text-xs text-destructive",
+                    p { class: "font-semibold", "Refused to display invalid Lightning invoice" }
+                    p { "{reason}" }
+                }
+            };
+        }
+    };
+    let decoded_sats = decoded_invoice
+        .amount_milli_satoshis()
+        .map(|msat| msat / 1000);
+
     // One owned copy per handler.
     let invoice_for_webln = invoice.clone();
-    let invoice_for_wallet = invoice.clone();
+    #[cfg(feature = "external_payment_uris")]
+    let open_wallet_btn = {
+        let invoice_for_wallet = invoice.clone();
+        rsx! {
+            button {
+                class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition",
+                r#type: "button",
+                onclick: move |_| {
+                    let invoice = invoice_for_wallet.clone();
+                    spawn(async move {
+                        let exp_res = match expected_sats {
+                            Some(sats) => crate::utils::bolt11::InvoiceExpectation::for_sats(sats),
+                            None => Ok(crate::utils::bolt11::InvoiceExpectation::default()),
+                        };
+                        if let Err(reason) = exp_res.and_then(|expected| {
+                            crate::utils::bolt11::validate_invoice(&invoice, expected).map(|_| ())
+                        }) {
+                            log::warn!("Invoice check failed: {reason}");
+                            if let Some(on_failed) = on_failed {
+                                on_failed.call(format!("Invoice check failed: {reason}"));
+                            }
+                            return;
+                        }
+                        if let Err(error) = lightning::open_lightning_invoice(&invoice).await {
+                            log::warn!("{error}");
+                            if let Some(on_failed) = on_failed {
+                                on_failed.call(error);
+                            }
+                        }
+                    });
+                },
+                "Open in Wallet"
+            }
+        }
+    };
+    #[cfg(not(feature = "external_payment_uris"))]
+    let open_wallet_btn = rsx! {};
 
     rsx! {
         div { class: "space-y-4",
+            if let Some(sats) = decoded_sats {
+                div { class: "flex items-center justify-between px-3 py-2 rounded-lg bg-muted/60 text-xs",
+                    span { class: "text-muted-foreground", "Verified invoice amount" }
+                    span { class: "font-semibold text-foreground tabular-nums", "{sats} sats" }
+                }
+            }
             div { class: "flex justify-center bg-white p-4 rounded-lg",
                 QrCodeSvg {
                     value: invoice.clone(),
@@ -51,19 +117,20 @@ pub fn LightningInvoicePanel(
                             let invoice = invoice_for_webln.clone();
                             paying.set(true);
                             spawn(async move {
-                                if let Some(sats) = expected_sats {
-                                    let recheck = crate::utils::bolt11::InvoiceExpectation::for_sats(sats)
-                                        .and_then(|expected| {
-                                            crate::utils::bolt11::validate_invoice(&invoice, expected).map(|_| ())
-                                        });
-                                    if let Err(reason) = recheck {
-                                        log::warn!("Invoice check failed: {reason}");
-                                        if let Some(on_failed) = on_failed {
-                                            on_failed.call(format!("Invoice check failed: {reason}"));
-                                        }
-                                        paying.set(false);
-                                        return;
+                                let exp_res = match expected_sats {
+                                    Some(sats) => crate::utils::bolt11::InvoiceExpectation::for_sats(sats),
+                                    None => Ok(crate::utils::bolt11::InvoiceExpectation::default()),
+                                };
+                                let recheck = exp_res.and_then(|expected| {
+                                    crate::utils::bolt11::validate_invoice(&invoice, expected).map(|_| ())
+                                });
+                                if let Err(reason) = recheck {
+                                    log::warn!("Invoice check failed: {reason}");
+                                    if let Some(on_failed) = on_failed {
+                                        on_failed.call(format!("Invoice check failed: {reason}"));
                                     }
+                                    paying.set(false);
+                                    return;
                                 }
                                 match lightning::pay_webln(&invoice).await {
                                     Ok(()) => {
@@ -81,25 +148,17 @@ pub fn LightningInvoicePanel(
                                 paying.set(false);
                             });
                         },
-                        if *paying.read() { "Paying..." } else { "⚡ Pay with WebLN" }
+                        if *paying.read() {
+                            "Paying..."
+                        } else {
+                            span { class: "inline-flex items-center justify-center gap-1.5",
+                                crate::components::icons::ZapIcon { class: "w-4 h-4" }
+                                "Pay with WebLN"
+                            }
+                        }
                     }
                 }
-                button {
-                    class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition",
-                    r#type: "button",
-                    onclick: move |_| {
-                        let invoice = invoice_for_wallet.clone();
-                        spawn(async move {
-                            if let Err(error) = lightning::open_lightning_invoice(&invoice).await {
-                                log::warn!("{error}");
-                                if let Some(on_failed) = on_failed {
-                                    on_failed.call(error);
-                                }
-                            }
-                        });
-                    },
-                    "Open in Wallet"
-                }
+                {open_wallet_btn}
                 CopyButton {
                     value: invoice.clone(),
                     label: "Copy Invoice".to_string(),
@@ -110,7 +169,11 @@ pub fn LightningInvoicePanel(
             }
             if !has_webln {
                 p { class: "text-xs text-muted-foreground text-center",
-                    "💡 Install a WebLN wallet extension (like Alby) for one-click zaps"
+                    if cfg!(feature = "web") {
+                        "Install a WebLN wallet browser extension or connect NWC in Settings for one-click zaps."
+                    } else {
+                        "Connect an NWC wallet in Settings for one-click zaps, or copy/scan the invoice above."
+                    }
                 }
             }
         }

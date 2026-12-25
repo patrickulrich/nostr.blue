@@ -4,6 +4,7 @@
 //! Shows a URL field with an upload button that fills in the URL when uploaded.
 use super::media_uploader::MediaUploader;
 use super::modal::{Modal, ModalBody, ModalFooter, ModalHeader};
+use crate::components::icons::ImageAltIcon;
 use dioxus::prelude::*;
 #[derive(Props, Clone, PartialEq)]
 pub struct ArticleCoverUploaderProps {
@@ -110,8 +111,10 @@ pub fn ArticleCoverUploader(props: ArticleCoverUploaderProps) -> Element {
                             }
                         } else {
                             rsx! {
-                                div { class: "w-full h-48 flex flex-col items-center justify-center bg-muted text-muted-foreground",
-                                    span { class: "text-4xl mb-2", "🖼️" }
+                                div { class: "w-full h-48 flex flex-col items-center justify-center bg-muted text-muted-foreground gap-2",
+                                    div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center",
+                                        ImageAltIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                                    }
                                     p { class: "text-sm", "Image failed to load" }
                                     p { class: "text-xs text-muted-foreground truncate max-w-full px-4", "{current_url}" }
                                 }

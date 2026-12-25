@@ -1,14 +1,29 @@
+use super::catalog::SettingsCategory;
+use super::shell::SettingsShell;
+use crate::components::icons::{AlertTriangleIcon, XCircleIcon};
+use crate::components::{
+    SettingsCountBadge, SettingsSectionCard, SettingsTone, UserAvatar,
+};
 use crate::hooks::{use_nostr_resource, NostrResourceState};
 use crate::routes::Route;
 use crate::stores::{nostr_client, profiles};
-use crate::utils::truncate_pubkey;
+use crate::utils::format::{format_npub_short, truncate_pubkey};
 use dioxus::prelude::*;
+use nostr_sdk::prelude::{PublicKey, ToBech32};
 use std::collections::HashMap;
 
 #[derive(Clone, PartialEq)]
 struct BlocklistData {
     users: Vec<String>,
     profiles: HashMap<String, profiles::Profile>,
+}
+
+fn format_user_id_display(pubkey_hex: &str) -> String {
+    PublicKey::parse(pubkey_hex)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .map(|npub| format_npub_short(&npub))
+        .unwrap_or_else(|| truncate_pubkey(pubkey_hex))
 }
 
 #[component]
@@ -58,92 +73,101 @@ pub fn SettingsBlocklist() -> Element {
             }
         });
     };
+
+    let blocked_count = blocked_users.read().len();
+
     rsx! {
-        div { class: "max-w-2xl mx-auto px-4 py-6",
-            div { class: "mb-6",
-                Link {
-                    to: Route::Settings {},
-                    class: "text-sm text-primary hover:underline mb-4 inline-block",
-                    "← Back to Settings"
-                }
-                h1 { class: "text-2xl font-bold", "Blocked Users" }
-                p { class: "text-muted-foreground mt-2",
-                    "Users you've blocked won't appear in your feeds"
-                }
-            }
-            div { class: "bg-background border border-border rounded-lg shadow-xs",
+        SettingsShell {
+            active_category: SettingsCategory::TrustSafety,
+            page_title: "Blocked Users".to_string(),
+            page_subtitle: Some("Accounts hidden from your feeds, DMs, and notifications".to_string()),
+            back_to: Some(Route::SettingsSafety {}),
+
+            SettingsSectionCard {
+                title: "Blocked Accounts".to_string(),
+                description: Some("Users in your NIP-51 mute list are hidden across feeds, replies, DMs, and notification alerts.".to_string()),
+                protocol_tag: Some("NIP-51 · Kind 10000".to_string()),
+                icon: Some(rsx! { XCircleIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Destructive,
+                header_action: (blocked_count > 0).then(|| rsx! {
+                    SettingsCountBadge { count: blocked_count }
+                }),
+
                 match &*data.state().read() {
                     NostrResourceState::Initializing | NostrResourceState::Loading => rsx! {
-                        div { class: "p-8 text-center",
-                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto mb-4" }
-                            p { class: "text-muted-foreground", "Loading blocked users..." }
+                        div { class: "py-10 text-center space-y-3",
+                            div { class: "animate-spin rounded-full h-7 w-7 border-2 border-blue-500 border-t-transparent mx-auto" }
+                            p { class: "text-xs text-muted-foreground", "Loading blocked users..." }
                         }
                     },
                     NostrResourceState::AuthRequired => rsx! {
-                        div { class: "p-8 text-center",
-                            p { class: "text-muted-foreground", "Sign in required" }
+                        div { class: "py-10 text-center",
+                            p { class: "text-sm text-muted-foreground", "Sign in to view and manage your blocked accounts." }
                         }
                     },
                     NostrResourceState::Error(e) => rsx! {
-                        div { class: "p-8",
-                            div { class: "bg-red-500/10 border border-red-500/20 rounded-lg p-4 text-red-600",
-                                "{e}"
-                            }
+                        div { class: "p-3.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{e}" }
                         }
                     },
                     NostrResourceState::Loaded(_) if blocked_users.read().is_empty() => rsx! {
-                        div { class: "p-8 text-center",
-                            div { class: "text-4xl mb-4", "🚫" }
-                            h3 { class: "text-lg font-semibold mb-2", "No blocked users" }
-                            p { class: "text-muted-foreground", "Users you block will appear here" }
+                        div { class: "py-10 text-center space-y-2",
+                            div { class: "w-11 h-11 mx-auto rounded-2xl bg-muted flex items-center justify-center text-muted-foreground",
+                                XCircleIcon { class: "w-5 h-5".to_string() }
+                            }
+                            h3 { class: "text-sm font-semibold text-foreground", "No blocked users" }
+                            p { class: "text-xs text-muted-foreground",
+                                "Accounts you block from notes or profiles will appear here."
+                            }
                         }
                     },
                     NostrResourceState::Loaded(_) => rsx! {
-                        div { class: "divide-y divide-border",
+                        div { class: "divide-y divide-border/60 rounded-xl border border-border/60 overflow-hidden",
                             for pubkey in blocked_users.read().iter() {
-                                div {
-                                    key: "{pubkey}",
-                                    class: "p-4 flex items-center justify-between hover:bg-accent/50 transition",
-                                    div { class: "flex-1 min-w-0",
-                                        Link {
-                                            to: Route::AddressViewer {
-                                                address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
-                                            },
-                                            class: "hover:text-foreground hover:underline truncate block",
-                                            div { class: "font-semibold text-sm",
-                                                {
-                                                    user_profiles
-                                                        .read()
-                                                        .get(pubkey)
-                                                        .map(|p| p.get_display_name())
-                                                        .unwrap_or_else(|| truncate_pubkey(pubkey))
+                                {
+                                    let prof = user_profiles.read().get(pubkey).cloned();
+                                    let display_name = prof
+                                        .as_ref()
+                                        .map(|p| p.get_display_name())
+                                        .unwrap_or_else(|| truncate_pubkey(pubkey));
+                                    let picture = prof.and_then(|p| p.picture);
+                                    let npub_label = format_user_id_display(pubkey);
+                                    let pk_btn = pubkey.clone();
+                                    rsx! {
+                                        div {
+                                            key: "{pubkey}",
+                                            class: "p-3.5 flex items-center justify-between gap-3 bg-background hover:bg-accent/40 transition",
+                                            Link {
+                                                to: Route::AddressViewer {
+                                                    address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
+                                                },
+                                                class: "flex items-center gap-3 min-w-0 flex-1 group",
+                                                UserAvatar {
+                                                    picture,
+                                                    name: display_name.clone(),
+                                                    class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                                    alt: display_name.clone(),
+                                                    author_pubkey: Some(pubkey.clone()),
+                                                }
+                                                div { class: "min-w-0 flex-1",
+                                                    div { class: "text-sm font-semibold text-foreground group-hover:underline truncate",
+                                                        "{display_name}"
+                                                    }
+                                                    div { class: "font-mono text-xs text-muted-foreground truncate",
+                                                        "{npub_label}"
+                                                    }
                                                 }
                                             }
-                                            div { class: "font-mono text-xs text-muted-foreground",
-                                                if pubkey.len() > 40 {
-                                                    "{&pubkey[..16]}...{&pubkey[pubkey.len()-16..]}"
-                                                } else {
-                                                    "{pubkey}"
-                                                }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition shrink-0 cursor-pointer",
+                                                onclick: move |_| handle_unblock(pk_btn.clone()),
+                                                "Unblock"
                                             }
                                         }
                                     }
-                                    button {
-                                        class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition",
-                                        onclick: {
-                                            let pk = pubkey.clone();
-                                            move |_| handle_unblock(pk.clone())
-                                        },
-                                        "Unblock"
-                                    }
                                 }
-                            }
-                        }
-                        div { class: "p-4 bg-accent/30 text-sm text-muted-foreground text-center border-t border-border",
-                            {
-                                let count = blocked_users.read().len();
-                                let word = if count == 1 { "user" } else { "users" };
-                                format!("{} blocked {}", count, word)
                             }
                         }
                     },

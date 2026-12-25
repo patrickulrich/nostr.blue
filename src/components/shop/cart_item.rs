@@ -1,25 +1,27 @@
 //! CartItemCard component - displays an item in the shopping cart
 use super::{PriceDisplay, QuantitySelector};
-use crate::utils::nip99::CartItem;
+use crate::components::icons::ShoppingBagIcon;
+use crate::utils::nip99::{CartItem, ProductPrice};
 use dioxus::prelude::*;
+
 #[derive(Props, Clone, PartialEq)]
 pub struct CartItemCardProps {
     pub item: CartItem,
     pub on_quantity_change: EventHandler<(String, u32)>,
     pub on_remove: EventHandler<String>,
 }
+
 /// Cart item card with quantity controls
 #[component]
 pub fn CartItemCard(props: CartItemCardProps) -> Element {
     let item = &props.item;
     let product = &item.product;
     let image_url = product.images.first().map(|img| img.url.clone());
-    let price_sats = if product.price.is_sats() {
-        product.price.amount as u64
-    } else {
-        0
+    let line_price = ProductPrice {
+        amount: item.line_total(),
+        currency: product.price.currency.clone(),
+        frequency: product.price.frequency.clone(),
     };
-    let line_total = price_sats * item.quantity as u64;
     rsx! {
         div { class: "flex gap-4 p-4 bg-card border border-border rounded-lg",
             div { class: "w-20 h-20 shrink-0 bg-muted rounded overflow-hidden",
@@ -30,30 +32,26 @@ pub fn CartItemCard(props: CartItemCardProps) -> Element {
                         alt: "{product.title}",
                     }
                 } else {
-                    div { class: "w-full h-full flex items-center justify-center text-2xl",
-                        "📦"
+                    div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
+                        ShoppingBagIcon { class: "w-7 h-7" }
                     }
                 }
             }
             div { class: "flex-1 min-w-0",
                 h3 { class: "font-medium line-clamp-2 mb-1", "{product.title}" }
-                div { class: "text-sm text-muted-foreground mb-2",
-                    if price_sats > 0 {
-                        PriceDisplay { price_sats }
-                    } else {
-                        span { "{product.price.display()}" }
-                    }
-                    " each"
+                div { class: "text-sm text-muted-foreground mb-2 flex flex-wrap items-center gap-1.5",
+                    PriceDisplay { price: product.price.clone(), compact: true }
+                    span { "each" }
                     if let Some(stock) = product.stock {
                         if stock == 0 {
-                            span { class: "ml-2 text-destructive font-medium", "• Out of stock" }
+                            span { class: "text-destructive font-medium", "· Out of stock" }
                         } else if item.quantity >= stock {
-                            span { class: "ml-2 text-yellow-600 dark:text-yellow-500 font-medium",
-                                "• Max available"
+                            span { class: "text-yellow-600 dark:text-yellow-500 font-medium",
+                                "· Max available"
                             }
                         } else if stock <= 5 {
-                            span { class: "ml-2 text-yellow-600 dark:text-yellow-500",
-                                "• {stock} left"
+                            span { class: "text-yellow-600 dark:text-yellow-500",
+                                "· {stock} left"
                             }
                         }
                     }
@@ -69,7 +67,8 @@ pub fn CartItemCard(props: CartItemCardProps) -> Element {
                         },
                     }
                     button {
-                        class: "text-sm text-destructive hover:underline",
+                        r#type: "button",
+                        class: "text-sm text-destructive hover:underline cursor-pointer",
                         onclick: {
                             let naddr = product.naddr.clone();
                             let on_remove = props.on_remove;
@@ -80,11 +79,7 @@ pub fn CartItemCard(props: CartItemCardProps) -> Element {
                 }
             }
             div { class: "shrink-0 text-right",
-                if line_total > 0 {
-                    PriceDisplay { price_sats: line_total }
-                } else {
-                    span { class: "font-medium", "{item.line_total():.2} {product.price.currency}" }
-                }
+                PriceDisplay { price: line_price, compact: true }
             }
         }
     }

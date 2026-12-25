@@ -119,20 +119,20 @@ pub fn AttachmentDownloadButton(props: AttachmentDownloadButtonProps) -> Element
                     downloading.set(true);
                     match download_and_decrypt_attachment(&att, &key).await {
                         Ok(filename) => {
-                            let toast = dioxus_primitives::toast::consume_toast();
+                            let toast = nostrblue_ui::toast::consume_toast();
                             toast.info(
                                 "Downloaded".to_string(),
-                                dioxus_primitives::toast::ToastOptions::new()
+                                nostrblue_ui::toast::ToastOptions::new()
                                     .description(filename)
                                     .duration(std::time::Duration::from_secs(3)),
                             );
                         }
                         Err(e) => {
                             log::warn!("attachment download failed: {e}");
-                            let toast = dioxus_primitives::toast::consume_toast();
+                            let toast = nostrblue_ui::toast::consume_toast();
                             toast.error(
                                 "Download failed".to_string(),
-                                dioxus_primitives::toast::ToastOptions::new()
+                                nostrblue_ui::toast::ToastOptions::new()
                                     .description(e)
                                     .duration(std::time::Duration::from_secs(5)),
                             );

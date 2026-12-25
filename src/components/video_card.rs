@@ -1,484 +1,349 @@
-use crate::components::SensitiveGuard;
-use crate::components::UserAvatar;
-use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions};
-use crate::components::icons::{BookmarkIcon, MessageCircleIcon, PlayIcon, ZapIcon};
-use crate::components::{ReactionButton, ZapModal};
-use crate::hooks::{use_author_metadata, use_reaction};
-use crate::routes::Route;
-use crate::stores::bookmarks;
-use crate::stores::nostr_client::{get_client, HAS_SIGNER};
-use crate::stores::signer::SIGNER_INFO;
-use crate::utils::duration::format_duration_timecode_padded;
-use crate::utils::nip36;
-use crate::utils::truncate_pubkey;
-use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, Filter, Kind};
+//! Embedded inline NIP-71 video card used inside Home feeds, Search results,
+//! Notifications, Profile media/likes tabs, and rich `nostr:` mentions.
+//!
+//! Powered by the canonical [`parse_video_event`] parser and [`VideoSurface`]
+//! (`VideoSurfaceMode::InlineCard`, click-to-play so feeds stay fast and zero
+//! decoders spin up until interacted with).
 
-/// Skeleton loader for VideoCard - prevents layout shift during loading
+use crate::components::icons::{
+    BookmarkIcon, MessageCircleIcon, PlayIcon, Repeat2Icon, VideoIcon, ZapIcon,
+};
+use crate::components::video::{VideoPreloadMode, VideoSurface, VideoSurfaceMode};
+use crate::components::{
+    NoteFollowReportBanner, PinSaveButton, ReactionButton, ResilientImage, SensitiveGuard,
+    UserAvatar, WotAuthorCue, ZapModal,
+};
+use crate::hooks::{
+    get_global_interaction, use_author_metadata, use_reaction, UseGlobalInteraction,
+};
+use crate::routes::Route;
+use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::video_store::video_identity_key;
+use crate::stores::{bookmarks, profiles};
+use crate::utils::format::format_sats_compact;
+use crate::utils::nip36;
+use crate::utils::nips::nip19_urls::{profile_route_id, video_route_id};
+use crate::utils::time::to_human_datetime;
+use crate::utils::truncate_pubkey;
+use crate::utils::video_kinds::{
+    format_video_duration, is_vertical_video, parse_video_event, PlaybackPreference,
+};
+use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostr_sdk::prelude::Event;
+use nostrblue_protocol::media_placeholder::media_placeholder_data_url;
+
+/// Skeleton loader for [`VideoCard`] - prevents layout shift during loading.
 #[component]
 pub fn VideoCardSkeleton() -> Element {
     rsx! {
         div { class: "border-b border-border animate-pulse",
             div { class: "p-4 flex items-center gap-3",
-                div { class: "w-12 h-12 rounded-full bg-gray-300 dark:bg-gray-700" }
+                div { class: "w-11 h-11 rounded-full bg-muted" }
                 div { class: "flex-1 space-y-2",
-                    div { class: "h-4 bg-gray-300 dark:bg-gray-700 rounded w-1/4" }
-                    div { class: "h-3 bg-gray-300 dark:bg-gray-700 rounded w-1/6" }
+                    div { class: "h-4 bg-muted rounded w-1/4" }
+                    div { class: "h-3 bg-muted rounded w-1/6" }
                 }
             }
-            div { class: "relative bg-gray-300 dark:bg-gray-700 aspect-video" }
+            div { class: "relative bg-muted aspect-video" }
             div { class: "p-4 space-y-2",
-                div { class: "h-5 bg-gray-300 dark:bg-gray-700 rounded w-3/4" }
-                div { class: "h-4 bg-gray-300 dark:bg-gray-700 rounded w-full" }
-                div { class: "h-4 bg-gray-300 dark:bg-gray-700 rounded w-2/3" }
+                div { class: "h-5 bg-muted rounded w-3/4" }
+                div { class: "h-4 bg-muted rounded w-full" }
             }
             div { class: "px-4 pb-4 flex items-center gap-6",
-                for _ in 0..4 {
-                    div { class: "w-8 h-8 bg-gray-300 dark:bg-gray-700 rounded" }
+                for _ in 0..5 {
+                    div { class: "w-8 h-6 bg-muted rounded" }
                 }
             }
         }
     }
-}
-#[derive(Clone, Debug)]
-pub struct VideoMeta {
-    pub url: String,
-    pub mime_type: Option<String>,
-    pub duration: Option<f64>,
-    pub dim: Option<(u32, u32)>,
-    pub thumbnail: Option<String>,
-    pub blurhash: Option<String>,
-    pub fallback_urls: Vec<String>,
-}
-/// Parse imeta tags from NIP-71 video events
-pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
-    imeta_tags(event)
-        .filter_map(|tag| {
-            let mut video = VideoMeta {
-                url: String::new(),
-                mime_type: None,
-                duration: None,
-                dim: None,
-                thumbnail: None,
-                blurhash: None,
-                fallback_urls: Vec::new(),
-            };
-            for (key, value) in imeta_fields(tag) {
-                match key {
-                    "url" => video.url = value.to_string(),
-                    "m" => video.mime_type = Some(value.to_string()),
-                    "duration" => video.duration = value.parse().ok(),
-                    "dim" => video.dim = parse_dimensions(value).and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok())),
-                    "image" if video.thumbnail.is_none() => {
-                        video.thumbnail = Some(value.to_string());
-                    }
-                    "blurhash" => {
-                        video.blurhash = Some(value.to_string());
-                    }
-                    "fallback" => {
-                        video.fallback_urls.push(value.to_string());
-                    }
-                    _ => {}
-                }
-            }
-            (!video.url.is_empty()).then_some(video)
-        })
-        .collect()
-}
-
-fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
-    // The hash comes from the event's imeta tags (remote input): encode it as
-    // a JS string literal so it cannot break out of the script.
-    let hash = crate::platform::editor_dom::js_string_literal(hash);
-    format!(
-        r#"
-        return (function() {{
-            var Base83 = {{
-                chars: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$",
-                decode: function(str) {{
-                    var v = 0;
-                    for (var i = 0; i < str.length; i++) {{
-                        var c = this.chars.indexOf(str[i]);
-                        if (c === -1) return 0;
-                        v = v * 83 + c;
-                    }}
-                    return v;
-                }}
-            }};
-            function signPow(val, exp) {{ return Math.sign(val) * Math.pow(Math.abs(val), exp); }}
-            function sRGBToLinear(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }}
-            function tosRGB(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.0031308 ? Math.round(v * 12.92 * 255 + 0.5) : Math.round((1.055 * Math.pow(v, 1.0 / 2.4) - 0.055) * 255 + 0.5); }}
-            try {{
-                var size_flag = Base83.decode({hash}[0]);
-                var num_y = Math.floor(size_flag / 9) + 1;
-                var num_x = (size_flag % 9) + 1;
-                var quant_max_value = Base83.decode({hash}[1]);
-                var max_value = (quant_max_value + 1) / 166.0;
-                var colors = [];
-                for (var i = 0; i < num_x * num_y; i++) {{
-                    if (i === 0) {{
-                        var value = Base83.decode({hash}.substring(2, 6));
-                        colors.push([sRGBToLinear((value >> 16) / 255.0), sRGBToLinear(((value >> 8) & 255) / 255.0), sRGBToLinear((value & 255) / 255.0)]);
-                    }} else {{
-                        var value = Base83.decode({hash}.substring(4 + i * 2, 6 + i * 2));
-                        colors.push([
-                            signPow((Math.floor(value / (19 * 19)) - 9.0) / 9.0, 2.0) * max_value,
-                            signPow(((Math.floor(value / 19) % 19) - 9.0) / 9.0, 2.0) * max_value,
-                            signPow(((value % 19) - 9.0) / 9.0, 2.0) * max_value
-                        ]);
-                    }}
-                }}
-                var pixelsPerRow = [];
-                for (var y = 0; y < {height}; y++) {{
-                    for (var x = 0; x < {width}; x++) {{
-                        var r = 0, g = 0, b = 0;
-                        for (var j = 0; j < num_y; j++) {{
-                            for (var i = 0; i < num_x; i++) {{
-                                var basis = Math.cos((Math.PI * x * i) / {width}) * Math.cos((Math.PI * y * j) / {height});
-                                r += colors[i + j * num_x][0] * basis;
-                                g += colors[i + j * num_x][1] * basis;
-                                b += colors[i + j * num_x][2] * basis;
-                            }}
-                        }}
-                        pixelsPerRow.push(tosRGB(r), tosRGB(g), tosRGB(b));
-                    }}
-                }}
-                var c = document.createElement('canvas');
-                c.width = {width}; c.height = {height};
-                var ctx = c.getContext('2d');
-                var id = ctx.createImageData({width}, {height});
-                for (var i = 0, j = 0; i < pixelsPerRow.length; i += 3, j += 4) {{
-                    id.data[j] = pixelsPerRow[i];
-                    id.data[j + 1] = pixelsPerRow[i + 1];
-                    id.data[j + 2] = pixelsPerRow[i + 2];
-                    id.data[j + 3] = 255;
-                }}
-                ctx.putImageData(id, 0, 0);
-                return c.toDataURL('image/jpeg', 0.7);
-            }} catch(e) {{ return null; }}
-        }})()
-        "#
-    )
-}
-
-async fn eval_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
-    let js = blurhash_js(hash, width, height);
-    document::eval(&js)
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-}
-
-async fn eval_capture_frame(element_id: &str) -> Option<String> {
-    let js = crate::platform::dom::video_poster_frame_script(element_id);
-    document::eval(&js)
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-}
-
-/// Get the title from NIP-71 video events
-pub fn get_video_title(event: &Event) -> Option<String> {
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") {
-            return tag_vec.get(1).map(|s| s.to_string());
-        }
-    }
-    None
 }
 
 #[component]
 pub fn VideoCard(event: Event) -> Element {
-    let videos = parse_video_imeta_tags(&event);
-    let title = get_video_title(&event);
-    let description = &event.content;
-    let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_like = author_pubkey.clone();
-    let author_pubkey_display = author_pubkey.clone();
+    let toast = consume_toast();
+    let parsed = parse_video_event(&event, PlaybackPreference::Adaptive);
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
+
+    if parsed.playback_candidates.is_empty() {
+        return rsx! { div { class: "hidden" } };
+    }
+
+    let is_vertical = is_vertical_video(event.kind.as_u16());
+    let title = parsed.title.clone();
+    let description = parsed
+        .summary
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| parsed.description.clone());
+    let author_pubkey = event.pubkey.to_hex();
     let created_at = event.created_at;
-    let event_id = event.id.to_string();
-    let event_id_like = event_id.clone();
-    let event_id_bookmark = event_id.clone();
-    let event_id_memo = event_id.clone();
-    let event_id_counts = event_id.clone();
+    let event_id = event.id.to_hex();
+    let identity_key = video_identity_key(&event);
+    let watch_addr = video_route_id(&event, &[]);
+    let content_warning = nip36::get_content_warning(&event.tags);
+
+    let mut is_playing_inline = use_signal(|| false);
     let mut is_zapped = use_signal(|| false);
+    let mut is_reposted = use_signal(|| false);
+    let mut is_reposting = use_signal(|| false);
+    let mut repost_count = use_signal(|| 0usize);
     let mut is_bookmarking = use_signal(|| false);
-    let is_bookmarked = bookmarks::is_bookmarked(&event_id_memo);
+    let is_bookmarked =
+        bookmarks::is_bookmarked(&identity_key) || bookmarks::is_bookmarked(&event_id);
     let has_signer = *HAS_SIGNER.read();
-    let reaction = use_reaction(event_id_like.clone(), author_pubkey_for_like.clone(), None);
+    let reaction = use_reaction(event_id.clone(), author_pubkey.clone(), None);
     let mut reply_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
     let author_metadata = use_author_metadata(author_pubkey.clone());
     let mut show_zap_modal = use_signal(|| false);
-    let content_warning = nip36::get_content_warning(&event.tags);
-    if videos.is_empty() {
-        return rsx! {
-            div { class: "hidden" }
-        };
-    }
-    let first_video = &videos[0];
-    use_effect(use_reactive(&event_id_counts, move |event_id_for_counts| {
-        spawn(async move {
-            let client = match get_client() {
-                Some(c) => c,
-                None => return,
-            };
-            let event_id_parsed = match nostr::event::EventId::from_hex(&event_id_for_counts) {
-                Ok(id) => id,
-                Err(_) => return,
-            };
-            let interaction_filter = Filter::new()
-                .kinds(vec![Kind::TextNote, Kind::Comment])
-                .event(event_id_parsed)
-                .limit(500);
-            let upper_e_tag = nostr::filter::SingleLetterTag::UPPERCASE_E;
-            let nip22_filter = Filter::new()
-                .kind(Kind::Comment)
-                .custom_tag(upper_e_tag, event_id_for_counts.clone())
-                .limit(500);
-            // One multi-filter REQ instead of two round-trips (NIP-01 query
-            // efficiency: combine related kinds in one filter list).
-            let mut all_reply_ids = std::collections::HashSet::new();
-            if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
-                &client,
-                crate::stores::nostr_client::FetchTarget::Auto(vec![
-                    interaction_filter,
-                    nip22_filter,
-                ]),
-                crate::stores::nostr_client::FetchProfile::Ui,
-            )
-            .await
-            {
-                for event in events.iter() {
-                    all_reply_ids.insert(event.id);
-                }
+
+    let event_id_for_global = event_id.clone();
+    use_effect(use_reactive(&event_id, move |eid| {
+        if let Some(counts) = get_global_interaction(&eid) {
+            reply_count.set(counts.replies);
+            repost_count.set(counts.reposts);
+            zap_amount_sats.set(counts.zap_amount_sats);
+            if let Some(v) = counts.user_zapped {
+                is_zapped.set(v);
             }
-            reply_count.set(all_reply_ids.len());
-            let zap_filter = Filter::new()
-                .kind(Kind::ZapReceipt)
-                .event(event_id_parsed)
-                .limit(500);
-            if let Ok(zaps) = crate::stores::nostr_client::fetch_with_client(
-                &client,
-                crate::stores::nostr_client::FetchTarget::Auto(vec![zap_filter]),
-                crate::stores::nostr_client::FetchProfile::Ui,
-            )
-            .await
-            {
-                // Receipts are remote input: the amount and the zapper are
-                // only taken from a receipt that verifies (invoice matches
-                // its zap request, signed by the recipient's LNURL provider
-                // — see `utils::nips::nip57_verify`). Resolve the recipients'
-                // provider keys first so they verify in this pass.
-                crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
-                let current_user_pubkey = SIGNER_INFO
-                    .read()
-                    .as_ref()
-                    .map(|info| info.public_key.clone());
-                let mut user_has_zapped = false;
-                let total_sats: u64 = zaps
-                    .iter()
-                    .filter_map(|zap_event| {
-                        crate::services::aggregation::verified_zap(
-                            zap_event,
-                            Some(&event_id_parsed),
-                        )
-                    })
-                    .map(|zap| {
-                        if zap.sender.is_some_and(|sender| {
-                            current_user_pubkey.as_deref() == Some(sender.to_string().as_str())
-                        }) {
-                            user_has_zapped = true;
-                        }
-                        zap.amount_sats()
-                    })
-                    .sum();
-                zap_amount_sats.set(total_sats);
-                is_zapped.set(user_has_zapped);
+            if let Some(v) = counts.user_reposted {
+                is_reposted.set(v);
             }
-        });
-    }));
-    let handle_bookmark = move |_| {
-        if *is_bookmarking.read() || !has_signer {
-            return;
         }
-        let event_id_clone = event_id_bookmark.clone();
-        let currently_bookmarked = bookmarks::is_bookmarked(&event_id_clone);
-        is_bookmarking.set(true);
-        spawn(async move {
-            let result = if currently_bookmarked {
-                bookmarks::unbookmark_event(event_id_clone).await
-            } else {
-                bookmarks::bookmark_event(event_id_clone).await
-            };
-            match result {
-                Ok(_) => {
-                    log::info!("Bookmark toggled successfully");
-                }
-                Err(e) => {
-                    log::error!("Failed to toggle bookmark: {}", e);
-                }
+    }));
+
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
+
+    let handle_bookmark = {
+        let target = identity_key.clone();
+        move |_| {
+            if *is_bookmarking.peek() || !has_signer {
+                return;
             }
-            is_bookmarking.set(false);
-        });
-    };
-    let author_name = if let Some(ref metadata) = *author_metadata.read() {
-        metadata
-            .display_name
-            .clone()
-            .or_else(|| metadata.name.clone())
-            .unwrap_or_else(|| truncate_pubkey(&author_pubkey_display))
-    } else {
-        truncate_pubkey(&author_pubkey_display)
-    };
-    let author_picture = author_metadata
-        .read()
-        .as_ref()
-        .and_then(|m| m.picture.clone());
-    let formatted_duration = first_video
-        .duration
-        .map(|d| format_duration_timecode_padded(d as u64));
-    let video_src = if first_video.thumbnail.is_none() {
-        format!("{}#t=0.1", first_video.url)
-    } else {
-        first_video.url.clone()
-    };
-    let has_thumbnail = first_video.thumbnail.is_some();
-    let video_element_id = format!("vc-{}", crate::utils::format::safe_slice(&event_id, 8));
-    let blurhash_str = first_video.blurhash.clone();
-    let mut captured_poster: Signal<Option<String>> = use_signal(|| None);
-    let video_element_id_for_capture = video_element_id.clone();
-    let has_no_thumbnail = !has_thumbnail;
-    use_effect(move || {
-        if let Some(ref bh) = blurhash_str {
-            let bh = bh.clone();
+            let target_ref = target.clone();
+            let currently_bookmarked = is_bookmarked;
+            is_bookmarking.set(true);
             spawn(async move {
-                if let Some(data_url) = eval_blurhash(&bh, 32, 32).await {
-                    captured_poster.set(Some(data_url));
+                let result = if currently_bookmarked {
+                    bookmarks::unbookmark_event(target_ref).await
+                } else {
+                    bookmarks::bookmark_event(target_ref).await
+                };
+                match result {
+                    Ok(_) => toast.success(
+                        if currently_bookmarked {
+                            "Removed bookmark".to_string()
+                        } else {
+                            "Bookmarked video".to_string()
+                        },
+                        ToastOptions::new(),
+                    ),
+                    Err(e) => toast.error(e, ToastOptions::new()),
                 }
+                is_bookmarking.set(false);
             });
         }
-    });
-    use_effect(move || {
-        if !has_no_thumbnail || captured_poster.read().is_some() {
-            return;
-        }
-        let vid = video_element_id_for_capture.clone();
-        spawn(async move {
-            crate::platform::timer::sleep_ms(1500).await;
-            if let Some(data_url) = eval_capture_frame(&vid).await {
-                captured_poster.set(Some(data_url));
+    };
+
+    let handle_repost = {
+        let ev = event.clone();
+        move |_| {
+            if !has_signer {
+                toast.info("Sign in to repost videos".to_string(), ToastOptions::new());
+                return;
             }
-        });
-    });
-    let effective_poster = first_video
-        .thumbnail
-        .clone()
-        .or_else(|| captured_poster.read().clone());
-    let show_play_overlay = !has_thumbnail && captured_poster.read().is_none();
+            if *is_reposting.peek() || *is_reposted.peek() {
+                return;
+            }
+            is_reposting.set(true);
+            is_reposted.set(true);
+            repost_count.with_mut(|c| *c = c.saturating_add(1));
+            let ev_pub = ev.clone();
+            spawn(async move {
+                match nostr_client::publish_repost_for_event_tracked(&ev_pub, None).await {
+                    Ok(_) => toast.success("Reposted video".to_string(), ToastOptions::new()),
+                    Err(e) => {
+                        is_reposted.set(false);
+                        repost_count.with_mut(|c| *c = c.saturating_sub(1));
+                        toast.error(e, ToastOptions::new());
+                    }
+                }
+                is_reposting.set(false);
+            });
+        }
+    };
+
+    let author_name = author_metadata
+        .read()
+        .as_ref()
+        .and_then(profiles::display_name_or_name)
+        .unwrap_or_else(|| truncate_pubkey(&author_pubkey));
+    let author_picture = author_metadata.read().as_ref().and_then(|m| m.picture.clone());
+    let formatted_duration = parsed.duration_secs.and_then(format_video_duration);
+    let placeholder_bg =
+        media_placeholder_data_url(parsed.thumbhash.as_deref(), parsed.blurhash.as_deref(), 24, 24);
+    let video_dom_id = format!("vc-{}", crate::utils::format::safe_slice(&event_id, 10));
+
+    let media_frame_class = if is_vertical {
+        "relative bg-black mx-auto max-w-[360px] aspect-[9/16] max-h-[560px] rounded-xl overflow-hidden"
+    } else {
+        "relative bg-black w-full aspect-video max-h-[560px] overflow-hidden"
+    };
+
     rsx! {
-        div { class: "border-b border-border hover:bg-accent/5 transition",
-            div { class: "p-4 flex items-center gap-3",
+        UseGlobalInteraction { event_id: event_id_for_global }
+        article { class: "border-b border-border hover:bg-accent/5 transition",
+            div { class: "px-4 pt-3.5 pb-2.5 flex items-center gap-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
+                        address: profile_route_id(&author_pubkey),
                     },
-                    class: "flex items-center gap-3 flex-1",
+                    class: "flex items-center gap-2.5 flex-1 min-w-0",
                     UserAvatar {
                         picture: author_picture.clone(),
                         name: author_name.clone(),
-                        class: "w-12 h-12 rounded-full".to_string(),
-                        disc_class: "bg-blue-600 text-white font-bold".to_string(),
+                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                        author_pubkey: Some(author_pubkey.clone()),
                     }
-                    div { class: "flex-1",
-                        div { class: "font-semibold", "{author_name}" }
-                        div { class: "text-sm text-muted-foreground",
-                            "{crate::utils::time::to_human_datetime(created_at)}"
+                    div { class: "flex-1 min-w-0",
+                        div { class: "font-semibold text-sm flex items-center gap-1.5 truncate",
+                            span { class: "truncate", "{author_name}" }
+                            WotAuthorCue { author_pubkey: author_pubkey.clone() }
+                        }
+                        div { class: "text-xs text-muted-foreground",
+                            "{to_human_datetime(created_at)}"
                         }
                     }
                 }
+                if is_vertical {
+                    Link {
+                        to: Route::AddressViewer { address: watch_addr.clone() },
+                        class: "text-[11px] font-semibold px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary/20 transition shrink-0",
+                        "Short"
+                    }
+                }
             }
-            {
-                rsx! {
-                    SensitiveGuard {
-                        reason: content_warning.clone(),
 
-                        div { class: "relative bg-black",
-                            if let Some(ref bg) = *captured_poster.read() {
-                                img {
-                                    src: "{bg}",
-                                    class: "absolute inset-0 w-full h-full object-contain",
-                                }
+            div { class: "px-4",
+                NoteFollowReportBanner { event_id: event_id.clone() }
+            }
+
+            SensitiveGuard {
+                reason: content_warning.clone(),
+                div { class: if is_vertical { "px-4" } else { "" },
+                    div { class: "{media_frame_class}",
+                        if *is_playing_inline.read() {
+                            VideoSurface {
+                                video_dom_id: video_dom_id.clone(),
+                                parsed: parsed.clone(),
+                                identity_key: identity_key.clone(),
+                                active: true,
+                                preload_mode: VideoPreloadMode::Active,
+                                mode: VideoSurfaceMode::InlineCard,
+                                muted: false,
+                                loop_video: is_vertical,
+                                native_controls: true,
+                                smart_aspect_fit: is_vertical,
                             }
-                            video {
-                                id: "{video_element_id}",
-                                class: "w-full max-h-[600px] object-contain relative z-10",
-                                controls: true,
-                                preload: "metadata",
-                                poster: effective_poster.as_deref(),
-                                source {
-                                    src: "{video_src}",
-                                    r#type: first_video.mime_type.as_deref().unwrap_or("video/mp4"),
+                        } else {
+                            button {
+                                r#type: "button",
+                                aria_label: "Play video",
+                                class: "relative w-full h-full block group cursor-pointer text-left",
+                                onclick: move |_| is_playing_inline.set(true),
+                                if let Some(ref bg) = placeholder_bg {
+                                    img {
+                                        src: "{bg}",
+                                        alt: "",
+                                        class: "absolute inset-0 w-full h-full object-cover scale-105 blur-md opacity-80",
+                                    }
                                 }
-                                for fallback_url in &first_video.fallback_urls {
-                                    source { src: "{fallback_url}" }
+                                if let Some(ref thumb) = parsed.thumbnail {
+                                    ResilientImage {
+                                        url: thumb.clone(),
+                                        alt: parsed.display_title(),
+                                        class: "relative z-[1] w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200".to_string(),
+                                    }
+                                } else {
+                                    div { class: "relative z-[1] w-full h-full flex items-center justify-center bg-gradient-to-br from-zinc-900 via-zinc-800 to-zinc-900",
+                                        VideoIcon { class: "w-12 h-12 text-zinc-500".to_string() }
+                                    }
                                 }
-                                "Your browser does not support the video tag."
-                            }
-                            if let Some(dur) = &formatted_duration {
-                                div { class: "absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded z-20",
-                                    "{dur}"
+                                div { class: "absolute inset-0 z-[2] bg-black/20 group-hover:bg-black/30 transition flex items-center justify-center",
+                                    div { class: "w-14 h-14 rounded-full bg-black/65 group-hover:bg-primary/90 text-white backdrop-blur-sm flex items-center justify-center shadow-lg transition",
+                                        PlayIcon { class: "w-7 h-7 ml-0.5".to_string(), filled: true }
+                                    }
                                 }
-                            }
-                            if show_play_overlay {
-                                div { class: "absolute inset-0 flex items-center justify-center pointer-events-none z-20",
-                                    div { class: "w-16 h-16 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center",
-                                        PlayIcon { class: "w-8 h-8 text-white ml-1" }
+                                if let Some(ref dur) = formatted_duration {
+                                    span { class: "absolute bottom-2.5 right-2.5 z-[3] bg-black/80 text-white text-xs font-semibold px-2 py-0.5 rounded tabular-nums",
+                                        "{dur}"
                                     }
                                 }
                             }
                         }
-
                     }
                 }
             }
-            {
-                rsx! {
-                    SensitiveGuard {
-                        reason: content_warning.clone(),
 
-                        div { class: "p-4",
-                            if let Some(title_text) = &title {
-                                h3 { class: "font-bold text-lg mb-2", "{title_text}" }
-                            }
-                            if !description.is_empty() {
-                                p { class: "text-sm whitespace-pre-wrap", "{description}" }
-                            }
+            SensitiveGuard {
+                reason: content_warning.clone(),
+                div { class: "px-4 pt-3 pb-2",
+                    if let Some(ref title_text) = title {
+                        Link {
+                            to: Route::AddressViewer { address: watch_addr.clone() },
+                            class: "block hover:text-primary transition",
+                            h3 { class: "font-bold text-base leading-snug mb-1", "{title_text}" }
                         }
-
+                    }
+                    if !description.is_empty() {
+                        p { class: "text-sm text-muted-foreground whitespace-pre-wrap line-clamp-3",
+                            "{description}"
+                        }
                     }
                 }
             }
-            div { class: "px-4 pb-4 flex items-center gap-6 text-muted-foreground",
+
+            div { class: "px-4 pb-3.5 pt-1 flex items-center gap-5 text-muted-foreground",
                 Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&event_id, Some(&author_pubkey), Some(event.kind)),
-                    },
-                    class: "flex items-center gap-2 hover:text-blue-500 transition",
-                    MessageCircleIcon { class: "w-5 h-5" }
+                    to: Route::AddressViewer { address: watch_addr },
+                    class: "inline-flex items-center gap-1.5 hover:text-primary transition",
+                    MessageCircleIcon { class: "w-5 h-5".to_string(), filled: false }
                     if *reply_count.read() > 0 {
-                        span { class: "text-sm", "{reply_count.read()}" }
+                        span { class: "text-xs tabular-nums", "{reply_count.read()}" }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    aria_label: "Repost video",
+                    class: if *is_reposted.read() {
+                        "inline-flex items-center gap-1.5 text-emerald-500 transition cursor-pointer"
+                    } else {
+                        "inline-flex items-center gap-1.5 hover:text-emerald-500 transition cursor-pointer"
+                    },
+                    disabled: *is_reposting.read() || !has_signer,
+                    onclick: handle_repost,
+                    Repeat2Icon { class: "w-5 h-5".to_string() }
+                    if *repost_count.read() > 0 {
+                        span { class: "text-xs tabular-nums", "{repost_count.read()}" }
                     }
                 }
                 ReactionButton {
                     reaction: reaction.clone(),
                     has_signer,
                     icon_class: "w-5 h-5".to_string(),
-                    count_class: "text-sm".to_string(),
+                    count_class: "text-xs".to_string(),
                 }
                 button {
-                    class: if *is_zapped.read() { "flex items-center gap-2 text-yellow-500 transition" } else { "flex items-center gap-2 hover:text-yellow-500 transition" },
+                    r#type: "button",
+                    aria_label: "Zap video",
+                    class: if *is_zapped.read() {
+                        "inline-flex items-center gap-1.5 text-amber-500 transition cursor-pointer"
+                    } else {
+                        "inline-flex items-center gap-1.5 hover:text-amber-500 transition cursor-pointer"
+                    },
                     disabled: !has_signer,
                     onclick: move |_| show_zap_modal.set(true),
                     ZapIcon {
@@ -486,17 +351,49 @@ pub fn VideoCard(event: Event) -> Element {
                         filled: *is_zapped.read(),
                     }
                     if *zap_amount_sats.read() > 0 {
-                        span { class: "text-sm", "{zap_amount_sats.read()}" }
+                        span { class: "text-xs tabular-nums", "{format_sats_compact(*zap_amount_sats.read())}" }
                     }
                 }
-                button {
-                    class: if is_bookmarked { "flex items-center gap-2 text-blue-500 hover:text-blue-600 transition" } else { "flex items-center gap-2 hover:text-blue-500 transition" },
-                    disabled: *is_bookmarking.read() || !has_signer,
-                    onclick: handle_bookmark,
-                    BookmarkIcon { class: "w-5 h-5", filled: is_bookmarked }
+                div { class: "ml-auto flex items-center gap-2",
+                    {
+                        let pin_ref = if identity_key.contains(':') {
+                            crate::stores::pin_boards_store::PinReference::Coordinate {
+                                address: identity_key.clone(),
+                                relay_hint: None,
+                            }
+                        } else {
+                            crate::stores::pin_boards_store::PinReference::Event {
+                                id: event_id.clone(),
+                                relay_hint: None,
+                            }
+                        };
+                        rsx! {
+                            PinSaveButton {
+                                content_type: crate::stores::pin_boards_store::PinContentType::Video,
+                                reference: pin_ref,
+                                title: title.clone(),
+                                image: parsed.thumbnail.clone(),
+                                label: Some("Save to Board".to_string()),
+                                icon_only: true,
+                            }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        aria_label: if is_bookmarked { "Remove bookmark" } else { "Bookmark video" },
+                        class: if is_bookmarked {
+                            "inline-flex items-center gap-1.5 text-primary transition cursor-pointer"
+                        } else {
+                            "inline-flex items-center gap-1.5 hover:text-primary transition cursor-pointer"
+                        },
+                        disabled: *is_bookmarking.read() || !has_signer,
+                        onclick: handle_bookmark,
+                        BookmarkIcon { class: "w-5 h-5".to_string(), filled: is_bookmarked }
+                    }
                 }
             }
         }
+
         if *show_zap_modal.read() {
             ZapModal {
                 recipient_pubkey: author_pubkey.clone(),
@@ -504,6 +401,10 @@ pub fn VideoCard(event: Event) -> Element {
                 lud16: author_metadata.read().as_ref().and_then(|m| m.lud16.clone()),
                 lud06: author_metadata.read().as_ref().and_then(|m| m.lud06.clone()),
                 event_id: Some(event_id.clone()),
+                zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(
+                    event.tags.as_slice(),
+                ),
                 on_close: move |_| {
                     show_zap_modal.set(false);
                 },

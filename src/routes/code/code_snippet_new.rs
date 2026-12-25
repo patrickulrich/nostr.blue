@@ -1,13 +1,19 @@
 //! New Code Snippet Page
 //!
-//! Create a new NIP-C0 code snippet (Kind 1337).
-use crate::components::icons;
+//! Create a new NIP-C0 code snippet (Kind 1337) with live syntax-highlighted preview,
+//! `ComposerTagChips` dependencies, and `NostrPublishOptionsBar`.
+use crate::components::code::CodeFileViewer;
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerTagChips,
+    ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, SegmentedOption,
+};
+use crate::components::icons::{ChevronDownIcon, ChevronUpIcon};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::services::git_hosting::publish_snippet;
-use crate::stores::auth_store;
+use crate::services::git_hosting::publish_snippet_with_tags;
+use crate::stores::create_menu_store::CreateAction;
 use dioxus::prelude::*;
-use crate::components::ApiAuthRequiredState;
-/// Popular programming languages for the dropdown
+
 const LANGUAGES: &[(&str, &str)] = &[
     ("rust", "Rust"),
     ("javascript", "JavaScript"),
@@ -33,32 +39,41 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("markdown", "Markdown"),
     ("other", "Other"),
 ];
-/// New code snippet page component
+
 #[component]
 pub fn CodeSnippetNew() -> Element {
-    let auth = auth_store::AUTH_STATE.read();
     let nav = use_navigator();
     let mut code = use_signal(String::new);
     let mut language = use_signal(|| "rust".to_string());
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);
     let mut extension = use_signal(String::new);
-    let mut dependencies = use_signal(String::new);
+    let dependencies = use_signal(Vec::<String>::new);
     let mut license = use_signal(String::new);
     let mut repo_url = use_signal(String::new);
+    let mut editor_mode = use_signal(|| "write".to_string());
+    let nostr_opts = use_signal(NostrOptionsState::default);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
     let mut show_advanced = use_signal(|| false);
-    if !auth.is_authenticated {
-        return rsx! {
-ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to create code snippets.".to_string()),
-                back_to: Some(Route::CodeSnippets {}),
-                back_label: "← Back to Snippets".to_string(),
-            }
-        };
-    }
-    let handle_submit = move |_| {
+
+    let content_hash = use_memo(move || {
+        let c = code.read();
+        let l = language.read();
+        let n = name.read();
+        let d = description.read();
+        let e = extension.read();
+        let dep = dependencies.read().join(",");
+        let lic = license.read();
+        let r = repo_url.read();
+        calculate_multi_hash(&[&c, &l, &n, &d, &e, &dep, &lic, &r])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
+    let handle_submit = use_callback(move |_: ()| {
+        if *is_publishing.peek() {
+            return;
+        }
         let code_val = code.read().clone();
         let lang_val = language.read().clone();
         let name_val = name.read().clone();
@@ -67,6 +82,7 @@ ApiAuthRequiredState {
         let deps_val = dependencies.read().clone();
         let license_val = license.read().clone();
         let repo_val = repo_url.read().clone();
+        let opts_tags = nostr_opts.read().to_publish_options().to_nostr_tags();
         spawn(async move {
             if code_val.trim().is_empty() {
                 error_message.set(Some("Please enter some code".to_string()));
@@ -74,51 +90,33 @@ ApiAuthRequiredState {
             }
             is_publishing.set(true);
             error_message.set(None);
-            let deps_list: Vec<&str> = if deps_val.is_empty() {
-                vec![]
-            } else {
-                deps_val.split(',').map(|s| s.trim()).collect()
-            };
-            match publish_snippet(
+            let deps_list: Vec<&str> = deps_val
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            match publish_snippet_with_tags(
                 &code_val,
-                if lang_val.is_empty() {
-                    None
-                } else {
-                    Some(lang_val.as_str())
-                },
-                if name_val.is_empty() {
-                    None
-                } else {
-                    Some(name_val.as_str())
-                },
-                if ext_val.is_empty() {
-                    None
-                } else {
-                    Some(ext_val.as_str())
-                },
-                if desc_val.is_empty() {
-                    None
-                } else {
-                    Some(desc_val.as_str())
-                },
+                (!lang_val.is_empty()).then_some(lang_val.as_str()),
+                (!name_val.trim().is_empty()).then_some(name_val.trim()),
+                (!ext_val.trim().is_empty()).then_some(ext_val.trim()),
+                (!desc_val.trim().is_empty()).then_some(desc_val.trim()),
                 None,
-                if license_val.is_empty() {
-                    None
-                } else {
-                    Some(license_val.as_str())
-                },
+                (!license_val.trim().is_empty()).then_some(license_val.trim()),
                 &deps_list,
-                if repo_val.is_empty() {
-                    None
-                } else {
-                    Some(repo_val.as_str())
-                },
+                (!repo_val.trim().is_empty()).then_some(repo_val.trim()),
+                &opts_tags,
             )
             .await
             {
                 Ok(event_id) => {
-                    nav.push(Route::CodeSnippetDetail {
-                        note_id: event_id.to_hex(),
+                    unsaved.mark_saved(*content_hash.peek());
+                    nav.push(Route::AddressViewer {
+                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(
+                            &event_id.to_hex(),
+                            None,
+                            Some(nostr_sdk::prelude::Kind::CodeSnippet),
+                        ),
                     });
                 }
                 Err(e) => {
@@ -127,201 +125,179 @@ ApiAuthRequiredState {
                 }
             }
         });
-    };
-    rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::CodeSnippets {},
-                            class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
-                            "New Snippet"
-                        }
-                    }
-                    button {
-                        class: "px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                        disabled: *is_publishing.read(),
-                        onclick: handle_submit,
-                        if *is_publishing.read() {
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                            "Publishing..."
-                        } else {
-                            "Publish"
-                        }
-                    }
-                }
+    });
+
+    let can_submit = !*is_publishing.read() && !code.read().trim().is_empty();
+    let preview_filename = {
+        let n = name.read().trim().to_string();
+        if !n.is_empty() {
+            n
+        } else {
+            let ext = extension.read().trim().to_string();
+            if !ext.is_empty() {
+                format!("snippet.{ext}")
+            } else {
+                format!("snippet.{}", language.read())
             }
-            div { class: "p-4 space-y-6",
-                if let Some(error) = error_message.read().as_ref() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{error}"
-                    }
-                }
-                div { class: "p-4 bg-green-500/10 rounded-lg border border-green-500/20",
-                    div { class: "flex items-start gap-3",
-                        div { class: "w-8 h-8 rounded-lg bg-green-500/20 flex items-center justify-center shrink-0",
-                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-green-500".to_string() }
-                        }
-                        div {
-                            p { class: "text-sm",
-                                span { class: "font-medium", "NIP-C0 Code Snippet" }
-                                span { class: "text-muted-foreground",
-                                    " - Your snippet will be published as a Kind 1337 event. It will be publicly visible and can be shared via nostr: links."
-                                }
+        }
+    };
+    let preview_tags = {
+        let mut tags = vec![vec!["l".to_string(), language.read().clone()]];
+        if !name.read().trim().is_empty() {
+            tags.push(vec!["name".to_string(), name.read().trim().to_string()]);
+        }
+        for dep in dependencies.read().iter() {
+            tags.push(vec!["dep".to_string(), dep.clone()]);
+        }
+        tags
+    };
+
+    rsx! {
+        ComposerShell {
+            action: Some(CreateAction::CodeSnippet),
+            title: "New Snippet".to_string(),
+            subtitle: Some("NIP-C0 Kind 1337 · Public code snippet".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::CodeSnippets {}),
+            submit_label: "Publish".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_submit,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            ComposerCard {
+                title: Some("Snippet Details".to_string()),
+                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
+                    ComposerField { label: "Language".to_string(),
+                        select {
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            value: "{language}",
+                            onchange: move |e| language.set(e.value()),
+                            for (value, label) in LANGUAGES.iter() {
+                                option { key: "{value}", value: "{value}", "{label}" }
                             }
                         }
                     }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Language" }
-                    select {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        value: "{language}",
-                        onchange: move |e| language.set(e.value()),
-                        for (value , label) in LANGUAGES.iter() {
-                            option { value: "{value}", "{label}" }
+                    ComposerField { label: "Name (optional)".to_string(),
+                        input {
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            r#type: "text",
+                            placeholder: "e.g., hello_world.rs",
+                            value: "{name}",
+                            oninput: move |e| name.set(e.value()),
                         }
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Name "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
+                ComposerField { label: "Description (optional)".to_string(),
                     input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "e.g., hello_world.rs",
-                        value: "{name}",
-                        oninput: move |e| name.set(e.value()),
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Description "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
-                    input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                         r#type: "text",
                         placeholder: "A brief description of what this code does",
                         value: "{description}",
                         oninput: move |e| description.set(e.value()),
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Code "
-                        span { class: "text-destructive", "*" }
-                    }
-                    textarea {
-                        class: "w-full h-64 px-3 py-2 bg-muted rounded-lg text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary resize-y",
-                        placeholder: "Paste or type your code here...",
-                        value: "{code}",
-                        oninput: move |e| code.set(e.value()),
-                    }
-                    p { class: "text-xs text-muted-foreground mt-1",
-                        "Tip: You can paste formatted code from your editor"
+                ComposerField {
+                    label: "Code".to_string(),
+                    required: true,
+                    helper: Some("Switch to Preview to check pure-Rust syntax highlighting before publishing.".to_string()),
+                    div { class: "space-y-2.5",
+                        ComposerSegmentedControl {
+                            options: vec![
+                                SegmentedOption::new("write", "Write"),
+                                SegmentedOption::new("preview", "Highlight Preview"),
+                            ],
+                            value: editor_mode.read().clone(),
+                            on_change: move |v| editor_mode.set(v),
+                        }
+                        if *editor_mode.read() == "write" {
+                            textarea {
+                                class: "w-full h-64 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                                placeholder: "Paste or type your code here...",
+                                value: "{code}",
+                                oninput: move |e| code.set(e.value()),
+                            }
+                        } else if code.read().trim().is_empty() {
+                            div { class: "min-h-48 p-4 bg-background border border-border rounded-xl text-sm text-muted-foreground italic",
+                                "Enter some code to preview syntax highlighting."
+                            }
+                        } else {
+                            CodeFileViewer {
+                                content: code.read().clone(),
+                                filename: preview_filename,
+                                language_override: Some(language.read().clone()),
+                            }
+                        }
                     }
                 }
-                {
-                    let is_advanced = *show_advanced.read();
-                    rsx! {
-                        button {
-                            class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition",
-                            onclick: move |_| show_advanced.set(!is_advanced),
-                            svg {
-                                "aria-hidden": "true",
-                                class: if is_advanced { "w-4 h-4 transform rotate-90 transition" } else { "w-4 h-4 transition" },
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "9 18 15 12 9 6" }
-                            }
-                            "Advanced Options"
-                        }
+            }
+
+            div { class: "rounded-2xl bg-card border border-border overflow-hidden",
+                button {
+                    r#type: "button",
+                    class: "w-full px-5 py-3.5 flex items-center justify-between text-sm font-semibold hover:bg-accent/50 transition cursor-pointer",
+                    onclick: move |_| show_advanced.toggle(),
+                    span { "Advanced Options (Extension, Dependencies, License, Repo)" }
+                    if *show_advanced.read() {
+                        ChevronUpIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                    } else {
+                        ChevronDownIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                     }
                 }
                 if *show_advanced.read() {
-                    div { class: "space-y-4 pl-4 border-l-2 border-border",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "File Extension" }
-                            input {
-                                class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "e.g., rs, js, py",
-                                value: "{extension}",
-                                oninput: move |e| extension.set(e.value()),
+                    div { class: "px-5 pb-5 pt-3 border-t border-border space-y-4",
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
+                            ComposerField { label: "File Extension".to_string(),
+                                input {
+                                    class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    r#type: "text",
+                                    placeholder: "e.g., rs, js, py",
+                                    value: "{extension}",
+                                    oninput: move |e| extension.set(e.value()),
+                                }
+                            }
+                            ComposerField { label: "License".to_string(),
+                                input {
+                                    class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    r#type: "text",
+                                    placeholder: "e.g., MIT, Apache-2.0",
+                                    value: "{license}",
+                                    oninput: move |e| license.set(e.value()),
+                                }
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Dependencies" }
-                            input {
-                                class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "e.g., tokio, serde",
-                                value: "{dependencies}",
-                                oninput: move |e| dependencies.set(e.value()),
-                            }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Comma-separated list of required packages"
+                        ComposerField {
+                            label: "Dependencies".to_string(),
+                            helper: Some("Add required crates or packages as chips.".to_string()),
+                            ComposerTagChips {
+                                tags: dependencies,
+                                placeholder: "tokio, serde, nostr-sdk…".to_string(),
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "License" }
+                        ComposerField {
+                            label: "Repository URL".to_string(),
+                            helper: Some("Link to the full repository if this snippet is part of a larger project.".to_string()),
                             input {
-                                class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "e.g., MIT, Apache-2.0, GPL-3.0",
-                                value: "{license}",
-                                oninput: move |e| license.set(e.value()),
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Repository URL" }
-                            input {
-                                class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                                 r#type: "url",
-                                placeholder: "https://github.com/user/repo",
+                                placeholder: "https://example.com/user/repo",
                                 value: "{repo_url}",
                                 oninput: move |e| repo_url.set(e.value()),
-                            }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Link to the full repository if this snippet is part of a larger project"
                             }
                         }
                     }
                 }
+            }
+
+            NostrPublishOptionsBar {
+                state: nostr_opts,
+                caps: NostrOptionsCaps::CODE,
+                event_kind: 1337,
+                preview_tags,
+                disabled: *is_publishing.read(),
             }
         }
     }

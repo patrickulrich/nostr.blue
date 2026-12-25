@@ -1,142 +1,229 @@
-//! Shop Collection - View a product collection (NIP-99 Kind 30405)
+//! Shop Collection Viewer (NIP-99 Kind 30405) with Mutual-Acknowledgment Verification.
+
+use crate::components::icons::{CheckCircleIcon, ShoppingBagIcon};
 use crate::components::shop::{ProductCard, ProductCardSkeleton};
+use crate::components::{ResilientImage, WotAuthorCue};
+use crate::hooks::use_stale_guard;
+use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
-use crate::stores::shop_store::{fetch_collection_by_naddr, fetch_collection_products};
+use crate::stores::{nostr_client, profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductCollection};
 use dioxus::prelude::*;
-/// Collection detail page
+use nostr::prelude::ToBech32;
+use nostrblue_protocol::nip99_commerce::verify_collection_products;
+use std::collections::HashMap;
+
 #[component]
 pub fn ShopCollectionViewer(naddr: String) -> Element {
     let mut collection = use_signal(|| None::<ProductCollection>);
     let mut products = use_signal(Vec::<Product>::new);
     let mut loading = use_signal(|| true);
+    let mut products_loading = use_signal(|| false);
+    let mut show_unverified = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut products_error = use_signal(|| None::<String>);
-    let naddr_clone = naddr.clone();
-    use_effect(move || {
-        let naddr = naddr_clone.clone();
+    let load_guard = use_stale_guard();
+
+    use_effect(use_reactive(&naddr, move |naddr| {
+        if !*nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
+        let stamp = load_guard.bump();
+        collection.set(None);
+        products.set(Vec::new());
+        loading.set(true);
+        products_loading.set(false);
+        error.set(None);
+
         spawn(async move {
-            loading.set(true);
-            error.set(None);
-            products_error.set(None);
-            match fetch_collection_by_naddr(&naddr).await {
+            crate::services::btc_price::ensure_prices_fresh().await;
+            match shop_store::fetch_collection_by_naddr(&naddr).await {
                 Ok(Some(c)) => {
-                    match fetch_collection_products(&c).await {
-                        Ok(p) => products.set(p),
-                        Err(e) => {
-                            log::error!("Failed to fetch collection products: {}", e);
-                            products_error.set(Some(e));
-                        }
+                    if load_guard.is_stale(stamp) {
+                        return;
                     }
-                    collection.set(Some(c));
+                    let pk = c.pubkey.clone();
+                    collection.set(Some(c.clone()));
+                    loading.set(false);
+                    products_loading.set(true);
+                    let (prod_res, _) = futures::join!(
+                        shop_store::fetch_collection_products(&c),
+                        profiles::fetch_profile(pk)
+                    );
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if let Ok(p) = prod_res {
+                        products.set(p);
+                    }
+                    products_loading.set(false);
                 }
-                Ok(None) => error.set(Some("Collection not found".to_string())),
-                Err(e) => error.set(Some(e)),
+                Ok(None) => {
+                    if !load_guard.is_stale(stamp) {
+                        error.set(Some("Collection not found".to_string()));
+                        loading.set(false);
+                    }
+                }
+                Err(e) => {
+                    if !load_guard.is_stale(stamp) {
+                        error.set(Some(e));
+                        loading.set(false);
+                    }
+                }
             }
-            loading.set(false);
         });
-    });
+    }));
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.push(Route::ShopHome {});
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1",
-                        if let Some(c) = collection.read().as_ref() {
-                            "{c.title}"
-                        } else {
-                            "Collection"
-                        }
-                    }
-                }
-            }
-            div { class: "max-w-6xl mx-auto p-4",
+        div { class: "min-h-screen bg-background pb-24",
+            ShopHeader { active_tab: ShopHubTab::Collections }
+
+            div { class: "max-w-6xl mx-auto px-4 py-6 space-y-6",
                 if *loading.read() {
-                    div { class: "space-y-6",
-                        div { class: "h-8 bg-muted rounded w-1/3 animate-pulse" }
-                        div { class: "h-4 bg-muted rounded w-2/3 animate-pulse" }
-                        div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 mt-8",
-                            for i in 0..8 {
-                                ProductCardSkeleton { key: "{i}" }
+                    div { class: "space-y-4 animate-pulse",
+                        div { class: "h-48 rounded-2xl bg-muted/60" }
+                        div { class: "grid grid-cols-2 sm:grid-cols-4 gap-4",
+                            for i in 0..4 {
+                                ProductCardSkeleton { key: "cs-{i}" }
                             }
                         }
                     }
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "😢" }
-                        h2 { class: "text-xl font-semibold mb-2", "Failed to load collection" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| {
-                                let nav = navigator();
-                                nav.push(Route::ShopHome {});
+                } else if let Some(ref err) = *error.read() {
+                    div { class: "rounded-2xl border border-border bg-card p-12 text-center space-y-3",
+                        ShoppingBagIcon { class: "w-10 h-10 text-muted-foreground/50 mx-auto" }
+                        p { class: "text-sm font-semibold text-foreground", "{err}" }
+                        Link {
+                            to: Route::ShopCollections {},
+                            class: "inline-flex px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground",
+                            "All Collections"
+                        }
+                    }
+                } else if let Some(col) = collection.read().clone() {
+                    {
+                        let prof = profiles::get_profile_tracked(&col.pubkey);
+                        let author_name = prof
+                            .as_ref()
+                            .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| truncate_pubkey(&col.pubkey));
+                        let author_npub = nostr::key::PublicKey::from_hex(&col.pubkey)
+                            .ok()
+                            .and_then(|pk| pk.to_bech32().ok())
+                            .unwrap_or_else(|| col.pubkey.clone());
+
+                        let by_coord: HashMap<String, Product> = products
+                            .read()
+                            .iter()
+                            .map(|p| (p.coordinate.clone(), p.clone()))
+                            .collect();
+                        let split = verify_collection_products(
+                            &col.coordinate,
+                            &col.pubkey,
+                            &col.products,
+                            |coord| {
+                                by_coord
+                                    .get(coord)
+                                    .map(|p| (p.pubkey.clone(), p.collections.clone()))
                             },
-                            "Go Back"
-                        }
-                    }
-                } else if let Some(col) = collection.read().as_ref() {
-                    div { class: "space-y-6",
-                        div { class: "space-y-2",
-                            h1 { class: "text-2xl md:text-3xl font-bold", "{col.title}" }
-                            if let Some(desc) = &col.description {
-                                p { class: "text-muted-foreground", "{desc}" }
-                            }
-                            div { class: "flex items-center gap-4 text-sm text-muted-foreground",
-                                span { "{products.read().len()} products" }
-                                span { "by {truncate_pubkey(&col.pubkey)}" }
-                            }
-                        }
-                        if let Some(image) = &col.image {
-                            div { class: "aspect-[3/1] bg-muted rounded-lg overflow-hidden",
-                                img {
-                                    src: "{image}",
-                                    class: "w-full h-full object-cover",
-                                    loading: "lazy",
+                        );
+                        let verified_products: Vec<Product> = split
+                            .verified_coordinates
+                            .iter()
+                            .filter_map(|c| by_coord.get(c).cloned())
+                            .collect();
+                        let unverified_products: Vec<Product> = split
+                            .unverified_coordinates
+                            .iter()
+                            .filter_map(|c| by_coord.get(c).cloned())
+                            .collect();
+
+                        rsx! {
+                            section { class: "rounded-3xl border border-border/80 bg-card overflow-hidden",
+                                if let Some(ref img) = col.image {
+                                    div { class: "aspect-[3/1] bg-muted/40 overflow-hidden",
+                                        ResilientImage {
+                                            url: img.clone(),
+                                            alt: col.title.clone(),
+                                            class: "w-full h-full object-cover".to_string(),
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if let Some(err) = products_error.read().as_ref() {
-                            div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 mb-4",
-                                "Failed to load products: {err}"
-                            }
-                        }
-                        if products.read().is_empty() && products_error.read().is_none() {
-                            div { class: "text-center py-12 bg-muted/50 rounded-lg",
-                                div { class: "text-6xl mb-4", "📦" }
-                                h2 { class: "text-lg font-semibold mb-2", "No products yet" }
-                                p { class: "text-muted-foreground",
-                                    "This collection doesn't have any products."
-                                }
-                            }
-                        } else if !products.read().is_empty() {
-                            div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                                for product in products.read().iter() {
-                                    ProductCard {
-                                        key: "{product.naddr}",
-                                        product: product.clone(),
-                                        show_add_to_cart: true,
+                                div { class: "p-5 space-y-2.5",
+                                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                                        h1 { class: "text-xl sm:text-2xl font-bold text-foreground",
+                                            "{col.title}"
+                                        }
+                                        span { class: "inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                            CheckCircleIcon { class: "w-3.5 h-3.5" }
+                                            "{verified_products.len()} verified items"
+                                        }
+                                    }
+                                    if let Some(ref desc) = col.description.as_ref().or(col.summary.as_ref()) {
+                                        p { class: "text-sm text-muted-foreground max-w-2xl", "{desc}" }
+                                    }
+                                    div { class: "flex items-center gap-2 text-xs text-muted-foreground pt-1",
+                                        span { "Curated by" }
+                                        Link {
+                                            to: Route::ShopStorefront { npub: author_npub },
+                                            class: "font-semibold text-foreground hover:text-primary transition inline-flex items-center gap-1",
+                                            "{author_name}"
+                                            WotAuthorCue { author_pubkey: col.pubkey.clone() }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                } else {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "📚" }
-                        h2 { class: "text-xl font-semibold mb-2", "Collection not found" }
-                        Link {
-                            to: Route::ShopHome {},
-                            class: "text-blue-500 hover:underline",
-                            "Browse products"
+
+                            if *products_loading.read() {
+                                div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                                    for i in 0..4 {
+                                        ProductCardSkeleton { key: "cpl-{i}" }
+                                    }
+                                }
+                            } else if verified_products.is_empty() && unverified_products.is_empty() {
+                                div { class: "rounded-2xl border border-border bg-card p-10 text-center text-sm text-muted-foreground",
+                                    "No items could be loaded for this collection yet."
+                                }
+                            } else {
+                                if !verified_products.is_empty() {
+                                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                                        for prod in verified_products.iter() {
+                                            ProductCard {
+                                                key: "vc-{prod.naddr}",
+                                                product: prod.clone(),
+                                                show_merchant: true,
+                                                show_quick_add: true,
+                                            }
+                                        }
+                                    }
+                                }
+                                if !unverified_products.is_empty() {
+                                    div { class: "pt-4 border-t border-border/60 space-y-3",
+                                        div { class: "flex items-center justify-between gap-2 text-xs text-muted-foreground",
+                                            span {
+                                                "{unverified_products.len()} third-party listing(s) in this collection haven't mutually acknowledged inclusion."
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "text-primary font-semibold hover:underline cursor-pointer",
+                                                onclick: move |_| show_unverified.with_mut(|v| *v = !*v),
+                                                if *show_unverified.read() { "Hide" } else { "Show anyway" }
+                                            }
+                                        }
+                                        if *show_unverified.read() {
+                                            div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 opacity-85",
+                                                for prod in unverified_products.iter() {
+                                                    ProductCard {
+                                                        key: "uc-{prod.naddr}",
+                                                        product: prod.clone(),
+                                                        show_merchant: true,
+                                                        show_quick_add: true,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

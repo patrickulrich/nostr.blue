@@ -2,14 +2,11 @@
 //!
 //! Types and utilities for publishing static websites from Blossom assets.
 //! Supports both root sites (kind 15128) and named sites (kind 35128).
-#![allow(dead_code)]
 use nostr_sdk::prelude::*;
-use num_bigint::BigUint;
 
 pub const KIND_NSITE_ROOT: u16 = 15128;
 pub const KIND_NSITE_NAMED: u16 = 35128;
 pub const MAX_DTAG_LEN: usize = 13;
-pub const MIN_DTAG_LEN: usize = 1;
 
 pub const DEFAULT_GATEWAY: &str = "https://nsite.lol";
 
@@ -42,77 +39,37 @@ impl SiteManifest {
         self.paths.len()
     }
 
-    pub fn has_entry_file(&self) -> bool {
-        self.paths.iter().any(|(p, _)| {
-            let normalized = p.trim_start_matches('/').to_lowercase();
-            normalized == "index.html" || normalized == "404.html" || normalized == "index.md"
-        })
-    }
-
     pub fn site_url(&self, gateway: &str) -> String {
         build_nsite_url(gateway, &self.pubkey, self.d_tag.as_deref())
     }
 }
 
 pub fn parse_manifest(event: &Event) -> SiteManifest {
-    let mut d_tag = None;
-    let mut paths = Vec::new();
-    let mut servers = Vec::new();
-    let mut title = None;
-    let mut description = None;
-    let mut source = None;
-    let mut relays = Vec::new();
-
-    for tag in event.tags.iter() {
-        // 0.44 TagStandard::Identifier/Title/Description/Relays — the 0.45
-        // SDK dropped these; match the raw tag kinds instead.
-        if let Ok(Nip01Tag::Identifier(d)) = Nip01Tag::try_from(tag) {
-            d_tag = Some(d.clone());
-        }
-        match tag.kind() {
-            "title" => title = tag.content().map(|s| s.to_string()),
-            "description" => description = tag.content().map(|s| s.to_string()),
-            // 0.44 required every entry to be a valid RelayUrl; keep that
-            // behavior by skipping the tag when any URL fails to parse.
-            "relays" => {
-                if let Ok(rs) = tag
-                    .as_slice()
-                    .iter()
-                    .skip(1)
-                    .map(|r| nostr::types::url::RelayUrl::parse(r.as_str()))
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    relays = rs.iter().map(|r| r.to_string()).collect();
-                }
-            }
-            _ => {}
-        }
-
-        let kind = tag.kind();
-        if kind == "path" {
-            let slice = tag.as_slice();
-            if slice.len() >= 3 {
-                paths.push((slice[1].clone(), slice[2].clone()));
-            }
-        } else if kind == "server" {
-            if let Some(s) = tag.content() {
-                servers.push(s.to_string());
-            }
-        } else if kind == "source" {
-            if let Some(s) = tag.content() {
-                source = Some(s.to_string());
-            }
-        }
+    // Delegate to the canonical NIP-5A codec in `nostrblue_protocol::nsite` so
+    // path normalization, hash validation, and aggregate `x`-tag handling stay
+    // unified across the entire codebase.
+    if let Some(canonical) = nostrblue_protocol::nsite::parse_manifest_event(event) {
+        return SiteManifest {
+            d_tag: canonical.d_tag,
+            paths: canonical.paths,
+            servers: canonical.servers,
+            title: canonical.title,
+            description: canonical.description,
+            source: canonical.source,
+            relays: canonical.relays,
+            created_at: canonical.created_at,
+            pubkey: canonical.pubkey,
+            event_id: Some(event.id),
+        };
     }
-
     SiteManifest {
-        d_tag,
-        paths,
-        servers,
-        title,
-        description,
-        source,
-        relays,
+        d_tag: None,
+        paths: Vec::new(),
+        servers: Vec::new(),
+        title: None,
+        description: None,
+        source: None,
+        relays: Vec::new(),
         created_at: event.created_at.as_secs(),
         pubkey: event.pubkey.to_hex(),
         event_id: Some(event.id),
@@ -128,77 +85,50 @@ pub fn build_manifest_tags(
     source: Option<&str>,
     relays: &[String],
 ) -> Vec<Tag> {
-    let mut tags = Vec::new();
-
-    if let Some(d) = d_tag {
-        tags.push(Tag::identifier(d.to_string()));
-    }
-
-    for (path, hash) in paths {
-        tags.push(Tag::custom("path",
-            vec![path.clone(), hash.clone()],
-        ));
-    }
-
-    for server in servers {
-        tags.push(Tag::custom("server",
-            vec![server.clone()],
-        ));
-    }
-
-    if let Some(t) = title {
-        tags.push(Tag::custom("title", vec![t.to_string()]));
-    }
-
-    if let Some(d) = description {
-        tags.push(Tag::custom("description",
-            vec![d.to_string()],
-        ));
-    }
-
-    if let Some(s) = source {
-        tags.push(Tag::custom("source",
-            vec![s.to_string()],
-        ));
-    }
-
-    for relay in relays {
-        tags.push(Tag::custom("relay",
-            vec![relay.clone()],
-        ));
-    }
-
-    tags
+    let kind = if d_tag.is_some_and(|d| !d.trim().is_empty()) {
+        KIND_NSITE_NAMED
+    } else {
+        KIND_NSITE_ROOT
+    };
+    nostrblue_protocol::nsite::build_nsite_manifest_tags(
+        kind,
+        d_tag,
+        paths,
+        servers,
+        title,
+        description,
+        source,
+        relays,
+        &[],
+        &[],
+        &[],
+    )
 }
 
 pub fn pubkey_hex_to_base36(hex: &str) -> String {
-    let h = hex.trim().to_lowercase();
-    if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+    let h = hex.trim();
+    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return String::new();
     }
 
-    let n = BigUint::parse_bytes(h.as_bytes(), 16).unwrap_or(BigUint::ZERO);
-    if n == BigUint::ZERO {
-        return "0".repeat(50);
+    let Ok(mut bytes) = hex::decode(h) else {
+        return String::new();
+    };
+
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut digits = [b'0'; 50];
+    // 2^256 - 1 < 36^50 (~6.53e77), so every 32-byte pubkey fits in 50 base-36 digits.
+    for slot in digits.iter_mut().rev() {
+        let mut rem: u16 = 0;
+        for byte in &mut bytes {
+            let acc = (rem << 8) | u16::from(*byte);
+            *byte = (acc / 36) as u8;
+            rem = acc % 36;
+        }
+        *slot = ALPHABET[rem as usize];
     }
 
-    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
-    let base = BigUint::from(36u32);
-    let mut n = n;
-    let mut out = String::new();
-
-    while n > BigUint::ZERO {
-        let digits = (&n % &base).to_u32_digits();
-        let rem = if digits.is_empty() { 0 } else { digits[0] as usize };
-        out.insert(0, alphabet.chars().nth(rem).unwrap_or('0'));
-        n /= &base;
-    }
-
-    if out.len() < 50 {
-        out = "0".repeat(50 - out.len()) + &out;
-    }
-
-    out
+    String::from_utf8(digits.to_vec()).expect("base36 alphabet is ASCII")
 }
 
 pub fn build_nsite_url(gateway: &str, pubkey: &str, d_tag: Option<&str>) -> String {
@@ -271,7 +201,7 @@ const RESERVED_SLUGS: &[&str] = &[
     "wallet", "billing", "invoice", "lnurl", "nwc", "login", "signin", "signup", "logout", "oauth",
     "auth", "verify", "secure", "support", "help", "info", "contact", "donate", "abuse", "legal",
     "terms", "privacy", "security", "update", "download", "install", "ns", "mx", "dmarc", "pages",
-    "gittr", "nostr", "bridge", "relay", "well-known", "localhost",
+    "nostr", "bridge", "relay", "well-known", "localhost",
 ];
 
 pub fn is_reserved_slug(d_tag: &str) -> bool {
@@ -356,75 +286,8 @@ pub fn is_static_file(path: &str) -> bool {
             return false;
         }
     }
-    let ext = normalized.rsplit('.').next().unwrap_or("");
-    STATIC_EXTENSIONS.contains(&ext)
-}
-
-pub fn has_pages_entry_file(files: &[crate::services::git_types::FileEntry]) -> bool {
-    if files.is_empty() {
-        return false;
-    }
-    files.iter().any(|f| {
-        let p = f
-            .path
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .trim()
-            .to_lowercase();
-        if p.is_empty() || p.contains('/') {
-            return false;
-        }
-        p == "index.html" || p == "404.html" || p == "index.md"
-    })
-}
-
-pub const PAGES_README_BEGIN: &str = "<!-- pages:begin -->";
-pub const PAGES_README_END: &str = "<!-- pages:end -->";
-
-pub fn build_pages_readme_block(site_url: &str, d_tag: &str) -> String {
-    format!(
-        "\n\n{begin}\n## Static Pages\n\n**Live site** (`{d_tag}`): {url}\n\nPublished on relays per [NIP-5A](https://github.com/nostr-protocol/nips/blob/master/5A.md).\n{end}\n",
-        begin = PAGES_README_BEGIN,
-        end = PAGES_README_END,
-        d_tag = d_tag,
-        url = site_url,
-    )
-}
-
-pub fn upsert_pages_readme_section(readme: &str, site_url: &str, d_tag: &str) -> String {
-    let block = build_pages_readme_block(site_url, d_tag).trim().to_string();
-    let re = regex::Regex::new(r"<!-- pages:begin -->[\s\S]*?<!-- pages:end -->").unwrap();
-    if re.is_match(readme) {
-        re.replace(readme, block.as_str()).to_string()
-    } else {
-        let cur = readme.trim_end().to_string();
-        if cur.is_empty() {
-            block
-        } else {
-            format!("{}\n\n{}", cur, block)
-        }
-    }
-}
-
-pub fn validate_pages_readme_block(readme: &str, site_url: &str) -> Result<(), String> {
-    let trimmed = readme.trim();
-    if trimmed.is_empty() {
-        return Err("README is empty. Add a Pages block or enable auto-update on push.".to_string());
-    }
-    if !readme.contains("pages:begin") {
-        return Err("Add the fenced Pages block (<!-- pages:begin --> ... <!-- pages:end -->) or enable auto-update.".to_string());
-    }
-    let re = regex::Regex::new(r"<!-- pages:begin -->[\s\S]*?<!-- pages:end -->").unwrap();
-    let m = re.find(readme);
-    if m.is_none() {
-        return Err("Found begin marker but block is incomplete (missing <!-- pages:end -->).".to_string());
-    }
-    let block = m.unwrap().as_str();
-    let url_no_slash = site_url.trim_end_matches('/');
-    if !block.contains(site_url) && !block.contains(url_no_slash) {
-        return Err(format!("The Pages README block must include the live URL:\n{}", site_url));
-    }
-    Ok(())
+    let ext = normalized.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    STATIC_EXTENSIONS.contains(&ext.as_str())
 }
 
 #[cfg(test)]
@@ -435,8 +298,22 @@ mod tests {
     fn test_pubkey_hex_to_base36() {
         let hex = "266815e0c9210dfa324c6cba3573b14bee49da4209a9456f9484e5106cd408a5";
         let b36 = pubkey_hex_to_base36(hex);
-        assert_eq!(b36.len(), 50);
-        assert!(b36.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(b36, "0ygl461f4ecz5thkn8eksa36nepjpij86s83ti8yzokopd3ag5");
+        assert_eq!(pubkey_hex_to_base36(&hex.to_uppercase()), b36);
+        assert_eq!(pubkey_hex_to_base36(&"00".repeat(32)), "0".repeat(50));
+        assert_eq!(
+            pubkey_hex_to_base36(&format!("{}01", "00".repeat(31))),
+            format!("{}1", "0".repeat(49))
+        );
+        assert_eq!(
+            pubkey_hex_to_base36(&format!("{}24", "00".repeat(31))),
+            format!("{}10", "0".repeat(48))
+        );
+        assert_eq!(
+            pubkey_hex_to_base36(&"ff".repeat(32)),
+            "6dp5qcb22im238nr3wvp0ic7q99w035jmy2iw7i6n43d37jtof"
+        );
+        assert_eq!(pubkey_hex_to_base36("invalid"), "");
     }
 
     #[test]
@@ -453,7 +330,7 @@ mod tests {
         assert!(is_reserved_slug("www"));
         assert!(is_reserved_slug("api"));
         assert!(!is_reserved_slug("my-app"));
-        assert!(is_reserved_slug("gittr"));
+        assert!(is_reserved_slug("nostr"));
         assert!(is_reserved_slug("pages"));
     }
 

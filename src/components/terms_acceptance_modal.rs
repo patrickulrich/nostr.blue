@@ -7,7 +7,12 @@
 //!
 //! It cannot be dismissed: the only ways out are to accept, or to leave.
 
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+use crate::components::icons::AlertTriangleIcon;
+#[cfg(feature = "mostro")]
+use crate::components::icons::UsersIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
+#[cfg(feature = "mostro")]
 use crate::stores::mostro::nip78;
 use dioxus::prelude::*;
 
@@ -19,7 +24,7 @@ pub enum TermsText {
     Emphasis(&'static str),
     /// A loss the reader is being warned about. Only the wallet's terms have
     /// one, so without the wallet nothing builds it.
-    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch")), allow(dead_code))]
     Danger(&'static str),
 }
 
@@ -29,15 +34,23 @@ pub enum TermsWarning {
     /// A risk to take knowingly.
     Caution,
     /// Something not to do. Only the wallet's terms end with one.
-    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch")), allow(dead_code))]
     Danger,
+}
+
+/// Which icon badge sits above the terms dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermsIcon {
+    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+    Warning,
+    #[cfg(feature = "mostro")]
+    Handshake,
 }
 
 /// What one set of terms says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermsCopy {
-    pub icon: &'static str,
-    pub icon_class: &'static str,
+    pub icon: TermsIcon,
     pub title: &'static str,
     pub title_class: &'static str,
     /// The terms, paragraph by paragraph.
@@ -55,11 +68,19 @@ pub struct TermsCopy {
 /// Which terms are being accepted — and, through [`Terms::accept`], what
 /// accepting does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Terms {
     /// The wallet's: it is experimental, and may lose funds.
     #[cfg(feature = "cashu")]
     CashuWallet,
+    /// The Scruple dual-layer wallet's self-custodial & experimental terms.
+    #[cfg(feature = "scruple")]
+    ScrupleWallet,
+    /// The Bitcoin Cash L1 self-custodial wallet terms.
+    #[cfg(feature = "bch")]
+    BchWallet,
     /// The P2P trading disclaimer.
+    #[cfg(feature = "mostro")]
     MostroTrading,
 }
 
@@ -69,6 +90,11 @@ impl Terms {
         match self {
             #[cfg(feature = "cashu")]
             Self::CashuWallet => crate::stores::cashu::accept_terms().await,
+            #[cfg(feature = "scruple")]
+            Self::ScrupleWallet => crate::stores::scruple::accept_terms().await,
+            #[cfg(feature = "bch")]
+            Self::BchWallet => crate::stores::bch::accept_terms().await,
+            #[cfg(feature = "mostro")]
             Self::MostroTrading => nip78::accept_p2p_terms().await,
         }
     }
@@ -77,8 +103,7 @@ impl Terms {
         match self {
             #[cfg(feature = "cashu")]
             Self::CashuWallet => TermsCopy {
-                icon: "⚠️",
-                icon_class: "text-center text-6xl mb-4",
+                icon: TermsIcon::Warning,
                 title: "Experimental Wallet - Read Carefully",
                 title_class: "text-xl font-bold text-center mb-4 text-destructive",
                 paragraphs: vec![
@@ -107,9 +132,73 @@ impl Terms {
                     text-destructive-foreground rounded-lg font-semibold transition \
                     disabled:opacity-50 disabled:cursor-not-allowed",
             },
+            #[cfg(feature = "scruple")]
+            Self::ScrupleWallet => TermsCopy {
+                icon: TermsIcon::Warning,
+                title: "Scruple Wallet — Experimental Self-Custody",
+                title_class: "text-xl font-bold text-center mb-4 text-foreground",
+                paragraphs: vec![
+                    vec![
+                        TermsText::Plain("The Scruple (℈ / XSL) wallet combines "),
+                        TermsText::Emphasis("self-custodial L1 on-chain keys"),
+                        TermsText::Plain(" with "),
+                        TermsText::Emphasis("federated SIP-0002 post-quantum eCash"),
+                        TermsText::Plain("."),
+                    ],
+                    vec![
+                        TermsText::Plain("nostr.blue never holds your 24-word recovery phrase or coins. "),
+                        TermsText::Danger("Federated eCash depends on third-party federation guardians"),
+                        TermsText::Plain(", and early post-quantum wallet software "),
+                        TermsText::Danger("may contain bugs that risk funds"),
+                        TermsText::Plain("."),
+                    ],
+                ],
+                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
+                warning: (
+                    TermsWarning::Caution,
+                    "Back up your 24-word BIP-39 Funding Recovery Phrase offline and only store amounts you can afford to risk while testing Scruple."
+                        .to_string(),
+                ),
+                accept_label: "I Understand & Enable Scruple Wallet",
+                accept_class: "w-full py-3 bg-primary hover:bg-primary/90 \
+                    text-primary-foreground rounded-lg font-semibold transition \
+                    disabled:opacity-50 disabled:cursor-not-allowed",
+            },
+            #[cfg(feature = "bch")]
+            Self::BchWallet => TermsCopy {
+                icon: TermsIcon::Warning,
+                title: "Bitcoin Cash Wallet — Self-Custody Notice",
+                title_class: "text-xl font-bold text-center mb-4 text-foreground",
+                paragraphs: vec![
+                    vec![
+                        TermsText::Plain("The Bitcoin Cash (BCH) wallet is a "),
+                        TermsText::Emphasis("self-custodial Layer-1 BIP-44 wallet"),
+                        TermsText::Plain(" derived deterministically from your Funding Recovery Phrase ("),
+                        TermsText::Emphasis("m/44'/145'/0'/*"),
+                        TermsText::Plain(")."),
+                    ],
+                    vec![
+                        TermsText::Plain("nostr.blue never holds your keys or coins. On-chain transactions are "),
+                        TermsText::Danger("irreversible"),
+                        TermsText::Plain(", and losing your Funding Recovery Phrase means "),
+                        TermsText::Danger("permanent loss of funds"),
+                        TermsText::Plain("."),
+                    ],
+                ],
+                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
+                warning: (
+                    TermsWarning::Caution,
+                    "Back up your BIP-39 Funding Recovery Phrase offline before funding your Bitcoin Cash wallet, and start with small amounts while testing."
+                        .to_string(),
+                ),
+                accept_label: "I Understand & Enable Bitcoin Cash Wallet",
+                accept_class: "w-full py-3 bg-emerald-600 hover:bg-emerald-700 \
+                    text-white rounded-lg font-semibold transition \
+                    disabled:opacity-50 disabled:cursor-not-allowed",
+            },
+            #[cfg(feature = "mostro")]
             Self::MostroTrading => TermsCopy {
-                icon: "🤝",
-                icon_class: "text-center text-5xl mb-4",
+                icon: TermsIcon::Handshake,
                 title: "P2P Trading — Terms of Use",
                 title_class: "text-xl font-bold text-center mb-4 text-foreground",
                 paragraphs: vec![
@@ -203,8 +292,23 @@ pub fn TermsAcceptanceModal(terms: Terms, on_accept: EventHandler<()>) -> Elemen
         Modal {
             open,
             dismissible: false,
-            class: "w-full max-w-md p-6 rounded-xl",
-            div { class: "{copy.icon_class}", "{copy.icon}" }
+            class: "w-full max-w-md p-6 rounded-2xl".to_string(),
+            div { class: "flex justify-center mb-4",
+                match copy.icon {
+                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+                    TermsIcon::Warning => rsx! {
+                        div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
+                            AlertTriangleIcon { class: "w-7 h-7".to_string() }
+                        }
+                    },
+                    #[cfg(feature = "mostro")]
+                    TermsIcon::Handshake => rsx! {
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                            UsersIcon { class: "w-7 h-7".to_string() }
+                        }
+                    },
+                }
+            }
             DialogTitle { class: "{copy.title_class}", "{copy.title}" }
             DialogDescription { class: "sr-only", "The terms, and a warning. Read them before accepting." }
             div { class: "{copy.paragraphs_class}",

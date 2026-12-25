@@ -6,7 +6,7 @@
 //! - Balance queries per mint
 //! - Optimal MPP split calculation (greedy algorithm)
 //! - MPP quote creation with `MeltOptions::new_mpp(amount_msat)` per mint
-//! - MPP melt execution (sequential per-mint, no cross-mint atomicity)
+//! - MPP melt execution (concurrent per-mint confirmation with per-mint locks and partial-failure NIP-60 reconciliation)
 //! - Mint MPP support detection with caching
 use super::lightning::create_history_event_with_type;
 use super::proofs::cdk_proof_to_proof_data;
@@ -15,14 +15,13 @@ use super::types::{
     ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use crate::stores::cashu_cdk_bridge::{sync_wallet_state, MULTI_WALLET};
-use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
 use std::collections::HashMap;
 /// Cache for mint MPP support: mint_url -> (timestamp_ms, supports_mpp)
 /// TTL is 5 minutes (300,000 ms)
-pub static MINT_MPP_CACHE: GlobalSignal<HashMap<String, (f64, bool)>> =
-    Signal::global(HashMap::new);
+pub static MINT_MPP_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (f64, bool)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 pub const MINT_INFO_CACHE_TTL_MS: f64 = 300_000.0;
 /// Balance info for a single mint
 #[derive(Clone, Debug)]
@@ -47,13 +46,10 @@ pub struct MppQuoteInfo {
 }
 /// Result of MPP melt operation
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct MppMeltResult {
     pub paid: bool,
     pub preimage: Option<String>,
-    pub total_amount_paid: u64,
     pub total_fee_paid: u64,
-    pub contributions: usize,
 }
 /// Get balance breakdown per mint
 pub async fn get_balances_per_mint() -> Result<Vec<MintBalance>, String> {
@@ -74,21 +70,22 @@ pub async fn get_balances_per_mint() -> Result<Vec<MintBalance>, String> {
         })
         .collect())
 }
-/// Calculate optimal MPP split across mints to pay an invoice
-///
-/// Uses a greedy algorithm: allocates from mints with largest balances first.
-/// Returns a list of (mint_url, amount) pairs that sum to the target amount.
-/// If `include_mints` is provided, only those mints will be considered.
-pub async fn calculate_mpp_split(
+/// Pure allocator for [`calculate_mpp_split`]: matches mints via `mint_matches`
+/// (ignoring trailing slashes), prefers leaving 1% (min 1 sat) fee headroom on
+/// each mint when total headroom-adjusted capacity suffices, and falls back to
+/// full balance only when necessary for exact/zero-fee splits.
+fn allocate_mpp_balances(
+    balances: Vec<MintBalance>,
     target_amount: u64,
-    include_mints: Option<Vec<String>>,
+    include_mints: Option<&[String]>,
 ) -> Result<Vec<(String, u64)>, String> {
-    let balances = get_balances_per_mint().await?;
-    let available: Vec<_> = balances
+    let available: Vec<MintBalance> = balances
         .into_iter()
         .filter(|b| {
-            if let Some(ref included) = include_mints {
-                included.contains(&b.mint_url)
+            if let Some(included) = include_mints {
+                included
+                    .iter()
+                    .any(|inc| super::utils::mint_matches(inc, &b.mint_url))
             } else {
                 true
             }
@@ -111,13 +108,26 @@ pub async fn calculate_mpp_split(
     }
     let mut sorted = available;
     sorted.sort_by_key(|b| std::cmp::Reverse(b.balance));
+
+    let headroom_cap = |bal: u64| bal.saturating_sub((bal / 100).max(1));
+    let total_with_headroom: u64 = sorted
+        .iter()
+        .map(|b| headroom_cap(b.balance))
+        .fold(0u64, |acc, v| acc.saturating_add(v));
+    let use_headroom = total_with_headroom >= target_amount;
+
     let mut remaining = target_amount;
     let mut allocations = Vec::new();
     for mint in sorted {
         if remaining == 0 {
             break;
         }
-        let contribution = mint.balance.min(remaining);
+        let max_from_mint = if use_headroom {
+            headroom_cap(mint.balance)
+        } else {
+            mint.balance
+        };
+        let contribution = max_from_mint.min(remaining);
         if contribution > 0 {
             allocations.push((mint.mint_url, contribution));
             remaining -= contribution;
@@ -128,6 +138,21 @@ pub async fn calculate_mpp_split(
     }
     Ok(allocations)
 }
+
+/// Calculate optimal MPP split across mints to pay an invoice
+///
+/// Uses a greedy algorithm: allocates from mints with largest balances first,
+/// reserving 1% (min 1 sat) fee headroom per mint when total headroom capacity
+/// covers `target_amount`.
+/// Returns a list of (mint_url, amount) pairs that sum to the target amount.
+/// If `include_mints` is provided, only those mints will be considered.
+pub async fn calculate_mpp_split(
+    target_amount: u64,
+    include_mints: Option<Vec<String>>,
+) -> Result<Vec<(String, u64)>, String> {
+    let balances = get_balances_per_mint().await?;
+    allocate_mpp_balances(balances, target_amount, include_mints.as_deref())
+}
 /// Create MPP melt quotes from multiple mints
 ///
 /// Creates individual melt quotes per mint, each with `MeltOptions::new_mpp(amount_msat)`
@@ -137,6 +162,31 @@ pub async fn create_mpp_melt_quotes(
     mint_amounts: Vec<(String, u64)>,
 ) -> Result<MppQuoteInfo, String> {
     use cdk::mint_url::MintUrl;
+    if mint_amounts.is_empty() {
+        return Err("No mint contributions provided for MPP payment".to_string());
+    }
+    let requested_total: u64 = mint_amounts
+        .iter()
+        .map(|(_, amt)| *amt)
+        .try_fold(0u64, |acc, v| acc.checked_add(v))
+        .ok_or("MPP total amount overflow")?;
+    let invoice = crate::utils::bolt11::validate_invoice(
+        &bolt11,
+        crate::utils::bolt11::InvoiceExpectation::default(),
+    )
+    .map_err(|e| format!("Invalid MPP invoice: {}", e))?;
+    if let Some(inv_msats) = invoice.amount_milli_satoshis() {
+        let requested_msats = requested_total
+            .checked_mul(1000)
+            .ok_or("MPP total amount overflow (msat)")?;
+        if requested_msats > inv_msats {
+            return Err(format!(
+                "MPP split total ({} sats) exceeds invoice amount ({} sats)",
+                requested_total,
+                inv_msats / 1000
+            ));
+        }
+    }
     let multi_wallet = MULTI_WALLET
         .read()
         .as_ref()
@@ -149,15 +199,28 @@ pub async fn create_mpp_melt_quotes(
             .map_err(|e| format!("Invalid mint URL {}: {}", mint_url_str, e))?;
         let wallet = multi_wallet.get_wallet(&mint_url, &cdk::nuts::CurrencyUnit::Sat).await
             .map_err(|e| format!("MPP: wallet not found for {}: {}", mint_url_str, e))?;
-        let amount_msat = *amount * 1000;
+        let amount_msat = amount
+            .checked_mul(1000)
+            .ok_or("MPP quote amount overflow (msat)")?;
         let options = cdk::nuts::MeltOptions::new_mpp(amount_msat);
         let quote = wallet.melt_quote(cdk::nuts::PaymentMethod::BOLT11, bolt11.clone(), Some(options), None).await
             .map_err(|e| format!("MPP: melt quote failed for {}: {}", mint_url_str, e))?;
+        let fee_reserve = u64::from(quote.fee_reserve);
+        let required = amount
+            .checked_add(fee_reserve)
+            .ok_or("MPP quote amount + fee reserve overflow")?;
+        let spendable = super::mint_mgmt::get_mint_spendable_balance(mint_url_str);
+        if spendable < required {
+            return Err(format!(
+                "Insufficient spendable balance at {} for MPP contribution + fee reserve: have {} sats, need {} sats ({} + {} fee)",
+                mint_url_str, spendable, required, amount, fee_reserve
+            ));
+        }
         contributions.push(MppQuoteContribution {
             mint_url: mint_url_str.clone(),
             quote_id: quote.id.clone(),
             amount: *amount,
-            fee_reserve: u64::from(quote.fee_reserve),
+            fee_reserve,
         });
     }
     let total_amount = contributions
@@ -198,17 +261,28 @@ pub async fn execute_mpp_melt(
         .clone();
     let affected_mints: Vec<String> = quote_contributions
         .iter()
-        .map(|c| c.mint_url.clone())
+        .map(|c| super::utils::normalize_mint_url(&c.mint_url))
         .collect();
+    // Acquire per-mint locks in canonical sorted order to prevent deadlocks
+    // and serialize concurrent operations on each participating mint.
+    let mut sorted_mints = affected_mints.clone();
+    sorted_mints.sort();
+    sorted_mints.dedup();
+    let mut _mint_locks = Vec::with_capacity(sorted_mints.len());
+    for mint_url in &sorted_mints {
+        let guard = super::signals::try_acquire_mint_lock(mint_url)
+            .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
+        _mint_locks.push(guard);
+    }
     let event_ids_by_mint: HashMap<String, Vec<String>> = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for mint_url in &affected_mints {
             let event_ids: Vec<String> = tokens
                 .iter()
-                .filter(|t| &t.mint == mint_url)
+                .filter(|t| super::utils::mint_matches(&t.mint, mint_url))
                 .map(|t| t.event_id.clone())
                 .collect();
             if !event_ids.is_empty() {
@@ -217,34 +291,77 @@ pub async fn execute_mpp_melt(
         }
         map
     };
-    let quotes: Vec<(MintUrl, String)> = quote_contributions
+    let quotes: Vec<(String, MintUrl, String)> = quote_contributions
         .iter()
         .map(|c| {
-            let mint_url: MintUrl = c
-                .mint_url
+            let norm = super::utils::normalize_mint_url(&c.mint_url);
+            let mint_url: MintUrl = norm
                 .parse()
                 .map_err(|e| format!("Invalid mint URL {}: {}", c.mint_url, e))?;
-            Ok((mint_url, c.quote_id.clone()))
+            Ok((norm, mint_url, c.quote_id.clone()))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut melt_results: Vec<(MintUrl, cdk::types::FinalizedMelt)> = Vec::new();
-    // NOTE: Melts execute sequentially per-mint with no cross-mint rollback.
-    // If mint N+1 fails after mint N succeeds, mint N's proofs are already spent.
-    // Individual mint melts are crash-safe via CDK's saga system.
-    for (mint_url, quote_id) in quotes {
-        let wallet = multi_wallet.get_wallet(&mint_url, &cdk::nuts::CurrencyUnit::Sat).await
+    // Per Lightning MPP / Cashu NUT-15, the payee holds incoming partial HTLCs
+    // until all parts arrive concurrently. Fetch wallets first (so `PreparedMelt`
+    // can borrow them cleanly), prepare all melts, then confirm all parts
+    // simultaneously with `join_all` so Mint 1 does not deadlock waiting for Mint 2.
+    let mut wallets = Vec::with_capacity(quotes.len());
+    for (norm_url, mint_url, quote_id) in quotes {
+        let wallet = multi_wallet
+            .get_wallet(&mint_url, &cdk::nuts::CurrencyUnit::Sat)
+            .await
             .map_err(|e| format!("MPP: wallet not found for {}: {}", mint_url, e))?;
-        let prepared = wallet.prepare_melt(&quote_id, std::collections::HashMap::new()).await
-            .map_err(|e| format!("MPP prepare failed for {}: {}", mint_url, e))?;
-        let finalized = prepared.confirm().await
-            .map_err(|e| format!("MPP confirm failed for {}: {}", mint_url, e))?;
-        melt_results.push((mint_url, finalized));
+        wallets.push((norm_url, mint_url, quote_id, wallet));
+    }
+    let mut prepared_melts = Vec::with_capacity(wallets.len());
+    for (norm_url, mint_url, quote_id, wallet) in &wallets {
+        match wallet
+            .prepare_melt(quote_id, std::collections::HashMap::new())
+            .await
+        {
+            Ok(prepared) => {
+                prepared_melts.push((norm_url.clone(), mint_url.clone(), prepared));
+            }
+            Err(e) => {
+                // Cancel any previously prepared melts so their proofs do not
+                // leak in CDK `State::Reserved` (PreparedMelt has no Drop impl).
+                for (_, prev_mint, prev) in prepared_melts {
+                    if let Err(cancel_err) = prev.cancel().await {
+                        log::warn!(
+                            "MPP rollback: failed to cancel prepared melt for {}: {}",
+                            prev_mint,
+                            cancel_err
+                        );
+                    }
+                }
+                return Err(format!("MPP prepare failed for {}: {}", mint_url, e));
+            }
+        }
+    }
+    let confirm_futures = prepared_melts
+        .into_iter()
+        .map(|(norm_url, mint_url, prepared)| async move {
+            let res = prepared
+                .confirm()
+                .await
+                .map_err(|e| format!("MPP confirm failed for {}: {}", mint_url, e));
+            (norm_url, mint_url, res)
+        });
+    let confirm_outcomes = futures::future::join_all(confirm_futures).await;
+    let mut melt_results: Vec<(String, MintUrl, cdk::types::FinalizedMelt)> = Vec::new();
+    let mut confirm_errors: Vec<String> = Vec::new();
+    for (norm_url, mint_url, outcome) in confirm_outcomes {
+        match outcome {
+            Ok(finalized) => melt_results.push((norm_url, mint_url, finalized)),
+            Err(e) => confirm_errors.push(e),
+        }
     }
     let mut total_paid = 0u64;
     let mut total_fee = 0u64;
     let mut preimage: Option<String> = None;
-    let mut all_paid = true;
-    for (url, finalized) in &melt_results {
+    let mut all_paid = confirm_errors.is_empty();
+    let mut paid_mints: Vec<String> = Vec::new();
+    for (norm_url, url, finalized) in &melt_results {
         log::info!(
             "MPP contribution from {}: paid={}, fee={}",
             url,
@@ -260,88 +377,96 @@ pub async fn execute_mpp_melt(
         if preimage.is_none() && finalized.payment_proof().is_some() {
             preimage = finalized.payment_proof().map(|s| s.to_string());
         }
-        if finalized.state() != cdk::nuts::MeltQuoteState::Paid {
+        if finalized.state() == cdk::nuts::MeltQuoteState::Paid {
+            paid_mints.push(norm_url.clone());
+        } else {
             all_paid = false;
         }
     }
-    if all_paid {
+    // Reconcile local + NIP-60 state for every mint whose melt succeeded, even
+    // if another mint failed or signer/client became unavailable mid-melt.
+    if !paid_mints.is_empty() {
         let remaining_proofs = multi_wallet
             .list_proofs()
             .await
             .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
-        super::events::wallet_signer().await?;
-        let _client = nostr_client::NOSTR_CLIENT
-            .read()
-            .as_ref()
-            .ok_or("Client not initialized")?
-            .clone();
         let mut new_event_ids: Vec<String> = Vec::new();
-        let mut all_event_ids_to_delete: Vec<String> = Vec::new();
+        let mut local_event_ids_to_replace: Vec<String> = Vec::new();
+        let mut relay_event_ids_to_delete: Vec<String> = Vec::new();
         let mut new_tokens: Vec<TokenData> = Vec::new();
         let mut publish_failures = 0;
-        for mint_url in &affected_mints {
+        for mint_url in &paid_mints {
             let mint_url_parsed: MintUrl = mint_url
                 .parse()
                 .map_err(|e| format!("Invalid mint URL: {}", e))?;
-            if let Some(event_ids) = event_ids_by_mint.get(mint_url) {
-                all_event_ids_to_delete.extend(event_ids.clone());
-            }
+            let event_ids_for_mint = event_ids_by_mint.get(mint_url).cloned().unwrap_or_default();
+            local_event_ids_to_replace.extend(event_ids_for_mint.clone());
             let key = cdk_common::wallet::WalletKey::new(mint_url_parsed.clone(), cdk::nuts::CurrencyUnit::Sat);
-            if let Some(proofs) = remaining_proofs.get(&key) {
-                if !proofs.is_empty() {
-                    let proof_data: Vec<ProofData> =
-                        proofs.iter().map(cdk_proof_to_proof_data).collect();
-                    let event_ids_for_mint =
-                        event_ids_by_mint.get(mint_url).cloned().unwrap_or_default();
-                    let filtered_del: Vec<String> = event_ids_for_mint
-                        .into_iter()
-                        .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
-                        .collect();
-                    match super::events::publish_token_event(
-                        mint_url,
-                        "sat",
-                        &proof_data,
-                        filtered_del,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(real_id) => {
-                            log::info!("Queued MPP token event for {}: {}", mint_url, real_id);
-                            new_event_ids.push(real_id.clone());
-                            new_tokens.push(TokenData {
-                                event_id: real_id,
-                                mint: mint_url.clone(),
-                                unit: "sat".to_string(),
-                                proofs: proof_data,
-                                created_at: crate::platform::timestamp::now_secs(),
-                            });
-                        }
-                        Err(e) => {
-                            log::warn!("Cannot publish MPP token event for {}: {}", mint_url, e);
-                            let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                            new_tokens.push(TokenData {
-                                event_id: pending_id,
-                                mint: mint_url.clone(),
-                                unit: "sat".to_string(),
-                                proofs: proof_data,
-                                created_at: crate::platform::timestamp::now_secs(),
-                            });
-                            publish_failures += 1;
-                        }
+            if let Some(proofs) = remaining_proofs.get(&key)
+                && !proofs.is_empty()
+            {
+                let proof_data: Vec<ProofData> =
+                    proofs.iter().map(cdk_proof_to_proof_data).collect();
+                let filtered_del: Vec<String> = event_ids_for_mint
+                    .iter()
+                    .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
+                    .cloned()
+                    .collect();
+                match super::events::publish_token_event(
+                    mint_url,
+                    "sat",
+                    &proof_data,
+                    filtered_del,
+                    None,
+                )
+                .await
+                {
+                    Ok(real_id) => {
+                        log::info!("Queued MPP token event for {}: {}", mint_url, real_id);
+                        new_event_ids.push(real_id.clone());
+                        // Safe to delete old relay token events for this mint now
+                        // that the replacement event with change proofs is queued.
+                        relay_event_ids_to_delete.extend(event_ids_for_mint);
+                        new_tokens.push(TokenData {
+                            event_id: real_id,
+                            mint: mint_url.clone(),
+                            unit: "sat".to_string(),
+                            proofs: proof_data,
+                            created_at: crate::platform::timestamp::now_secs(),
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Cannot publish MPP token event for {} (preserving old relay events until orphan sync): {}",
+                            mint_url,
+                            e
+                        );
+                        let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+                        new_tokens.push(TokenData {
+                            event_id: pending_id,
+                            mint: mint_url.clone(),
+                            unit: "sat".to_string(),
+                            proofs: proof_data,
+                            created_at: crate::platform::timestamp::now_secs(),
+                        });
+                        publish_failures += 1;
                     }
                 }
+            } else {
+                // Zero remaining proofs for this mint: safe to delete old relay events.
+                relay_event_ids_to_delete.extend(event_ids_for_mint);
             }
         }
         {
-            let store = WALLET_TOKENS.read();
+            let store = WALLET_TOKENS.resolve();
             let mut data = store.data();
             let mut tokens_write = data.write();
-            tokens_write.retain(|t| !all_event_ids_to_delete.contains(&t.event_id));
+            tokens_write.retain(|t| !local_event_ids_to_replace.contains(&t.event_id));
             for token in new_tokens {
                 tokens_write.push(token);
             }
             drop(tokens_write);
+            super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
             let new_balance = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
                 .read()
@@ -352,20 +477,21 @@ pub async fn execute_mpp_melt(
             );
             if publish_failures > 0 {
                 log::warn!(
-                    "MPP melt: {} token event(s) queued for retry",
+                    "MPP melt: {} token event(s) queued as pending for orphan sync",
                     publish_failures
                 );
             }
         }
-        if let Err(e) = super::events::publish_token_deletion(
-            &all_event_ids_to_delete,
-            "MPP melted tokens",
-        )
-        .await
+        if !relay_event_ids_to_delete.is_empty()
+            && let Err(e) = super::events::publish_token_deletion(
+                &relay_event_ids_to_delete,
+                "MPP melted tokens",
+            )
+            .await
         {
             log::error!("Cannot queue MPP deletion event: {}", e);
         }
-        let valid_destroyed: Vec<String> = all_event_ids_to_delete
+        let valid_destroyed: Vec<String> = relay_event_ids_to_delete
             .iter()
             .filter(|id| EventId::from_hex(id).is_ok())
             .cloned()
@@ -386,12 +512,13 @@ pub async fn execute_mpp_melt(
     if let Err(e) = sync_wallet_state().await {
         log::warn!("Failed to sync wallet state after MPP melt: {}", e);
     }
+    if !confirm_errors.is_empty() {
+        return Err(confirm_errors.join("; "));
+    }
     Ok(MppMeltResult {
         paid: all_paid,
         preimage,
-        total_amount_paid: total_paid,
         total_fee_paid: total_fee,
-        contributions: melt_results.len(),
     })
 }
 /// Check if a mint supports MPP (NUT-15) with caching
@@ -401,16 +528,16 @@ pub async fn execute_mpp_melt(
 pub async fn mint_supports_mpp(mint_url: &str) -> bool {
     let now = crate::platform::timestamp::now_millis() as f64;
     {
-        let cache = MINT_MPP_CACHE.read();
-        if let Some((timestamp, supports)) = cache.get(mint_url) {
-            if now - timestamp < MINT_INFO_CACHE_TTL_MS {
+        let cache = MINT_MPP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((timestamp, supports)) = cache.get(mint_url)
+            && now - timestamp < MINT_INFO_CACHE_TTL_MS {
                 return *supports;
             }
-        }
     }
     let supports = fetch_mint_mpp_support(mint_url).await;
     MINT_MPP_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(mint_url.to_string(), (now, supports));
     supports
 }
@@ -431,5 +558,38 @@ async fn fetch_mint_mpp_support(mint_url: &str) -> bool {
     match wallet.fetch_mint_info().await {
         Ok(Some(info)) => !info.nuts.nut15.methods.is_empty(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_mpp_reserves_fee_headroom_and_matches_trailing_slash_mints() {
+        let balances = vec![
+            MintBalance {
+                mint_url: "https://mint-a.example/".to_string(),
+                balance: 100,
+            },
+            MintBalance {
+                mint_url: "https://mint-b.example".to_string(),
+                balance: 100,
+            },
+        ];
+        // Trailing-slash mismatch in include_mints must still match mint-a.
+        let include = vec![
+            "https://mint-a.example".to_string(),
+            "https://mint-b.example/".to_string(),
+        ];
+        let alloc = allocate_mpp_balances(balances.clone(), 150, Some(&include)).unwrap();
+        // With 1% headroom, mint-a caps at 99 and mint-b covers the remaining 51.
+        assert_eq!(alloc.len(), 2);
+        assert_eq!(alloc[0].1, 99);
+        assert_eq!(alloc[1].1, 51);
+
+        // Exact zero-fee split still works when total headroom < target.
+        let exact = allocate_mpp_balances(balances, 200, Some(&include)).unwrap();
+        assert_eq!(exact[0].1 + exact[1].1, 200);
     }
 }

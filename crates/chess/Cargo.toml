@@ -1,0 +1,21 @@
+[package]
+name = "nostrblue-chess"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Headless Nostr Jester/PGN chess engine, game-state reconstructor, and filter builders for nostr.blue"
+license = "MIT"
+
+[dependencies]
+chrono = { workspace = true, default-features = true }
+nostr = { workspace = true, features = ["std", "os-rng"] }
+nostrblue-protocol = { path = "../protocol", features = ["chess"] }
+rand = { workspace = true }
+rschess = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }
+getrandom = { workspace = true, features = ["js"] }

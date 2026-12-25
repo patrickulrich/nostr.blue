@@ -3,35 +3,50 @@ package dev.dioxus.main
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.session.LibraryResult
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.metadata.icy.IcyInfo
+import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.SessionError
-import androidx.media3.session.legacy.MediaConstants
+import androidx.media3.session.SessionCommand
 import com.google.common.collect.ImmutableList
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 
@@ -46,7 +61,10 @@ data class NativeQueueItem(
     val albumArtUrl: String?,
     val durationSeconds: Double?,
     val isLiveStream: Boolean,
-    val isPodcast: Boolean
+    val isPodcast: Boolean,
+    val startPositionMs: Long = 0L,
+    val isHls: Boolean = false,
+    val contentTypeSpeech: Boolean = isPodcast
 )
 
 object NativeAudioBridge {
@@ -56,6 +74,12 @@ object NativeAudioBridge {
     const val ACTION_PREVIOUS = "com.nostr.blue.media.PREVIOUS"
     const val ACTION_STOP = "com.nostr.blue.media.STOP"
 
+    const val CMD_REWIND_15 = "com.nostr.blue.cmd.REWIND_15"
+    const val CMD_FORWARD_30 = "com.nostr.blue.cmd.FORWARD_30"
+    const val CMD_CYCLE_SPEED = "com.nostr.blue.cmd.CYCLE_SPEED"
+
+    private val speedCycleSteps = floatArrayOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+
     private var scopeJob = SupervisorJob()
     private val scope get() = CoroutineScope(scopeJob + Dispatchers.IO)
 
@@ -64,12 +88,19 @@ object NativeAudioBridge {
     @Volatile
     var mediaLibrarySession: MediaLibraryService.MediaLibrarySession? = null
         private set
+    private var mediaCache: SimpleCache? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var currentIndex: Int = 0
     private var playWhenReady: Boolean = false
-    // Set when setQueue/play is called while the MediaPlaybackService bind is
-    // still in flight (first play after process start). attachService runs
-    // prepareCurrent(playWhenReady) when the service lands, closing the race
-    // that previously surfaced as "Service not attached".
+    private var desiredPlaybackSpeed: Float = 1.0f
+    private var skipSilenceEnabled: Boolean = false
+    private var voiceBoostEnabled: Boolean = false
+    private var currentAudioContentType: Int = C.AUDIO_CONTENT_TYPE_MUSIC
+
+    // Live ICY / ID3 stream track metadata mirrored into `getSnapshot()`.
+    private val liveNowPlayingTitle = AtomicReference<String?>(null)
+    private val liveNowPlayingArtist = AtomicReference<String?>(null)
+
     @Volatile
     private var pendingPrepare: Boolean = false
     private val lastError = AtomicReference<String?>(null)
@@ -145,6 +176,44 @@ object NativeAudioBridge {
         } catch (_: Exception) {}
     }
 
+    /** Notify any connected MediaLibrarySession browsers that a parent node updated. */
+    @Suppress("UnstableApiUsage")
+    fun notifyBrowseChildrenChanged(parentId: String, itemCount: Int = Int.MAX_VALUE) {
+        mainHandler.post {
+            try {
+                mediaLibrarySession?.notifyChildrenChanged(parentId, itemCount, null)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun handleCustomCommand(action: String): Boolean {
+        return when (action) {
+            CMD_REWIND_15 -> {
+                val p = player ?: return false
+                p.seekTo((p.currentPosition - 15_000L).coerceAtLeast(0L))
+                true
+            }
+            CMD_FORWARD_30 -> {
+                val p = player ?: return false
+                val dur = p.duration
+                val target = if (dur > 0L) (p.currentPosition + 30_000L).coerceAtMost(dur) else p.currentPosition + 30_000L
+                p.seekTo(target)
+                true
+            }
+            CMD_CYCLE_SPEED -> {
+                val current = queue.getOrNull(currentIndex)
+                if (current != null && current.contentTypeSpeech && !current.isLiveStream) {
+                    val idx = speedCycleSteps.indexOfFirst { kotlin.math.abs(it - desiredPlaybackSpeed) < 0.05f }
+                    val next = speedCycleSteps[(idx + 1) % speedCycleSteps.size]
+                    desiredPlaybackSpeed = next
+                    player?.setPlaybackSpeed(next)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
     fun setQueue(context: Context, queueJson: String, startIndex: Int, playWhenReady: Boolean): String {
         return runOnMainThread {
             try {
@@ -154,6 +223,7 @@ object NativeAudioBridge {
                 currentIndex = parsed.adjustedStartIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
                 this.playWhenReady = playWhenReady
                 lastError.set(null)
+                clearLiveMetadata()
                 if (queue.isEmpty()) {
                     resetSnapshotState()
                     pendingPrepare = false
@@ -165,7 +235,6 @@ object NativeAudioBridge {
                         pendingPrepare = false
                         prepareCurrent(this.playWhenReady)
                     } else {
-                        // Service bind in flight; attachService will prepare.
                         pendingPrepare = true
                     }
                 }
@@ -221,6 +290,7 @@ object NativeAudioBridge {
             ensureInitialized(context)
             playWhenReady = false
             pendingPrepare = false
+            clearLiveMetadata()
             releasePlayer()
             "ok"
         } catch (e: Exception) {
@@ -272,13 +342,47 @@ object NativeAudioBridge {
         }
     }
 
+    private fun effectiveSpeedFor(item: NativeQueueItem?): Float {
+        return if (item != null && item.contentTypeSpeech && !item.isLiveStream) {
+            desiredPlaybackSpeed
+        } else {
+            1.0f
+        }
+    }
+
     fun setPlaybackSpeed(context: Context, speed: Float): String = runOnMainThread {
         try {
             ensureInitialized(context)
-            player?.setPlaybackSpeed(speed)
+            desiredPlaybackSpeed = speed.coerceIn(0.5f, 3.0f)
+            val current = queue.getOrNull(currentIndex)
+            player?.setPlaybackSpeed(effectiveSpeedFor(current))
             "ok"
         } catch (e: Exception) {
             Log.e(AUDIO_TAG, "setPlaybackSpeed failed", e)
+            "error:${e.message}"
+        }
+    }
+
+    fun setSkipSilence(context: Context, enabled: Boolean): String = runOnMainThread {
+        try {
+            ensureInitialized(context)
+            skipSilenceEnabled = enabled
+            applySpeechDsp(queue.getOrNull(currentIndex))
+            "ok"
+        } catch (e: Exception) {
+            Log.e(AUDIO_TAG, "setSkipSilence failed", e)
+            "error:${e.message}"
+        }
+    }
+
+    fun setVoiceBoost(context: Context, enabled: Boolean): String = runOnMainThread {
+        try {
+            ensureInitialized(context)
+            voiceBoostEnabled = enabled
+            applySpeechDsp(queue.getOrNull(currentIndex))
+            "ok"
+        } catch (e: Exception) {
+            Log.e(AUDIO_TAG, "setVoiceBoost failed", e)
             "error:${e.message}"
         }
     }
@@ -299,6 +403,7 @@ object NativeAudioBridge {
             ensureInitialized(context)
             queue.clear()
             resetSnapshotState()
+            clearLiveMetadata()
             pendingPrepare = false
             releasePlayer()
             "ok"
@@ -324,9 +429,25 @@ object NativeAudioBridge {
                 put("current_time", snapshotCurrentTime)
                 put("duration", snapshotDuration)
                 put("playback_error", lastError.get())
+                liveNowPlayingTitle.get()?.let { put("now_playing_title", it) }
+                liveNowPlayingArtist.get()?.let { put("now_playing_artist", it) }
             }.toString()
         } catch (e: Exception) {
             JSONObject().put("playback_error", e.message ?: "snapshot_failed").toString()
+        }
+    }
+
+    @Suppress("UnstableApiUsage")
+    private fun ensureMediaCache(context: Context): SimpleCache? {
+        mediaCache?.let { return it }
+        return try {
+            val cacheDir = File(context.cacheDir, "nostr_blue_media_lru")
+            val evictor = LeastRecentlyUsedCacheEvictor(100L * 1024L * 1024L)
+            val dbProvider = StandaloneDatabaseProvider(context)
+            SimpleCache(cacheDir, evictor, dbProvider).also { mediaCache = it }
+        } catch (e: Exception) {
+            Log.w(AUDIO_TAG, "Streaming SimpleCache init failed; continuing uncached", e)
+            null
         }
     }
 
@@ -335,37 +456,157 @@ object NativeAudioBridge {
         player?.let { return it }
         val context = appContext ?: throw IllegalStateException("Not initialized")
         val audioAttributes = AudioAttributes.Builder()
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .setContentType(currentAudioContentType)
             .setUsage(C.USAGE_MEDIA)
             .build()
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(
+            okhttp3.Call.Factory { request -> MainActivity.getMediaHttpClient().newCall(request) }
+        )
+        val upstreamFactory = DefaultDataSource.Factory(context, okHttpDataSourceFactory)
+        val dataSourceFactory: DataSource.Factory = ensureMediaCache(context)?.let { cache ->
+            CacheDataSource.Factory()
+                .setCache(cache)
+                .setUpstreamDataSourceFactory(upstreamFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } ?: upstreamFactory
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBackBuffer(300_000, true)
+            .build()
+
         val p = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(15_000L)
+            .setSeekForwardIncrementMs(30_000L)
             .build()
+        p.setSeekParameters(SeekParameters.EXACT)
         p.addListener(playerListener)
         player = p
         return p
     }
 
-    // Build the MediaLibrarySession bound to the given service instance.
-    // Requires the player to exist. Called from attachService once the
-    // service is live (the Builder requires the service — it cannot be
-    // built from the application context alone).
+    @Suppress("UnstableApiUsage")
+    private fun applyTrackAttributesAndLayout(item: NativeQueueItem?) {
+        val p = player ?: return
+        val desiredType = if (item?.contentTypeSpeech == true) {
+            C.AUDIO_CONTENT_TYPE_SPEECH
+        } else {
+            C.AUDIO_CONTENT_TYPE_MUSIC
+        }
+        if (desiredType != currentAudioContentType) {
+            currentAudioContentType = desiredType
+            val attrs = AudioAttributes.Builder()
+                .setContentType(desiredType)
+                .setUsage(C.USAGE_MEDIA)
+                .build()
+            p.setAudioAttributes(attrs, true)
+        }
+        p.setPlaybackSpeed(effectiveSpeedFor(item))
+        applySpeechDsp(item)
+        updateCustomSessionLayout(item)
+    }
+
+    @Suppress("UnstableApiUsage")
+    private fun applySpeechDsp(item: NativeQueueItem?) {
+        val p = player ?: return
+        val isSpeechVod = item != null && item.contentTypeSpeech && !item.isLiveStream
+        p.skipSilenceEnabled = skipSilenceEnabled && isSpeechVod
+
+        val wantBoost = voiceBoostEnabled && (item?.contentTypeSpeech == true)
+        if (!wantBoost) {
+            try {
+                loudnessEnhancer?.enabled = false
+            } catch (_: Exception) {}
+            return
+        }
+        val sessionId = p.audioSessionId
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+        try {
+            if (loudnessEnhancer == null) {
+                loudnessEnhancer = LoudnessEnhancer(sessionId)
+            }
+            loudnessEnhancer?.setTargetGain(600)
+            loudnessEnhancer?.enabled = true
+        } catch (e: Exception) {
+            Log.w(AUDIO_TAG, "Voice boost LoudnessEnhancer unavailable: ${e.message}")
+        }
+    }
+
+    @Suppress("UnstableApiUsage")
+    private fun updateCustomSessionLayout(item: NativeQueueItem?) {
+        val session = mediaLibrarySession ?: return
+        val buttons = if (item != null && item.contentTypeSpeech && !item.isLiveStream) {
+            ImmutableList.of(
+                CommandButton.Builder(CommandButton.ICON_SKIP_BACK_15)
+                    .setDisplayName("-15s")
+                    .setSessionCommand(SessionCommand(CMD_REWIND_15, android.os.Bundle.EMPTY))
+                    .build(),
+                CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_30)
+                    .setDisplayName("+30s")
+                    .setSessionCommand(SessionCommand(CMD_FORWARD_30, android.os.Bundle.EMPTY))
+                    .build(),
+                CommandButton.Builder(CommandButton.ICON_PLAYBACK_SPEED)
+                    .setDisplayName("Speed")
+                    .setSessionCommand(SessionCommand(CMD_CYCLE_SPEED, android.os.Bundle.EMPTY))
+                    .build(),
+            )
+        } else {
+            ImmutableList.of()
+        }
+        try {
+            session.setCustomLayout(buttons)
+        } catch (_: Exception) {}
+    }
+
+    private fun clearLiveMetadata() {
+        liveNowPlayingTitle.set(null)
+        liveNowPlayingArtist.set(null)
+    }
+
+    private fun updateLiveMetadataFromStreamTitle(streamTitle: String) {
+        val cleaned = streamTitle.trim()
+        if (cleaned.isEmpty()) return
+        val sepIdx = cleaned.indexOf(" - ")
+        if (sepIdx > 0 && sepIdx + 3 < cleaned.length) {
+            liveNowPlayingArtist.set(cleaned.substring(0, sepIdx).trim())
+            liveNowPlayingTitle.set(cleaned.substring(sepIdx + 3).trim())
+        } else {
+            liveNowPlayingTitle.set(cleaned)
+        }
+    }
+
     @Suppress("UnstableApiUsage")
     private fun buildSession(
         service: MediaPlaybackService,
         player: ExoPlayer
     ): MediaLibraryService.MediaLibrarySession {
         val context = appContext ?: service.applicationContext
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(
+            okhttp3.Call.Factory { request -> MainActivity.getMediaHttpClient().newCall(request) }
+        )
+        val bitmapLoader = DataSourceBitmapLoader.Builder(context)
+            .setDataSourceFactory(DefaultDataSource.Factory(context, okHttpDataSourceFactory))
+            .build()
         return MediaLibraryService.MediaLibrarySession.Builder(
             service, player, libraryCallback
-        ).setSessionActivity(
-            PendingIntent.getActivity(
-                context, 0,
-                Intent(context, Class.forName("dev.dioxus.main.MainActivity")),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+            .setBitmapLoader(bitmapLoader)
+            .setSessionActivity(
+                PendingIntent.getActivity(
+                    context, 0,
+                    Intent(context, Class.forName("dev.dioxus.main.MainActivity")),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
             )
-        ).build()
+            .build()
     }
 
     private val playerListener = object : Player.Listener {
@@ -377,9 +618,46 @@ object NativeAudioBridge {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            clearLiveMetadata()
             player?.currentMediaItemIndex?.let { idx ->
                 if (idx != currentIndex && idx in queue.indices) {
                     currentIndex = idx
+                }
+                applyTrackAttributesAndLayout(queue.getOrNull(currentIndex))
+            }
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            try {
+                loudnessEnhancer?.release()
+            } catch (_: Exception) {}
+            loudnessEnhancer = null
+            applySpeechDsp(queue.getOrNull(currentIndex))
+        }
+
+        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+            val current = queue.getOrNull(currentIndex)
+            if (current?.isLiveStream != true) return
+            val title = mediaMetadata.title?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
+            val artist = mediaMetadata.artist?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
+            if (title != null && title != current.title) {
+                if (artist != null) {
+                    liveNowPlayingTitle.set(title)
+                    liveNowPlayingArtist.set(artist)
+                } else {
+                    updateLiveMetadataFromStreamTitle(title)
+                }
+            }
+        }
+
+        @Suppress("UnstableApiUsage")
+        override fun onMetadata(metadata: Metadata) {
+            val current = queue.getOrNull(currentIndex)
+            if (current?.isLiveStream != true) return
+            for (i in 0 until metadata.length()) {
+                val entry = metadata.get(i)
+                if (entry is IcyInfo) {
+                    entry.title?.let { updateLiveMetadataFromStreamTitle(it) }
                 }
             }
         }
@@ -391,175 +669,131 @@ object NativeAudioBridge {
         }
     }
 
-    @Suppress("UnstableApiUsage")
-    private val libraryCallback = object : MediaLibraryService.MediaLibrarySession.Callback {
-        override fun onConnect(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo
-        ): MediaSession.ConnectionResult {
-            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(sessionCommands)
-                .setAvailablePlayerCommands(Player.Commands.Builder().addAllCommands().build())
-                .build()
-        }
+    private val trustedSystemMediaPackages: Set<String> =
+        setOf(
+            "com.android.systemui",
+            "com.android.bluetooth",
+        ) + AutoMediaBridge.extraTrustedMediaPackages
 
-        override fun onGetLibraryRoot(
-            session: MediaLibraryService.MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            params: MediaLibraryService.LibraryParams?
-        ): ListenableFuture<LibraryResult<MediaItem>> {
-            val rootExtras = Bundle().apply {
-                putBoolean(MediaConstants.BROWSER_SERVICE_EXTRAS_KEY_SEARCH_SUPPORTED, true)
-                putBoolean(MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, true)
-            }
-            val libraryParams = MediaLibraryService.LibraryParams.Builder()
-                .setExtras(rootExtras).build()
-            if ("com.google.android.googlequicksearchbox" == browser.packageName) {
-                return Futures.immediateFuture(LibraryResult.ofItem(
-                    MediaBrowseTree.browsableItem("__continue__", "Continue Listening", null),
-                    libraryParams))
-            }
-            return Futures.immediateFuture(LibraryResult.ofItem(
-                MediaBrowseTree.browsableItem("__root__", "nostr.blue", null),
-                libraryParams))
+    private fun isTrustedMediaController(
+        ctx: Context,
+        session: MediaSession,
+        controller: MediaSession.ControllerInfo
+    ): Boolean {
+        val pkg = controller.packageName
+        if (controller.uid == Process.myUid() && pkg == ctx.packageName) return true
+        if (controller.uid == Process.SYSTEM_UID || controller.uid == Process.BLUETOOTH_UID) {
+            return true
         }
-
-        override fun onGetChildren(
-            session: MediaLibraryService.MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            parentId: String, page: Int, pageSize: Int,
-            params: MediaLibraryService.LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val safePageSize = minOf(pageSize.coerceAtLeast(1), 100)
-            val ctx = appContext
-            val children: List<MediaItem> = if (ctx != null) {
-                when (parentId) {
-                    "__root__" -> MediaBrowseTree.getRootChildren()
-                    "__continue__" -> MediaBrowseTree.getContinueListening(ctx)
-                    "__queue__" -> MediaBrowseTree.getQueue(ctx)
-                    "podcasts" -> MediaBrowseTree.getSubscriptions(ctx)
-                    "playlists" -> MediaBrowseTree.getPlaylists(ctx)
-                    "downloads" -> MediaBrowseTree.getDownloads(ctx)
-                    "trending" -> MediaBrowseTree.getTrendingCategories()
-                    "trending_podcasts" -> MediaBrowseTree.getTrendingPodcasts(ctx)
-                    "trending_music" -> MediaBrowseTree.getTrendingMusic(ctx)
-                    else -> {
-                        when {
-                            parentId.startsWith("podcast:") ->
-                                MediaBrowseTree.getPodcastEpisodes(ctx, parentId)
-                            parentId.startsWith("playlist:") ->
-                                MediaBrowseTree.getPlaylistTracks(ctx, parentId)
-                            else -> emptyList()
-                        }
-                    }
-                }
-            } else {
-                emptyList()
-            }
-            val paged = children.drop(page * safePageSize).take(safePageSize)
-            return Futures.immediateFuture(LibraryResult.ofItemList(paged, params))
+        if (session.isMediaNotificationController(controller) ||
+            AutoMediaBridge.isAutoOrCompanionController(session, controller)
+        ) {
+            return true
         }
-
-        override fun onGetItem(
-            session: MediaLibraryService.MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            mediaId: String
-        ): ListenableFuture<LibraryResult<MediaItem>> {
-            val ctx = appContext ?: return Futures.immediateFuture(
-                LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
-            val item = BrowseCache.getItem(ctx, mediaId)
-            return if (item != null) {
-                Futures.immediateFuture(LibraryResult.ofItem(item, null))
-            } else {
-                Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+        if (pkg in trustedSystemMediaPackages) {
+            return try {
+                val appInfo = ctx.packageManager.getApplicationInfo(pkg, 0)
+                val mask = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+                appInfo.uid == controller.uid && (appInfo.flags and mask) != 0
+            } catch (_: Exception) {
+                false
             }
         }
+        return false
+    }
 
-        override fun onAddMediaItems(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo,
-            mediaItems: MutableList<MediaItem>
-        ): ListenableFuture<MutableList<MediaItem>> {
-            return Futures.immediateFuture(mediaItems)
+    private fun isPrivateOrSpecialIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 100 && b in 64..127) ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 192 && b == 0 && (octets[2] == 0 || octets[2] == 2)) ||
+            (a == 198 && b in 18..19) ||
+            a >= 224
+    }
+
+    private fun isPrivateOrSpecialIpv6(host: String): Boolean {
+        if (!host.contains(':')) return false
+        val lower = host.lowercase(Locale.ROOT).substringBefore('%')
+        if (lower == "::" || lower == "::1" || lower == "0:0:0:0:0:0:0:0" || lower == "0:0:0:0:0:0:0:1") {
+            return true
         }
-
-        @Suppress("UnstableApiUsage")
-        override fun onSetMediaItems(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo,
-            mediaItems: MutableList<MediaItem>,
-            startIndex: Int,
-            startPositionMs: Long
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            val index = if (startIndex == C.INDEX_UNSET) 0 else startIndex
-            return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(mediaItems, index, startPositionMs))
+        if (lower.startsWith("::ffff:")) {
+            val v4 = lower.removePrefix("::ffff:")
+            return isPrivateOrSpecialIpv4(v4) || !v4.contains('.')
         }
+        val firstHextet = lower.substringBefore(':').toIntOrNull(16) ?: return true
+        return (firstHextet and 0xfe00) == 0xfc00 ||
+            (firstHextet and 0xffc0) == 0xfe80 ||
+            (firstHextet and 0xffc0) == 0xfec0 ||
+            (firstHextet and 0xff00) == 0xff00
+    }
 
-        @Suppress("UnstableApiUsage")
-        override fun onPlaybackResumption(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo,
-            isForPlayback: Boolean
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            val context = appContext ?: return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0))
-            val lastItem = BrowseCache.getContinueListeningItems(context).firstOrNull()
-            return if (lastItem != null) {
-                val position = BrowseCache.getLastPosition(context, lastItem.mediaId)
-                Futures.immediateFuture(
-                    MediaSession.MediaItemsWithStartPosition(listOf(lastItem), 0, position))
-            } else {
-                Futures.immediateFuture(
-                    MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0))
-            }
-        }
-
-        override fun onSearch(
-            session: MediaLibraryService.MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String,
-            params: MediaLibraryService.LibraryParams?
-        ): ListenableFuture<LibraryResult<Void>> {
-            val context = appContext ?: return Futures.immediateFuture(LibraryResult.ofVoid())
-            scope.launch {
-                val results = mutableListOf<MediaItem>()
-                results.addAll(BrowseCache.searchCached(context, query))
+    private fun isSafePlayableUri(ctx: Context, uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        return when (scheme) {
+            "file" -> {
+                if (!uri.authority.isNullOrEmpty()) return false
+                val rawPath = uri.path ?: return false
                 try {
-                    results.addAll(WavlakeClient.search(context, query))
-                } catch (_: Exception) {}
-                val deduped = results.distinctBy { it.mediaMetadata.title?.toString()?.lowercase() }
-                BrowseCache.saveSearchResults(context, query, deduped)
-                session.notifySearchResultChanged(browser, query, deduped.size, params)
+                    val allowedRoot = File(ctx.filesDir, "nostr-blue/media").canonicalPath
+                    val target = File(rawPath).canonicalPath
+                    target.startsWith(allowedRoot + File.separator)
+                } catch (_: Exception) {
+                    false
+                }
             }
-            return Futures.immediateFuture(LibraryResult.ofVoid())
-        }
-
-        override fun onGetSearchResult(
-            session: MediaLibraryService.MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String, page: Int, pageSize: Int,
-            params: MediaLibraryService.LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val context = appContext ?: return Futures.immediateFuture(
-                LibraryResult.ofItemList(ImmutableList.of(), params))
-            val safePageSize = pageSize.coerceAtLeast(1)
-            val results = BrowseCache.getSearchResults(context, query)
-                .drop(page * safePageSize).take(safePageSize)
-            return Futures.immediateFuture(LibraryResult.ofItemList(results, params))
+            "http", "https" -> {
+                if (!uri.userInfo.isNullOrEmpty()) return false
+                val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
+                if (host.isEmpty()) return false
+                if (host == "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host.endsWith(".local") ||
+                    host.endsWith(".internal") ||
+                    host.endsWith(".lan") ||
+                    host.endsWith(".home.arpa")
+                ) {
+                    return false
+                }
+                if (isPrivateOrSpecialIpv4(host) || isPrivateOrSpecialIpv6(host)) {
+                    return false
+                }
+                true
+            }
+            else -> false
         }
     }
+
+    @Suppress("UnstableApiUsage")
+    private val libraryCallback: MediaLibraryService.MediaLibrarySession.Callback =
+        AutoMediaBridge.buildLibraryCallback(
+            getAppContext = { appContext },
+            isTrustedController = ::isTrustedMediaController,
+            isSafePlayableUri = ::isSafePlayableUri,
+            scope = scope,
+        )
 
     @Synchronized
     private fun prepareCurrent(playWhenReady: Boolean) {
         if (queue.isEmpty()) return
         this.playWhenReady = playWhenReady
         lastError.set(null)
+        clearLiveMetadata()
         val player = ensurePlayer()
 
         val mediaItems = queue.map { item ->
-            MediaItem.Builder()
+            val builder = MediaItem.Builder()
+                .setMediaId(item.id)
                 .setUri(Uri.parse(item.mediaUrl))
                 .setMediaMetadata(
                     MediaMetadata.Builder()
@@ -569,18 +803,27 @@ object NativeAudioBridge {
                         .setArtworkUri(item.albumArtUrl?.let { Uri.parse(it) })
                         .build()
                 )
-                .build()
+            if (item.isHls || item.mediaUrl.lowercase(Locale.ROOT).substringBefore('?').endsWith(".m3u8")) {
+                builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
+            builder.build()
         }
 
-        player.setMediaItems(mediaItems, currentIndex, 0L)
+        val item = queue[currentIndex]
+        val startPosMs = if (item.isLiveStream) C.TIME_UNSET else item.startPositionMs.coerceAtLeast(0L)
+        player.setMediaItems(mediaItems, currentIndex, startPosMs)
+        applyTrackAttributesAndLayout(item)
         player.playWhenReady = playWhenReady
         player.prepare()
-        val item = queue[currentIndex]
-        Log.d(AUDIO_TAG, "prepareCurrent: ${item.mediaUrl} isLive=${item.isLiveStream} queueSize=${queue.size} index=$currentIndex")
+        Log.d(AUDIO_TAG, "prepareCurrent: ${item.mediaUrl} isLive=${item.isLiveStream} isHls=${item.isHls} speech=${item.contentTypeSpeech} startMs=$startPosMs queueSize=${queue.size} index=$currentIndex")
     }
 
     @Synchronized
     private fun releasePlayer() {
+        try {
+            loudnessEnhancer?.release()
+        } catch (_: Exception) {}
+        loudnessEnhancer = null
         player?.removeListener(playerListener)
         player?.release()
         player = null
@@ -607,6 +850,7 @@ object NativeAudioBridge {
                     }
                     continue
                 }
+                val isPodcast = obj.optBoolean("is_podcast", false)
                 add(
                     NativeQueueItem(
                         id = obj.optString("id"),
@@ -617,7 +861,10 @@ object NativeAudioBridge {
                         albumArtUrl = obj.optString("album_art_url").takeUnless { it.isBlank() },
                         durationSeconds = obj.optDouble("duration").takeUnless { it.isNaN() || it <= 0.0 },
                         isLiveStream = obj.optBoolean("is_live_stream", false),
-                        isPodcast = obj.optBoolean("is_podcast", false)
+                        isPodcast = isPodcast,
+                        startPositionMs = obj.optLong("start_position_ms", 0L).coerceAtLeast(0L),
+                        isHls = obj.optBoolean("is_hls", false),
+                        contentTypeSpeech = obj.optBoolean("content_type_speech", isPodcast)
                     )
                 )
             }

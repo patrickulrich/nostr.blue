@@ -7,7 +7,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 type EventSender = tokio::sync::mpsc::UnboundedSender<Arc<nostr::event::Event>>;
-type SubscriberList = Vec<(u64, EventSender)>;
+/// `(callback_id, client_generation, sender)`
+type SubscriberList = Vec<(u64, u64, EventSender)>;
+
+/// Per-subscription multiplexed frame delivered to short-lived collectors
+/// (`fetch_events_quorum_multi`, `fetch_newest_with_quorum`,
+/// `fetch_events_from_indexers`, `ReqWatcher`) through the single global
+/// `NotificationDispatcher` stream instead of cloning `client.notifications()`.
+#[derive(Clone, Debug)]
+pub enum SubFrame {
+    Event(Arc<nostr::event::Event>),
+    Eose(RelayUrl),
+    Closed { relay_url: RelayUrl, message: String },
+    Shutdown,
+}
+
+type FrameSender = tokio::sync::mpsc::UnboundedSender<SubFrame>;
+type FrameSubscriberList = Vec<(u64, u64, FrameSender)>;
 
 /// Native-listener batching machinery (unused on wasm where the listener
 /// runs on the Dioxus runtime without the ndb caches).
@@ -23,7 +39,11 @@ mod native_batching {
 
     /// Outcome of one notification-stream receive, for the select! loop.
     pub enum ControlFlow {
-        Event(nostr::message::SubscriptionId, Box<nostr::event::Event>),
+        Event(
+            nostr::message::SubscriptionId,
+            nostr::types::url::RelayUrl,
+            Box<nostr::event::Event>,
+        ),
         Shutdown,
         Closed,
         Continue,
@@ -58,6 +78,49 @@ use std::time::Duration;
 struct DispatcherInner {
     next_id: u64,
     subscribers: HashMap<SubscriptionId, SubscriberList>,
+    frame_subscribers: HashMap<SubscriptionId, FrameSubscriberList>,
+    /// Active `Arc<Client>` pointer identity currently driven by the dispatcher
+    /// listener loop (paired with a `Weak` so ABA pointer reuse is impossible).
+    active_client_ptr: usize,
+    active_client: Option<std::sync::Weak<Client>>,
+}
+
+/// Forward a non-Event control frame (`Eose` or `Closed`) to any registered
+/// `frame_subscribers` for `sub_id` without event deduplication.
+fn dispatch_control_frame(
+    inner: &Mutex<DispatcherInner>,
+    sub_id: &SubscriptionId,
+    frame: SubFrame,
+) {
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(senders) = guard.frame_subscribers.get_mut(sub_id) {
+        senders.retain(|(_, _, tx)| tx.send(frame.clone()).is_ok());
+        if senders.is_empty() {
+            guard.frame_subscribers.remove(sub_id);
+        }
+    }
+}
+
+/// Forward a deduplicated event to both `subscribers` and `frame_subscribers`.
+fn dispatch_event(
+    inner: &Mutex<DispatcherInner>,
+    sub_id: &SubscriptionId,
+    event: Arc<nostr::event::Event>,
+) {
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(senders) = guard.subscribers.get_mut(sub_id) {
+        senders.retain(|(_, _, tx)| tx.send(event.clone()).is_ok());
+        if senders.is_empty() {
+            guard.subscribers.remove(sub_id);
+        }
+    }
+    if let Some(senders) = guard.frame_subscribers.get_mut(sub_id) {
+        let frame = SubFrame::Event(event);
+        senders.retain(|(_, _, tx)| tx.send(frame.clone()).is_ok());
+        if senders.is_empty() {
+            guard.frame_subscribers.remove(sub_id);
+        }
+    }
 }
 
 /// Bounded per-(subscription, event) dedup for dispatcher fan-out.
@@ -92,11 +155,10 @@ impl RecentEvents {
     pub(crate) fn insert(&mut self, key: (SubscriptionId, nostr::event::EventId)) -> bool {
         if self.seen.insert(key.clone()) {
             self.order.push_back(key);
-            if self.order.len() > Self::CAP {
-                if let Some(evicted) = self.order.pop_front() {
+            if self.order.len() > Self::CAP
+                && let Some(evicted) = self.order.pop_front() {
                     self.seen.remove(&evicted);
                 }
-            }
             true
         } else {
             false
@@ -119,6 +181,9 @@ impl NotificationDispatcher {
             inner: Arc::new(Mutex::new(DispatcherInner {
                 next_id: 0,
                 subscribers: HashMap::new(),
+                frame_subscribers: HashMap::new(),
+                active_client_ptr: 0,
+                active_client: None,
             })),
         };
         let _ = DISPATCHER.set(dispatcher);
@@ -128,22 +193,74 @@ impl NotificationDispatcher {
         DISPATCHER.get()
     }
 
+    /// Register a short-lived frame subscriber (receiving `Event`, `Eose`,
+    /// `Closed`, `Shutdown`) ONLY when `client` matches the active global
+    /// `Client` currently pumped by the dispatcher. Standalone/test clients
+    /// receive `None` and fall back seamlessly to `client.notifications()`.
+    pub fn subscribe_frames(
+        &self,
+        client: &Client,
+        sub_id: SubscriptionId,
+    ) -> Option<(
+        FrameSubscriptionGuard,
+        tokio::sync::mpsc::UnboundedReceiver<SubFrame>,
+    )> {
+        let ptr = (client as *const Client) as usize;
+        let client_gen = crate::stores::nostr_client::client_generation();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_active = inner.active_client_ptr == ptr
+            && inner
+                .active_client
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some();
+        if !matches_active {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner
+            .frame_subscribers
+            .entry(sub_id.clone())
+            .or_default()
+            .push((id, client_gen, tx));
+        Some((
+            FrameSubscriptionGuard {
+                sub_id,
+                callback_id: id,
+            },
+            rx,
+        ))
+    }
+
+    fn unsubscribe_frames(&self, sub_id: &SubscriptionId, callback_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(senders) = inner.frame_subscribers.get_mut(sub_id) {
+            senders.retain(|(id, _, _)| *id != callback_id);
+            if senders.is_empty() {
+                inner.frame_subscribers.remove(sub_id);
+            }
+        }
+    }
+
     pub fn subscribe(
         &self,
         sub_id: SubscriptionId,
     ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_gen = crate::stores::nostr_client::client_generation();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
-        inner.subscribers.entry(sub_id).or_default().push((id, tx));
+        inner.subscribers.entry(sub_id).or_default().push((id, client_gen, tx));
         (id, rx)
     }
 
     pub fn unsubscribe(&self, sub_id: &SubscriptionId, callback_id: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(senders) = inner.subscribers.get_mut(sub_id) {
-            senders.retain(|(id, _)| *id != callback_id);
+            senders.retain(|(id, _, _)| *id != callback_id);
             if senders.is_empty() {
                 inner.subscribers.remove(sub_id);
             }
@@ -167,14 +284,26 @@ impl NotificationDispatcher {
                     // ends; re-read `get_client()` and continue with the new
                     // client instead of exiting.
                     loop {
-                        let Some(client) =
-                            crate::stores::nostr_client::get_client()
-                        else {
+                        // Read `(generation, client)` atomically under one lock so
+                        // a concurrent rebuild cannot tag an old client with the
+                        // new generation or vice versa.
+                        let (generation, maybe_client) =
+                            crate::stores::nostr_client::get_client_with_generation();
+                        let Some(client) = maybe_client else {
                             crate::platform::timer::sleep_ms(1000).await;
                             continue;
                         };
-                        let generation = crate::stores::nostr_client::client_generation();
-                        let mut notifications = client.notifications();
+                        let mut notifications =
+                            crate::stores::nostr_client::take_initial_notification_stream(
+                                generation,
+                                &client,
+                            )
+                            .unwrap_or_else(|| client.notifications());
+                        {
+                            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active_client_ptr = Arc::as_ptr(&client) as usize;
+                            guard.active_client = Some(Arc::downgrade(&client));
+                        }
                         // Backfill floods (reconnects, negentropy syncs) deliver
                         // hundreds of events per second. Per-event work here
                         // (INFO logging + mutex lock/unlock per cache insert)
@@ -192,22 +321,52 @@ impl NotificationDispatcher {
                             let recv = async {
                                 match notifications.next().await {
                                     Some(ClientNotification::Event {
+                                        relay_url,
                                         subscription_id,
                                         event,
                                         ..
-                                    }) => ControlFlow::Event(subscription_id, event),
+                                    }) => {
+                                        crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                            &relay_url,
+                                        );
+                                        crate::stores::relay::hint_index::ingest_event(
+                                            &event,
+                                            Some(&relay_url),
+                                        );
+                                        ControlFlow::Event(subscription_id, relay_url, event)
+                                    }
                                     Some(ClientNotification::Message { relay_url, message }) => {
-                                        // F1: refusal skip-list. A relay
-                                        // answering CLOSED with an
-                                        // error/auth/block refusal (e.g.
-                                        // ditto.pub "error: too many
-                                        // subscriptions") is stamped so
-                                        // fetch paths skip it for the TTL
-                                        // instead of re-issuing REQs that
-                                        // are guaranteed to be refused.
-                                        if let RelayMessage::Closed { message, .. } =
+                                        if let RelayMessage::EndOfStoredEvents(sub_id) =
                                             message.as_ref()
                                         {
+                                            crate::stores::eose_tracker::EoseTracker::record_eose(
+                                                &relay_url,
+                                                sub_id,
+                                            );
+                                            dispatch_control_frame(
+                                                &inner,
+                                                sub_id,
+                                                SubFrame::Eose(relay_url.clone()),
+                                            );
+                                        }
+                                        // F1: refusal skip-list & per-relay rate gate.
+                                        if let RelayMessage::Closed {
+                                            subscription_id,
+                                            message,
+                                        } = message.as_ref()
+                                        {
+                                            dispatch_control_frame(
+                                                &inner,
+                                                subscription_id,
+                                                SubFrame::Closed {
+                                                    relay_url: relay_url.clone(),
+                                                    message: message.to_string(),
+                                                },
+                                            );
+                                            crate::stores::relay::refusal::record_learned_hint_from_message(
+                                                &relay_url,
+                                                message,
+                                            );
                                             if crate::stores::relay::refusal::is_refusal_message(
                                                 message,
                                             ) {
@@ -218,15 +377,40 @@ impl NotificationDispatcher {
                                             }
                                         }
                                         // NIP-42: track the relay's auth
-                                        // handshake so an auth-required refusal
-                                        // is not stamped while the SDK is
-                                        // mid-authentication.
+                                        // handshake ONLY for auto-approved
+                                        // relays so an unapproved relay's AUTH
+                                        // challenge never suppresses refusal
+                                        // tracking. Interactive approvals mark
+                                        // auth-in-flight upon user approval.
                                         match message.as_ref() {
                                             RelayMessage::Auth { .. } => {
-                                                crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                                if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
+                                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                                }
                                             }
                                             RelayMessage::Ok { status: true, .. } => {
-                                                crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                                if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                                    crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
+                                                    log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
+                                                }
+                                            }
+                                            RelayMessage::Ok {
+                                                status: false,
+                                                message,
+                                                ..
+                                            } => {
+                                                crate::stores::relay::refusal::record_learned_hint_from_message(
+                                                    &relay_url,
+                                                    message,
+                                                );
+                                                let lower = message.trim().to_ascii_lowercase();
+                                                if lower.contains("auth")
+                                                    || lower.starts_with("restricted:")
+                                                    || lower.starts_with("blocked:")
+                                                    || lower.starts_with("invalid:")
+                                                {
+                                                    let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -240,8 +424,16 @@ impl NotificationDispatcher {
                                         if let RelayMessage::Event { subscription_id, event } =
                                             message.as_ref()
                                         {
+                                            crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                                &relay_url,
+                                            );
+                                            crate::stores::relay::hint_index::ingest_event(
+                                                event,
+                                                Some(&relay_url),
+                                            );
                                             ControlFlow::Event(
                                                 (**subscription_id).clone(),
+                                                relay_url,
                                                 Box::new((**event).clone()),
                                             )
                                         } else {
@@ -256,23 +448,22 @@ impl NotificationDispatcher {
                             tokio::select! {
                                 flow = recv => {
                                     match flow {
-                                        ControlFlow::Event(subscription_id, event) => {
+                                        ControlFlow::Event(subscription_id, relay_url, event) => {
                                             if !recent.insert((subscription_id.clone(), event.id)) {
                                                 continue;
                                             }
                                             events_seen += 1;
+                                            crate::stores::event_cache::enqueue_ingested_event_from_relay(
+                                                (*event).clone(),
+                                                Some(relay_url.to_string()),
+                                            );
                                             #[cfg(feature = "native")]
                                             batch.push((*event).clone());
-                                            let inner =
-                                                inner.lock().unwrap_or_else(|e| e.into_inner());
-                                            if let Some(senders) =
-                                                inner.subscribers.get(&subscription_id)
-                                            {
-                                                let event = Arc::new((*event).clone());
-                                                for (_, tx) in senders {
-                                                    let _ = tx.send(event.clone());
-                                                }
-                                            }
+                                            dispatch_event(
+                                                &inner,
+                                                &subscription_id,
+                                                Arc::new((*event).clone()),
+                                            );
                                             if batch.len() >= BATCH_SIZE {
                                                 flush_batch(&mut batch);
                                             }
@@ -289,6 +480,11 @@ impl NotificationDispatcher {
                                         }
                                         ControlFlow::Continue => {}
                                     }
+                                }
+                                _ = crate::stores::nostr_client::wait_for_client_rebuild_signal(generation) => {
+                                    flush_batch(&mut batch);
+                                    log::info!("notification_dispatcher: client rebuilt (gen > {generation}), switching immediately");
+                                    break;
                                 }
                                 _ = tokio::time::sleep_until(batch_deadline) => {
                                     flush_batch(&mut batch);
@@ -326,8 +522,13 @@ impl NotificationDispatcher {
                         // and the loop re-attaches as soon as the new client
                         // is in place — event-driven, with a watchdog rather
                         // than a fixed sleep.
+                        {
+                            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active_client_ptr = 0;
+                            guard.active_client = None;
+                        }
                         if let Some(dispatcher) = NotificationDispatcher::instance() {
-                            dispatcher.drain_subscribers(&client);
+                            dispatcher.drain_subscribers_up_to(generation);
                         }
                         crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
                     }
@@ -342,30 +543,61 @@ impl NotificationDispatcher {
             // the old client shuts down its notification stream ends; re-read
             // `get_client()` and continue with the new client.
             loop {
-                let Some(client) = crate::stores::nostr_client::get_client() else {
+                // Read `(generation, client)` atomically (see native loop).
+                let (generation, maybe_client) =
+                    crate::stores::nostr_client::get_client_with_generation();
+                let Some(client) = maybe_client else {
                     crate::platform::timer::sleep_ms(1000).await;
                     continue;
                 };
-                let generation = crate::stores::nostr_client::client_generation();
-                let mut notifications = client.notifications();
+                let mut notifications =
+                    crate::stores::nostr_client::take_initial_notification_stream(
+                        generation,
+                        &client,
+                    )
+                    .unwrap_or_else(|| client.notifications());
+                {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_client_ptr = Arc::as_ptr(&client) as usize;
+                    guard.active_client = Some(Arc::downgrade(&client));
+                }
                 let mut recent = RecentEvents::new();
                 loop {
-                    match notifications.next().await {
+                    use futures::FutureExt;
+                    let next_notif = notifications.next().fuse();
+                    let rebuilt =
+                        crate::stores::nostr_client::wait_for_client_rebuild_signal(generation)
+                            .fuse();
+                    futures::pin_mut!(next_notif, rebuilt);
+                    let notif = futures::select! {
+                        item = next_notif => item,
+                        _ = rebuilt => {
+                            log::info!("notification_dispatcher: client rebuilt (gen > {generation}), switching immediately");
+                            break;
+                        }
+                    };
+                    match notif {
                         Some(ClientNotification::Event {
+                            relay_url,
                             subscription_id,
                             event,
                             ..
                         }) => {
+                            crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                &relay_url,
+                            );
+                            crate::stores::relay::hint_index::ingest_event(
+                                &event,
+                                Some(&relay_url),
+                            );
                             if !recent.insert((subscription_id.clone(), event.id)) {
                                 continue;
                             }
-                            let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(senders) = inner.subscribers.get(&subscription_id) {
-                                let event = Arc::new(*event);
-                                for (_, tx) in senders {
-                                    let _ = tx.send(event.clone());
-                                }
-                            }
+                            crate::stores::event_cache::enqueue_ingested_event_from_relay(
+                                (*event).clone(),
+                                Some(relay_url.to_string()),
+                            );
+                            dispatch_event(&inner, &subscription_id, Arc::new(*event));
                         }
                         // Events already persisted to the local DB (replayed
                         // REQ results after a reconnect, refresh fetches)
@@ -374,8 +606,35 @@ impl NotificationDispatcher {
                         // Route them through the same fan-out (deduped) or
                         // subscribers miss them.
                         Some(ClientNotification::Message { relay_url, message }) => {
-                            // F1: refusal skip-list (see the arm above).
-                            if let RelayMessage::Closed { message, .. } = message.as_ref() {
+                            if let RelayMessage::EndOfStoredEvents(sub_id) = message.as_ref() {
+                                crate::stores::eose_tracker::EoseTracker::record_eose(
+                                    &relay_url,
+                                    sub_id,
+                                );
+                                dispatch_control_frame(
+                                    &inner,
+                                    sub_id,
+                                    SubFrame::Eose(relay_url.clone()),
+                                );
+                            }
+                            // F1: refusal skip-list & per-relay rate gate.
+                            if let RelayMessage::Closed {
+                                subscription_id,
+                                message,
+                            } = message.as_ref()
+                            {
+                                dispatch_control_frame(
+                                    &inner,
+                                    subscription_id,
+                                    SubFrame::Closed {
+                                        relay_url: relay_url.clone(),
+                                        message: message.to_string(),
+                                    },
+                                );
+                                crate::stores::relay::refusal::record_learned_hint_from_message(
+                                    &relay_url,
+                                    message,
+                                );
                                 if crate::stores::relay::refusal::is_refusal_message(message) {
                                     crate::stores::relay::refusal::mark_refused(
                                         &relay_url,
@@ -386,27 +645,59 @@ impl NotificationDispatcher {
                             // NIP-42 auth handshake tracking (see the native loop).
                             match message.as_ref() {
                                 RelayMessage::Auth { .. } => {
-                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                    if crate::services::admission_policy::is_auto_approved_for_auth(&relay_url) {
+                                        crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                    }
                                 }
                                 RelayMessage::Ok { status: true, .. } => {
-                                    crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                    if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                        crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
+                                        log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
+                                    }
+                                }
+                                RelayMessage::Ok {
+                                    status: false,
+                                    message,
+                                    ..
+                                } => {
+                                    crate::stores::relay::refusal::record_learned_hint_from_message(
+                                        &relay_url,
+                                        message,
+                                    );
+                                    let lower = message.trim().to_ascii_lowercase();
+                                    if lower.contains("auth")
+                                        || lower.starts_with("restricted:")
+                                        || lower.starts_with("blocked:")
+                                        || lower.starts_with("invalid:")
+                                    {
+                                        let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                    }
                                 }
                                 _ => {}
                             }
                             if let RelayMessage::Event { subscription_id, event } =
                                 message.as_ref()
                             {
+                                crate::stores::eose_tracker::EoseTracker::record_event_activity(
+                                    &relay_url,
+                                );
+                                crate::stores::relay::hint_index::ingest_event(
+                                    event,
+                                    Some(&relay_url),
+                                );
                                 let key = ((**subscription_id).clone(), event.id);
                                 if !recent.insert(key) {
                                     continue;
                                 }
-                                let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(senders) = inner.subscribers.get(&**subscription_id) {
-                                    let event = Arc::new((**event).clone());
-                                    for (_, tx) in senders {
-                                        let _ = tx.send(event.clone());
-                                    }
-                                }
+                                crate::stores::event_cache::enqueue_ingested_event_from_relay(
+                                    (**event).clone(),
+                                    Some(relay_url.to_string()),
+                                );
+                                dispatch_event(
+                                    &inner,
+                                    subscription_id,
+                                    Arc::new((**event).clone()),
+                                );
                             }
                         }
                         Some(ClientNotification::Shutdown) => {
@@ -420,10 +711,16 @@ impl NotificationDispatcher {
                         }
                     }
                 }
-                // See the native loop: drain subscribers so OnEnd hooks
-                // fire, then re-attach when the rebuilt client is in place.
+                {
+                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_client_ptr = 0;
+                    guard.active_client = None;
+                }
+                // See the native loop: drain only subscribers registered on the
+                // shut-down generation so brand-new subscriptions on the rebuilt
+                // client survive intact.
                 if let Some(dispatcher) = NotificationDispatcher::instance() {
-                    dispatcher.drain_subscribers(&client);
+                    dispatcher.drain_subscribers_up_to(generation);
                 }
                 crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
             }
@@ -431,32 +728,156 @@ impl NotificationDispatcher {
         }
     }
 
-    /// Drain every subscriber: dropping the sender of a subscriber channel
-    /// makes its `rx.recv()` return `None`, which is what runs its `OnEnd`
-    /// hook. Called when the client a subscription was made on shuts down
-    /// (rebuild) — without this, subscribers leaked across rebuilds and
-    /// their end-of-stream hooks never fired. Returns the number drained.
-    pub fn drain_subscribers(&self, client: &Client) -> usize {
-        let drained = {
+    /// Drain subscribers registered on client generations `<= max_generation`:
+    /// dropping the sender makes `rx.recv()` return `None`, firing each stale
+    /// subscriber's `OnEnd` hook while leaving newer subscriptions registered
+    /// against a rebuilt client untouched. Returns the number drained.
+    pub fn drain_subscribers_up_to(&self, max_generation: u64) -> usize {
+        let mut dropped_senders: Vec<EventSender> = Vec::new();
+        let mut dropped_frame_senders: Vec<FrameSender> = Vec::new();
+        {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut inner.subscribers)
-        };
-        let count = drained.values().map(|list| list.len()).sum::<usize>();
-        for sub_id in drained.keys() {
-            let _ = client.unsubscribe(sub_id);
+            inner.subscribers.retain(|_, list| {
+                let mut keep = Vec::with_capacity(list.len());
+                for (id, entry_gen, tx) in std::mem::take(list) {
+                    if entry_gen <= max_generation {
+                        dropped_senders.push(tx);
+                    } else {
+                        keep.push((id, entry_gen, tx));
+                    }
+                }
+                *list = keep;
+                !list.is_empty()
+            });
+            inner.frame_subscribers.retain(|_, list| {
+                let mut keep = Vec::with_capacity(list.len());
+                for (id, entry_gen, tx) in std::mem::take(list) {
+                    if entry_gen <= max_generation {
+                        let _ = tx.send(SubFrame::Shutdown);
+                        dropped_frame_senders.push(tx);
+                    } else {
+                        keep.push((id, entry_gen, tx));
+                    }
+                }
+                *list = keep;
+                !list.is_empty()
+            });
         }
-        // Dropping the map drops every sender, which closes each subscriber.
-        drop(drained);
+        let count = dropped_senders.len() + dropped_frame_senders.len();
+        drop(dropped_senders);
+        drop(dropped_frame_senders);
         if count > 0 {
-            log::info!("notification_dispatcher: drained {count} subscribers for the shut-down client");
+            log::info!(
+                "notification_dispatcher: drained {count} subscribers for client generation <= {max_generation}"
+            );
         }
         count
+    }
+}
+
+/// RAII guard unregistering a `frame_subscribers` entry synchronously on drop.
+pub struct FrameSubscriptionGuard {
+    sub_id: SubscriptionId,
+    callback_id: u64,
+}
+
+impl Drop for FrameSubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(dispatcher) = NotificationDispatcher::instance() {
+            dispatcher.unsubscribe_frames(&self.sub_id, self.callback_id);
+        }
+    }
+}
+
+/// Unified per-subscription frame source: multiplexes through the singleton
+/// [`NotificationDispatcher`] whenever `client` is the active global client,
+/// and falls back cleanly to a direct `client.notifications()` stream for
+/// standalone/test clients or the pre-init boot window.
+pub enum SubFrameStream {
+    Dispatcher {
+        _guard: FrameSubscriptionGuard,
+        rx: tokio::sync::mpsc::UnboundedReceiver<SubFrame>,
+    },
+    Direct {
+        stream: crate::stores::nostr_client::ClientNotificationStream,
+        sub_id: SubscriptionId,
+    },
+}
+
+impl SubFrameStream {
+    pub fn open(client: &Client, sub_id: SubscriptionId) -> Self {
+        if let Some((guard, rx)) = NotificationDispatcher::instance()
+            .and_then(|d| d.subscribe_frames(client, sub_id.clone()))
+        {
+            Self::Dispatcher { _guard: guard, rx }
+        } else {
+            Self::Direct {
+                stream: client.notifications(),
+                sub_id,
+            }
+        }
+    }
+
+    /// Receive the next frame belonging to this subscription (or `None` when
+    /// the underlying stream closes). Cancel-safe inside `tokio::select!`.
+    pub async fn next_frame(&mut self) -> Option<SubFrame> {
+        use futures::StreamExt;
+        match self {
+            Self::Dispatcher { rx, .. } => rx.recv().await,
+            Self::Direct { stream, sub_id } => loop {
+                match stream.next().await? {
+                    ClientNotification::Event {
+                        subscription_id,
+                        event,
+                        ..
+                    } if subscription_id == *sub_id => {
+                        return Some(SubFrame::Event(Arc::new(*event)));
+                    }
+                    ClientNotification::Message { relay_url, message } => match message.as_ref() {
+                        RelayMessage::Event {
+                            subscription_id,
+                            event,
+                        } if subscription_id.as_ref() == sub_id => {
+                            return Some(SubFrame::Event(Arc::new((**event).clone())));
+                        }
+                        RelayMessage::EndOfStoredEvents(id) if id.as_ref() == sub_id => {
+                            return Some(SubFrame::Eose(relay_url));
+                        }
+                        RelayMessage::Closed {
+                            subscription_id,
+                            message,
+                        } if subscription_id.as_ref() == sub_id => {
+                            return Some(SubFrame::Closed {
+                                relay_url,
+                                message: message.to_string(),
+                            });
+                        }
+                        _ => {}
+                    },
+                    ClientNotification::Shutdown => return Some(SubFrame::Shutdown),
+                    _ => {}
+                }
+            },
+        }
     }
 }
 
 pub struct DispatcherHandle {
     sub_id: SubscriptionId,
     callback_id: u64,
+    active: bool,
+}
+
+impl Drop for DispatcherHandle {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(dispatcher) = NotificationDispatcher::instance() {
+            dispatcher.unsubscribe(&self.sub_id, self.callback_id);
+        }
+    }
 }
 
 impl DispatcherHandle {
@@ -472,6 +893,7 @@ impl DispatcherHandle {
             DispatcherHandle {
                 sub_id,
                 callback_id,
+                active: true,
             },
             rx,
         ))
@@ -481,9 +903,12 @@ impl DispatcherHandle {
     /// is resolved here, not captured at creation: the client is rebuilt on
     /// login/logout, and a handle made before a rebuild would otherwise
     /// unsubscribe on the old, shut-down client.
-    pub async fn unregister(self) {
-        if let Some(dispatcher) = NotificationDispatcher::instance() {
-            dispatcher.unsubscribe(&self.sub_id, self.callback_id);
+    pub async fn unregister(mut self) {
+        if self.active {
+            self.active = false;
+            if let Some(dispatcher) = NotificationDispatcher::instance() {
+                dispatcher.unsubscribe(&self.sub_id, self.callback_id);
+            }
         }
         if let Some(client) = crate::stores::nostr_client::get_client() {
             let _ = client.unsubscribe(&self.sub_id).await;

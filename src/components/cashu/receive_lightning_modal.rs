@@ -3,10 +3,9 @@ use crate::stores::cashu;
 use crate::stores::cashu::ws as cashu_ws;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
-use crate::components::QrCodeSvg;
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, XIcon, ZapIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{Modal, QrCodeSvg};
 
 /// Pre-mint delay for WebSocket path in milliseconds. WebSocket uses shorter delay
 /// because payment confirmation is real-time. HTTP fallback loop uses 2000ms
@@ -151,8 +150,8 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
     use_effect(move || {
-        if let Some(q) = quote_info.read().as_ref() {
-            if !*is_polling.read() && success_message.read().is_none() {
+        if let Some(q) = quote_info.read().as_ref()
+            && !*is_polling.read() && success_message.read().is_none() {
                 let quote_id = q.quote_id.clone();
                 let mint_url = q.mint_url.clone();
                 is_polling.set(true);
@@ -171,7 +170,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                             log::info!("Using WebSocket for quote status updates");
                             mint_status.set(Some("Waiting for payment...".to_string()));
                             let timeout_secs = 600;
-                            let start = instant::Instant::now();
+                            let start = universal_time::Instant::now();
                             loop {
                                 if !*is_polling_clone.read() || quote_info_clone.read().is_none() {
                                     log::info!("WebSocket polling cancelled");
@@ -343,7 +342,6 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                     }
                 });
             }
-        }
     });
     let on_generate = move |_| {
         if *is_generating.read() {
@@ -386,23 +384,25 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                 on_close.call(());
             })),
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
-                    span { "⚡" }
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    ZapIcon { class: "w-5 h-5 text-amber-500".to_string() }
                     "Receive Lightning"
                 }
                 button {
-                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: move |_| on_close.call(()),
-                    "×"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "p-6 space-y-4",
+            div { class: "p-6 space-y-4 overflow-y-auto scrollbar-styled",
                 if let Some(msg) = success_message.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "✅" }
+                            CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                     "{msg}"
                                 }
                             }
@@ -410,11 +410,11 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "⚠️" }
+                            AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                p { class: "text-sm text-destructive",
                                     "{msg}"
                                 }
                             }
@@ -424,7 +424,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                 if let Some(q) = quote_info.read().as_ref() {
                     div { class: "space-y-4",
                         div {
-                            class: "flex justify-center p-4 bg-white dark:bg-gray-900 rounded-lg",
+                            class: "flex justify-center p-4 bg-white rounded-xl border border-border",
                             QrCodeSvg {
                                 value: q.invoice.clone(),
                                 label: "A QR code with the invoice".to_string(),

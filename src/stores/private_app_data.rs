@@ -29,6 +29,7 @@
 //!    `node_config` falls back to local-only persistence when Mostro keys
 //!    are absent (see Phase 1.2 / `node_config::save_config`).
 
+#[cfg(test)]
 use base64::Engine;
 use nostr::nips::nip44::{self, Version};
 use nostr::event::{EventBuilder, Kind, Tag};
@@ -62,6 +63,27 @@ pub fn encrypt_to_self(plaintext: &str) -> Result<String, String> {
     let sk = mostro_keys.identity_keys.secret_key();
     let pk = mostro_keys.identity_keys.public_key();
     encrypt_with_keys(plaintext, sk, &pk)
+}
+
+/// Strictly decrypt a NIP-44 ciphertext string encrypted to self (the Mostro
+/// identity key), with no plaintext fallback.
+pub fn decrypt_from_self(ciphertext: &str) -> Result<String, String> {
+    let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
+    let sk = mostro_keys.identity_keys.secret_key();
+    let pk = mostro_keys.identity_keys.public_key();
+    nip44::decrypt(sk, &pk, ciphertext).map_err(|e| format!("NIP-44 decrypt: {e}"))
+}
+
+/// Serialize `value` to JSON and encrypt to self via NIP-44.
+pub fn encrypt_json_to_self<T: Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    let json = serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))?;
+    encrypt_to_self(&json)
+}
+
+/// Strictly decrypt NIP-44 ciphertext encrypted to self and deserialize JSON.
+pub fn decrypt_json_from_self<T: DeserializeOwned>(ciphertext: &str) -> Result<T, String> {
+    let plaintext = decrypt_from_self(ciphertext)?;
+    serde_json::from_str(&plaintext).map_err(|e| format!("decrypted JSON parse: {e}"))
 }
 
 /// Decrypt a string using explicit keys, with legacy plaintext fallback.
@@ -118,7 +140,7 @@ pub fn decrypt_from_self_or_legacy<T: DeserializeOwned>(content: &str) -> Result
 /// version marker `0x02`. We decode the base64 prefix and check the version
 /// byte. This is used to decide whether a legacy re-publish is needed after
 /// a successful `decrypt_from_self_or_legacy` fallback.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn looks_encrypted(content: &str) -> bool {
     // Trim whitespace; NIP-78 content shouldn't have leading/trailing space
     // but be defensive.

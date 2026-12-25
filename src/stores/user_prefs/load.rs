@@ -16,11 +16,14 @@ use crate::stores::relay::{wait_for_user_relays, USER_RELAYS_APPLIED};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, mark_failed, BlobSource};
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
 /// How long the loader waits for the user's NIP-65 relays to join the pool.
-const RELAY_GATE: Duration = Duration::from_secs(5);
+/// Returns immediately once `USER_RELAYS_APPLIED` flips; 12 s avoids premature
+/// cold-start failures on mobile before outbox relays finish handshaking.
+const RELAY_GATE: Duration = Duration::from_secs(12);
 /// How long the fetch may run before it answers with what it has.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,12 +82,11 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     let cache_key = format!("{}{pubkey}", slot.cache_prefix);
 
     // Step 1: localStorage cache for instant UI.
-    if let Ok(cached_json) = crate::platform::storage::get::<String>(&cache_key) {
-        if let Ok(blob) = serde_json::from_str::<B>(&cached_json) {
+    if let Ok(cached_json) = crate::platform::storage::get::<String>(&cache_key)
+        && let Ok(blob) = serde_json::from_str::<B>(&cached_json) {
             log::debug!("load {}: applying cached blob", slot.name);
             blob.apply(BlobSource::Cache);
         }
-    }
 
     // Step 2: relay readiness gate.
     *slot.load_state.write() = Nip78LoadState::Loading;
@@ -97,7 +99,7 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     // Step 3: fetch via quorum-EOSE.
     let filter = nostr::filter::Filter::new()
         .author(pubkey)
-        .kind(Kind::from(30078))
+        .kind(Kind::ApplicationSpecificData)
         .identifier(slot.d_tag)
         .limit(1);
     let fetched = fetch_newest_with_quorum(&client, filter, FETCH_TIMEOUT).await;
@@ -117,9 +119,9 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
                     "User relays not applied, retry needed",
                     slot.load_state,
                 );
-            } else {
-                *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
+                return SlotLoad::Unavailable;
             }
+            *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
             return SlotLoad::NotFound;
         }
         Err(e) => {
@@ -128,23 +130,19 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         }
     };
 
-    // Step 4: decrypt + apply, under the apply mutex (event-id dedup and
-    // phantom-decrypt prevention — see `apply::check_and_lock`).
+    // Step 4: decrypt + apply, under the apply mutex (event-id dedup,
+    // phantom-decrypt prevention, and timestamp monotonicity — see
+    // `apply::check_and_lock`).
     let event_id = event.id;
-    let guard = check_and_lock(
-        event_id,
-        BlobSource::Relay,
-        slot.event_id,
-        slot.last_published,
-    )
-    .await;
+    let event_ts = event.created_at.as_secs();
+    let guard = check_and_lock(event_id, event_ts, BlobSource::Relay, &slot).await;
     if !crate::stores::auth_store::session_current(generation) {
         log::info!("load {}: session changed, not applying", slot.name);
         return SlotLoad::Unavailable;
     }
     let Some(guard) = guard else {
-        // This very event was applied earlier in the session: the blob is
-        // in the signals, which is what `Loaded` means.
+        // This event was already applied or superseded by a newer one in this
+        // session: the blob is in the signals, which is what `Loaded` means.
         *slot.load_state.write() = Nip78LoadState::Loaded;
         return SlotLoad::Applied(None);
     };
@@ -161,11 +159,12 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     }
     blob.apply(BlobSource::Relay);
 
-    // Cache the decrypted blob.
-    if let Ok(json) = serde_json::to_string(&blob) {
+    // Cache only non-secret preference fields in plaintext platform::storage.
+    let cacheable = blob.sanitized_for_local_cache();
+    if let Ok(json) = serde_json::to_string(&cacheable) {
         let _ = crate::platform::storage::set(&cache_key, &json);
     }
-    mark_applied(guard, slot.event_id, slot.load_state);
+    mark_applied(guard, &slot);
     SlotLoad::Applied(Some(blob))
 }
 
@@ -177,6 +176,7 @@ pub async fn load_user_prefs() -> SlotLoad<UserPrefsBlob> {
 
 /// Load the unified Mostro preferences blob (`nostr.blue/p2p`), encrypted
 /// with the Mostro identity key (sync NIP-44 via `private_app_data`).
+#[cfg(feature = "mostro")]
 pub async fn load_mostro_prefs() -> SlotLoad<MostroPrefsBlob> {
     load_slot::<MostroPrefsBlob>().await
 }

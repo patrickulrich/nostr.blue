@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 /// mobile feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectedWorkoutPrefill {
+    pub exercise: crate::utils::nips::nip101e::ExerciseType,
     pub title: Option<String>,
     pub start_time: u64,
     pub duration_seconds: u64,
@@ -53,6 +54,7 @@ mod imp {
 
     fn to_prefill(w: &DetectedWorkout) -> DetectedWorkoutPrefill {
         DetectedWorkoutPrefill {
+            exercise: w.exercise,
             title: w.title.clone(),
             start_time: w.start_time_epoch_seconds,
             duration_seconds: w.duration_seconds,
@@ -139,8 +141,8 @@ mod imp {
                 rsx! {
                     div { class: "p-4 rounded-xl border border-border",
                         div { class: "flex items-start gap-3",
-                            div { class: "w-10 h-10 rounded-full bg-primary/15 flex items-center justify-center shrink-0",
-                                span { class: "text-xl", "\u{2764}\u{FE0F}" }
+                            div { class: "w-10 h-10 rounded-full bg-rose-500/12 text-rose-500 flex items-center justify-center shrink-0",
+                                crate::components::icons::HeartPulseIcon { class: "w-5 h-5".to_string() }
                             }
                             div { class: "flex-1",
                                 p { class: "font-semibold text-sm", "Share your workouts" }

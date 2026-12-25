@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::nostr_client::edits::KIND_NOTE_EDIT;
 
@@ -25,12 +25,10 @@ pub struct EditInfo {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct EditHistoryEntry {
     pub content: String,
     pub timestamp: u64,
     pub event_id: String,
-    pub author: PublicKey,
 }
 
 struct EditCacheInner {
@@ -53,22 +51,35 @@ fn get_cache() -> &'static Mutex<EditCacheInner> {
 }
 
 /// Insert `info` for `key`, evicting the oldest entries once the map holds
-/// [`MAX_CACHED_EDITS`] originals.
+/// [`MAX_CACHED_EDITS`] originals (also keeping `EDIT_HISTORY` bounded in lockstep).
 fn insert_edit(cache: &mut EditCacheInner, key: String, info: EditInfo) {
+    let mut evicted_keys: Vec<String> = Vec::new();
     if cache.edits.insert(key.clone(), info).is_none() {
         cache.order.push_back(key);
         while cache.order.len() > MAX_CACHED_EDITS {
             if let Some(evicted) = cache.order.pop_front() {
                 cache.edits.remove(&evicted);
+                evicted_keys.push(evicted);
             }
+        }
+    }
+    if !evicted_keys.is_empty()
+        && let Ok(mut history) = EDIT_HISTORY.lock()
+    {
+        for evicted in evicted_keys {
+            history.remove(&evicted);
         }
     }
 }
 
 pub static EDIT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
-pub static EDIT_HISTORY: GlobalSignal<HashMap<String, Vec<EditHistoryEntry>>> =
-    Signal::global(HashMap::new);
+/// O(1) per-note reactive edit registry backed by `SelectorScope::hash_child_unmapped`.
+pub static EDIT_REGISTRY: crate::stores::entity_store::GlobalEntityStore<String, EditInfo> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(MAX_CACHED_EDITS));
+
+pub static EDIT_HISTORY: LazyLock<Mutex<HashMap<String, Vec<EditHistoryEntry>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn bump_version() {
     *EDIT_VERSION.write() += 1;
@@ -79,9 +90,21 @@ pub fn get_latest_edit(note_id: &str) -> Option<EditInfo> {
     cache.edits.get(note_id).cloned()
 }
 
+/// O(1) per-note tracked read of the latest kind-1010 edit for `note_id`.
+/// Subscribes only to `note_id` instead of waking every mounted card via `EDIT_VERSION`.
+pub fn get_latest_edit_tracked(note_id: &str) -> Option<EditInfo> {
+    use crate::stores::entity_store::EntityStoreExt;
+    let key = note_id.to_string();
+    EDIT_REGISTRY
+        .resolve()
+        .get_tracked(&key)
+        .or_else(|| get_latest_edit(note_id))
+}
+
 pub fn get_edit_history(note_id: &str) -> Vec<EditHistoryEntry> {
     EDIT_HISTORY
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(note_id)
         .cloned()
         .unwrap_or_default()
@@ -96,7 +119,11 @@ pub fn clear_edit_cache() {
     cache.edits.clear();
     cache.order.clear();
     drop(cache);
-    EDIT_HISTORY.with_mut(|history| history.clear());
+    EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        use crate::stores::entity_store::EntityStoreExt;
+        EDIT_REGISTRY.resolve().clear_entries();
+    }
     bump_version();
 }
 
@@ -111,14 +138,13 @@ pub fn edit_cache_size() -> usize {
         .len()
 }
 
-fn append_to_history(key: &str, event: &NostrEvent) {
+fn append_to_history(key: &str, event: &NostrEvent) -> usize {
     let entry = EditHistoryEntry {
         content: event.content.clone(),
         timestamp: event.created_at.as_secs(),
         event_id: event.id.to_hex(),
-        author: event.pubkey,
     };
-    let mut history = EDIT_HISTORY.write();
+    let mut history = EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     if !history.contains_key(key) && history.len() >= MAX_CACHED_EDITS {
         // At the cap: forget the original whose newest edit is the oldest.
         let stale = history
@@ -132,7 +158,7 @@ fn append_to_history(key: &str, event: &NostrEvent) {
     }
     let entries = history.entry(key.to_string()).or_default();
     if entries.iter().any(|e| e.event_id == entry.event_id) {
-        return;
+        return entries.len();
     }
     entries.push(entry);
     entries.sort_by_key(|e| e.timestamp);
@@ -141,6 +167,7 @@ fn append_to_history(key: &str, event: &NostrEvent) {
         let excess = entries.len() - MAX_HISTORY_PER_NOTE;
         entries.drain(..excess);
     }
+    entries.len()
 }
 
 /// Apply a kind-1010 edit to the cache.
@@ -164,27 +191,39 @@ pub fn process_edit_event(
     if edit_event.pubkey != original_author {
         return;
     }
-    append_to_history(&original_note_id.to_hex(), edit_event);
-    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     let key = original_note_id.to_hex();
+    let history_len = append_to_history(&key, edit_event);
+    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     let new_created_at = edit_event.created_at.as_secs();
     let should_update = match cache.edits.get(&key) {
-        Some(existing) => new_created_at > existing.edited_at,
+        Some(existing) => new_created_at > existing.edited_at || history_len > existing.edit_count,
         None => true,
     };
     if should_update {
-        let edit_count = cache.edits.get(&key).map(|e| e.edit_count + 1).unwrap_or(1);
-        insert_edit(
-            &mut cache,
-            key,
-            EditInfo {
-                edited_content: edit_event.content.clone(),
-                edited_at: new_created_at,
-                edit_event_id: edit_event.id.to_hex(),
-                edit_count,
-            },
-        );
+        let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&key) {
+            Some(existing) if existing.edited_at >= new_created_at => (
+                existing.edited_content.clone(),
+                existing.edited_at,
+                existing.edit_event_id.clone(),
+            ),
+            _ => (
+                edit_event.content.clone(),
+                new_created_at,
+                edit_event.id.to_hex(),
+            ),
+        };
+        let info = EditInfo {
+            edited_content,
+            edited_at,
+            edit_event_id,
+            edit_count: history_len.max(1),
+        };
+        insert_edit(&mut cache, key.clone(), info.clone());
         drop(cache);
+        if dioxus_core::Runtime::try_current().is_some() {
+            use crate::stores::entity_store::EntityStoreExt;
+            EDIT_REGISTRY.resolve().insert_entry(key, info);
+        }
         bump_version();
     }
 }
@@ -204,19 +243,22 @@ pub fn apply_edits_to_event_map(
         }
     }
     let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
-    let mut changed = false;
+    let mut registry_updates: Vec<(String, EditInfo)> = Vec::new();
     for (original_id_hex, edits) in edits_by_original {
         if let Some(original_event) = event_map.get(&original_id_hex) {
             let original_author = original_event.pubkey;
             let same_author_edits: Vec<&&NostrEvent> = edits
                 .iter()
-                .filter(|e| e.pubkey == original_author)
+                .filter(|e| {
+                    e.pubkey == original_author && e.created_at >= original_event.created_at
+                })
                 .collect();
             if same_author_edits.is_empty() {
                 continue;
             }
+            let mut history_len = 0usize;
             for edit in &same_author_edits {
-                append_to_history(&original_id_hex, edit);
+                history_len = append_to_history(&original_id_hex, edit);
             }
             let latest = same_author_edits
                 .iter()
@@ -224,26 +266,44 @@ pub fn apply_edits_to_event_map(
                 .unwrap();
             let new_created_at = latest.created_at.as_secs();
             let should_update = match cache.edits.get(&original_id_hex) {
-                Some(existing) => new_created_at > existing.edited_at,
+                Some(existing) => {
+                    new_created_at > existing.edited_at || history_len > existing.edit_count
+                }
                 None => true,
             };
             if should_update {
-                insert_edit(
-                    &mut cache,
-                    original_id_hex,
-                    EditInfo {
-                        edited_content: latest.content.clone(),
-                        edited_at: new_created_at,
-                        edit_event_id: latest.id.to_hex(),
-                        edit_count: same_author_edits.len(),
-                    },
-                );
-                changed = true;
+                let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&original_id_hex) {
+                    Some(existing) if existing.edited_at >= new_created_at => (
+                        existing.edited_content.clone(),
+                        existing.edited_at,
+                        existing.edit_event_id.clone(),
+                    ),
+                    _ => (
+                        latest.content.clone(),
+                        new_created_at,
+                        latest.id.to_hex(),
+                    ),
+                };
+                let info = EditInfo {
+                    edited_content,
+                    edited_at,
+                    edit_event_id,
+                    edit_count: history_len.max(same_author_edits.len()),
+                };
+                insert_edit(&mut cache, original_id_hex.clone(), info.clone());
+                registry_updates.push((original_id_hex, info));
             }
         }
     }
     drop(cache);
-    if changed {
+    if !registry_updates.is_empty() {
+        if dioxus_core::Runtime::try_current().is_some() {
+            use crate::stores::entity_store::EntityStoreExt;
+            let registry = EDIT_REGISTRY.resolve();
+            for (key, info) in registry_updates {
+                registry.insert_entry(key, info);
+            }
+        }
         bump_version();
     }
 }
@@ -380,5 +440,34 @@ mod tests {
         assert!(get_edit_history(&original.to_hex()).is_empty());
         assert_eq!(edit_cache_size(), 0);
         assert!(*EDIT_VERSION.read() > version_before);
+    }
+
+    #[test]
+    fn apply_edits_to_event_map_populates_edit_registry() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_vdom, _rt) = runtime();
+        clear_edit_cache();
+        let author = Keys::generate();
+        let original = EventBuilder::new(Kind::TextNote, "original")
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&author)
+            .unwrap();
+        let edit = EventBuilder::new(Kind::Custom(KIND_NOTE_EDIT), "updated batch text")
+            .custom_created_at(Timestamp::from(200))
+            .tags(vec![Tag::parse(["e", &original.id.to_hex()]).unwrap()])
+            .finalize(&author)
+            .unwrap();
+        let mut map = HashMap::new();
+        map.insert(original.id.to_hex(), original.clone());
+
+        apply_edits_to_event_map(&[edit], &map);
+
+        use crate::stores::entity_store::EntityStoreExt;
+        let reg_entry = EDIT_REGISTRY.resolve().peek_entry(&original.id.to_hex());
+        assert_eq!(
+            reg_entry.map(|e| e.edited_content),
+            Some("updated batch text".to_string())
+        );
+        clear_edit_cache();
     }
 }

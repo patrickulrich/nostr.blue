@@ -36,16 +36,18 @@ pub async fn create_topic_metadata(
 
     let event_id = event.id.to_hex();
 
-    TOPIC_METADATA_CACHE.write().put(
-        topic.to_string(),
-        TopicMetadata {
-            name: topic.to_string(),
-            description: description.to_string(),
-            rules: rules.to_string(),
-            created_at: 0,
-            creator_pubkey: String::new(),
-        },
-    );
+    if dioxus_core::Runtime::try_current().is_some() {
+        TOPIC_METADATA_CACHE.resolve().insert_entry(
+            topic.to_string(),
+            TopicMetadata {
+                name: topic.to_string(),
+                description: description.to_string(),
+                rules: rules.to_string(),
+                created_at: event.created_at.as_secs(),
+                creator_pubkey: event.pubkey.to_hex(),
+            },
+        );
+    }
 
     log::info!("Topic metadata published for #{}: {}", topic, event_id);
     Ok(event_id)
@@ -112,7 +114,8 @@ pub async fn pin_post(
     }
     let published = publish_topic_pins(topic, add_topic_pin(event_id)?).await?;
     TOPIC_PINS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Pinned post {} in topic #{}", event_id, topic);
     Ok(published.event_id.to_hex())
@@ -123,7 +126,8 @@ pub async fn pin_post(
 pub async fn unpin_post(topic: &str, event_id: &str) -> std::result::Result<String, String> {
     let published = publish_topic_pins(topic, remove_topic_pin(event_id)).await?;
     TOPIC_PINS_CACHE
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Unpinned post {} in topic #{}", event_id, topic);
     Ok(published.event_id.to_hex())
@@ -134,37 +138,90 @@ pub async fn create_topic_post_with_media(
     content: &str,
     media_urls: Vec<String>,
 ) -> std::result::Result<String, String> {
-    let content_id = ExternalContentId::Hashtag(topic.to_string());
-    let target = CommentTarget::external(Cow::Owned(content_id.clone()), None);
-    let root = CommentTarget::external(Cow::Owned(content_id), None);
+    create_topic_post_with_options(topic, content, media_urls, TopicPublishOptions::default()).await
+}
 
-    let mut builder = CommentBuilder::new(content, target)
-        .root(root)
-        .into_event_builder();
+/// Publish a new topic thread root with optional Anonymous Mode (volatile RAM keys),
+/// NIP-13 PoW, optional Subject title, and NIP-7D (`kind 11`) or NIP-22 (`kind 1111`) wire format.
+pub async fn create_topic_post_with_options(
+    topic: &str,
+    content: &str,
+    media_urls: Vec<String>,
+    options: TopicPublishOptions,
+) -> std::result::Result<String, String> {
+    let clean_topic = topic.trim().trim_start_matches('#').to_ascii_lowercase();
+    let mut builder = if options.use_nip7d_thread {
+        let mut b = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD),
+            content,
+        )
+        .tag(Tag::hashtag(&clean_topic));
+        if let Some(ref subj) = options.subject
+            && !subj.trim().is_empty()
+        {
+            b = b.tag(Tag::custom("title", vec![subj.trim().to_string()]));
+        }
+        b
+    } else {
+        let content_id = ExternalContentId::Hashtag(clean_topic.clone());
+        let target = CommentTarget::external(Cow::Owned(content_id.clone()), None);
+        let root = CommentTarget::external(Cow::Owned(content_id), None);
+        let mut b = CommentBuilder::new(content, target)
+            .root(root)
+            .into_event_builder();
+        if let Some(ref subj) = options.subject
+            && !subj.trim().is_empty()
+        {
+            b = b.tag(Tag::custom("subject", vec![subj.trim().to_string()]));
+        }
+        b
+    };
 
     for url in &media_urls {
+        if let Some(fields) = crate::stores::media::imeta::peek_imeta_fields_for(url) {
+            builder = builder.tag(Tag::custom("imeta", fields));
+            continue;
+        }
         let mut imeta_fields = vec![format!("url {}", url)];
-        if let Some(mime) =
-            crate::stores::nostr_client::detect_mime_type(url)
-        {
+        if let Some(mime) = crate::stores::nostr_client::detect_mime_type(url) {
             imeta_fields.push(format!("m {}", mime));
         }
-        builder = builder.tag(Tag::custom(
-            "imeta",
-            imeta_fields,
-        ));
+        if imeta_fields.len() >= 2 {
+            builder = builder.tag(Tag::custom("imeta", imeta_fields));
+        }
     }
 
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign topic post: {}", e))?;
+    let event = if options.anon_mode != AnonMode::Off {
+        let keys = resolve_anon_keys(options.anon_mode, &format!("board:{clean_topic}"));
+        let now = crate::platform::timestamp::now_secs();
+        let ev = nostrblue_protocol::topics::sign_ephemeral_with_pow(
+            builder,
+            &keys,
+            now,
+            options.pow_bits,
+        )?;
+        crate::stores::publish_queue::enqueue_and_await(
+            ev.clone(),
+            crate::stores::publish_queue::types::QueueEventType::Topic,
+            None,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        ev
+    } else {
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Topic,
+        )
+        .await
+        .map_err(|e| format!("Failed to sign topic post: {}", e))?
+    };
 
     let event_id = event.id.to_hex();
-
-    log::info!("Topic post with media published in #{}: {}", topic, event_id);
+    if let Some(parsed) = parse_topic_post(&event) {
+        cache_topic_post(parsed);
+    }
+    log::info!("Topic post published in #{}: {}", clean_topic, event_id);
     Ok(event_id)
 }
 
@@ -172,56 +229,115 @@ pub async fn create_topic_post(topic: &str, content: &str) -> std::result::Resul
     create_topic_post_with_media(topic, content, Vec::new()).await
 }
 
-pub async fn reply_to_topic_post_with_media(
+/// Reply to either a NIP-22 `kind 1111` topic post OR a NIP-7D `kind 11` thread root,
+/// with optional Anonymous Mode (`SessionPerThread` / `FreshBurner`) and NIP-13 PoW.
+pub async fn reply_to_topic_post_with_options(
     parent: &TopicPost,
     content: &str,
     media_urls: Vec<String>,
+    options: TopicPublishOptions,
 ) -> std::result::Result<String, String> {
     let parent_id =
         EventId::from_hex(&parent.id).map_err(|e| format!("Invalid parent event ID: {}", e))?;
     let parent_pk =
         PublicKey::from_hex(&parent.pubkey).map_err(|e| format!("Invalid parent pubkey: {}", e))?;
 
-    let comment_to = CommentTarget::event(parent_id, Kind::Comment, Some(parent_pk), None);
+    // Determine thread root scope key for SessionPerThread anon keys
+    let root_scope_id = parent
+        .event
+        .tags
+        .iter()
+        .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()))
+        .and_then(|t| t.content())
+        .map(str::to_string)
+        .or_else(|| parent.parent_id.clone())
+        .unwrap_or_else(|| parent.id.clone());
 
-    let root = extract_root_external_content(&parent.event)
-        .map(|cid| CommentTarget::external(Cow::Owned(cid), None));
-
-    let mut builder = CommentBuilder::new(content, comment_to);
-    if let Some(root) = root {
-        builder = builder.root(root);
-    }
-    let mut builder = builder.into_event_builder();
+    let mut builder = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD
+        || parent.event.tags.iter().any(|t| {
+            t.single_letter_tag() == Some(SingleLetterTag::from_char('K').unwrap())
+                && t.content() == Some("11")
+        })
+    {
+        // NIP-7D spec: kind 1111 reply targeting root `E`/`K=11`/`P` + parent `e`/`k`/`p` + `#topic`
+        let root_id_str = if parent.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+            parent.id.clone()
+        } else {
+            root_scope_id.clone()
+        };
+        let root_pk_str = parent
+            .event
+            .tags
+            .iter()
+            .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('P').unwrap()))
+            .and_then(|t| t.content())
+            .map(str::to_string)
+            .unwrap_or_else(|| parent.pubkey.clone());
+        let parent_kind_str = parent.wire_kind.to_string();
+        EventBuilder::new(Kind::Comment, content)
+            .tag(Tag::custom("E", vec![root_id_str]))
+            .tag(Tag::custom("K", vec!["11".to_string()]))
+            .tag(Tag::custom("P", vec![root_pk_str]))
+            .tag(Tag::custom("e", vec![parent.id.clone()]))
+            .tag(Tag::custom("k", vec![parent_kind_str]))
+            .tag(Tag::custom("p", vec![parent.pubkey.clone()]))
+            .tag(Tag::hashtag(&parent.topic))
+    } else {
+        let comment_to = CommentTarget::event(parent_id, Kind::Comment, Some(parent_pk), None);
+        let root_cid = extract_root_external_content(&parent.event)
+            .unwrap_or_else(|| ExternalContentId::Hashtag(parent.topic.clone()));
+        let root = CommentTarget::external(Cow::Owned(root_cid), None);
+        CommentBuilder::new(content, comment_to)
+            .root(root)
+            .into_event_builder()
+    };
 
     for url in &media_urls {
+        if let Some(fields) = crate::stores::media::imeta::peek_imeta_fields_for(url) {
+            builder = builder.tag(Tag::custom("imeta", fields));
+            continue;
+        }
         let mut imeta_fields = vec![format!("url {}", url)];
         if let Some(mime) = crate::stores::nostr_client::detect_mime_type(url) {
             imeta_fields.push(format!("m {}", mime));
         }
-        builder = builder.tag(Tag::custom(
-            "imeta",
-            imeta_fields,
-        ));
+        if imeta_fields.len() >= 2 {
+            builder = builder.tag(Tag::custom("imeta", imeta_fields));
+        }
     }
 
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign reply: {}", e))?;
+    let event = if options.anon_mode != AnonMode::Off {
+        let keys = resolve_anon_keys(options.anon_mode, &format!("thread:{root_scope_id}"));
+        let now = crate::platform::timestamp::now_secs();
+        let ev = nostrblue_protocol::topics::sign_ephemeral_with_pow(
+            builder,
+            &keys,
+            now,
+            options.pow_bits,
+        )?;
+        crate::stores::publish_queue::enqueue_and_await(
+            ev.clone(),
+            crate::stores::publish_queue::types::QueueEventType::Topic,
+            None,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        ev
+    } else {
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Topic,
+        )
+        .await
+        .map_err(|e| format!("Failed to sign reply: {}", e))?
+    };
 
     let event_id = event.id.to_hex();
-
-    log::info!("Topic reply with media published: {}", event_id);
+    if let Some(parsed) = parse_topic_post(&event) {
+        cache_topic_post(parsed);
+    }
+    log::info!("Topic reply published: {}", event_id);
     Ok(event_id)
-}
-
-pub async fn reply_to_topic_post(
-    parent: &TopicPost,
-    content: &str,
-) -> std::result::Result<String, String> {
-    reply_to_topic_post_with_media(parent, content, Vec::new()).await
 }
 
 pub async fn vote_on_post(
@@ -321,7 +437,7 @@ pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> 
         names_subscription(topic),
     ))
     .await?;
-    SUBSCRIBED_TOPICS.write().put(topic.to_string(), true);
+    SUBSCRIBED_TOPICS.write().insert(topic.to_string());
     log::info!("Subscribed to topic #{}", topic);
     Ok(())
 }
@@ -329,7 +445,7 @@ pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> 
 /// Unsubscribe: the entries naming the topic removed, the rest kept.
 pub async fn unsubscribe_from_topic(topic: &str) -> std::result::Result<(), String> {
     publish_subscriptions_change(ListMutation::remove_where(names_subscription(topic))).await?;
-    SUBSCRIBED_TOPICS.write().pop(topic);
+    SUBSCRIBED_TOPICS.write().remove(topic);
     log::info!("Unsubscribed from topic #{}", topic);
     Ok(())
 }

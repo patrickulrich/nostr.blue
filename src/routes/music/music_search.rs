@@ -51,9 +51,16 @@ pub fn MusicSearch(q: String) -> Element {
     let mut playlist = use_signal(|| None::<WavlakePlaylist>);
     let mut playlist_loading = use_signal(|| false);
     let mut playlist_error = use_signal(|| None::<String>);
+    let search_guard = crate::hooks::use_stale_guard();
+    let decoded_q = urlencoding::decode(&q)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| q.clone());
     use_effect(use_reactive!(|q| {
-        let search_query = q.clone();
-        if search_query.is_empty() {
+        let search_query = urlencoding::decode(&q)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| q.clone());
+        let token = search_guard.bump();
+        if search_query.trim().is_empty() {
             wavlake_tracks.set(Vec::new());
             nostr_tracks.set(Vec::new());
             rss_music_tracks.set(Vec::new());
@@ -75,6 +82,7 @@ pub fn MusicSearch(q: String) -> Element {
         let query_for_nostr = search_query.clone();
         let query_for_nostr_artists = search_query.clone();
         let query_for_rss = search_query.clone();
+        let has_signer = crate::stores::nostr_client::has_signer();
         spawn(async move {
             log::info!("Wavlake search for: {}", query_for_wavlake);
             let api = WavlakeAPI::new();
@@ -122,6 +130,9 @@ pub fn MusicSearch(q: String) -> Element {
                         .into_iter()
                         .flatten()
                         .collect();
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     let wavlake_music_tracks: Vec<MusicTrack> =
                         full_tracks.into_iter().map(|t| t.into()).collect();
                     wavlake_tracks.set(wavlake_music_tracks);
@@ -130,6 +141,9 @@ pub fn MusicSearch(q: String) -> Element {
                     loading.set(false);
                 }
                 Err(e) => {
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     log::error!("Wavlake search failed: {}", e);
                     error.set(Some(format!("Search failed: {}", e)));
                     loading.set(false);
@@ -139,12 +153,17 @@ pub fn MusicSearch(q: String) -> Element {
         spawn(async move {
             if crate::stores::nostr_client::get_client().is_none() {
                 log::debug!("Nostr client not initialized, skipping nostr search");
-                nostr_loading.set(false);
+                if !search_guard.is_stale(token) {
+                    nostr_loading.set(false);
+                }
                 return;
             }
             log::info!("Nostr music search for: {}", query_for_nostr);
             match nostr_music::search_nostr_tracks(&query_for_nostr, 100).await {
                 Ok(tracks) => {
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     log::info!("Found {} nostr tracks", tracks.len());
                     let nostr_music_tracks: Vec<MusicTrack> =
                         tracks.into_iter().map(|t| t.into()).collect();
@@ -152,6 +171,9 @@ pub fn MusicSearch(q: String) -> Element {
                     nostr_loading.set(false);
                 }
                 Err(e) => {
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     log::warn!("Nostr search failed: {}", e);
                     nostr_loading.set(false);
                 }
@@ -160,43 +182,68 @@ pub fn MusicSearch(q: String) -> Element {
         spawn(async move {
             if crate::stores::nostr_client::get_client().is_none() {
                 log::debug!("Nostr client not initialized, skipping nostr artist search");
-                nostr_artist_loading.set(false);
+                if !search_guard.is_stale(token) {
+                    nostr_artist_loading.set(false);
+                }
                 return;
             }
             log::info!("Nostr artist search for: {}", query_for_nostr_artists);
             match nostr_music::search_nostr_artists(&query_for_nostr_artists, 50).await {
                 Ok(artists) => {
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     log::info!("Found {} nostr artists", artists.len());
                     nostr_artist_results.set(artists);
                     nostr_artist_loading.set(false);
                 }
                 Err(e) => {
+                    if search_guard.is_stale(token) {
+                        return;
+                    }
                     log::warn!("Nostr artist search failed: {}", e);
                     nostr_artist_loading.set(false);
                 }
             }
         });
         spawn(async move {
+            if !has_signer {
+                if !search_guard.is_stale(token) {
+                    rss_music_tracks.set(Vec::new());
+                    rss_loading.set(false);
+                }
+                return;
+            }
             log::info!("RSS music search for: {}", query_for_rss);
             match podcast_index::search_music(&query_for_rss, Some(20)).await {
                 Ok(albums) => {
                     log::info!("Found {} RSS music albums", albums.len());
+                    let albums_by_id: std::collections::HashMap<u64, &podcast_index::PodcastFeed> =
+                        albums.iter().take(10).map(|a| (a.id, a)).collect();
+                    let feed_ids: Vec<u64> = albums_by_id.keys().copied().collect();
                     let mut tracks = Vec::new();
-                    for album in albums.iter().take(10) {
-                        if let Ok(episodes) =
-                            podcast_index::get_episodes_by_feed_id(album.id, Some(3), None).await
-                        {
-                            for ep in &episodes {
+                    if !feed_ids.is_empty()
+                        && let Ok(episodes) =
+                            podcast_index::get_episodes_by_feed_ids(&feed_ids, None, Some(30), false).await
+                    {
+                        for ep in &episodes {
+                            if let Some(fid) = ep.feed_id
+                                && let Some(album) = albums_by_id.get(&fid)
+                            {
                                 tracks.push(MusicTrack::from_rss_music_track(ep, album, None));
                             }
                         }
                     }
-                    rss_music_tracks.set(tracks);
-                    rss_loading.set(false);
+                    if !search_guard.is_stale(token) {
+                        rss_music_tracks.set(tracks);
+                        rss_loading.set(false);
+                    }
                 }
                 Err(e) => {
-                    log::warn!("RSS music search failed: {}", e);
-                    rss_loading.set(false);
+                    if !search_guard.is_stale(token) {
+                        log::warn!("RSS music search failed: {}", e);
+                        rss_loading.set(false);
+                    }
                 }
             }
         });
@@ -226,7 +273,7 @@ pub fn MusicSearch(q: String) -> Element {
                         }
                         h2 { class: "text-xl font-bold", "Music Search" }
                     }
-                    p { class: "text-sm text-muted-foreground ml-11", "Results for: \"{q}\"" }
+                    p { class: "text-sm text-muted-foreground ml-11", "Results for: \"{decoded_q}\"" }
                 }
                 div { class: "flex border-b border-border overflow-x-auto scrollbar-hide",
                     for tab in tabs.iter() {

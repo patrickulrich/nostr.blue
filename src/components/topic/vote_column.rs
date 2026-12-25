@@ -3,7 +3,7 @@
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::topic_store::{vote_on_post, TopicPost, VoteCounts, VoteDirection};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 /// Vote column with up/down arrows and score display
 #[component]

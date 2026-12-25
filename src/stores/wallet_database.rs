@@ -31,6 +31,10 @@ pub struct SharedLocalstore {
     concrete: std::sync::Arc<crate::stores::indexeddb_database::IndexedDbDatabase>,
     #[cfg(feature = "cashu_native")]
     concrete: std::sync::Arc<cdk_redb::WalletRedbDatabase>,
+    /// Serializes read-modify-write updates to `KEY_PENDING_EVENTS` in the
+    /// native redb KV store so concurrent removes/reads never race (`E13`).
+    #[cfg(feature = "cashu_native")]
+    pending_events_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Clone for SharedLocalstore {
@@ -38,6 +42,8 @@ impl Clone for SharedLocalstore {
         Self {
             erased: self.erased.clone(),
             concrete: self.concrete.clone(),
+            #[cfg(feature = "cashu_native")]
+            pending_events_lock: self.pending_events_lock.clone(),
         }
     }
 }
@@ -83,15 +89,57 @@ impl SharedLocalstore {
         Self {
             erased: store.clone(),
             concrete: store,
+            pending_events_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
 
 #[cfg(feature = "cashu_native")]
-fn native_extras_unsupported(what: &str) -> cdk_database::Error {
-    cdk_database::Error::Database(Box::new(std::io::Error::other(format!(
-        "{what} lives in the wasm IndexedDB extras store; native wallets rebuild this state from NIP-60 events"
-    ))))
+const NATIVE_EXTRAS_PRIMARY_NS: &str = "nostr_blue";
+#[cfg(feature = "cashu_native")]
+const NATIVE_EXTRAS_SECONDARY_NS: &str = "wallet_extras";
+#[cfg(feature = "cashu_native")]
+const KEY_SYNC_STATE: &str = "sync_state";
+#[cfg(feature = "cashu_native")]
+const KEY_PENDING_EVENTS: &str = "pending_events";
+#[cfg(feature = "cashu_native")]
+const KEY_PENDING_MINT_SECRETS: &str = "pending_mint_secrets";
+#[cfg(feature = "cashu_native")]
+const KEY_IN_FLIGHT_MELT_REQUESTS: &str = "in_flight_melt_requests";
+
+#[cfg(feature = "cashu_native")]
+async fn kv_load_json<T: serde::de::DeserializeOwned>(
+    store: &cdk_redb::WalletRedbDatabase,
+    key: &str,
+) -> Result<Option<T>, cdk_database::Error> {
+    let Some(bytes) = store
+        .kv_read(NATIVE_EXTRAS_PRIMARY_NS, NATIVE_EXTRAS_SECONDARY_NS, key)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_slice(&bytes).map_err(|e| {
+        cdk_database::Error::Database(Box::new(std::io::Error::other(format!(
+            "Failed to deserialize native wallet extra '{key}': {e}"
+        ))))
+    })?;
+    Ok(Some(parsed))
+}
+
+#[cfg(feature = "cashu_native")]
+async fn kv_save_json<T: serde::Serialize + ?Sized>(
+    store: &cdk_redb::WalletRedbDatabase,
+    key: &str,
+    value: &T,
+) -> Result<(), cdk_database::Error> {
+    let bytes = serde_json::to_vec(value).map_err(|e| {
+        cdk_database::Error::Database(Box::new(std::io::Error::other(format!(
+            "Failed to serialize native wallet extra '{key}': {e}"
+        ))))
+    })?;
+    store
+        .kv_write(NATIVE_EXTRAS_PRIMARY_NS, NATIVE_EXTRAS_SECONDARY_NS, key, &bytes)
+        .await
 }
 
 /// nostr.blue-specific persistence extras (IndexedDB inherent APIs — NOT
@@ -110,8 +158,17 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            let _ = event_id;
-            Err(native_extras_unsupported("remove_pending_event"))
+            let _guard = self.pending_events_lock.lock().await;
+            let mut events: Vec<crate::stores::cashu::types::PendingNostrEvent> =
+                kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
+                    .await?
+                    .unwrap_or_default();
+            let prev = events.len();
+            events.retain(|e| e.id != event_id);
+            if events.len() != prev {
+                kv_save_json(&self.concrete, KEY_PENDING_EVENTS, &events).await?;
+            }
+            Ok(())
         }
     }
 
@@ -127,7 +184,10 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            Err(native_extras_unsupported("get_all_pending_events"))
+            let _guard = self.pending_events_lock.lock().await;
+            Ok(kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
+                .await?
+                .unwrap_or_default())
         }
     }
 
@@ -141,7 +201,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            Err(native_extras_unsupported("load_sync_state"))
+            kv_load_json(&self.concrete, KEY_SYNC_STATE).await
         }
     }
 
@@ -159,8 +219,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            let _ = state;
-            Err(native_extras_unsupported("save_sync_state"))
+            kv_save_json(&self.concrete, KEY_SYNC_STATE, state).await
         }
     }
 
@@ -178,8 +237,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            let _ = secrets;
-            Err(native_extras_unsupported("save_pending_mint_secrets"))
+            kv_save_json(&self.concrete, KEY_PENDING_MINT_SECRETS, secrets).await
         }
     }
 
@@ -195,7 +253,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            Err(native_extras_unsupported("load_pending_mint_secrets"))
+            kv_load_json(&self.concrete, KEY_PENDING_MINT_SECRETS).await
         }
     }
 
@@ -213,8 +271,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            let _ = requests;
-            Err(native_extras_unsupported("save_in_flight_melt_requests"))
+            kv_save_json(&self.concrete, KEY_IN_FLIGHT_MELT_REQUESTS, requests).await
         }
     }
 
@@ -231,7 +288,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
-            Err(native_extras_unsupported("load_in_flight_melt_requests"))
+            kv_load_json(&self.concrete, KEY_IN_FLIGHT_MELT_REQUESTS).await
         }
     }
 }

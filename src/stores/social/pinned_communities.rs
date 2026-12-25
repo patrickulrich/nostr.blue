@@ -13,7 +13,7 @@
 //! publish queue's.
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
+    ListChange, ListMutation, ListSyncCell, OptimisticList, OptimisticListSync,
 };
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -31,12 +31,9 @@ use std::future::Future;
 pub struct PinnedCommunitiesStore {
     pub data: Vec<String>,
 }
-/// Global signal to track pinned community a_tags (current user's pins)
-pub static PINNED_COMMUNITIES: GlobalSignal<Store<PinnedCommunitiesStore>> =
-    Signal::global(|| Store::new(PinnedCommunitiesStore::default()));
-/// Global signal to track pinned communities sync status
-pub static PINNED_COMMUNITIES_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
-    Signal::global(|| ListSyncStatus::Idle);
+/// Global store to track pinned community a_tags (current user's pins)
+pub static PINNED_COMMUNITIES: dioxus_stores::GlobalStore<PinnedCommunitiesStore> =
+    Global::new(PinnedCommunitiesStore::default);
 
 /// Initialize pinned communities by fetching from relays for the current user
 pub async fn init_pinned_communities() -> Result<(), String> {
@@ -68,7 +65,7 @@ pub async fn init_pinned_communities() -> Result<(), String> {
                 .map(|event| pinned_communities_from_tags(&event.tags))
                 .unwrap_or_default();
             log::info!("Loaded {} pinned communities", pinned.len());
-            *PINNED_COMMUNITIES.peek().data().write() = pinned;
+            *PINNED_COMMUNITIES.resolve().data().write() = pinned;
             Ok(())
         }
         Err(e) => {
@@ -93,7 +90,7 @@ fn pinned_communities_from_tags(tags: &Tags) -> Vec<String> {
 /// Check if a community is pinned by the current user
 pub fn is_community_pinned(a_tag: &str) -> bool {
     PINNED_COMMUNITIES
-        .read()
+        .resolve()
         .data()
         .read()
         .contains(&a_tag.to_string())
@@ -102,7 +99,7 @@ pub fn is_community_pinned(a_tag: &str) -> bool {
 /// Get pinned communities as a HashSet for efficient lookup
 pub fn get_pinned_communities_set() -> HashSet<String> {
     PINNED_COMMUNITIES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -155,13 +152,10 @@ impl OptimisticList for CommunityPinList {
     const NAME: &'static str = "pinned-communities list";
 
     fn read() -> Vec<String> {
-        PINNED_COMMUNITIES.peek().data().peek().clone()
+        PINNED_COMMUNITIES.resolve().data().peek().clone()
     }
     fn write(pins: Vec<String>) {
-        *PINNED_COMMUNITIES.peek().data().write() = pins;
-    }
-    fn set_status(status: ListSyncStatus) {
-        *PINNED_COMMUNITIES_SYNC_STATUS.write() = status;
+        *PINNED_COMMUNITIES.resolve().data().write() = pins;
     }
     fn reload() -> impl Future<Output = Result<(), String>> {
         init_pinned_communities()
@@ -218,26 +212,8 @@ fn parse_a_tag_to_coordinate(a_tag: &str) -> Option<Coordinate> {
     Some(Coordinate::new(Kind::Custom(kind_num), pubkey).identifier(identifier))
 }
 
-/// Undo, in the signal, every change whose publish failed (they were undone
-/// as they failed) and clear the failure.
-#[allow(dead_code)]
-pub fn rollback_pinned_communities() {
-    ListSync::rollback()
-}
 
-/// Retry the changes whose publish failed, in order. Each is applied
-/// optimistically again and undone again if it still fails; the changes
-/// after a failing one stay queued for the next retry.
-#[allow(dead_code)]
-pub async fn retry_pinned_communities_publish() {
-    ListSync::retry().await
-}
 
-/// Dismiss the failure: the failed changes stay undone and are forgotten.
-#[allow(dead_code)]
-pub fn dismiss_pinned_communities_error() {
-    ListSync::dismiss()
-}
 
 /// Reset the in-memory list for the logout registry
 /// (`stores::account_reset`): the list, the sync status and the failed
@@ -245,14 +221,14 @@ pub fn dismiss_pinned_communities_error() {
 /// be retried, and so published, under the next account's key. The
 /// kind-10004 event on the relays is untouched; the next login reloads it.
 pub fn reset_pinned_communities() {
-    *PINNED_COMMUNITIES.peek().data().write() = Vec::new();
+    *PINNED_COMMUNITIES.resolve().data().write() = Vec::new();
     ListSync::dismiss()
 }
 
 /// Get the total number of pinned communities
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn get_pinned_communities_count() -> usize {
-    PINNED_COMMUNITIES.peek().data().peek().len()
+    PINNED_COMMUNITIES.resolve().data().peek().len()
 }
 
 #[cfg(test)]

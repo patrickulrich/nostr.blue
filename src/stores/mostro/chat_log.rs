@@ -2,6 +2,7 @@
 //! attachments, and the history kept on the device.
 
 use super::encrypted_attachment::AttachmentMeta;
+use dioxus::prelude::ReadableExt;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,7 +32,6 @@ struct ChatEnvelope {
 ///   format — other clients will see the JSON as text, but it's valid JSON
 ///   and not garbage). This case is rare (most messages have either text OR
 ///   attachment, not both).
-#[allow(dead_code)]
 pub fn encode_chat_content(text: &str, attachments: Vec<AttachmentMeta>) -> String {
     if attachments.is_empty() {
         return text.to_string();
@@ -77,22 +77,125 @@ pub fn decode_chat_content(raw: &str) -> (String, Vec<AttachmentMeta>) {
     (raw.to_string(), Vec::new())
 }
 
+const CHAT_CIPHERTEXT_PREFIX: &str = "nip44:";
+const CHAT_INDEX_KEY_PREFIX: &str = "mostro/chat_index";
+
+fn current_account_scope() -> Option<String> {
+    crate::stores::auth_store::get_pubkey().filter(|s| !s.is_empty())
+}
+
+fn chat_index_key() -> String {
+    match current_account_scope() {
+        Some(acct) => format!("{CHAT_INDEX_KEY_PREFIX}/{acct}"),
+        None => CHAT_INDEX_KEY_PREFIX.to_string(),
+    }
+}
+
+fn record_chat_storage_key(storage_key: &str) {
+    let idx_key = chat_index_key();
+    let mut keys: Vec<String> = crate::platform::storage::get::<String>(&idx_key)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !keys.iter().any(|k| k == storage_key) {
+        keys.push(storage_key.to_string());
+        if let Ok(json) = serde_json::to_string(&keys) {
+            let _ = crate::platform::storage::set(&idx_key, &json);
+        }
+    }
+}
+
+/// Fail-closed NIP-44 encryption for local chat persistence: returns `None`
+/// (skipping local disk write) when Mostro keys are not loaded, so sensitive
+/// P2P chat logs are never written to storage in plaintext.
+fn encrypt_for_storage(plaintext: &str) -> Option<String> {
+    let mostro_keys = super::keys::try_get()?;
+    let pk = mostro_keys.identity_keys.public_key();
+    let ct = nostr::nips::nip44::encrypt(
+        mostro_keys.identity_keys.secret_key(),
+        &pk,
+        plaintext,
+        nostr::nips::nip44::Version::V2,
+    )
+    .ok()?;
+    Some(format!("{CHAT_CIPHERTEXT_PREFIX}{ct}"))
+}
+
+fn decrypt_from_storage(raw: &str) -> Option<String> {
+    if let Some(ct) = raw.strip_prefix(CHAT_CIPHERTEXT_PREFIX) {
+        let mostro_keys = super::keys::try_get()?;
+        let pk = mostro_keys.identity_keys.public_key();
+        nostr::nips::nip44::decrypt(mostro_keys.identity_keys.secret_key(), &pk, ct).ok()
+    } else {
+        // Legacy plaintext storage entry — still readable so upgrades don't lose history.
+        Some(raw.to_string())
+    }
+}
+
 pub fn chat_storage_key(order_id: &str) -> String {
+    match current_account_scope() {
+        Some(acct) => format!("mostro/chat/{acct}/{order_id}"),
+        None => format!("mostro/chat/{order_id}"),
+    }
+}
+
+fn legacy_chat_storage_key(order_id: &str) -> String {
     format!("mostro/chat/{order_id}")
 }
 
 pub fn load_chat_messages(order_id: &str) -> Vec<ChatMsg> {
-    let key = chat_storage_key(order_id);
-    crate::platform::storage::get::<String>(&key)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
+    let scoped = chat_storage_key(order_id);
+    if let Ok(raw) = crate::platform::storage::get::<String>(&scoped)
+        && let Some(json) = decrypt_from_storage(&raw)
+        && let Ok(parsed) = serde_json::from_str(&json)
+    {
+        return parsed;
+    }
+    let legacy = legacy_chat_storage_key(order_id);
+    if legacy != scoped
+        && let Ok(raw) = crate::platform::storage::get::<String>(&legacy)
+        && let Some(json) = decrypt_from_storage(&raw)
+        && let Ok(parsed) = serde_json::from_str(&json)
+    {
+        return parsed;
+    }
+    Vec::new()
 }
 
 pub fn save_chat_messages(order_id: &str, messages: &[ChatMsg]) {
     let key = chat_storage_key(order_id);
-    if let Ok(json) = serde_json::to_string(messages) {
-        let _ = crate::platform::storage::set(&key, &json);
+    if let Ok(json) = serde_json::to_string(messages)
+        && let Some(payload) = encrypt_for_storage(&json)
+    {
+        let _ = crate::platform::storage::set(&key, &payload);
+        record_chat_storage_key(&key);
+        super::chat_read_state::bump_unread_version();
+    }
+}
+
+/// Wipe all locally stored trade & dispute chat logs for the active account.
+/// Called on logout / Mostro reset BEFORE `trade_store::clear_all()`.
+pub fn clear_all() {
+    let idx_key = chat_index_key();
+    if let Ok(json) = crate::platform::storage::get::<String>(&idx_key)
+        && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+    {
+        for key in keys {
+            let _ = crate::platform::storage::delete(&key);
+        }
+    }
+    let _ = crate::platform::storage::delete(&idx_key);
+    let _ = crate::platform::storage::delete(CHAT_INDEX_KEY_PREFIX);
+
+    // Also sweep legacy unscoped and scoped keys referenced by cached trades.
+    let trades = super::trade_store::TRADES.read().clone();
+    for trade in &trades {
+        let _ = crate::platform::storage::delete(&chat_storage_key(&trade.order_id));
+        let _ = crate::platform::storage::delete(&legacy_chat_storage_key(&trade.order_id));
+        if let Some(ref did) = trade.dispute_id {
+            let _ = crate::platform::storage::delete(&dispute_chat_storage_key(did));
+            let _ = crate::platform::storage::delete(&legacy_dispute_chat_storage_key(did));
+        }
     }
 }
 
@@ -108,12 +211,15 @@ impl ChatMsg {
         }
     }
 
-    /// Whether `msg` is already in `messages`: the same sender, time and
-    /// content. A message arrives through two envelopes, and one sent here
-    /// comes back as received.
+    /// Whether `msg` is already in `messages`: the same sender, time, content,
+    /// and attachments. Checking attachments prevents attachment-only messages
+    /// (with empty text) sent within the same second from colliding.
     pub fn is_in(messages: &[ChatMsg], msg: &ChatMsg) -> bool {
         messages.iter().any(|m| {
-            m.sender_hex == msg.sender_hex && m.timestamp == msg.timestamp && m.content == msg.content
+            m.sender_hex == msg.sender_hex
+                && m.timestamp == msg.timestamp
+                && m.content == msg.content
+                && m.attachments == msg.attachments
         })
     }
 }
@@ -126,8 +232,6 @@ pub enum ChatHistory {
     /// With the solver of a dispute, by the dispute id — known once a
     /// solver is assigned.
     Dispute(Option<String>),
-    /// Kept only for as long as the page is open (the solver's side).
-    NotSaved,
 }
 
 impl ChatHistory {
@@ -136,7 +240,6 @@ impl ChatHistory {
         match self {
             Self::Trade(order_id) => Some(order_id.clone()),
             Self::Dispute(dispute_id) => dispute_id.clone(),
-            Self::NotSaved => None,
         }
     }
 
@@ -149,7 +252,7 @@ impl ChatHistory {
                 .into_iter()
                 .map(DisputeChatMsg::into_chat_msg)
                 .collect(),
-            Self::Dispute(None) | Self::NotSaved => Vec::new(),
+            Self::Dispute(None) => Vec::new(),
         }
     }
 
@@ -162,7 +265,7 @@ impl ChatHistory {
                     messages.iter().cloned().map(DisputeChatMsg::from).collect();
                 save_dispute_chat_messages(dispute_id, &kept);
             }
-            Self::Dispute(None) | Self::NotSaved => {}
+            Self::Dispute(None) => {}
         }
     }
 }
@@ -172,8 +275,7 @@ mod history_tests {
     use super::*;
 
     /// A trade's history is read at once and kept by its order id; a dispute's
-    /// is not there until a solver is assigned; the solver's own copy of a
-    /// chat is not kept at all.
+    /// is not there until a solver is assigned.
     #[test]
     fn a_history_is_read_and_kept_by_its_key() {
         let trade = ChatHistory::Trade("order-1".to_string());
@@ -181,10 +283,6 @@ mod history_tests {
         let dispute = ChatHistory::Dispute(None);
         assert_eq!(dispute.key(), None);
         assert!(dispute.load().is_empty());
-        let unsaved = ChatHistory::NotSaved;
-        assert_eq!(unsaved.key(), None);
-        assert!(unsaved.load().is_empty());
-        unsaved.save(&[]);
     }
 }
 
@@ -199,21 +297,43 @@ pub struct DisputeChatMsg {
 }
 
 pub fn dispute_chat_storage_key(dispute_id: &str) -> String {
+    match current_account_scope() {
+        Some(acct) => format!("mostro/dispute-chat/{acct}/{dispute_id}"),
+        None => format!("mostro/dispute-chat/{dispute_id}"),
+    }
+}
+
+fn legacy_dispute_chat_storage_key(dispute_id: &str) -> String {
     format!("mostro/dispute-chat/{dispute_id}")
 }
 
 pub fn load_dispute_chat_messages(dispute_id: &str) -> Vec<DisputeChatMsg> {
-    let key = dispute_chat_storage_key(dispute_id);
-    crate::platform::storage::get::<String>(&key)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
+    let scoped = dispute_chat_storage_key(dispute_id);
+    if let Ok(raw) = crate::platform::storage::get::<String>(&scoped)
+        && let Some(json) = decrypt_from_storage(&raw)
+        && let Ok(parsed) = serde_json::from_str(&json)
+    {
+        return parsed;
+    }
+    let legacy = legacy_dispute_chat_storage_key(dispute_id);
+    if legacy != scoped
+        && let Ok(raw) = crate::platform::storage::get::<String>(&legacy)
+        && let Some(json) = decrypt_from_storage(&raw)
+        && let Ok(parsed) = serde_json::from_str(&json)
+    {
+        return parsed;
+    }
+    Vec::new()
 }
 
 pub fn save_dispute_chat_messages(dispute_id: &str, messages: &[DisputeChatMsg]) {
     let key = dispute_chat_storage_key(dispute_id);
-    if let Ok(json) = serde_json::to_string(messages) {
-        let _ = crate::platform::storage::set(&key, &json);
+    if let Ok(json) = serde_json::to_string(messages)
+        && let Some(payload) = encrypt_for_storage(&json)
+    {
+        let _ = crate::platform::storage::set(&key, &payload);
+        record_chat_storage_key(&key);
+        super::chat_read_state::bump_unread_version();
     }
 }
 

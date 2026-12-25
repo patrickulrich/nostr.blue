@@ -2,8 +2,9 @@
 //!
 //! Reusable label selection component with color-coded chips.
 //! Pre-populates from existing labels and allows adding new labels inline.
-use dioxus::prelude::*;
+use crate::components::PopoverBackdrop;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use dioxus::prelude::*;
 
 /// Default label suggestions for new repositories
 const DEFAULT_LABELS: &[&str] = &[
@@ -115,10 +116,10 @@ pub fn LabelPicker(
                     },
                     onfocusout: move |_| {
                         // Delay hiding to check if focus moved within the component
-                        let gen = focus_gen.current();
+                        let generation = focus_gen.current();
                         spawn(async move {
                             crate::platform::timer::sleep_ms(200).await;
-                            if focus_gen.current() == gen {
+                            if focus_gen.current() == generation {
                                 show_suggestions.set(false);
                             }
                         });
@@ -141,7 +142,10 @@ pub fn LabelPicker(
                 }
                 // Suggestions dropdown
                 if *show_suggestions.read() && !filtered_suggestions.is_empty() {
-                    div { class: "absolute z-30 mt-1 w-full bg-background border border-border rounded-lg shadow-lg max-h-48 overflow-y-auto",
+                    PopoverBackdrop {
+                        on_close: move |_| show_suggestions.set(false),
+                    }
+                    div { class: "absolute z-50 mt-1 w-full bg-popover text-popover-foreground border border-border rounded-xl shadow-xl max-h-48 overflow-y-auto scrollbar-styled py-1",
                         for suggestion in filtered_suggestions.iter().take(10) {
                             {
                                 let color = label_color(suggestion);
@@ -156,10 +160,10 @@ pub fn LabelPicker(
                                             focus_gen.bump();
                                         },
                                         onfocusout: move |_| {
-                                            let gen = focus_gen.current();
+                                            let generation = focus_gen.current();
                                             spawn(async move {
                                                 crate::platform::timer::sleep_ms(200).await;
-                                                if focus_gen.current() == gen {
+                                                if focus_gen.current() == generation {
                                                     show_suggestions.set(false);
                                                 }
                                             });

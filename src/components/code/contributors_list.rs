@@ -2,7 +2,6 @@
 //!
 //! Displays repository contributors with role badges (owner, maintainer)
 //! and optional aggregate stats (issue count, PR count).
-use crate::stores::profiles::PROFILE_CACHE;
 use dioxus::prelude::*;
 use std::collections::HashSet;
 
@@ -74,7 +73,7 @@ pub fn ContributorsList(
 /// Renders a contributor avatar + display name + role badge row
 #[component]
 fn ContributorRow(pk: String, role: String, role_class: String) -> Element {
-    let profile = PROFILE_CACHE.read().peek(&pk).cloned();
+    let profile = crate::stores::profiles::get_cached_profile_tracked(&pk);
     let picture = profile.as_ref().and_then(|p| p.picture.clone());
     let display_name = profile
         .as_ref()

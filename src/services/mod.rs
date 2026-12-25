@@ -16,39 +16,50 @@ pub mod payments;
 pub use payments::btc_price;
 pub use payments::lnurl;
 pub use payments::mempool;
-pub mod ppq;
-pub mod routstr;
 
+pub use nostrblue_services_api::{
+    brainstorm, geocoding, openlibrary, profile_stats, social_graph, wavlake,
+};
+#[cfg(feature = "code_hosting")]
+pub use nostrblue_services_api::git_types;
+#[cfg(feature = "scripture")]
+pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
+#[cfg(feature = "ai_chat")]
+pub use nostrblue_services_api::{mcp_client, ppq, routstr};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub mod cloud_backup;
+pub use nostrblue_services_api::cloud_backup;
+#[cfg(all(any(feature = "desktop", feature = "mobile_platform"), feature = "code_hosting"))]
+#[allow(unused_imports)]
+pub use nostrblue_services_api::git_native;
+
+#[cfg(feature = "nests")]
 pub mod nests_audio;
 pub mod admission_policy;
 pub mod aggregation;
+#[cfg(feature = "ai_chat")]
 pub mod ai_chat;
+#[cfg(feature = "ai_chat")]
 pub mod ai_tools;
-pub mod bible_api;
-pub mod geocoding;
-pub mod http_json;
+#[cfg(feature = "code_hosting")]
 pub mod git_hosting;
-#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
-#[allow(dead_code)]
-pub mod git_native;
-pub mod git_types;
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", feature = "code_hosting"))]
 pub mod git_worker;
-pub mod openlibrary;
+#[cfg(feature = "code_hosting")]
 pub mod pages;
 pub mod nip05;
-pub mod profile_stats;
-pub mod social_graph;
+pub mod nsite;
 pub mod scheduler;
-pub mod scripture_offline;
 pub mod sync;
-pub mod wavlake;
-pub mod quran_api;
-pub mod weather;
+#[cfg(feature = "places")]
 pub mod places;
+#[cfg(feature="places")]
+pub mod places_directory;
+#[cfg(feature = "places")]
+pub mod btcmap_account;
+#[cfg(feature = "places")]
 pub mod deflock;
+#[cfg(feature = "mostro")]
 pub mod mostro_push;
+#[cfg(feature = "mostro")]
 pub mod mostro_deeplink;
 pub mod music_explore;

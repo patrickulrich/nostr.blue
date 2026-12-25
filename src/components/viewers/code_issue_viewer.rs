@@ -1,26 +1,33 @@
 //! Issue Detail Page
 //!
-//! View a single NIP-34 Git issue (Kind 1621) with comments,
-//! bounty display, and permission-based status controls.
-use crate::components::viewers::ViewerHeader;
+//! View a single NIP-34 Git issue (Kind 1621) with Markdown rendering, comments,
+//! canonical folded bounties (create, claim, release), and permission-based status controls.
+use crate::components::code::bounty_badge::BountyStatusBadge;
+use crate::components::code::bounty_form::BountyForm;
 use crate::components::code::status_badge::StatusDisplayContext;
-use crate::components::CodeStatusBadge;
+use crate::components::code::{
+    CodeCommentThread, CodeMarkdownBody, CodeModerationMenu, LabelPicker,
+};
+use crate::components::viewers::ViewerHeader;
+use crate::components::{
+    CodeStatusBadge, ConfirmModal, NoteFollowReportBanner, UserAvatar, WotAuthorCue,
+};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::git_hosting::bounties::{
-    claim_bounty, fetch_bounties_for_issue, release_bounty,
+    cancel_bounty, claim_bounty, fetch_bounties_for_issue, release_bounty,
 };
 use crate::services::git_hosting::{
     fetch_comments_by_id, fetch_issue, fetch_repository, publish_comment_by_id,
-    update_issue_status_by_id,
+    publish_label_overlay, update_issue_status_by_id,
 };
-use crate::stores::profiles::PROFILE_CACHE;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::{auth_store, nostr_client, nwc_store};
+use crate::utils::format::format_npub_short;
 use crate::utils::format_relative_time_or;
-use crate::utils::nip34::{Bounty, GitComment, Issue, IssueStatus, Repository};
+use crate::utils::nip34::{Bounty, BountyStatus, Issue, IssueStatus, Repository};
 use crate::utils::permissions;
-use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
+
 /// Issue detail page component
 #[component]
 pub fn CodeIssueViewer(note_id: String) -> Element {
@@ -28,17 +35,19 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
     let mut issue_result = use_signal(|| None::<Result<Issue, String>>);
     let mut loading = use_signal(|| true);
     let fetch_gen = use_stale_guard();
-    use_effect(use_reactive(&note_id, move |note_id| {
+    let mut reload_tick = use_signal(|| 0u32);
+    let tick = *reload_tick.read();
+    use_effect(use_reactive((&note_id, &tick), move |(note_id, _)| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.bump();
+        let generation = fetch_gen.bump();
         issue_result.set(None);
         loading.set(true);
         spawn(async move {
             let result = fetch_issue(&note_id).await;
-            if fetch_gen.current() != gen {
+            if fetch_gen.current() != generation {
                 return;
             }
             issue_result.set(Some(result));
@@ -46,7 +55,7 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
         });
     }));
     rsx! {
-        div { class: "min-h-screen",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             ViewerHeader {
                 back_to: Some(Route::CodeHome {}),
                 title: "Issue".to_string(),
@@ -54,7 +63,7 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
                     crate::components::icons::InfoCircleIcon { class: "w-5 h-5".to_string() }
                 },
             }
-            div { class: "p-4",
+            div { class: "max-w-5xl mx-auto p-3 sm:p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || (*loading.read() && issue_result.read().is_none())
                 {
@@ -69,7 +78,10 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
                             }
                         },
                         Some(Err(e)) => rsx! {
-                            ErrorState { message: e.clone() }
+                            ErrorState {
+                                message: e.clone(),
+                                on_retry: move |_| reload_tick.with_mut(|n| *n = n.wrapping_add(1)),
+                            }
                         },
                         None => rsx! {
                             LoadingSkeleton {}
@@ -80,8 +92,13 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
         }
     }
 }
+
 #[component]
 fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> Element {
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let can_write = is_authenticated && has_signer;
+    let nwc_connected = nwc_store::is_connected();
+
     let issue_id = issue.event_id.clone();
     let issue_pubkey = issue.pubkey.clone();
     let repo_naddr_for_bounty = issue.repository_naddr.clone();
@@ -89,7 +106,51 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     use_effect(use_reactive(&issue.status, move |status| {
         display_status.set(status);
     }));
-    let author_profile = PROFILE_CACHE.read().peek(&issue.pubkey).cloned();
+    let mut display_labels = use_signal(|| issue.labels.clone());
+    use_effect(use_reactive(&issue.labels, move |labels| {
+        display_labels.set(labels);
+    }));
+    let mut editing_labels = use_signal(|| false);
+    let mut draft_labels = use_signal(|| issue.labels.clone());
+    let mut label_error = use_signal(|| None::<String>);
+    let mut pending_cancel_bounty = use_signal(|| None::<(String, u64)>);
+
+    let issue_id_for_labels = issue_id.clone();
+    let repo_naddr_for_labels = issue.repository_naddr.clone();
+    let mut save_labels_action = use_action(move |next_labels: Vec<String>| {
+        let i_id = issue_id_for_labels.clone();
+        let naddr = repo_naddr_for_labels.clone();
+        async move {
+            let target_eid = nostr::event::EventId::from_hex(&i_id)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
+            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
+            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs)
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            Ok::<Vec<String>, dioxus::CapturedError>(next_labels)
+        }
+    });
+    use_effect(move || {
+        if let Some(res) = save_labels_action.value() {
+            match res {
+                Ok(saved_sig) => {
+                    display_labels.set(saved_sig.read().clone());
+                    editing_labels.set(false);
+                    label_error.set(None);
+                }
+                Err(e) => {
+                    label_error.set(Some(format!("Failed to save labels: {e}")));
+                }
+            }
+        }
+    });
+
+    let pk_for_req = issue.pubkey.clone();
+    use_effect(use_reactive(&pk_for_req, move |pk| {
+        crate::stores::profiles::queue_profile_request(pk);
+    }));
+    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&issue.pubkey);
     let author_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
@@ -100,47 +161,49 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let repo_gen = use_stale_guard();
     let repo_naddr = issue.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        repo.set(None); // clear stale data
-        let gen = repo_gen.bump();
+        repo.set(None);
+        let generation = repo_gen.bump();
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             match fetch_repository(&naddr).await {
                 Ok(r) => {
-                    if repo_gen.current() == gen {
+                    if repo_gen.current() == generation {
                         repo.set(Some(r));
                     }
                 }
                 Err(e) => {
-                    log::warn!("Failed to fetch repository {}: {}", naddr, e);
+                    log::warn!("Failed to fetch repository {naddr}: {e}");
                 }
             }
         });
     }));
 
-    // Fetch bounties for this issue
+    // Fetch canonical folded bounties for this issue
     let mut bounties = use_signal(Vec::<Bounty>::new);
     let bounties_gen = use_stale_guard();
     let mut bounties_error = use_signal(|| None::<String>);
     let mut bounties_loading = use_signal(|| false);
+    let mut show_bounty_form = use_signal(|| false);
     let issue_id_for_bounties = issue_id.clone();
     use_effect(use_reactive(&issue_id_for_bounties, move |id| {
-        bounties.set(Vec::new()); // clear stale data
+        bounties.set(Vec::new());
         bounties_error.set(None);
         bounties_loading.set(true);
-        let gen = bounties_gen.bump();
+        show_bounty_form.set(false);
+        let generation = bounties_gen.bump();
         spawn(async move {
             match fetch_bounties_for_issue(&id).await {
                 Ok(b) => {
-                    if bounties_gen.current() == gen {
+                    if bounties_gen.current() == generation {
                         bounties.set(b);
                         bounties_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to fetch bounties: {e}");
-                    if bounties_gen.current() == gen {
+                    if bounties_gen.current() == generation {
                         bounties_error.set(Some(format!("Failed to load bounties: {e}")));
                         bounties_loading.set(false);
                     }
@@ -149,8 +212,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         });
     }));
 
-    // Permission checks: can_change_status includes author check; fall back to author-only when repo not loaded
-    let can_update_status = is_authenticated
+    let can_update_status = can_write
         && repo
             .read()
             .as_ref()
@@ -164,15 +226,52 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let mut status_error = use_signal(|| None::<String>);
     let mut claiming_bounty = use_signal(|| Option::<String>::None);
     let mut bounty_error = use_signal(|| Option::<String>::None);
-    let issue_id_for_comments = issue_id.clone();
-    let mut comments = use_resource(move || {
-        let id = issue_id_for_comments.clone();
-        async move { fetch_comments_by_id(&id).await }
+
+    let issue_id_for_cancel = issue_id.clone();
+    let repo_naddr_for_cancel = issue.repository_naddr.clone();
+    let mut cancel_bounty_action = use_action(move |(bounty_hex, amount): (String, u64)| {
+        let i_hex = issue_id_for_cancel.clone();
+        let naddr = repo_naddr_for_cancel.clone();
+        async move {
+            let b_id = nostr::event::EventId::from_hex(&bounty_hex)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid bounty ID: {e}")))?;
+            let i_id = nostr::event::EventId::from_hex(&i_hex)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
+            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+            cancel_bounty(b_id, i_id, amount, repo_coord.as_ref())
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            let refreshed = fetch_bounties_for_issue(&i_hex)
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            Ok::<Vec<Bounty>, dioxus::CapturedError>(refreshed)
+        }
     });
+    use_effect(move || {
+        if let Some(res) = cancel_bounty_action.value() {
+            pending_cancel_bounty.set(None);
+            match res {
+                Ok(refreshed_sig) => {
+                    bounties.set(refreshed_sig.read().clone());
+                    bounty_error.set(None);
+                }
+                Err(e) => {
+                    bounty_error.set(Some(format!("Failed to cancel bounty: {e}")));
+                }
+            }
+        }
+    });
+
+    let comments_gen = use_stale_guard();
+    let comments = use_resource(use_reactive(&issue_id, move |id| {
+        let _ = comments_gen.track();
+        async move { fetch_comments_by_id(&id).await }
+    }));
+
     let handle_status_change = {
         let issue_id = issue_id.clone();
         move |new_status: IssueStatus| {
-            if *is_updating_status.read() {
+            if *is_updating_status.peek() {
                 return;
             }
             is_updating_status.set(true);
@@ -184,18 +283,19 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         display_status.set(new_status);
                     }
                     Err(e) => {
-                        status_error.set(Some(format!("Failed to update status: {}", e)));
+                        status_error.set(Some(format!("Failed to update status: {e}")));
                     }
                 }
                 is_updating_status.set(false);
             });
         }
     };
+
     let handle_submit_comment = {
         let issue_id = issue_id.clone();
         let issue_pubkey = issue_pubkey.clone();
         move |_| {
-            if *is_submitting.read() {
+            if *is_submitting.peek() {
                 return;
             }
             let content = new_comment.read().clone();
@@ -210,7 +310,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                 match publish_comment_by_id(&id, &issue_author, &content).await {
                     Ok(_) => {
                         new_comment.set(String::new());
-                        comments.restart();
+                        comments_gen.bump();
                     }
                     Err(e) => {
                         comment_error.set(Some(e));
@@ -220,42 +320,87 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
             });
         }
     };
+
     rsx! {
         div { class: "space-y-6",
+            NoteFollowReportBanner { event_id: issue.event_id.clone() }
             // Header section
-            div { class: "space-y-4",
-                div { class: "flex items-start justify-between gap-4",
-                    h1 { class: "text-xl font-semibold",
-                        if let Some(subject) = &issue.subject {
-                            "{subject}"
-                        } else {
-                            "Issue #{issue.event_id.chars().take(8).collect::<String>()}"
+            div { class: "space-y-3",
+                div { class: "flex items-start justify-between gap-3 flex-wrap",
+                    h1 { class: "text-xl font-semibold text-foreground", "{issue.display_title()}" }
+                    div { class: "flex items-center gap-2 shrink-0",
+                        {
+                            #[cfg(feature = "ai_chat")]
+                            {
+                                let ai_title = issue.display_title();
+                                let ai_body: String = issue.content.chars().take(4000).collect();
+                                let ai_id = issue.event_id.clone();
+                                let ai_labels = issue.labels.join(", ");
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition cursor-pointer",
+                                        onclick: move |_| {
+                                            crate::stores::ui::ai_chat_seed_store::open_quick_ai(
+                                                crate::stores::ui::ai_chat_seed_store::AiContextPayload {
+                                                    kind: crate::stores::ui::ai_chat_seed_store::AiContextKind::CodeIssue,
+                                                    title: ai_title.clone(),
+                                                    subtitle: (!ai_labels.is_empty()).then(|| format!("Labels: {ai_labels}")),
+                                                    excerpt: ai_body.lines().take(3).collect::<Vec<_>>().join(" "),
+                                                    system_context: format!(
+                                                        "NIP-34 Git Issue ({ai_id}):\nTitle: {ai_title}\nLabels: {ai_labels}\n\n{ai_body}"
+                                                    ),
+                                                    source_route: Some(Route::CodeIssueDetail { note_id: ai_id.clone() }),
+                                                    suggested_prompts: vec![
+                                                        crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                                            "Triage & root cause",
+                                                            "Analyze this issue, identify likely root causes, and suggest reproduction steps.",
+                                                        ),
+                                                        crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                                            "Propose a fix",
+                                                            "Outline a clean implementation plan and test cases to resolve this issue.",
+                                                        ),
+                                                    ],
+                                                    auto_prompt: None,
+                                                },
+                                            );
+                                        },
+                                        crate::components::icons::SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { "Ask AI" }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "ai_chat"))]
+                            {
+                                rsx! {}
+                            }
+                        }
+                        CodeStatusBadge {
+                            status: display_status(),
+                            context: StatusDisplayContext::Issue,
+                        }
+                        CodeModerationMenu {
+                            event_id: issue.event_id.clone(),
+                            author_pubkey: issue.pubkey.clone(),
+                            is_own: user_pubkey.eq_ignore_ascii_case(&issue.pubkey),
                         }
                     }
-                    CodeStatusBadge {
-                        status: display_status(),
-                        context: StatusDisplayContext::Issue,
-                    }
                 }
-                div { class: "flex items-center gap-3",
+                div { class: "flex items-center gap-2.5 flex-wrap",
                     Link {
                         to: Route::Profile {
                             pubkey: crate::utils::nips::nip19_urls::profile_route_id(&issue.pubkey),
                         },
                         class: "flex items-center gap-2 hover:underline",
-                        div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden",
-                            if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
-                                img {
-                                    class: "w-full h-full object-cover",
-                                    src: "{picture}",
-                                    alt: "Author",
-                                }
-                            } else {
-                                span { class: "text-xs", "{author_name.chars().next().unwrap_or('?')}" }
-                            }
+                        UserAvatar {
+                            picture: author_profile.as_ref().and_then(|p| p.picture.clone()),
+                            name: author_name.clone(),
+                            class: "w-6 h-6 rounded-full shrink-0".to_string(),
+                            author_pubkey: Some(issue.pubkey.clone()),
                         }
                         span { class: "text-sm font-medium", "{author_name}" }
                     }
+                    WotAuthorCue { author_pubkey: issue.pubkey.clone() }
                     span { class: "text-sm text-muted-foreground",
                         "opened "
                         {format_relative_time_or(issue.created_at, "Unknown")}
@@ -286,7 +431,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                     if display_status() == IssueStatus::Closed {
                         button {
                             r#type: "button",
-                            class: "px-3 py-1.5 text-sm bg-green-500/10 text-green-500 rounded-lg hover:bg-green-500/20 transition disabled:opacity-50",
+                            class: "px-3 py-1.5 text-sm bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-lg hover:bg-emerald-500/20 transition disabled:opacity-50",
                             disabled: *is_updating_status.read(),
                             onclick: {
                                 let mut handler = handle_status_change.clone();
@@ -302,11 +447,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
             div { class: "grid grid-cols-1 lg:grid-cols-3 gap-6",
                 // Left column (2/3) - main content
                 div { class: "lg:col-span-2 space-y-6",
-                    // Issue content card
-                    div { class: "p-4 border border-border rounded-lg bg-card",
-                        div { class: "prose prose-sm max-w-none dark:prose-invert",
-                            p { "{issue.content}" }
-                        }
+                    // Issue content card (rendered Markdown)
+                    div { class: "p-4 border border-border rounded-xl bg-card",
+                        CodeMarkdownBody { content: issue.content.clone() }
                     }
 
                     // Comments section
@@ -325,15 +468,10 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         }
                         match &*comments.read() {
                             Some(Ok(comment_list)) => rsx! {
-                                div { class: "space-y-4",
-                                    for comment in comment_list.iter() {
-                                        CommentCard { key: "{comment.event_id}", comment: comment.clone() }
-                                    }
-                                    if comment_list.is_empty() {
-                                        p { class: "text-sm text-muted-foreground text-center py-4",
-                                            "No comments yet. Be the first to comment!"
-                                        }
-                                    }
+                                CodeCommentThread {
+                                    comments: comment_list.clone(),
+                                    root_author_pubkey: issue.pubkey.clone(),
+                                    repo: repo.read().clone(),
                                 }
                             },
                             Some(Err(e)) => rsx! {
@@ -354,11 +492,11 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         }
 
                         // Comment form
-                        if is_authenticated {
+                        if can_write {
                             div { class: "border border-border rounded-lg overflow-hidden",
                                 textarea {
                                     class: "w-full p-3 text-sm bg-background resize-none focus:outline-hidden",
-                                    placeholder: "Write a comment...",
+                                    placeholder: "Write a comment (Markdown supported)...",
                                     rows: 3,
                                     value: "{new_comment}",
                                     oninput: move |e| new_comment.set(e.value()),
@@ -367,9 +505,10 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                     if let Some(error) = comment_error.read().as_ref() {
                                         span { class: "text-xs text-destructive", "{error}" }
                                     } else {
-                                        span { class: "text-xs text-muted-foreground", "Plain text" }
+                                        span { class: "text-xs text-muted-foreground", "Markdown supported" }
                                     }
                                     button {
+                                        r#type: "button",
                                         class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50",
                                         disabled: *is_submitting.read() || new_comment.read().trim().is_empty(),
                                         onclick: handle_submit_comment,
@@ -380,6 +519,10 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                         }
                                     }
                                 }
+                            }
+                        } else if is_authenticated {
+                            div { class: "p-4 bg-muted rounded-lg text-center",
+                                p { class: "text-sm text-muted-foreground", "Connect your signer to leave a comment" }
                             }
                         } else {
                             div { class: "p-4 bg-muted rounded-lg text-center",
@@ -398,58 +541,94 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         }
                     }
 
-                    // Bounty loading skeleton
-                    if *bounties_loading.read() && bounties.read().is_empty() {
-                        div { class: "bg-card border border-border rounded-lg",
-                            div { class: "px-4 py-3 border-b border-border bg-muted/30",
-                                h3 { class: "font-semibold text-sm", "Bounties" }
+                    // Bounties panel (with Add Bounty form wired)
+                    div { class: "bg-card border border-border rounded-xl",
+                        div { class: "px-4 py-3 border-b border-border bg-muted/30 flex items-center justify-between",
+                            h3 { class: "font-semibold text-sm flex items-center gap-1.5",
+                                crate::components::icons::BoltIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                                "Bounties"
                             }
-                            div { class: "p-4 space-y-3 animate-pulse",
-                                div { class: "h-4 bg-muted rounded w-2/3" }
-                                div { class: "h-4 bg-muted rounded w-1/2" }
+                            if can_write && !*show_bounty_form.read() {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-primary hover:underline font-medium",
+                                    onclick: move |_| show_bounty_form.set(true),
+                                    "+ Add Bounty"
+                                }
                             }
                         }
-                    }
-
-                    // Bounty section
-                    if !bounties.read().is_empty() {
-                        div { class: "bg-card border border-border rounded-lg",
-                            div { class: "px-4 py-3 border-b border-border bg-muted/30",
-                                h3 { class: "font-semibold text-sm", "Bounties" }
-                            }
-                            div { class: "p-4 space-y-3",
-                                if let Some(error) = bounty_error.read().as_ref() {
-                                    span { class: "text-xs text-destructive", "{error}" }
+                        div { class: "p-4 space-y-3",
+                            if *show_bounty_form.read() {
+                                BountyForm {
+                                    issue_event_id: issue_id.clone(),
+                                    repository_naddr: repo_naddr_for_bounty.clone(),
+                                    on_cancel: move |_| show_bounty_form.set(false),
+                                    on_created: {
+                                        let issue_eid = issue_id.clone();
+                                        move |_| {
+                                            show_bounty_form.set(false);
+                                            let gen_before = bounties_gen.current();
+                                            let i = issue_eid.clone();
+                                            spawn(async move {
+                                                if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                    && bounties_gen.current() == gen_before
+                                                {
+                                                    bounties.set(refreshed);
+                                                }
+                                            });
+                                        }
+                                    },
                                 }
+                            }
+                            if let Some(error) = bounty_error.read().as_ref() {
+                                p { class: "text-xs text-destructive", "{error}" }
+                            }
+                            if *bounties_loading.read() && bounties.read().is_empty() {
+                                div { class: "space-y-2 animate-pulse",
+                                    div { class: "h-4 bg-muted rounded w-2/3" }
+                                    div { class: "h-4 bg-muted rounded w-1/2" }
+                                }
+                            } else if bounties.read().is_empty() && !*show_bounty_form.read() {
+                                p { class: "text-xs text-muted-foreground", "No bounties attached yet." }
+                            } else {
                                 for bounty in bounties.read().iter() {
                                     {
-                                        let bounty_eid = bounty.event_id.clone();
+                                        let bounty_eid = bounty.root_event_id.clone();
                                         let bounty_amount = bounty.amount_sats;
                                         let bounty_status = bounty.status;
                                         let issue_eid = issue_id.clone();
-                                        let is_owner = is_authenticated && repo.read().as_ref().map(|r| permissions::is_owner(&user_pubkey, r)).unwrap_or(false);
+                                        let is_bounty_owner = can_write
+                                            && (user_pubkey.eq_ignore_ascii_case(&bounty.pubkey)
+                                                || repo
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|r| permissions::is_owner(&user_pubkey, r))
+                                                    .unwrap_or(false));
+                                        let claimer_label = bounty.claimer.as_ref().map(|pk| {
+                                            crate::stores::profiles::get_cached_profile_tracked(pk)
+                                                .and_then(|p| p.resolved_name())
+                                                .unwrap_or_else(|| format_npub_short(pk))
+                                        });
                                         rsx! {
                                             div {
-                                                key: "{bounty.event_id}",
-                                                class: "space-y-2",
-                                                div { class: "flex items-center justify-between text-sm",
-                                                    span { class: "inline-flex items-center gap-1",
-                                                        span { class: "text-yellow-400", "\u{26A1}" }
-                                                        span { class: "font-mono", "{bounty_amount} sats" }
-                                                    }
-                                                    span {
-                                                        class: match bounty_status {
-                                                            crate::utils::nip34::BountyStatus::Pending => "text-xs px-2 py-0.5 rounded-full border border-yellow-500/30 bg-yellow-500/10 text-yellow-500",
-                                                            crate::utils::nip34::BountyStatus::Claimed => "text-xs px-2 py-0.5 rounded-full border border-blue-500/30 bg-blue-500/10 text-blue-500",
-                                                            crate::utils::nip34::BountyStatus::Paid => "text-xs px-2 py-0.5 rounded-full border border-green-500/30 bg-green-500/10 text-green-500",
-                                                        },
-                                                        "{bounty_status.label()}"
+                                                key: "{bounty.root_event_id}",
+                                                class: "space-y-2 pb-2 border-b border-border/50 last:border-b-0 last:pb-0",
+                                                div { class: "flex items-center justify-between gap-2",
+                                                    BountyStatusBadge {
+                                                        amount: bounty_amount,
+                                                        status: bounty_status,
                                                     }
                                                 }
-                                                // Bounty actions
-                                                if is_authenticated && bounty_status == crate::utils::nip34::BountyStatus::Pending {
+                                                if let Some(ref c_label) = claimer_label {
+                                                    p { class: "text-xs text-muted-foreground",
+                                                        "Claimed by "
+                                                        span { class: "font-medium text-foreground", "{c_label}" }
+                                                    }
+                                                }
+                                                if can_write && bounty_status == BountyStatus::Pending {
                                                     button {
-                                                        class: "w-full px-3 py-1.5 text-xs bg-blue-500/10 text-blue-500 border border-blue-500/20 rounded-lg hover:bg-blue-500/20 transition disabled:opacity-50",
+                                                        r#type: "button",
+                                                        class: "w-full px-3 py-1.5 text-xs bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20 rounded-lg hover:bg-blue-500/20 transition disabled:opacity-50",
                                                         disabled: claiming_bounty.read().is_some(),
                                                         onclick: {
                                                             let b_eid = bounty_eid.clone();
@@ -457,42 +636,33 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                             let b_amount = bounty_amount;
                                                             let repo_naddr = repo_naddr_for_bounty.clone();
                                                             move |_| {
-                                                                if claiming_bounty.read().is_some() {
+                                                                if claiming_bounty.peek().is_some() {
                                                                     return;
                                                                 }
                                                                 bounty_error.set(None);
                                                                 claiming_bounty.set(Some(b_eid.clone()));
+                                                                let gen_before = bounties_gen.current();
                                                                 let b = b_eid.clone();
                                                                 let i = i_eid.clone();
                                                                 let repo_naddr = repo_naddr.clone();
                                                                 spawn(async move {
-                                                                    let b_id = match nostr::event::EventId::from_hex(&b) {
-                                                                        Ok(id) => id,
-                                                                        Err(e) => {
-                                                                            bounty_error.set(Some(format!("Invalid bounty event ID: {}", e)));
-                                                                            claiming_bounty.set(None);
-                                                                            return;
-                                                                        }
+                                                                    let Ok(b_id) = nostr::event::EventId::from_hex(&b) else {
+                                                                        bounty_error.set(Some("Invalid bounty event ID".to_string()));
+                                                                        claiming_bounty.set(None);
+                                                                        return;
                                                                     };
-                                                                    let i_id = match nostr::event::EventId::from_hex(&i) {
-                                                                        Ok(id) => id,
-                                                                        Err(e) => {
-                                                                            bounty_error.set(Some(format!("Invalid issue event ID: {}", e)));
-                                                                            claiming_bounty.set(None);
-                                                                            return;
-                                                                        }
+                                                                    let Ok(i_id) = nostr::event::EventId::from_hex(&i) else {
+                                                                        bounty_error.set(Some("Invalid issue event ID".to_string()));
+                                                                        claiming_bounty.set(None);
+                                                                        return;
                                                                     };
                                                                     let repo_coord = crate::utils::nip34::decode_naddr(&repo_naddr).ok();
                                                                     if let Err(e) = claim_bounty(b_id, i_id, b_amount, repo_coord.as_ref()).await {
-                                                                        bounty_error.set(Some(format!("Failed to claim bounty: {}", e)));
-                                                                    } else {
-                                                                        bounty_error.set(None);
-                                                                        let gen_before = bounties_gen.current();
-                                                                        if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                            if bounties_gen.current() == gen_before {
-                                                                                bounties.set(refreshed);
-                                                                            }
-                                                                        }
+                                                                        bounty_error.set(Some(format!("Failed to claim bounty: {e}")));
+                                                                    } else if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                                        && bounties_gen.current() == gen_before
+                                                                    {
+                                                                        bounties.set(refreshed);
                                                                     }
                                                                     claiming_bounty.set(None);
                                                                 });
@@ -501,10 +671,12 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                         "Claim Bounty"
                                                     }
                                                 }
-                                                if is_owner && bounty_status == crate::utils::nip34::BountyStatus::Claimed {
+                                                if is_bounty_owner && bounty_status == BountyStatus::Claimed {
                                                     button {
-                                                        class: "w-full px-3 py-1.5 text-xs bg-green-500/10 text-green-500 border border-green-500/20 rounded-lg hover:bg-green-500/20 transition disabled:opacity-50",
-                                                        disabled: claiming_bounty.read().is_some(),
+                                                        r#type: "button",
+                                                        class: "w-full px-3 py-1.5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20 rounded-lg hover:bg-emerald-500/20 transition disabled:opacity-50",
+                                                        disabled: !nwc_connected || claiming_bounty.read().is_some(),
+                                                        title: if !nwc_connected { "Connect an NWC wallet in Settings to pay bounties" } else { "Pay claimer via NWC" },
                                                         onclick: {
                                                             let b_eid = bounty_eid.clone();
                                                             let i_eid = issue_eid.clone();
@@ -512,61 +684,71 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                             let claimer = bounty.claimer.clone();
                                                             let repo_naddr = repo_naddr_for_bounty.clone();
                                                             move |_| {
-                                                                if claiming_bounty.read().is_some() {
+                                                                if claiming_bounty.peek().is_some() {
                                                                     return;
                                                                 }
                                                                 bounty_error.set(None);
                                                                 claiming_bounty.set(Some(b_eid.clone()));
+                                                                let gen_before = bounties_gen.current();
                                                                 let b = b_eid.clone();
                                                                 let i = i_eid.clone();
                                                                 let c = claimer.clone();
                                                                 let repo_naddr = repo_naddr.clone();
                                                                 spawn(async move {
-                                                                    let c = match c {
-                                                                        Some(ref c) if !c.is_empty() => c.clone(),
-                                                                        _ => {
-                                                                            log::error!("Cannot release bounty: no claimer found");
-                                                                            bounty_error.set(Some("Cannot release bounty: no claimer found".to_string()));
-                                                                            claiming_bounty.set(None);
-                                                                            return;
-                                                                        }
+                                                                    let Some(c) = c.filter(|s| !s.is_empty()) else {
+                                                                        bounty_error.set(Some("Cannot release bounty: no claimer found".to_string()));
+                                                                        claiming_bounty.set(None);
+                                                                        return;
                                                                     };
-                                                                    let b_id = match nostr::event::EventId::from_hex(&b) {
-                                                                        Ok(id) => id,
-                                                                        Err(e) => {
-                                                                            bounty_error.set(Some(format!("Invalid bounty event ID: {}", e)));
-                                                                            claiming_bounty.set(None);
-                                                                            return;
-                                                                        }
+                                                                    let Ok(b_id) = nostr::event::EventId::from_hex(&b) else {
+                                                                        bounty_error.set(Some("Invalid bounty event ID".to_string()));
+                                                                        claiming_bounty.set(None);
+                                                                        return;
                                                                     };
-                                                                    let i_id = match nostr::event::EventId::from_hex(&i) {
-                                                                        Ok(id) => id,
-                                                                        Err(e) => {
-                                                                            bounty_error.set(Some(format!("Invalid issue event ID: {}", e)));
-                                                                            claiming_bounty.set(None);
-                                                                            return;
-                                                                        }
+                                                                    let Ok(i_id) = nostr::event::EventId::from_hex(&i) else {
+                                                                        bounty_error.set(Some("Invalid issue event ID".to_string()));
+                                                                        claiming_bounty.set(None);
+                                                                        return;
                                                                     };
                                                                     let repo_coord = crate::utils::nip34::decode_naddr(&repo_naddr).ok();
                                                                     match release_bounty(b_id, i_id, &c, amount, repo_coord.as_ref()).await {
                                                                         Ok(_) => {
-                                                                            bounty_error.set(None);
-                                                                            let gen_before = bounties_gen.current();
-                                                                            if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                                if bounties_gen.current() == gen_before {
-                                                                                    bounties.set(refreshed);
-                                                                                }
+                                                                            if let Ok(refreshed) = fetch_bounties_for_issue(&i).await
+                                                                                && bounties_gen.current() == gen_before
+                                                                            {
+                                                                                bounties.set(refreshed);
                                                                             }
                                                                         }
                                                                         Err(e) => {
-                                                                            bounty_error.set(Some(format!("Failed to release bounty: {}", e)));
+                                                                            bounty_error.set(Some(format!("Failed to release bounty: {e}")));
                                                                         }
                                                                     }
                                                                     claiming_bounty.set(None);
                                                                 });
                                                             }
                                                         },
-                                                        "Release Payment"
+                                                        if !nwc_connected { "Connect NWC Wallet to Release" } else { "Release Payment" }
+                                                    }
+                                                }
+                                                if is_bounty_owner
+                                                    && matches!(
+                                                        bounty_status,
+                                                        BountyStatus::Pending | BountyStatus::Claimed
+                                                    )
+                                                {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "w-full px-3 py-1.5 text-xs bg-destructive/10 text-destructive border border-destructive/20 rounded-lg hover:bg-destructive/20 transition disabled:opacity-50 cursor-pointer",
+                                                        disabled: cancel_bounty_action.pending() || claiming_bounty.read().is_some(),
+                                                        onclick: {
+                                                            let b_eid = bounty_eid.clone();
+                                                            let amount = bounty_amount;
+                                                            move |_| {
+                                                                bounty_error.set(None);
+                                                                pending_cancel_bounty.set(Some((b_eid.clone(), amount)));
+                                                            }
+                                                        },
+                                                        if cancel_bounty_action.pending() { "Cancelling..." } else { "Cancel Bounty" }
                                                     }
                                                 }
                                             }
@@ -577,19 +759,83 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         }
                     }
 
+                    if let Some((b_eid, b_amount)) = pending_cancel_bounty.read().clone() {
+                        ConfirmModal {
+                            title: "Cancel Bounty".to_string(),
+                            message: format!(
+                                "Cancel this {b_amount} sat bounty? This publishes a cancelled status update to relays."
+                            ),
+                            confirm_text: Some("Cancel Bounty".to_string()),
+                            cancel_text: Some("Keep Bounty".to_string()),
+                            destructive: true,
+                            busy: cancel_bounty_action.pending(),
+                            on_confirm: move |_| {
+                                cancel_bounty_action.call((b_eid.clone(), b_amount));
+                            },
+                            on_cancel: move |_| pending_cancel_bounty.set(None),
+                        }
+                    }
+
                     // Labels section
-                    if !issue.labels.is_empty() {
-                        div { class: "bg-card border border-border rounded-lg",
-                            div { class: "px-4 py-3 border-b border-border bg-muted/30",
+                    if !display_labels.read().is_empty() || can_update_status {
+                        div { class: "bg-card border border-border rounded-xl",
+                            div { class: "px-4 py-3 border-b border-border bg-muted/30 flex items-center justify-between gap-2",
                                 h3 { class: "font-semibold text-sm", "Labels" }
+                                if can_update_status {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs font-medium text-primary hover:underline cursor-pointer",
+                                        onclick: move |_| {
+                                            let next = !*editing_labels.peek();
+                                            if next {
+                                                draft_labels.set(display_labels.peek().clone());
+                                                label_error.set(None);
+                                            }
+                                            editing_labels.set(next);
+                                        },
+                                        if *editing_labels.read() { "Done" } else { "Edit Labels" }
+                                    }
+                                }
                             }
-                            div { class: "p-4",
-                                div { class: "flex flex-wrap gap-2",
-                                    for label in issue.labels.iter() {
-                                        span {
-                                            key: "{label}",
-                                            class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
-                                            "{label}"
+                            div { class: "p-4 space-y-3",
+                                if *editing_labels.read() {
+                                    LabelPicker {
+                                        selected_labels: draft_labels.read().clone(),
+                                        existing_labels: display_labels.read().clone(),
+                                        on_change: move |next| draft_labels.set(next),
+                                    }
+                                    if let Some(ref err) = *label_error.read() {
+                                        p { class: "text-xs text-destructive", "{err}" }
+                                    }
+                                    div { class: "flex justify-end gap-2",
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                            disabled: save_labels_action.pending(),
+                                            onclick: move |_| editing_labels.set(false),
+                                            "Cancel"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                            disabled: save_labels_action.pending() || draft_labels.read().is_empty(),
+                                            onclick: move |_| {
+                                                label_error.set(None);
+                                                save_labels_action.call(draft_labels.peek().clone());
+                                            },
+                                            if save_labels_action.pending() { "Saving..." } else { "Save Labels" }
+                                        }
+                                    }
+                                } else if display_labels.read().is_empty() {
+                                    p { class: "text-xs text-muted-foreground", "No labels yet." }
+                                } else {
+                                    div { class: "flex flex-wrap gap-2",
+                                        for label in display_labels.read().iter() {
+                                            span {
+                                                key: "{label}",
+                                                class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
+                                                "{label}"
+                                            }
                                         }
                                     }
                                 }
@@ -599,14 +845,14 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 
                     // Repository link
                     if !issue.repository_naddr.is_empty() {
-                        div { class: "bg-card border border-border rounded-lg p-3",
+                        div { class: "bg-card border border-border rounded-xl p-3",
                             h4 { class: "text-xs font-medium text-muted-foreground mb-2", "Repository" }
                             Link {
                                 to: Route::CodeRepo {
                                     naddr: issue.repository_naddr.clone(),
                                 },
                                 class: "text-sm text-primary hover:underline",
-                                {repo.read().as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.id.clone())).unwrap_or_else(|| "View Repository".to_string())}
+                                {repo.read().as_ref().map(|r| r.display_name().to_string()).unwrap_or_else(|| "View Repository".to_string())}
                             }
                         }
                     }
@@ -620,55 +866,33 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         }
     }
 }
+
 #[component]
-fn CommentCard(comment: GitComment) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&comment.pubkey).cloned();
-    let author_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&comment.pubkey));
+fn ErrorState(message: String, on_retry: EventHandler<MouseEvent>) -> Element {
     rsx! {
-        div { class: "bg-card border border-border rounded-lg p-4",
-            div { class: "flex items-center gap-2 mb-2",
+        div { class: "nb-orb-surface rounded-2xl border border-destructive/30 p-8 text-center space-y-4 max-w-lg mx-auto",
+            div { class: "w-14 h-14 mx-auto rounded-full bg-destructive/10 flex items-center justify-center",
+                crate::components::icons::InfoCircleIcon { class: "w-7 h-7 text-destructive".to_string() }
+            }
+            h3 { class: "font-semibold text-lg", "Issue Not Found" }
+            p { class: "text-muted-foreground text-sm", "{message}" }
+            div { class: "flex items-center justify-center gap-2",
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                    onclick: move |e| on_retry.call(e),
+                    "Retry"
+                }
                 Link {
-                    to: Route::Profile {
-                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&comment.pubkey),
-                    },
-                    class: "flex items-center gap-2 hover:underline",
-                    div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center overflow-hidden",
-                        if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
-                            img {
-                                class: "w-full h-full object-cover",
-                                src: "{picture}",
-                                alt: "Author",
-                            }
-                        } else {
-                            span { class: "text-[10px]", "{author_name.chars().next().unwrap_or('?')}" }
-                        }
-                    }
-                    span { class: "text-sm font-medium", "{author_name}" }
-                }
-                span { class: "text-xs text-muted-foreground",
-                    {format_relative_time_or(comment.created_at, "Unknown")}
+                    to: Route::CodeHome {},
+                    class: "px-4 py-2 text-sm rounded-lg border border-border hover:bg-accent transition",
+                    "Back to Code"
                 }
             }
-            div { class: "text-sm", "{comment.content}" }
         }
     }
 }
-#[component]
-fn ErrorState(message: String) -> Element {
-    rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
-            }
-            h3 { class: "font-semibold text-lg mb-2", "Issue Not Found" }
-            p { class: "text-muted-foreground text-sm mb-4", "{message}" }
-            Link { to: Route::CodeHome {}, class: "text-primary hover:underline", "Back to Code" }
-        }
-    }
-}
+
 #[component]
 fn LoadingSkeleton() -> Element {
     rsx! {

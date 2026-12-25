@@ -8,7 +8,6 @@
 //! This keeps every existing upload/download call site unchanged.
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use dioxus::prelude::*;
 use nostr_blossom::client::{BlossomPaymentProof, BlossomPaymentRequest};
@@ -23,6 +22,31 @@ pub const MAX_PAYMENT_SATS: u64 = 10_000;
 /// before giving up (polls the proof map below).
 const PAYMENT_WAIT_SECS: u64 = 300;
 
+/// Which Blossom operation triggered a BUD-07 `402 Payment Required` prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaymentOperation {
+    #[default]
+    Upload,
+    Media,
+    Mirror,
+    Download,
+    Delete,
+    List,
+}
+
+impl PaymentOperation {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Media => "optimize media on",
+            Self::Mirror => "mirror",
+            Self::Download => "download",
+            Self::Delete => "delete",
+            Self::List => "list files on",
+        }
+    }
+}
+
 /// A payment challenge surfaced by a Blossom server (402).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaymentPrompt {
@@ -36,6 +60,8 @@ pub struct PaymentPrompt {
     pub requests: Vec<BlossomPaymentRequest>,
     /// Sanitized `X-Reason`, display only.
     pub reason: Option<String>,
+    /// Operation that triggered this 402 challenge.
+    pub operation: PaymentOperation,
 }
 
 impl PaymentPrompt {
@@ -52,6 +78,7 @@ impl PaymentPrompt {
     }
 
     /// The cashu `X-Cashu` request, if advertised.
+    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
     pub fn cashu_request(&self) -> Option<&BlossomPaymentRequest> {
         self.requests
             .iter()
@@ -67,12 +94,66 @@ fn proof_key(server: &str, sha256: &str) -> String {
 /// pending upload/download task set this and waits on the proof map.
 pub static BLOSSOM_PAYMENT_PROMPT: GlobalSignal<Option<PaymentPrompt>> = Signal::global(|| None);
 /// Proofs submitted after successful payment, keyed by (server, sha256).
-static BLOSSOM_PAYMENT_PROOFS: GlobalSignal<HashMap<String, BlossomPaymentProof>> =
-    Signal::global(HashMap::new);
+static BLOSSOM_PAYMENT_PROOFS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, BlossomPaymentProof>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Active `wait_for_proof` waiters per `(server, sha256)` key so `submit_proof`
+/// can immediately reclaim a bearer Cashu proof if the waiter already timed out
+/// or unmounted.
+static ACTIVE_WAITERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Guards against a malicious server looping pay→402→prompt: at most one
 /// prompt per (server, blob) per app session (a per-session prompt ledger).
 static ANSWERED_PROMPTS: GlobalSignal<std::collections::HashSet<String>> =
     Signal::global(std::collections::HashSet::new);
+
+struct WaiterGuard(String);
+
+impl WaiterGuard {
+    fn enter(key: String) -> Self {
+        let mut map = ACTIVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(key.clone()).or_insert(0) += 1;
+        Self(key)
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut map = ACTIVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.0) {
+            if *count <= 1 {
+                map.remove(&self.0);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Best-effort reclaim of an unspent bearer Cashu token after an upload,
+/// download, or payment-wait failure. Safe even if the server already redeemed
+/// the token (`TokenAlreadySpent` is ignored harmlessly).
+#[cfg(feature = "cashu")]
+pub async fn reclaim_unspent_cashu_proof(proof: &BlossomPaymentProof) {
+    if !proof.method.eq_ignore_ascii_case("cashu") || !proof.proof.starts_with("cashuB") {
+        return;
+    }
+    match crate::stores::cashu::receive::receive_tokens(proof.proof.clone()).await {
+        Ok(reclaimed_sats) => {
+            log::info!(
+                "Reclaimed {} sats from unconsumed Blossom Cashu payment proof",
+                reclaimed_sats
+            );
+        }
+        Err(e) => {
+            log::debug!("Blossom Cashu proof reclaim did not recover funds (likely already redeemed): {e}");
+        }
+    }
+}
+
+/// No-op stub when the `cashu` feature is disabled (e.g. `playstore` builds).
+#[cfg(not(feature = "cashu"))]
+pub async fn reclaim_unspent_cashu_proof(_proof: &BlossomPaymentProof) {}
 
 /// Publish a payment prompt (unless this challenge was already answered and
 /// the server is asking again — that is a pay-loop, surface as failure).
@@ -87,13 +168,31 @@ pub fn prompt_for_payment(prompt: PaymentPrompt) -> bool {
 }
 
 /// Called by the payment modal after a successful payment. Wakes the
-/// pending task, which retries with the proof attached.
+/// pending task, which retries with the proof attached. If the waiter already
+/// timed out or unmounted, immediately spawns Cashu reclaim so bearer ecash
+/// is never stranded.
 pub fn submit_proof(server: &str, sha256: &str, proof: BlossomPaymentProof) {
-    ANSWERED_PROMPTS.write().insert(proof_key(server, sha256));
-    BLOSSOM_PAYMENT_PROOFS
-        .write()
-        .insert(proof_key(server, sha256), proof);
+    let key = proof_key(server, sha256);
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
+    let has_waiter = ACTIVE_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    if !has_waiter {
+        log::warn!("Blossom payment proof submitted after waiter exited ({key}); attempting Cashu reclaim");
+        crate::platform::spawn::spawn_forever_catch_unwind("blossom_cashu_reclaim", async move {
+            reclaim_unspent_cashu_proof(&proof).await;
+        });
+        return;
+    }
+    ANSWERED_PROMPTS.write().insert(key.clone());
+    BLOSSOM_PAYMENT_PROOFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, proof);
 }
 
 /// Dismiss the modal without paying.
@@ -101,19 +200,86 @@ pub fn dismiss_prompt() {
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
 }
 
+/// Clear all in-memory Blossom BUD-07 payment prompts, proofs, and session
+/// answer records on logout so bearer payment proofs never leak across accounts.
+pub fn reset() {
+    *BLOSSOM_PAYMENT_PROMPT.write() = None;
+    BLOSSOM_PAYMENT_PROOFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    ANSWERED_PROMPTS.write().clear();
+}
+
+#[cfg(test)]
+pub(crate) mod account_reset_test_hooks {
+    use super::*;
+
+    pub fn seed() {
+        *BLOSSOM_PAYMENT_PROMPT.write() = Some(PaymentPrompt {
+            server: "https://blossom.example".to_string(),
+            sha256: "aa".repeat(32),
+            requests: Vec::new(),
+            reason: None,
+            operation: PaymentOperation::Upload,
+        });
+        BLOSSOM_PAYMENT_PROOFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+            "https://blossom.example|seed".to_string(),
+            BlossomPaymentProof {
+                method: "lightning".to_string(),
+                proof: "00".repeat(32),
+            },
+        );
+        ANSWERED_PROMPTS
+            .write()
+            .insert("https://blossom.example|seed".to_string());
+    }
+
+    pub fn is_cleared() -> bool {
+        BLOSSOM_PAYMENT_PROMPT.peek().is_none()
+            && BLOSSOM_PAYMENT_PROOFS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            && ANSWERED_PROMPTS.peek().is_empty()
+    }
+}
+
 /// Wait (poll) for a proof to appear, up to [`PAYMENT_WAIT_SECS`]. Used by
 /// upload/download tasks that have surfaced a prompt; returns the proof or
 /// None on timeout/dismissal.
 pub async fn wait_for_proof(server: &str, sha256: &str) -> Option<BlossomPaymentProof> {
     let key = proof_key(server, sha256);
+    let _waiter_guard = WaiterGuard::enter(key.clone());
     let deadline = crate::platform::timestamp::now_secs() + PAYMENT_WAIT_SECS;
     loop {
-        if let Some(proof) = BLOSSOM_PAYMENT_PROOFS.write().remove(&key) {
+        if let Some(proof) = BLOSSOM_PAYMENT_PROOFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
             return Some(proof);
         }
         if crate::platform::timestamp::now_secs() >= deadline
             || BLOSSOM_PAYMENT_PROMPT.read().is_none()
         {
+            // Check one last time if a proof arrived right as the prompt closed;
+            // if so, spawn reclaim so a late Cashu payment isn't silently lost.
+            if let Some(late_proof) = BLOSSOM_PAYMENT_PROOFS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key)
+            {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "blossom_late_cashu_reclaim",
+                    async move {
+                        reclaim_unspent_cashu_proof(&late_proof).await;
+                    },
+                );
+            }
             return None;
         }
         crate::platform::timer::sleep_ms(400).await;
@@ -135,11 +301,12 @@ pub struct LightningDetails {
 /// Refuses amountless invoices and amounts above [`MAX_PAYMENT_SATS`].
 pub fn parse_lightning_request(request: &str) -> Result<LightningDetails, String> {
     let invoice = request.trim().trim_matches('"');
-    let inv = lightning_invoice::Bolt11Invoice::from_str(invoice)
-        .map_err(|e| format!("Invalid BOLT11 invoice: {e}"))?;
-    if inv.currency() != lightning_invoice::Currency::Bitcoin {
-        return Err("Invoice is not a Bitcoin mainnet invoice".to_string());
-    }
+    // Validate signature, Bitcoin mainnet currency, and WASM-safe expiry
+    // (with 60s safety margin) via the shared BOLT11 validator.
+    let inv = crate::utils::bolt11::validate_invoice(
+        invoice,
+        crate::utils::bolt11::InvoiceExpectation::default(),
+    )?;
     let msats = inv
         .amount_milli_satoshis()
         .ok_or_else(|| "Amountless invoices are not supported".to_string())?;
@@ -195,6 +362,11 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     if amount == 0 {
         return Err("Cashu request amount must be positive".to_string());
     }
+    if amount > MAX_PAYMENT_SATS {
+        return Err(format!(
+            "Payment of {amount} sats exceeds the {MAX_PAYMENT_SATS} sat safety cap"
+        ));
+    }
     let mints: Vec<String> = parsed.mints.iter().map(|m| m.to_string()).collect();
     if mints.is_empty() {
         return Err("Cashu request lists no mints".to_string());
@@ -219,21 +391,23 @@ pub async fn pay_with_cashu(details: &CashuDetails) -> Result<BlossomPaymentProo
             details.amount
         ));
     }
-    // Per-mint balances from the wallet store; intersect with the server's
-    // accepted list (NUT-24: the token MUST be from `m`).
+    // Per-mint spendable balances from the wallet store; intersect with the
+    // server's accepted list (NUT-24: the token MUST be from `m`).
     let mint = details
         .mints
         .iter()
-        .find(|m| crate::stores::cashu::get_mint_balance(m) >= details.amount)
+        .find(|m| crate::stores::cashu::get_mint_spendable_balance(m) >= details.amount)
         .ok_or_else(|| {
             format!(
-                "No accepted mint with sufficient balance. Server accepts: {}",
+                "No accepted mint with sufficient spendable balance. Server accepts: {}",
                 details.mints.join(", ")
             )
         })?
         .clone();
     let token = crate::stores::cashu::send::send_tokens(mint.clone(), details.amount).await?;
     if !token.starts_with("cashuB") {
+        // Attempt to reclaim the incompatible bearer token before erroring.
+        let _ = crate::stores::cashu::receive::receive_tokens(token).await;
         return Err("Wallet produced an unsupported token version".to_string());
     }
     Ok(BlossomPaymentProof {
@@ -242,22 +416,11 @@ pub async fn pay_with_cashu(details: &CashuDetails) -> Result<BlossomPaymentProo
     })
 }
 
-/// Pay a lightning challenge via WebLN, returning the preimage proof.
-/// Web only; other platforms open an external wallet (no preimage, so the
-/// retry is not possible automatically — the modal surfaces a manual path).
-pub async fn pay_lightning_webln(invoice: &str) -> Result<BlossomPaymentProof, String> {
-    let preimage = crate::platform::lightning::pay_webln_preimage(invoice).await?;
-    Ok(BlossomPaymentProof {
-        method: "lightning".to_string(),
-        proof: preimage,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
 
+    #[cfg(feature = "cashu")]
     #[test]
     fn decodes_nut_24_creqa_example() {
         // NUT-18 §Example encoded request (in-band variant of NUT-24).
@@ -268,6 +431,7 @@ mod tests {
         assert_eq!(details.mints, ["https://nofees.testnut.cashu.space"]);
     }
 
+    #[cfg(feature = "cashu")]
     #[test]
     fn decodes_nut_26_creqb_example() {
         // NUT-26 §Example bech32m-encoded request: 1000 sat, one mint.
@@ -279,8 +443,26 @@ mod tests {
         assert_eq!(details.mints, ["https://mint.example.com"]);
     }
 
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn rejects_excessive_cashu_amount_upfront() {
+        use base64::Engine as _;
+        let mut data = Vec::new();
+        let map = serde_json::json!({
+            "a": MAX_PAYMENT_SATS + 1,
+            "u": "sat",
+            "m": ["https://mint.example"]
+        });
+        ciborium::into_writer(&map, &mut data).unwrap();
+        let req = format!("creqA{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data));
+        let err = decode_cashu_request(&req).unwrap_err();
+        assert!(err.contains("safety cap"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "cashu")]
     #[test]
     fn rejects_non_creq_and_wrong_unit() {
+        use base64::Engine as _;
         assert!(decode_cashu_request("cashuAtoken").is_err());
         // cdk's creqA parser uses the URL-safe alphabet (padding-indifferent),
         // so the test vector is URL_SAFE-encoded to match.
@@ -302,5 +484,47 @@ mod tests {
         // (Generated offline; signature is irrelevant for this check.)
         let amountless = "lnbc1p5nnthqsp5syyhqwdgs9nvzdyy9fmr2l3x34rlyajqz6sewcgmzp09g9dh87ljspp5qqqyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgq9q9qyysgqfqqqqqqqqqqqqqqqsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
         assert!(parse_lightning_request(amountless).is_err());
+    }
+
+    fn signed_bolt11(msats: u64, created_secs: u64, expiry_secs: u64) -> String {
+        use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+        use bitcoin::secp256k1::{ecdsa::RecoverableSignature, Message, Secp256k1, SecretKey};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        InvoiceBuilder::new(Currency::Bitcoin)
+            .amount_milli_satoshis(msats)
+            .description("blossom payment".to_string())
+            .payment_hash(Sha256::hash(b"blossom-test-preimage"))
+            .payment_secret(PaymentSecret([0x44; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(created_secs))
+            .expiry_time(std::time::Duration::from_secs(expiry_secs))
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|hash: &Message| -> RecoverableSignature {
+                secp.sign_ecdsa_recoverable(hash, &secret)
+            })
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn parse_lightning_request_rejects_expired_and_over_cap_and_accepts_fresh() {
+        let now = crate::platform::timestamp::now_secs();
+        // Expired invoice (created 2 hours ago, 1-hour expiry) -> rejected.
+        let expired = signed_bolt11(10_000, now.saturating_sub(7200), 3600);
+        assert!(
+            parse_lightning_request(&expired).is_err(),
+            "expired BOLT11 invoice must be rejected"
+        );
+        // Fresh invoice within cap -> accepted.
+        let fresh = signed_bolt11(50_000, now, 3600);
+        let parsed = parse_lightning_request(&fresh).expect("fresh invoice accepted");
+        assert_eq!(parsed.amount_sats, 50);
+        // Fresh invoice exceeding MAX_PAYMENT_SATS -> rejected.
+        let over_cap = signed_bolt11((MAX_PAYMENT_SATS + 1) * 1000, now, 3600);
+        assert!(
+            parse_lightning_request(&over_cap).is_err(),
+            "invoice above MAX_PAYMENT_SATS must be rejected"
+        );
     }
 }

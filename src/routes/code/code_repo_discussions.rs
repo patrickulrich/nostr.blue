@@ -1,19 +1,17 @@
 //! Repository Discussions Page
 //!
-//! View discussions for a repository.
-//! Follows patterns from code_repo_issues.rs.
-use crate::components::code::RepoTabNav;
+//! View NIP-23 (Kind 30023) & legacy (Kind 9805) discussions for a repository
+//! inside `CodeRepoShell`.
+use crate::components::code::{CodeAuthorRow, CodeRepoShell};
 use crate::components::icons;
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::git_hosting::discussions::fetch_repo_discussions;
-use crate::stores::nostr_client;
-use crate::stores::profiles::PROFILE_CACHE;
-use crate::utils::format_relative_time_or;
-use crate::utils::nip34::Discussion;
-use crate::utils::truncate_pubkey;
+use crate::services::git_hosting::fetch_repository;
+use crate::stores::{auth_store, nostr_client};
+use crate::utils::nip34::{Discussion, Repository};
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-/// Category filter for discussions
+
 #[derive(Clone, Copy, PartialEq)]
 enum CategoryFilter {
     All,
@@ -22,6 +20,7 @@ enum CategoryFilter {
     QAndA,
     ShowAndTell,
 }
+
 impl CategoryFilter {
     fn label(&self) -> &'static str {
         match self {
@@ -42,43 +41,47 @@ impl CategoryFilter {
         }
     }
 }
-/// Repository discussions page component
+
 #[component]
 pub fn CodeRepoDiscussions(naddr: String) -> Element {
-    let mut discussions = use_signal(Vec::new);
+    let mut discussions = use_signal(Vec::<Discussion>::new);
+    let mut repo_opt = use_signal(|| None::<Repository>);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut active_filter = use_signal(|| CategoryFilter::All);
+    let mut reload_tick = use_signal(|| 0u32);
     let request_gen = use_stale_guard();
-    use_effect(use_reactive(&naddr, move |n| {
+    let tick = *reload_tick.read();
+
+    use_effect(use_reactive((&naddr, &tick), move |(n, _)| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         discussions.set(vec![]);
         loading.set(true);
         error.set(None);
         spawn(async move {
-            match fetch_repo_discussions(&n).await {
+            let (repo_res, disc_res) =
+                futures::join!(fetch_repository(&n), fetch_repo_discussions(&n));
+            if request_gen.current() != generation {
+                return;
+            }
+            if let Ok(r) = repo_res {
+                repo_opt.set(Some(r));
+            }
+            match disc_res {
                 Ok(fetched) => {
-                    if request_gen.current() != gen {
-                        return;
-                    }
                     discussions.set(fetched);
                     error.set(None);
-                    loading.set(false);
                 }
-                Err(e) => {
-                    if request_gen.current() != gen {
-                        return;
-                    }
-                    error.set(Some(e));
-                    loading.set(false);
-                }
+                Err(e) => error.set(Some(e)),
             }
+            loading.set(false);
         });
     }));
+
     let all_discussions = discussions.read();
     let filtered: Vec<_> = all_discussions
         .iter()
@@ -92,50 +95,44 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
         CategoryFilter::QAndA,
         CategoryFilter::ShowAndTell,
     ];
+    let is_owner = auth_store::get_pubkey()
+        .zip(repo_opt.read().as_ref())
+        .is_some_and(|(pk, r)| pk.eq_ignore_ascii_case(&r.pubkey));
+
+    let subtitle = (!*loading.read())
+        .then(|| format!("{} of {} discussions", filtered.len(), all_discussions.len()));
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::AddressViewer {
-                                address: naddr.clone(),
-                            },
-                            class: "text-muted-foreground hover:text-foreground",
-                            aria_label: "Back to repository",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        div {
-                            h1 { class: "text-xl font-bold flex items-center gap-2",
-                                icons::ChatBubbleIcon { class: "w-5 h-5".to_string() }
-                                "Discussions"
-                            }
-                            p { class: "text-sm text-muted-foreground",
-                                if !*loading.read() {
-                                    "{filtered.len()} of {all_discussions.len()} discussions"
-                                }
-                            }
-                        }
-                    }
-                    Link {
-                        to: Route::CodeDiscussionNew {
-                            naddr: naddr.clone(),
-                        },
-                        class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        span { class: "w-4 h-4", dangerous_inner_html: icons::PLUS }
-                        "New Discussion"
-                    }
+        CodeRepoShell {
+            naddr: naddr.clone(),
+            title: "Discussions".to_string(),
+            subtitle,
+            title_icon: Some(rsx! { icons::ChatBubbleIcon { class: "w-4 h-4".to_string() } }),
+            active_tab: Some("discussions".to_string()),
+            is_owner,
+            trailing: Some(rsx! {
+                Link {
+                    to: Route::CodeDiscussionNew {
+                        naddr: naddr.clone(),
+                    },
+                    class: "px-3 py-1.5 text-xs font-semibold bg-primary text-primary-foreground rounded-full hover:bg-primary/90 transition inline-flex items-center gap-1",
+                    icons::PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                    "New Discussion"
                 }
+            }),
+            max_width: "max-w-4xl".to_string(),
+
+            div { class: "space-y-4",
                 if !*loading.read() && !all_discussions.is_empty() {
-                    div { class: "px-4 pb-3 flex gap-2 flex-wrap",
+                    div { class: "flex gap-2 flex-wrap",
                         for filter in filters.iter() {
                             button {
                                 key: "{filter.label()}",
                                 r#type: "button",
                                 class: if *active_filter.read() == *filter {
-                                    "px-3 py-1.5 text-sm rounded-lg bg-primary text-primary-foreground font-medium"
+                                    "px-3 py-1.5 text-xs rounded-full bg-primary text-primary-foreground font-semibold cursor-pointer"
                                 } else {
-                                    "px-3 py-1.5 text-sm rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/50 transition"
+                                    "px-3 py-1.5 text-xs rounded-full bg-muted text-muted-foreground hover:text-foreground transition cursor-pointer"
                                 },
                                 onclick: {
                                     let f = *filter;
@@ -146,26 +143,29 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                         }
                     }
                 }
-            }
-            RepoTabNav {
-                naddr: naddr.clone(),
-                active_tab: "discussions".to_string(),
-            }
-            div { class: "p-4",
+
                 if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center text-red-400 py-4", "{err}" }
+                    div { class: "nb-orb-surface rounded-2xl border border-destructive/30 p-8 text-center space-y-3",
+                        p { class: "text-sm text-destructive", "{err}" }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground cursor-pointer",
+                            onclick: move |_| reload_tick.with_mut(|n| *n = n.wrapping_add(1)),
+                            "Retry"
+                        }
+                    }
                 } else if *loading.read() {
                     LoadingSkeleton {}
                 } else if filtered.is_empty() {
                     if all_discussions.is_empty() {
                         EmptyDiscussions {}
                     } else {
-                        div { class: "text-center py-12",
-                            p { class: "text-muted-foreground text-sm", "No discussions matching this filter" }
+                        div { class: "nb-orb-surface rounded-2xl border border-border/60 text-center py-12",
+                            p { class: "text-muted-foreground text-sm", "No discussions matching this filter." }
                         }
                     }
                 } else {
-                    div { class: "border border-border rounded-lg divide-y divide-border",
+                    div { class: "rounded-2xl bg-card border border-border/60 divide-y divide-border/60 overflow-hidden",
                         for discussion in filtered.iter() {
                             DiscussionRow { key: "{discussion.event_id}", discussion: discussion.clone() }
                         }
@@ -175,6 +175,7 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
         }
     }
 }
+
 fn discussion_preview_title(discussion: &Discussion) -> String {
     discussion
         .subject
@@ -184,7 +185,7 @@ fn discussion_preview_title(discussion: &Discussion) -> String {
             let mut chars = discussion.content.chars();
             let preview: String = chars.by_ref().take(80).collect();
             if chars.next().is_some() {
-                format!("{}...", preview)
+                format!("{preview}...")
             } else {
                 preview
             }
@@ -203,11 +204,6 @@ fn category_display_label(category: &str) -> &'static str {
 
 #[component]
 fn DiscussionRow(discussion: Discussion) -> Element {
-    let author_profile = PROFILE_CACHE.read().peek(&discussion.pubkey).cloned();
-    let author_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&discussion.pubkey));
     let title = discussion_preview_title(&discussion);
     let category_label = discussion.category.as_deref().map(category_display_label);
     rsx! {
@@ -215,25 +211,28 @@ fn DiscussionRow(discussion: Discussion) -> Element {
             to: Route::CodeDiscussionDetail {
                 note_id: discussion.event_id.clone(),
             },
-            class: "block p-4 hover:bg-accent/50 transition",
+            class: "block p-4 hover:bg-accent/40 transition",
             div { class: "flex items-start justify-between gap-3",
-                div { class: "flex-1 min-w-0",
-                    div { class: "flex items-center gap-2 mb-1",
-                        icons::ChatBubbleIcon { class: "w-4 h-4 text-green-500 shrink-0".to_string() }
-                        span { class: "font-medium text-foreground truncate", "{title}" }
-                    }
-                    div { class: "flex items-center gap-2 text-xs text-muted-foreground",
+                div { class: "flex-1 min-w-0 space-y-1.5",
+                    div { class: "flex items-center gap-2 min-w-0",
+                        icons::ChatBubbleIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                        span { class: "font-medium text-sm text-foreground truncate", "{title}" }
                         if let Some(cat) = category_label {
-                            span { class: "px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
+                            span { class: "px-2 py-0.5 text-[11px] rounded-full bg-primary/10 text-primary border border-primary/20 shrink-0",
                                 "{cat}"
                             }
                         }
-                        span { "{author_name}" }
-                        span { "opened " {format_relative_time_or(discussion.created_at, "Unknown")} }
+                    }
+                    CodeAuthorRow {
+                        pubkey: discussion.pubkey.clone(),
+                        timestamp: Some(discussion.created_at),
+                        show_wot_cue: true,
+                        avatar_class: "w-4 h-4".to_string(),
+                        link_to_profile: false,
                     }
                 }
                 if discussion.comment_count > 0 {
-                    div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0",
+                    div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0 tabular-nums",
                         icons::ChatBubbleIcon { class: "w-3.5 h-3.5".to_string() }
                         "{discussion.comment_count}"
                     }
@@ -242,25 +241,27 @@ fn DiscussionRow(discussion: Discussion) -> Element {
         }
     }
 }
+
 #[component]
 fn EmptyDiscussions() -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                icons::ChatBubbleIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+        div { class: "nb-orb-surface rounded-2xl border border-border/60 text-center py-12 space-y-3",
+            div { class: "w-14 h-14 mx-auto rounded-full bg-muted flex items-center justify-center",
+                icons::ChatBubbleIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
             }
-            h3 { class: "font-semibold text-lg mb-2", "No Discussions" }
+            h3 { class: "font-semibold text-base", "No Discussions Yet" }
             p { class: "text-muted-foreground text-sm", "Start a discussion to share ideas or ask questions." }
         }
     }
 }
+
 #[component]
 fn LoadingSkeleton() -> Element {
     rsx! {
-        div { class: "space-y-2 animate-pulse",
+        div { class: "space-y-2.5 animate-pulse",
             for i in 0..3 {
-                div { key: "{i}", class: "bg-card border border-border rounded-lg p-4",
-                    div { class: "h-4 bg-muted rounded w-2/3 mb-3" }
+                div { key: "{i}", class: "rounded-2xl bg-card border border-border/60 p-4 space-y-2.5",
+                    div { class: "h-4 bg-muted rounded w-2/3" }
                     div { class: "h-3 bg-muted rounded w-1/3" }
                 }
             }

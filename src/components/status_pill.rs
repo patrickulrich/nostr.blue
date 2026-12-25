@@ -4,6 +4,7 @@
 use dioxus::prelude::*;
 
 /// The colour of a status.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillTone {
     Neutral,
@@ -24,9 +25,7 @@ impl PillTone {
     fn classes(self, look: PillLook) -> &'static str {
         match (self, look) {
             (PillTone::Neutral, _) => "bg-muted text-muted-foreground",
-            (PillTone::Gray, PillLook::Pastel) => {
-                "bg-gray-100 dark:bg-gray-900/30 text-gray-700 dark:text-gray-400"
-            }
+            (PillTone::Gray, PillLook::Pastel) => "bg-muted text-muted-foreground",
             (PillTone::Gray, PillLook::Tint) => "bg-gray-500/20 text-gray-600 dark:text-gray-400",
             (PillTone::Yellow, PillLook::Pastel) => {
                 "bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400"
@@ -79,6 +78,7 @@ impl PillTone {
 }
 
 /// How strongly the colour is laid on.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillLook {
     /// A pale wash with a dark word: a status on a card.
@@ -88,6 +88,7 @@ pub enum PillLook {
 }
 
 /// How the ends of the pill are cut.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillEnds {
     Rounded,

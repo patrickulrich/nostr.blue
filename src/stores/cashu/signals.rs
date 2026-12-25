@@ -1,22 +1,25 @@
 //! Cashu wallet global signals
 //!
 //! All Dioxus GlobalSignal definitions for wallet state management.
-#![allow(dead_code)]
 use super::types::*;
 use dioxus::prelude::*;
-use dioxus_stores::Store;
+use dioxus_stores::GlobalStore;
 use std::collections::{HashMap, HashSet};
 /// Global signal for wallet state (privkey, mints list)
 pub static WALLET_STATE: GlobalSignal<Option<WalletState>> = Signal::global(|| None);
-/// Global signal for tokens (NIP-60 token events)
-pub static WALLET_TOKENS: GlobalSignal<Store<WalletTokensStore>> =
-    Signal::global(|| Store::new(WalletTokensStore::default()));
-/// Global signal for transaction history
-pub static WALLET_HISTORY: GlobalSignal<Store<WalletHistoryStore>> =
-    Signal::global(|| Store::new(WalletHistoryStore::default()));
+/// Global store for tokens (NIP-60 token events)
+pub static WALLET_TOKENS: GlobalStore<WalletTokensStore> =
+    Global::new(WalletTokensStore::default);
+/// Global store for transaction history
+pub static WALLET_HISTORY: GlobalStore<WalletHistoryStore> =
+    Global::new(WalletHistoryStore::default);
 /// Global signal for wallet status (loading state)
 pub static WALLET_STATUS: GlobalSignal<WalletStatus> =
     Signal::global(|| WalletStatus::Uninitialized);
+/// Whether a detached NUT-09 seed recovery scan is currently running
+pub static SEED_RECOVERY_IN_PROGRESS: GlobalSignal<bool> = Signal::global(|| false);
+/// Latest human-readable status message from NUT-09 seed proof recovery
+pub static SEED_RECOVERY_STATUS: GlobalSignal<Option<String>> = Signal::global(|| None);
 /// Global signal for terms acceptance status
 /// None = not yet checked, Some(true) = accepted, Some(false) = not accepted
 pub static TERMS_ACCEPTED: GlobalSignal<Option<bool>> = Signal::global(|| None);
@@ -26,7 +29,8 @@ pub static MINT_OPERATION_LOCK: GlobalSignal<HashSet<String>> = Signal::global(H
 /// Proof-to-EventId mapping for fast lookup of which Nostr event contains each proof
 /// Key: proof secret, Value: event_id of the token event containing this proof
 /// This enables correct deletion events when spending proofs
-pub static PROOF_EVENT_MAP: GlobalSignal<HashMap<String, String>> = Signal::global(HashMap::new);
+pub static PROOF_EVENT_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 /// Global signal for active transactions (local-only tracking)
 pub static ACTIVE_TRANSACTIONS: GlobalSignal<Vec<ActiveTransaction>> = Signal::global(Vec::new);
 /// Proof secrets that the mint has reported as PENDING state
@@ -35,8 +39,8 @@ pub static ACTIVE_TRANSACTIONS: GlobalSignal<Vec<ActiveTransaction>> = Signal::g
 ///
 /// CDK best practice: Track timestamps for TTL cleanup to prevent stale entries
 /// Key: proof secret, Value: timestamp when registered (seconds since epoch)
-pub static PENDING_BY_MINT_SECRETS: GlobalSignal<HashMap<String, u64>> =
-    Signal::global(HashMap::new);
+pub static PENDING_BY_MINT_SECRETS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 /// In-flight melt requests for crash recovery
 ///
 /// Persisted to IndexedDB BEFORE the melt network call to ensure we can
@@ -87,17 +91,6 @@ pub fn remove_in_flight_melt_request(transaction_id: &str) {
         .retain(|r| r.transaction_id != transaction_id);
     ACTIVE_OPERATIONS.write().remove(transaction_id);
     log::debug!("Removed in-flight melt request: {}", transaction_id);
-}
-/// Check if a transaction is currently active
-pub fn is_transaction_active(transaction_id: &Option<String>) -> bool {
-    transaction_id
-        .as_ref()
-        .map(|id| ACTIVE_OPERATIONS.read().contains(id))
-        .unwrap_or(false)
-}
-/// Check if a string transaction_id is currently active
-pub fn is_transaction_id_active(transaction_id: &str) -> bool {
-    ACTIVE_OPERATIONS.read().contains(transaction_id)
 }
 /// Add an in-flight send/swap request to tracking (also adds to ACTIVE_OPERATIONS)
 ///
@@ -211,7 +204,7 @@ pub fn atomic_token_update<F>(mutate_fn: F) -> Result<u64, String>
 where
     F: FnOnce(&mut Vec<super::types::TokenData>) -> Result<(), String>,
 {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens_write = data.write();
     let mut working_copy = tokens_write.clone();
@@ -262,7 +255,7 @@ pub fn atomic_token_replace(
 /// token mutations. Use this function for explicit balance refresh; use
 /// atomic_token_update/atomic_token_replace for transactional token changes.
 pub fn update_wallet_balances() {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let (available, pending) =
@@ -321,24 +314,21 @@ pub async fn load_in_flight_melt_requests() {
         }
     }
 }
-/// Schedule persistence of pending secrets to IndexedDB.
+/// Schedule persistence of pending secrets to local wallet storage
+/// (IndexedDB on web, cdk-redb KV on native).
 ///
-/// NOTE: This only schedules persistence on WASM/IndexedDB targets.
-/// On non-WASM targets, this is a no-op (pending secrets are not persisted).
-///
-/// This ensures pending-at-mint state survives app restarts.
-/// Uses spawn to avoid blocking the caller.
+/// This ensures pending-at-mint state survives app restarts across platforms.
 pub fn schedule_persist_pending_secrets() {
-    #[cfg(feature = "web")]
+    #[cfg(any(feature = "web", feature = "cashu_native"))]
     {
-        use dioxus::prelude::spawn;
-        spawn(async move {
-            persist_pending_secrets_impl().await;
-        });
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "cashu_persist_pending_secrets",
+            persist_pending_secrets_impl(),
+        );
     }
-    #[cfg(not(feature = "web"))]
+    #[cfg(not(any(feature = "web", feature = "cashu_native")))]
     {
-        log::debug!("schedule_persist_pending_secrets: no-op on non-WASM target");
+        log::debug!("schedule_persist_pending_secrets: no-op without wallet localstore");
     }
 }
 /// Internal implementation for persisting pending secrets
@@ -350,7 +340,10 @@ async fn persist_pending_secrets_impl() {
             return;
         }
     };
-    let secrets = PENDING_BY_MINT_SECRETS.peek().clone();
+    let secrets = PENDING_BY_MINT_SECRETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Err(e) = localstore.save_pending_mint_secrets(&secrets).await {
         log::warn!("Failed to persist pending secrets: {}", e);
     } else {
@@ -372,7 +365,9 @@ pub async fn load_pending_secrets() {
         Ok(Some(secrets)) => {
             if !secrets.is_empty() {
                 log::info!("Loaded {} pending mint secrets from storage", secrets.len());
-                *PENDING_BY_MINT_SECRETS.write() = secrets;
+                *PENDING_BY_MINT_SECRETS
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = secrets;
             }
         }
         Ok(None) => {
@@ -391,7 +386,9 @@ pub async fn cleanup_expired_pending_secrets() {
     const ONE_HOUR_SECS: u64 = 60 * 60;
     let now = crate::platform::timestamp::now_secs();
     let (before_count, removed_count) = {
-        let mut secrets = PENDING_BY_MINT_SECRETS.write();
+        let mut secrets = PENDING_BY_MINT_SECRETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let before = secrets.len();
         secrets.retain(|_, timestamp| now.saturating_sub(*timestamp) < ONE_HOUR_SECS);
         let after = secrets.len();
@@ -423,13 +420,13 @@ pub static PENDING_NOSTR_EVENTS: GlobalSignal<Vec<PendingNostrEvent>> = Signal::
 /// native `Transaction` ledger durably cover unissued quotes; `recovery_union`
 /// merges both views. Once the dual-read has soaked, this store becomes an
 /// ephemeral UI projection only (removal staged with S4).
-pub static PENDING_MINT_QUOTES: GlobalSignal<Store<PendingMintQuotesStore>> =
-    Signal::global(|| Store::new(PendingMintQuotesStore::default()));
-/// Global signal for pending melt quotes (lightning send)
+pub static PENDING_MINT_QUOTES: GlobalStore<PendingMintQuotesStore> =
+    Global::new(PendingMintQuotesStore::default);
+/// Global store for pending melt quotes (lightning send)
 ///
 /// DEPRECATION TRACK (native saga adoption S3): see PENDING_MINT_QUOTES.
-pub static PENDING_MELT_QUOTES: GlobalSignal<Store<PendingMeltQuotesStore>> =
-    Signal::global(|| Store::new(PendingMeltQuotesStore::default()));
+pub static PENDING_MELT_QUOTES: GlobalStore<PendingMeltQuotesStore> =
+    Global::new(PendingMeltQuotesStore::default);
 /// Global signal for melt progress (lightning payment progress)
 pub static MELT_PROGRESS: GlobalSignal<Option<MeltProgress>> = Signal::global(|| None);
 /// Global signal for transfer progress (cross-mint transfer)
@@ -437,24 +434,18 @@ pub static TRANSFER_PROGRESS: GlobalSignal<Option<TransferProgress>> = Signal::g
 /// Global signal for payment request progress (NUT-18)
 pub static PAYMENT_REQUEST_PROGRESS: GlobalSignal<Option<PaymentRequestProgress>> =
     Signal::global(|| None);
-/// Global signal for pending payment requests waiting for payment
-pub static PENDING_PAYMENT_REQUESTS: GlobalSignal<HashMap<String, NostrPaymentWaitInfo>> =
-    Signal::global(HashMap::new);
+/// Pending payment requests waiting for payment
+pub static PENDING_PAYMENT_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, NostrPaymentWaitInfo>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Counter backups for mint removal/re-addition
 /// When a mint is removed, its proof counters are backed up here
 /// When the same mint is re-added, counters are restored
 pub static COUNTER_BACKUPS: GlobalSignal<Vec<CounterBackup>> = Signal::global(Vec::new);
 /// NIP-78 d-tag identifier for Cashu wallet terms agreement
 pub const TERMS_D_TAG: &str = "nostr.blue/cashu/terms";
-/// Counter for generating unique transaction IDs
-pub static TRANSACTION_ID_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
 /// Maximum number of proofs to sync at once (NUT-07 state check)
 pub const MAX_SYNC_INPUT_SIZE: usize = 200;
-/// Maximum number of proofs to swap at once
-pub const MAX_SWAP_INPUT_SIZE: usize = 100;
-/// Maximum number of proofs to receive in a single batch
-pub const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 /// RAII guard for in-flight send/swap tracking cleanup
 /// Follows CDK pattern: decrement on all exit paths (success, error, panic)
 pub struct InFlightGuard {
@@ -508,6 +499,11 @@ impl Drop for MintOperationGuard {
 fn mint_lock_key(mint_url: &str) -> String {
     super::utils::normalize_mint_url(mint_url)
 }
+/// Whether an operation lock is currently held for `mint_url`.
+pub fn is_mint_locked(mint_url: &str) -> bool {
+    let key = mint_lock_key(mint_url);
+    MINT_OPERATION_LOCK.peek().contains(&key)
+}
 /// Try to acquire an operation lock for a mint
 /// Returns None if the mint is already being operated on
 pub fn try_acquire_mint_lock(mint_url: &str) -> Option<MintOperationGuard> {
@@ -531,27 +527,35 @@ pub fn clear_shared_localstore() {
 pub fn reset_wallet_state() {
     *WALLET_STATE.write() = None;
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     {
-        let store = WALLET_HISTORY.read();
+        let store = WALLET_HISTORY.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     *WALLET_STATUS.write() = WalletStatus::Uninitialized;
+    *SEED_RECOVERY_IN_PROGRESS.write() = false;
+    *SEED_RECOVERY_STATUS.write() = None;
     *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
         crate::stores::cashu_cdk_bridge::WalletBalances::default();
     *TERMS_ACCEPTED.write() = None;
     MINT_OPERATION_LOCK.write().clear();
-    PROOF_EVENT_MAP.write().clear();
+    PROOF_EVENT_MAP
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     // The proof counters of the mints this wallet removed. They belong to the
     // wallet being wiped: left here, a wallet created after the next login
     // that adds one of those mints starts from the previous wallet's counter.
     COUNTER_BACKUPS.write().clear();
     ACTIVE_TRANSACTIONS.write().clear();
-    PENDING_BY_MINT_SECRETS.write().clear();
+    PENDING_BY_MINT_SECRETS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     IN_FLIGHT_MELT_REQUESTS.write().clear();
     IN_FLIGHT_SEND_REQUESTS.write().clear();
     ACTIVE_OPERATIONS.write().clear();
@@ -561,19 +565,40 @@ pub fn reset_wallet_state() {
     *MELT_PROGRESS.write() = None;
     *TRANSFER_PROGRESS.write() = None;
     *PAYMENT_REQUEST_PROGRESS.write() = None;
-    PENDING_PAYMENT_REQUESTS.write().clear();
+    PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    super::ws::close_all_connections();
     {
-        let store = PENDING_MINT_QUOTES.read();
+        let store = PENDING_MINT_QUOTES.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     {
-        let store = PENDING_MELT_QUOTES.read();
+        let store = PENDING_MELT_QUOTES.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     super::nutzap_signals::clear_nutzap_state();
     log::info!("Reset all wallet state");
+}
+
+/// Remove a specific melt quote by ID from the pending melt quotes signal
+pub fn remove_melt_quote(quote_id: &str) {
+    let mut data = PENDING_MELT_QUOTES.resolve().data();
+    data.write().retain(|q| q.quote_id != quote_id);
+}
+
+/// Find a pending mint quote by ID
+pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
+    PENDING_MINT_QUOTES
+        .resolve()
+        .data()
+        .read()
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .cloned()
 }
 
 #[cfg(test)]

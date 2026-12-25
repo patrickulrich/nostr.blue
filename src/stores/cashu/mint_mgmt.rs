@@ -2,7 +2,6 @@
 //!
 //! Functions for adding, removing, and managing mints.
 //! Includes counter backup/restore for mint re-addition.
-#![allow(dead_code)]
 use super::errors::CashuResult;
 use super::internal::create_ephemeral_wallet;
 use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};
@@ -30,8 +29,10 @@ use std::sync::OnceLock;
 /// Mints may reject requests with too many input proofs
 const BATCH_PROOF_SIZE: usize = 100;
 /// Exponential backoff delays for CDK persistence retry (milliseconds)
+#[cfg(feature = "web")]
 const PERSISTENCE_RETRY_DELAYS_MS: [u32; 3] = [1000, 2000, 4000];
 /// Maximum jitter to add to retry delays (prevents synchronized retries)
+#[cfg(feature = "web")]
 const PERSISTENCE_RETRY_JITTER_MS: u32 = 200;
 use super::signals::InFlightGuard;
 static WALLET_SNAPSHOT_PUBLISH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -41,38 +42,28 @@ fn wallet_snapshot_publish_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 async fn publish_wallet_snapshot(privkey: &str, mints: &[String]) -> Result<Event, String> {
-    let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let nostr_signer = signer.as_nostr_signer();
-    // Derive the pubkey from the ACTIVE signer (same rule as
-    // `events::wallet_signer`). A stale cached pubkey
-    // that diverges from the signer would NIP-44-encrypt the wallet
-    // snapshot to the wrong key and fail signature verification.
-    let pubkey = nostr_signer
-        .get_public_key()
-        .await
-        .map_err(|e| format!("Failed to get pubkey: {}", e))?;
-    let mut content_array: Vec<Vec<&str>> = vec![vec!["privkey", privkey]];
-    for mint in mints {
-        content_array.push(vec!["mint", mint.as_str()]);
-    }
-    let json_content = serde_json::to_string(&content_array)
-        .map_err(|e| format!("Failed to serialize wallet data: {}", e))?;
-    let encrypted = nostr_signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = crate::utils::nips::nip89::tag_event_builder(nostr::event::EventBuilder::new(
-        Kind::CashuWallet,
-        encrypted,
-    ));
-    let event = {
-        use nostr::event::FinalizeUnsignedEvent;
-        nostr_signer
-            .sign_event(builder.finalize_unsigned(pubkey))
-            .await
-            .map_err(|e| format!("Failed to sign wallet event: {}", e))?
+    // Preserve the active 64-byte NUT-13 seed on every mint add/remove so
+    // kind-17375 replacements never wipe the persisted seed from relays.
+    let seed_hex: Option<zeroize::Zeroizing<String>> = match super::internal::derive_wallet_seed().await {
+        Ok(mut seed) => {
+            let encoded = zeroize::Zeroizing::new(hex::encode(seed));
+            zeroize::Zeroize::zeroize(&mut seed);
+            Some(encoded)
+        }
+        Err(e) => {
+            log::warn!(
+                "Could not read active wallet seed while updating kind-17375 snapshot: {}",
+                e
+            );
+            None
+        }
     };
-
+    let (event, _mint_urls) = super::init::build_wallet_snapshot_event(
+        privkey,
+        seed_hex.as_deref().map(String::as_str),
+        mints,
+    )
+    .await?;
     Ok(event)
 }
 
@@ -100,7 +91,6 @@ async fn queue_mint_deletion_event_durably(builder: nostr::event::EventBuilder) 
 pub struct KeysetCollision {
     pub keyset_id: String,
     pub existing_mint: String,
-    pub new_mint: String,
 }
 /// Check if a new mint has any keysets that collide with existing mints
 ///
@@ -141,7 +131,7 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
         }
     }
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         for token in tokens.iter() {
@@ -166,8 +156,8 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
     let mut collisions = Vec::new();
     for keyset in new_keysets {
         let keyset_id = keyset.id.to_string();
-        if let Some(existing_mint) = existing_keyset_to_mint.get(&keyset_id) {
-            if existing_mint != new_mint_url {
+        if let Some(existing_mint) = existing_keyset_to_mint.get(&keyset_id)
+            && existing_mint != new_mint_url {
                 log::warn!(
                     "Keyset collision detected! Keyset {} exists on both {} and {}",
                     keyset_id,
@@ -177,10 +167,8 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
                 collisions.push(KeysetCollision {
                     keyset_id,
                     existing_mint: existing_mint.clone(),
-                    new_mint: new_mint_url.to_string(),
                 });
             }
-        }
     }
     if collisions.is_empty() {
         log::debug!("No keyset collisions found for {}", new_mint_url);
@@ -211,14 +199,6 @@ fn extract_keyset_id_from_proof(proof: &ProofData) -> Option<String> {
     }
     None
 }
-/// Get total number of mints
-pub fn get_mint_count() -> usize {
-    WALLET_STATE
-        .read()
-        .as_ref()
-        .map(|w| w.mints.len())
-        .unwrap_or(0)
-}
 /// Get mints list
 pub fn get_mints() -> Vec<String> {
     WALLET_STATE
@@ -230,7 +210,7 @@ pub fn get_mints() -> Vec<String> {
 /// Get balance for a specific mint (includes all proofs regardless of state)
 /// For spendable balance, use get_mint_spendable_balance instead
 pub fn get_mint_balance(mint_url: &str) -> u64 {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -244,7 +224,7 @@ pub fn get_mint_balance(mint_url: &str) -> u64 {
 /// CDK pattern: filter by state to exclude pending/reserved/spent proofs
 pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
     use super::types::ProofState;
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -260,7 +240,7 @@ pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
 /// Issue #1: Unit-aware balance check for nutzaps
 pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
     use super::types::ProofState;
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -273,7 +253,7 @@ pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
 }
 /// Get proof count for a specific mint
 pub fn get_mint_proof_count(mint_url: &str) -> usize {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -284,7 +264,7 @@ pub fn get_mint_proof_count(mint_url: &str) -> usize {
 }
 /// Get total proof count across all mints
 pub fn get_total_proof_count() -> usize {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -478,26 +458,6 @@ pub async fn restore_mint_counters(mint_url: &str) -> CashuResult<()> {
     log::info!("Counter restore complete for mint {}", mint_url);
     Ok(())
 }
-/// Remove counter backup for a mint
-///
-/// Called when we're sure we don't need the backup anymore
-/// (e.g., mint successfully re-added and counters restored)
-pub fn remove_counter_backup(mint_url: &str) {
-    let mut backups = COUNTER_BACKUPS.write();
-    let len_before = backups.len();
-    backups.retain(|b| b.mint_url != mint_url);
-    if backups.len() < len_before {
-        log::debug!("Removed counter backup for mint {}", mint_url);
-    }
-}
-/// Get counter backup for a mint (if exists)
-pub fn get_counter_backup(mint_url: &str) -> Option<CounterBackup> {
-    COUNTER_BACKUPS
-        .read()
-        .iter()
-        .find(|b| b.mint_url == mint_url)
-        .cloned()
-}
 /// Add a mint with counter restoration and automatic proof recovery
 ///
 /// Validate a mint URL before it enters the wallet: HTTPS scheme (with an
@@ -647,31 +607,34 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
 /// It checks the mint for any proofs we might have derived but not recorded locally.
 pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
     use crate::stores::cashu_cdk_bridge;
-    log::info!("Starting proof restoration for mint: {}", mint_url);
-    let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
+    let normalized_mint = normalize_mint_url(mint_url);
+    let _lock_guard = try_acquire_mint_lock(&normalized_mint).ok_or_else(|| {
         super::errors::CashuWalletError::MintConnection {
-            mint_url: mint_url.to_string(),
+            mint_url: normalized_mint.clone(),
+            message: format!("Another operation is in progress for mint: {}", normalized_mint),
+        }
+    })?;
+    log::info!("Starting proof restoration for mint: {}", normalized_mint);
+    let wallet = cashu_cdk_bridge::get_wallet(&normalized_mint).await.map_err(|e| {
+        super::errors::CashuWalletError::MintConnection {
+            mint_url: normalized_mint.clone(),
             message: e,
         }
     })?;
-    match wallet
-        .restore_with_opts(cdk::wallet::NUT13Options::default())
-        .await
-    {
-        Ok(amount) => {
-            let restored_sats = u64::from(amount.unspent);
+    match super::recovery::restore_wallet_proofs_locked(&wallet, &normalized_mint).await {
+        Ok(restored_sats) => {
             if restored_sats > 0 {
-                log::info!("Restored {} sats from mint {}", restored_sats, mint_url);
+                log::info!("Restored {} sats from mint {}", restored_sats, normalized_mint);
                 if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
                     log::warn!("Failed to sync after restoration: {}", e);
                 }
             } else {
-                log::debug!("No proofs to restore from mint {}", mint_url);
+                log::debug!("No proofs to restore from mint {}", normalized_mint);
             }
             Ok(restored_sats)
         }
         Err(e) => {
-            log::warn!("Restore failed for mint {}: {}", mint_url, e);
+            log::warn!("Restore failed for mint {}: {}", normalized_mint, e);
             Err(super::errors::CashuWalletError::Cdk(e))
         }
     }
@@ -703,7 +666,7 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
     log::info!("Removing mint: {}", normalized_mint_url);
     let _wallet_snapshot_guard = wallet_snapshot_publish_lock().lock().await;
     let (event_ids_to_delete, total_amount, token_count) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -812,7 +775,8 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
         })
         .map(|event| event.id.clone())
         .collect();
-    if let Some(localstore) = SHARED_LOCALSTORE.read().as_ref().cloned() {
+    let localstore = SHARED_LOCALSTORE.peek().clone();
+    if let Some(localstore) = localstore {
         for event_id in &pending_event_ids_to_remove {
             localstore
                 .remove_pending_event(event_id)
@@ -827,7 +791,7 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
                 .as_ref()
                 .is_some_and(|mint| mint_matches(mint, &normalized_mint_url))
         });
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens_write = data.write();
         tokens_write.retain(|t| !mint_matches(&t.mint, &normalized_mint_url));
@@ -864,7 +828,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         .ok_or("Localstore not initialized - cannot safely persist proofs")?
         .clone();
     let (all_proofs, event_ids_to_delete, unit_str) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -966,13 +930,18 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
                 );
                 match wallet.check_proofs_spent(proof_batch.to_vec()).await {
                     Ok(states) => {
-                        let has_spent = states.iter().any(|s| s.state == cdk::nuts::State::Spent);
-                        for (proof, state) in proof_batch.iter().zip(states.iter()) {
-                            if state.state == cdk::nuts::State::Spent {
+                        let aligned = super::utils::align_cdk_proof_states(proof_batch, &states);
+                        let has_spent = aligned
+                            .iter()
+                            .any(|(_, s)| *s == Some(cdk::nuts::State::Spent));
+                        for (proof, state_opt) in aligned {
+                            if state_opt == Some(cdk::nuts::State::Spent) {
+                                let ks_prefix: String =
+                                    proof.keyset_id.to_string().chars().take(8).collect();
                                 log::info!(
                                     "Proof (amount={}, keyset={}) was spent by mint despite error",
                                     proof.amount,
-                                    &proof.keyset_id.to_string()[..8]
+                                    ks_prefix
                                 );
                             }
                         }
@@ -1393,8 +1362,8 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     for event in recommendation_events.iter() {
         for tag in event.tags.iter() {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
-            if values.first() == Some(&"u") {
-                if let Some(url) = values.get(1) {
+            if values.first() == Some(&"u")
+                && let Some(url) = values.get(1) {
                     let is_cashu = values.get(2).map(|t| *t == "cashu").unwrap_or(true);
                     if is_cashu && url.starts_with("http") {
                         let recommender = event.pubkey.to_hex();
@@ -1427,7 +1396,6 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
                         }
                     }
                 }
-            }
         }
     }
     let mut mints: Vec<DiscoveredMint> = mints_by_url.into_values().collect();
@@ -1449,6 +1417,7 @@ mod tests {
             c: "02".to_string(),
             witness: None,
             dleq: None,
+            p2pk_e: None,
             state: super::super::types::ProofState::Unspent,
             transaction_id: None,
             state_set_at: None,

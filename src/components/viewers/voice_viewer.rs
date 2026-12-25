@@ -1,266 +1,175 @@
-use crate::components::viewers::ViewerHeader;
-use crate::components::{
-    ClientInitializing, ThreadedComment, VoiceMessageCard, VoiceReplyComposer,
-};
-use crate::hooks::use_relay_subscription;
-use crate::stores::nostr_client;
+use crate::components::viewers::ViewerShell;
+use crate::components::{ThreadedComment, VoiceMessageCard, VoiceReplyComposer};
+use crate::hooks::{use_relay_subscription, use_stale_guard, use_viewer_event, ViewerEventRef};
+use crate::routes::Route;
+use crate::stores::{event_cache, nostr_client};
 use crate::utils::build_thread_tree;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::*;
-use nostr_sdk::prelude::{Event, EventId};
+use nostr_sdk::prelude::{Event, Filter, Kind};
 use std::time::Duration;
+
 #[component]
 pub fn VoiceViewer(voice_id: String) -> Element {
-    let mut voice_event = use_signal(|| None::<Event>);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
+    let viewer = use_viewer_event(Some(ViewerEventRef::EventId(voice_id)), None);
     let mut replies = use_signal(Vec::<Event>::new);
     let mut loading_replies = use_signal(|| false);
     let mut show_voice_reply_composer = use_signal(|| false);
-    use_effect(use_reactive!(|voice_id| {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            log::info!("Waiting for client initialization before loading voice message...");
-            return;
-        }
-        loading.set(true);
-        error.set(None);
-        spawn(async move {
-            match load_voice_message_by_id(&voice_id).await {
-                Ok(event) => {
-                    voice_event.set(Some(event));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
+    let reply_guard = use_stale_guard();
+    let reload_nonce = use_stale_guard();
+
+    let reload_tick = reload_nonce.track();
+    let root_id = use_memo(move || viewer.event.read().as_ref().map(|e| e.id));
+    let relays_ready = *nostr_client::CLIENT_INITIALIZED.read()
+        && (!*nostr_client::HAS_SIGNER.read()
+            || *crate::stores::relay::USER_RELAYS_APPLIED.read());
+
+    use_effect(use_reactive(
+        (&*root_id.read(), &relays_ready, &reload_tick),
+        move |(event_id_opt, ready, _tick)| {
+            let Some(event_id) = event_id_opt else {
+                replies.set(Vec::new());
+                loading_replies.set(false);
+                return;
+            };
+            if !ready {
+                return;
             }
-        });
-    }));
-    use_effect(move || {
-        let voice = voice_event.read().clone();
-        if let Some(event) = voice {
-            loading_replies.set(true);
+            let stamp = reply_guard.bump();
+            loading_replies.set(replies.peek().is_empty());
             spawn(async move {
-                let event_id = event.id;
-                let event_id_hex = event_id.to_hex();
-                log::info!("Loading replies for voice message {}", event_id_hex);
-                let mut all_replies = Vec::new();
-                let filter_voice_replies = Filter::new()
-                    .kind(Kind::VoiceMessageReply)
+                let filter = Filter::new()
+                    .kinds([Kind::VoiceMessageReply, Kind::TextNote, Kind::Comment])
                     .event(event_id)
                     .limit(500);
-                let filter_text_replies = Filter::new()
-                    .kind(Kind::TextNote)
-                    .event(event_id)
-                    .limit(500);
-                log::info!("Fetching voice and text replies");
-                if let Ok(voice_replies) = nostr_client::fetch_events_aggregated(
-                    filter_voice_replies,
-                    Duration::from_secs(10),
-                )
-                .await
-                {
-                    log::info!("Loaded {} voice replies", voice_replies.len());
-                    all_replies.extend(voice_replies.into_iter());
-                } else {
-                    log::warn!("Failed to fetch voice replies");
-                }
-                if let Ok(text_replies) = nostr_client::fetch_events_aggregated(
-                    filter_text_replies,
-                    Duration::from_secs(10),
-                )
-                .await
-                {
-                    log::info!("Loaded {} text replies", text_replies.len());
-                    all_replies.extend(text_replies.into_iter());
-                } else {
-                    log::warn!("Failed to fetch text replies");
+                let fetched = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
+                    .await
+                    .unwrap_or_default();
+                if reply_guard.is_stale(stamp) {
+                    return;
                 }
                 let mut seen_ids = std::collections::HashSet::new();
-                let unique_replies: Vec<Event> = all_replies
+                let mut unique: Vec<Event> = fetched
                     .into_iter()
-                    .filter(|event| seen_ids.insert(event.id))
+                    .filter(|ev| {
+                        seen_ids.insert(ev.id)
+                            && !event_cache::is_event_deleted_peek(&ev.id, &ev.pubkey)
+                            && !event_cache::is_author_vanished_peek(
+                                &ev.pubkey,
+                                ev.created_at.as_secs(),
+                            )
+                    })
                     .collect();
-                let mut sorted_replies = unique_replies;
-                sorted_replies.sort_by_key(|a| a.created_at);
-                log::info!("Total unique replies: {}", sorted_replies.len());
-                replies.set(sorted_replies);
+                unique.sort_by_key(|a| a.created_at);
+                replies.set(unique);
                 loading_replies.set(false);
             });
-        }
-    });
+        },
+    ));
 
     {
-        let reply_filter = voice_event.read().as_ref().map(|event| {
-            Filter::new()
-                .kinds(vec![Kind::TextNote, Kind::VoiceMessageReply])
-                .event(event.id)
-                .since(Timestamp::now())
-                .limit(0)
-        });
+        let voice_id = *root_id.read();
+        let reply_since = crate::hooks::use_pinned_since(voice_id);
+        let reply_filter = (relays_ready)
+            .then_some(voice_id)
+            .flatten()
+            .map(|id| {
+                Filter::new()
+                    .kinds([Kind::TextNote, Kind::VoiceMessageReply, Kind::Comment])
+                    .event(id)
+                    .since(reply_since)
+                    .limit(0)
+            });
         use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {
-            let already_exists = replies.read().iter().any(|e| e.id == event.id);
-            if !already_exists {
-                log::info!(
-                    "New reply received via streaming: {}",
-                    event.id.to_hex()
-                );
+            let already_exists = replies.peek().iter().any(|e| e.id == event.id);
+            if !already_exists && !event_cache::is_event_deleted_peek(&event.id, &event.pubkey) {
                 replies.write().push(event.clone());
             }
         });
     }
 
-    rsx! {
-        div { class: "min-h-screen",
-            ViewerHeader {
-                back_to: Some(crate::routes::Route::VoiceMessages {}),
-                back_label: "Back".to_string(),
-                title: "Voice Message".to_string(),
-            }
-            div { class: "max-w-[600px] mx-auto",
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (*loading.read() && voice_event.read().is_none())
-                {
-                    ClientInitializing {}
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "p-6 text-center",
-                        div { class: "max-w-md mx-auto",
-                            div { class: "text-4xl mb-2", "⚠️" }
-                            p { class: "text-red-600 dark:text-red-400 mb-4",
-                                "Error loading voice message: {err}"
-                            }
-                            Link {
-                                to: crate::routes::Route::VoiceMessages {
-                                },
-                                class: "text-blue-500 hover:underline",
-                                "← Back to Voice Messages"
-                            }
-                        }
+    let content = viewer.event.read().clone().map(|event| {
+        let reply_vec = replies.read().clone();
+        let reply_count = reply_vec.len();
+        let thread_tree = build_thread_tree(reply_vec, &event.id);
+        rsx! {
+            VoiceMessageCard { event: event.clone() }
+            div { class: "border-t border-border mt-4",
+                div { class: "p-4 flex items-center justify-between",
+                    h3 { class: "font-semibold text-lg", "Replies ({reply_count})" }
+                    button {
+                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                        onclick: move |_| show_voice_reply_composer.set(true),
+                        "+ Voice Reply"
                     }
-                } else if let Some(event) = voice_event.read().as_ref().cloned() {
-                    VoiceMessageCard { event: event.clone() }
-                    div { class: "border-t border-border mt-4",
-                        div { class: "p-4 flex items-center justify-between",
-                            h3 { class: "font-semibold text-lg", "Replies ({replies.read().len()})" }
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                onclick: move |_| show_voice_reply_composer.set(true),
-                                "+ Voice Reply"
-                            }
+                }
+                div { class: "px-4 pb-4",
+                    if *loading_replies.read() {
+                        div { class: "text-center py-8 text-muted-foreground",
+                            "Loading replies..."
                         }
-                        div { class: "px-4 pb-4",
-                            if *loading_replies.read() {
-                                div { class: "text-center py-8 text-muted-foreground",
-                                    "Loading replies..."
-                                }
-                            } else if replies.read().is_empty() {
-                                div { class: "text-center py-8 text-muted-foreground",
-                                    "No replies yet. Be the first to reply!"
-                                }
-                            } else {{
-                                let reply_vec = replies.read().clone();
-                                let thread_tree = build_thread_tree(reply_vec.clone(), &event.id);
-                                rsx! {
-                                    div { class: "divide-y divide-border",
-                                        for node in thread_tree {
-                                            {
-                                                let event_kind = node.event.kind;
-                                                if event_kind == Kind::VoiceMessageReply {
-                                                    rsx! {
-                                                        div { key: "{node.event.id}", class: "py-4",
-                                                            VoiceMessageCard { event: node.event.clone() }
-                                                            if !node.children.is_empty() {
-                                                                div { class: "ml-4 border-l-2 border-border pl-4",
-                                                                    for child in &node.children {
-                                                                        {render_reply_node(child)}
-                                                                    }
-                                                                }
-                                                            }
+                    } else if thread_tree.is_empty() {
+                        div { class: "text-center py-8 text-muted-foreground",
+                            "No replies yet. Be the first to reply!"
+                        }
+                    } else {
+                        div { class: "divide-y divide-border",
+                            for node in thread_tree {
+                                {
+                                    if node.event.kind == Kind::VoiceMessageReply {
+                                        rsx! {
+                                            div { key: "{node.event.id}", class: "py-4",
+                                                VoiceMessageCard { event: node.event.clone() }
+                                                if !node.children.is_empty() {
+                                                    div { class: "ml-4 border-l-2 border-border pl-4",
+                                                        for child in &node.children {
+                                                            {render_reply_node(child)}
                                                         }
-                                                    }
-                                                } else {
-                                                    rsx! {
-            ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0 }
                                                     }
                                                 }
                                             }
                                         }
+                                    } else {
+                                        rsx! {
+                                            ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0 }
+                                        }
                                     }
                                 }
-                            }}
-                        }
-                    }
-                    if *show_voice_reply_composer.read() {
-                        VoiceReplyComposer {
-                            reply_to: event.clone(),
-                            on_close: move |_| show_voice_reply_composer.set(false),
-                            on_success: move |_| {
-                                show_voice_reply_composer.set(false);
-                                let event_clone = event.clone();
-                                spawn(async move {
-                                    loading_replies.set(true);
-                                    let event_id = event_clone.id;
-                                    let mut all_replies = Vec::new();
-                                    let filter_voice_replies = Filter::new()
-                                        .kind(Kind::VoiceMessageReply)
-                                        .event(event_id)
-                                        .limit(500);
-                                    let filter_text_replies = Filter::new()
-                                        .kind(Kind::TextNote)
-                                        .event(event_id)
-                                        .limit(500);
-                                    if let Ok(voice_replies) = nostr_client::fetch_events_aggregated(
-                                            filter_voice_replies,
-                                            Duration::from_secs(10),
-                                        )
-                                        .await
-                                    {
-                                        all_replies.extend(voice_replies.into_iter());
-                                    }
-                                    if let Ok(text_replies) = nostr_client::fetch_events_aggregated(
-                                            filter_text_replies,
-                                            Duration::from_secs(10),
-                                        )
-                                        .await
-                                    {
-                                        all_replies.extend(text_replies.into_iter());
-                                    }
-                                    let mut seen_ids = std::collections::HashSet::new();
-                                    let unique_replies: Vec<Event> = all_replies
-                                        .into_iter()
-                                        .filter(|event| seen_ids.insert(event.id))
-                                        .collect();
-                                    let mut sorted_replies = unique_replies;
-                                    sorted_replies.sort_by_key(|a| a.created_at);
-                                    replies.set(sorted_replies);
-                                    loading_replies.set(false);
-                                });
-                            },
-                        }
-                    }
-                } else {
-                    div { class: "p-6 text-center",
-                        div { class: "max-w-md mx-auto",
-                            div { class: "text-4xl mb-2", "🎤" }
-                            p { class: "text-muted-foreground mb-4", "Voice message not found" }
-                            Link {
-                                to: crate::routes::Route::VoiceMessages {
-                                },
-                                class: "text-blue-500 hover:underline",
-                                "← Back to Voice Messages"
                             }
                         }
                     }
                 }
             }
+            if *show_voice_reply_composer.read() {
+                VoiceReplyComposer {
+                    reply_to: event.clone(),
+                    on_close: move |_| show_voice_reply_composer.set(false),
+                    on_success: move |_| {
+                        show_voice_reply_composer.set(false);
+                        reload_nonce.bump();
+                    },
+                }
+            }
+        }
+    });
+
+    rsx! {
+        ViewerShell {
+            back_to: Route::VoiceMessages {},
+            back_label: "Back".to_string(),
+            title: "Voice Message".to_string(),
+            max_width: "max-w-[600px]",
+            what: "voice message".to_string(),
+            not_found_picture: "🎤".to_string(),
+            on_retry: Some(viewer.refresh),
+            loading: viewer.loading,
+            error: viewer.error,
+            content,
         }
     }
 }
+
 fn render_reply_node(node: &crate::utils::thread_tree::ThreadNode) -> Element {
-    let event_kind = node.event.kind;
-    if event_kind == Kind::VoiceMessageReply {
+    if node.event.kind == Kind::VoiceMessageReply {
         rsx! {
             div { key: "{node.event.id}", class: "py-4",
                 VoiceMessageCard { event: node.event.clone() }
@@ -276,30 +185,6 @@ fn render_reply_node(node: &crate::utils::thread_tree::ThreadNode) -> Element {
     } else {
         rsx! {
             ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0 }
-        }
-    }
-}
-async fn load_voice_message_by_id(voice_id: &str) -> std::result::Result<Event, String> {
-    log::info!("Loading voice message by ID: {}", voice_id);
-    let event_id =
-        EventId::parse(voice_id).map_err(|e| format!("Invalid voice message ID: {}", e))?;
-    let filter = Filter::new()
-        .id(event_id)
-        .kinds(vec![Kind::VoiceMessage, Kind::VoiceMessageReply])
-        .limit(1);
-    log::info!("Fetching voice message event with filter: {:?}", filter);
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-        Ok(events) => {
-            if let Some(event) = events.into_iter().next() {
-                log::info!("Loaded voice message event: {}", event.id);
-                Ok(event)
-            } else {
-                Err("Voice message not found".to_string())
-            }
-        }
-        Err(e) => {
-            log::error!("Failed to fetch voice message: {}", e);
-            Err(format!("Failed to load voice message: {}", e))
         }
     }
 }

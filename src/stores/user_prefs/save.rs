@@ -20,9 +20,11 @@
 //! snapshot left the flag set for the rest of the process and no later
 //! enqueue ever started a debounce task again.
 
+use dioxus::prelude::ReadableExt;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
@@ -33,6 +35,9 @@ use crate::stores::user_prefs::PrefsBlob;
 pub(crate) struct PendingSave<T> {
     /// True while a save is in-flight. New snapshots wait in `latest`.
     in_flight: bool,
+    /// Monotonic ownership generation so an older session's `InFlightGuard`
+    /// dropping after a logout/reset cannot clear a newer session's claim.
+    owner_gen: u64,
     /// The most recent snapshot waiting to be saved.
     latest: Option<T>,
 }
@@ -42,44 +47,69 @@ impl<T> PendingSave<T> {
     pub(crate) const fn new() -> Self {
         Self {
             in_flight: false,
+            owner_gen: 0,
             latest: None,
         }
     }
 }
 
-/// A save queue. A plain `std::sync::Mutex` (not tokio's) because every
-/// critical section is a handful of field writes with no `.await`, and the
-/// [`InFlightGuard`] has to reset the flag synchronously from `Drop`. The
-/// reference is `'static` because each queue is a module-level static.
-pub(crate) type Queue<T> = &'static Mutex<PendingSave<T>>;
+/// A save queue pairing its synchronous state mutex with an async drain lock
+/// so `debounce_and_publish`, `publish_now_with`, and `flush_slot` cannot
+/// race on concurrent seal/publish calls for the same preference slot.
+pub(crate) struct SaveQueue<T> {
+    state: Mutex<PendingSave<T>>,
+    drain_lock: tokio::sync::Mutex<()>,
+}
 
-/// Lock a queue, recovering from poisoning: the critical sections are tiny
-/// field writes whose invariants are trivially intact, and a poisoned queue
-/// would otherwise wedge every later save for the rest of the process.
+impl<T> SaveQueue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new(PendingSave::new()),
+            drain_lock: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    pub(crate) async fn lock_drain(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.drain_lock.lock().await
+    }
+}
+
+/// A save queue reference. The reference is `'static` because each queue is a
+/// module-level static.
+pub(crate) type Queue<T> = &'static SaveQueue<T>;
+
+/// Lock a queue's synchronous state, recovering from poisoning: the critical
+/// sections are tiny field writes whose invariants are trivially intact, and
+/// a poisoned queue would otherwise wedge every later save for the rest of
+/// the process.
 fn lock<T: 'static>(queue: Queue<T>) -> MutexGuard<'static, PendingSave<T>> {
-    queue.lock().unwrap_or_else(|e| e.into_inner())
+    queue.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// RAII release for a queue's `in_flight` flag.
 ///
-/// Handed out by [`take`] together with a snapshot. Dropping it — normal
-/// return, early return, panic unwind, or the task being cancelled
-/// mid-publish — resets `in_flight`, so the next enqueue can start a fresh
-/// debounce task.
+/// Returned directly by [`enqueue`] when the caller wins ownership of the
+/// drain. Holding it for the entire lifetime of `debounce_and_publish`
+/// guarantees that early returns, settle failures, session changes, panics, or
+/// task cancellation always release `in_flight` (scoped to `owner_gen`).
 #[must_use = "dropping the guard is what releases the queue's in_flight flag"]
 pub struct InFlightGuard<T: 'static> {
     queue: Queue<T>,
+    owner_gen: u64,
 }
 
 impl<T: 'static> InFlightGuard<T> {
-    fn new(queue: Queue<T>) -> Self {
-        Self { queue }
+    fn new(queue: Queue<T>, owner_gen: u64) -> Self {
+        Self { queue, owner_gen }
     }
 }
 
 impl<T: 'static> Drop for InFlightGuard<T> {
     fn drop(&mut self) {
-        lock(self.queue).in_flight = false;
+        let mut q = lock(self.queue);
+        if q.owner_gen == self.owner_gen {
+            q.in_flight = false;
+        }
     }
 }
 
@@ -89,38 +119,74 @@ impl<T: 'static> Drop for InFlightGuard<T> {
 // blob-keyed form (what the rest of the module calls).
 
 /// Store the newest snapshot and claim the drain if nobody holds it.
-/// Returns `true` if this is the first pending save (caller should start
-/// the debounce timer).
-fn enqueue_in<T: 'static>(queue: Queue<T>, blob: T) -> bool {
+/// Returns `Some(guard)` if this is the first pending save (caller owns the
+/// drain for the lifetime of `guard` and should start the debounce task).
+fn enqueue_in<T: 'static>(queue: Queue<T>, blob: T) -> Option<InFlightGuard<T>> {
     let mut q = lock(queue);
     q.latest = Some(blob);
     if q.in_flight {
-        false
+        None
     } else {
         q.in_flight = true;
-        true
+        q.owner_gen = q.owner_gen.wrapping_add(1);
+        Some(InFlightGuard::new(queue, q.owner_gen))
     }
 }
 
-/// Take the next pending snapshot, or clear `in_flight` if none.
-///
-/// The snapshot comes with an [`InFlightGuard`]: hold it while publishing
-/// so concurrent enqueues coalesce into `latest` instead of starting a
-/// second drain; it releases the queue when dropped.
-fn take_from<T: 'static>(queue: Queue<T>) -> Option<(T, InFlightGuard<T>)> {
+/// Pop the next pending snapshot while holding an [`InFlightGuard`], or
+/// atomically release `in_flight` under the same mutex lock if the queue is
+/// empty so no concurrent enqueue can slip between the empty check and release.
+fn take_with_guard_in<T: 'static>(
+    guard: InFlightGuard<T>,
+) -> Result<(T, InFlightGuard<T>), ()> {
+    let mut q = lock(guard.queue);
+    match q.latest.take() {
+        Some(blob) => Ok((blob, guard)),
+        None => {
+            if q.owner_gen == guard.owner_gen {
+                q.in_flight = false;
+            }
+            drop(q);
+            std::mem::forget(guard);
+            Err(())
+        }
+    }
+}
+
+/// Pop the next pending snapshot for callers that optionally own an
+/// [`InFlightGuard`] (`publish_now_with`), atomically releasing `in_flight`
+/// when empty only if they own the guard.
+fn pop_with_optional_guard<T: 'static>(
+    queue: Queue<T>,
+    guard: &mut Option<InFlightGuard<T>>,
+) -> Option<T> {
     let mut q = lock(queue);
     match q.latest.take() {
-        Some(blob) => Some((blob, InFlightGuard::new(queue))),
+        Some(blob) => Some(blob),
         None => {
-            q.in_flight = false;
+            if let Some(g) = guard.take() {
+                if q.owner_gen == g.owner_gen {
+                    q.in_flight = false;
+                }
+                drop(q);
+                std::mem::forget(g);
+            }
             None
         }
     }
 }
 
+/// Pop the latest snapshot without modifying `in_flight` (used by `flush_slot`
+/// when a debounce task may still hold its guard).
+fn pop_latest<T: 'static>(queue: Queue<T>) -> Option<T> {
+    lock(queue).latest.take()
+}
+
 /// Force the queue back to idle (logout path). The pending snapshot is kept.
 fn reset_queue<T: 'static>(queue: Queue<T>) {
-    lock(queue).in_flight = false;
+    let mut q = lock(queue);
+    q.in_flight = false;
+    q.owner_gen = q.owner_gen.wrapping_add(1);
 }
 
 /// Drop any still-pending snapshot and reset the flag.
@@ -128,18 +194,27 @@ fn discard_queue<T: 'static>(queue: Queue<T>) {
     let mut q = lock(queue);
     q.latest = None;
     q.in_flight = false;
+    q.owner_gen = q.owner_gen.wrapping_add(1);
 }
 
-/// Queue a snapshot of a blob for save. Returns `true` if this is the first
-/// pending save (caller should start the debounce timer).
-pub fn enqueue<B: PrefsBlob>(blob: B) -> bool {
+/// Queue a snapshot of a blob for save. Returns `Some(guard)` if this is the
+/// first pending save (caller should pass `guard` to the debounce task).
+pub fn enqueue<B: PrefsBlob>(blob: B) -> Option<InFlightGuard<B>> {
     enqueue_in(B::queue(), blob)
 }
 
-/// Take the next pending snapshot of a blob, or clear `in_flight` if none.
-/// Hold the returned guard for as long as the snapshot is being published.
-pub fn take<B: PrefsBlob>() -> Option<(B, InFlightGuard<B>)> {
-    take_from(B::queue())
+/// Pop the next pending snapshot while retaining `guard`, or atomically
+/// release `in_flight` and consume `guard` when empty.
+pub fn take_or_release<B: PrefsBlob>(
+    guard: InFlightGuard<B>,
+) -> Result<(B, InFlightGuard<B>), ()> {
+    take_with_guard_in(guard)
+}
+
+/// Re-insert `blob` into the slot's queue only if no newer snapshot arrived
+/// while a failed publish was in flight.
+pub(crate) fn requeue_if_empty_slot<B: PrefsBlob>(blob: B) {
+    requeue_if_empty(B::queue(), blob);
 }
 
 /// Reset both queues' `in_flight` flags. Called after the logout flush so a
@@ -148,6 +223,7 @@ pub fn take<B: PrefsBlob>() -> Option<(B, InFlightGuard<B>)> {
 /// session's first save.
 pub fn reset_in_flight() {
     reset_queue(UserPrefsBlob::queue());
+    #[cfg(feature = "mostro")]
     reset_queue(MostroPrefsBlob::queue());
 }
 
@@ -161,6 +237,7 @@ pub fn reset_in_flight() {
 /// of a session (logout, or a login that replaces a live session).
 pub fn discard_pending() {
     discard_queue(UserPrefsBlob::queue());
+    #[cfg(feature = "mostro")]
     discard_queue(MostroPrefsBlob::queue());
 }
 
@@ -168,10 +245,52 @@ pub fn discard_pending() {
 
 /// Encrypt, sign and hand one blob to the publish queue. Records the event
 /// id in the slot's `last_published` signal for phantom-decrypt prevention.
+///
+/// Refuses to overwrite remote NIP-78 state unless the initial load for this
+/// slot has settled to `Loaded` or `LoadedDefaults` (never clobbering an
+/// unread or failed-to-load remote preference blob with local defaults).
 pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
+    let load_state = B::SLOT.load_state.peek().clone();
+    if !matches!(
+        load_state,
+        crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+            | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+    ) {
+        return Err(format!(
+            "Refusing to publish {} prefs before initial NIP-78 load settles (state: {:?})",
+            B::SLOT.name,
+            load_state
+        ));
+    }
+    let session_gen = crate::stores::auth_store::session_generation();
     let builder = blob.seal().await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before signing preference blob".to_string());
+    }
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    *B::SLOT.last_published.write() = Some(event.id);
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing preference blob".to_string());
+    }
+    B::SLOT.record_published(event.id);
+    // Advance monotonicity & mark the unified blob authoritative so neither
+    // older relay replays nor `retry_failed_legacy_loads()` can roll back a
+    // freshly published unified preference edit with a frozen legacy d-tag.
+    let published_ts = event.created_at.as_secs();
+    let next_ts = B::SLOT
+        .event_created_at
+        .peek()
+        .map_or(published_ts, |prev| prev.max(published_ts));
+    *B::SLOT.event_created_at.write() = Some(next_ts);
+    *B::SLOT.load_state.write() = crate::stores::ui::sidebar_store::Nip78LoadState::Loaded;
+    // Keep the pubkey-scoped localStorage cache fresh right after publish so
+    // an immediate reload reflects our latest edit even before relays answer.
+    if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
+        let cache_key = format!("{}{pubkey}", B::SLOT.cache_prefix);
+        let cacheable = blob.sanitized_for_local_cache();
+        if let Ok(json) = serde_json::to_string(&cacheable) {
+            let _ = crate::platform::storage::set(&cache_key, &json);
+        }
+    }
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("user_prefs".to_string()),
@@ -184,28 +303,51 @@ pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
 
 // ─── Publish now ────────────────────────────────────────────────────────
 
+/// Re-insert `blob` into `queue.latest` only if no newer snapshot arrived
+/// while the failed publish was in flight.
+fn requeue_if_empty<T: 'static>(queue: Queue<T>, blob: T) {
+    let mut q = lock(queue);
+    let _ = q.latest.get_or_insert(blob);
+}
+
 /// Queue-keyed form of [`publish_now`].
+///
+/// Serializes against `debounce_and_publish` and `flush_slot` via `drain_lock`
+/// and drains until empty so a concurrent edit arriving mid-publish is never
+/// stranded. On failure, re-inserts the failed snapshot via `get_or_insert`
+/// (preserving any newer concurrent edit) only if still in the same session,
+/// and breaks out of the loop instead of retrying indefinitely.
 async fn publish_now_with<T: 'static>(
     queue: Queue<T>,
     blob: T,
-    publish: impl FnOnce(
+    mut publish: impl FnMut(
         &T,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), String>> + '_>,
     >,
 ) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     // Whatever was waiting is replaced: `blob` is newer by construction.
-    enqueue_in(queue, blob);
-    let Some((blob, _in_flight)) = take_from(queue) else {
-        return Ok(()); // A drain is in flight and took it; that drain publishes it.
-    };
-    let result = publish(&blob).await;
-    if result.is_err() {
-        // Keep it for the next flush (route leave, logout) rather than drop
-        // a change the user just made.
-        enqueue_in(queue, blob);
+    let mut guard = enqueue_in(queue, blob);
+    let _drain = queue.lock_drain().await;
+    let mut last_result = Ok(());
+    while let Some(next_blob) = pop_with_optional_guard(queue, &mut guard) {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Session changed before publishing preference blob".to_string());
+        }
+        let result = publish(&next_blob).await;
+        if result.is_err() {
+            if crate::stores::auth_store::session_current(session_gen) {
+                // Keep it for the next flush (route leave, logout) ONLY while
+                // still in the same account session — and never overwrite a
+                // newer snapshot that arrived concurrently.
+                requeue_if_empty(queue, next_blob);
+            }
+            return result;
+        }
+        last_result = result;
     }
-    result
+    last_result
 }
 
 /// Publish a blob now instead of waiting out the debounce — for a change
@@ -226,7 +368,12 @@ pub async fn publish_now<B: PrefsBlob>(blob: B) -> Result<(), String> {
 /// Publish failures are logged, not propagated: a flush has no caller to
 /// report them to.
 pub async fn flush_slot<B: PrefsBlob>() {
-    while let Some((blob, _in_flight)) = take::<B>() {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let _drain = B::queue().lock_drain().await;
+    while let Some(blob) = pop_latest(B::queue()) {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            break;
+        }
         if let Err(e) = publish(&blob).await {
             log::warn!("flush ({}): publish failed: {e}", B::SLOT.name);
         }
@@ -235,7 +382,10 @@ pub async fn flush_slot<B: PrefsBlob>() {
 
 /// Flush both pending saves (convenience for logout).
 pub async fn flush_all() {
+    #[cfg(feature = "mostro")]
     tokio::join!(flush_slot::<UserPrefsBlob>(), flush_slot::<MostroPrefsBlob>());
+    #[cfg(not(feature = "mostro"))]
+    flush_slot::<UserPrefsBlob>().await;
 }
 
 #[cfg(test)]
@@ -245,7 +395,7 @@ mod tests {
     /// A fresh queue per test: leaked, so the `&'static` the mechanics take
     /// is real and no two tests share a queue.
     fn fresh_queue() -> Queue<u32> {
-        Box::leak(Box::new(Mutex::new(PendingSave::new())))
+        Box::leak(Box::new(SaveQueue::new()))
     }
 
     fn in_flight(queue: Queue<u32>) -> bool {
@@ -259,18 +409,35 @@ mod tests {
     #[test]
     fn enqueue_claims_the_drain_exactly_once() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 1));
-        assert!(!enqueue_in(q, 2), "second enqueue must coalesce");
+        let guard = enqueue_in(q, 1).expect("first enqueue claims drain");
+        assert!(enqueue_in(q, 2).is_none(), "second enqueue must coalesce");
         assert!(in_flight(q));
         assert_eq!(pending(q), Some(2), "latest-wins");
+        drop(guard);
+        assert!(!in_flight(q), "dropping enqueue guard releases drain");
     }
 
     #[test]
-    fn take_returning_some_releases_in_flight_when_guard_drops() {
+    fn early_exit_before_take_releases_in_flight() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 7));
+        {
+            let _guard = enqueue_in(q, 42).expect("first enqueue claims drain");
+            assert!(in_flight(q));
+            // Simulate early return (session ended / settle failed) without ever calling take.
+        }
+        assert!(
+            !in_flight(q),
+            "early exit before take must never leave the queue permanently wedged"
+        );
+        let _next = enqueue_in(q, 43).expect("subsequent enqueue must claim drain");
+    }
 
-        let (blob, guard) = take_from(q).expect("pending snapshot");
+    #[test]
+    fn take_with_guard_releases_in_flight_when_empty_or_dropped() {
+        let q = fresh_queue();
+        let guard = enqueue_in(q, 7).expect("claim");
+
+        let (blob, guard) = take_with_guard_in(guard).expect("pending snapshot");
         assert_eq!(blob, 7);
         assert_eq!(pending(q), None, "snapshot removed from the queue");
         assert!(
@@ -278,36 +445,24 @@ mod tests {
             "guard held: concurrent enqueues must still coalesce"
         );
 
-        drop(guard);
+        assert!(
+            take_with_guard_in(guard).is_err(),
+            "empty queue releases in_flight atomically"
+        );
         assert!(
             !in_flight(q),
             "a published snapshot must not leave the queue wedged"
         );
         // The next enqueue is free to start a fresh drain.
-        assert!(enqueue_in(q, 8));
-    }
-
-    #[test]
-    fn take_on_empty_queue_clears_in_flight() {
-        let q = fresh_queue();
-        assert!(enqueue_in(q, 1));
-        let (_blob, guard) = take_from(q).unwrap();
-        assert!(in_flight(q));
-        assert!(take_from(q).is_none(), "queue is empty");
-        assert!(
-            !in_flight(q),
-            "the empty branch releases the drain without waiting for the guard"
-        );
-        drop(guard);
-        assert!(enqueue_in(q, 2), "a new drain may start");
+        let _next = enqueue_in(q, 8).expect("next claim");
     }
 
     #[test]
     fn guard_releases_in_flight_on_panic_unwind() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 3));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_blob, _guard) = take_from(q).expect("pending snapshot");
+            let guard = enqueue_in(q, 3).expect("claim");
+            let (_blob, _guard) = take_with_guard_in(guard).expect("pending snapshot");
             panic!("simulated publish failure");
         }));
         assert!(result.is_err());
@@ -318,23 +473,28 @@ mod tests {
     }
 
     #[test]
-    fn reset_forces_the_flag_idle() {
+    fn reset_forces_the_flag_idle_and_invalidates_old_guard() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 1));
+        let old_guard = enqueue_in(q, 1).expect("claim");
         assert!(in_flight(q));
         reset_queue(q);
         assert!(!in_flight(q));
         // The snapshot is kept — only the ownership flag is reset.
         assert_eq!(pending(q), Some(1));
-        assert!(enqueue_in(q, 2), "a new drain may start");
+        let new_guard = enqueue_in(q, 2).expect("a new drain may start");
+        // Dropping the previous session's guard must NOT clear the new drain's flag.
+        drop(old_guard);
+        assert!(in_flight(q), "stale guard must not clobber newer owner_gen");
+        drop(new_guard);
+        assert!(!in_flight(q));
     }
 
     #[test]
     fn discard_drops_the_previous_sessions_snapshot() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 1));
+        let old_guard = enqueue_in(q, 1).expect("claim");
         // Coalesces into the in-flight drain rather than starting a second.
-        assert!(!enqueue_in(q, 2));
+        assert!(enqueue_in(q, 2).is_none());
         assert_eq!(pending(q), Some(2));
         discard_queue(q);
         assert_eq!(
@@ -343,8 +503,10 @@ mod tests {
             "stale snapshot must not survive the session"
         );
         assert!(!in_flight(q));
-        assert!(take_from(q).is_none());
-        assert!(enqueue_in(q, 3), "the next session starts clean");
+        let next_guard = enqueue_in(q, 3).expect("the next session starts clean");
+        drop(old_guard);
+        assert!(in_flight(q));
+        drop(next_guard);
     }
 
     /// An explicit save replaces an older waiting snapshot, publishes at
@@ -353,7 +515,8 @@ mod tests {
     #[tokio::test]
     async fn publish_now_replaces_what_waits_and_keeps_a_failed_snapshot() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 1), "an older snapshot is waiting");
+        let _existing = enqueue_in(q, 1).expect("an older snapshot is waiting");
+        drop(_existing);
 
         let result = publish_now_with(q, 2, |blob| {
             Box::pin(async move { Err::<(), String>(format!("signer dismissed for {blob}")) })
@@ -388,15 +551,53 @@ mod tests {
     #[test]
     fn latest_wins_across_a_guard_lifetime() {
         let q = fresh_queue();
-        assert!(enqueue_in(q, 1));
-        let (blob, guard) = take_from(q).unwrap();
+        let guard = enqueue_in(q, 1).expect("claim");
+        let (blob, guard) = take_with_guard_in(guard).unwrap();
         assert_eq!(blob, 1);
         // An edit arriving mid-publish coalesces behind the live guard.
-        assert!(!enqueue_in(q, 2));
-        drop(guard);
-        let (blob, guard) = take_from(q).unwrap();
+        assert!(enqueue_in(q, 2).is_none());
+        let (blob, guard) = take_with_guard_in(guard).unwrap();
         assert_eq!(blob, 2);
-        drop(guard);
-        assert!(take_from(q).is_none());
+        assert!(take_with_guard_in(guard).is_err());
+        assert!(!in_flight(q));
+    }
+
+    #[tokio::test]
+    async fn publish_now_drains_concurrent_edit_and_preserves_newer_on_error() {
+        let q = fresh_queue();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let result = publish_now_with(q, 1, move |blob| {
+            let val = *blob;
+            let seen_c = seen_c.clone();
+            Box::pin(async move {
+                seen_c.lock().unwrap().push(val);
+                if val == 1 {
+                    // Simulate a newer edit landing mid-publish.
+                    let _ = enqueue_in(q, 2);
+                }
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+        assert_eq!(pending(q), None);
+
+        // On publish error, a newer edit that arrived mid-publish must NOT be
+        // clobbered by the failed older snapshot, and the loop must stop.
+        let err = publish_now_with(q, 10, move |blob| {
+            let val = *blob;
+            Box::pin(async move {
+                if val == 10 {
+                    let _ = enqueue_in(q, 11);
+                }
+                Err("transient error".to_string())
+            })
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(pending(q), Some(11));
+        assert!(!in_flight(q));
     }
 }

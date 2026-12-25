@@ -1,8 +1,27 @@
+//! Live Stream Creator Studio (`/videos/live/new`).
+//!
+//! Creates NIP-53 Kind 30311 live-streaming events with:
+//! - Blossom thumbnail upload via `MediaUploader`
+//! - Lowercased `#t` tags, Host `p` tag, NIP-31 `alt` tag, and relay hints
+//! - Optional scheduled start delay, NIP-36 content warning, NIP-75 Zap Goal link,
+//!   NIP-99 Live Shop product coordinate, and 1-click feed announcement note.
+
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerTagChips,
+    ComposerWidth, SegmentedOption,
+};
+use crate::components::icons::{ChevronDownIcon, ChevronUpIcon};
+use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::{live_store, nostr_client};
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
+use nostr_sdk::prelude::{EventBuilder, EventId, Kind, Tag};
+use nostrblue_protocol::nips::nip53::build_stream_naddr;
 use url::Url;
+
 #[component]
 pub fn LiveStreamNew() -> Element {
     let navigator = navigator();
@@ -10,197 +29,308 @@ pub fn LiveStreamNew() -> Element {
     let mut summary = use_signal(String::new);
     let mut image_url = use_signal(String::new);
     let mut stream_url = use_signal(String::new);
-    let mut hashtags = use_signal(String::new);
-    let mut status = use_signal(|| "planned".to_string());
+    let mut recording_url = use_signal(String::new);
+    let hashtags = use_signal(Vec::<String>::new);
+    let mut status = use_signal(|| "live".to_string());
+    let mut start_offset_mins = use_signal(|| 60u64);
+    let mut custom_relays = use_signal(String::new);
+    let mut content_warning = use_signal(String::new);
+    let mut goal_event_id = use_signal(String::new);
+    let mut product_coord = use_signal(String::new);
+    let mut announce_to_feed = use_signal(|| false);
+    let mut show_advanced = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
-    let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
+
+    let content_hash = use_memo(move || {
+        let tags_joined = hashtags.read().join(",");
+        calculate_multi_hash(&[
+            &title.read(),
+            &summary.read(),
+            &image_url.read(),
+            &stream_url.read(),
+            &recording_url.read(),
+            &tags_joined,
+            &status.read(),
+            &content_warning.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
     let can_publish = {
         let title_val = title.read();
         let stream_url_val = stream_url.read();
+        let status_val = status.read();
         let is_pub = *is_publishing.read();
-        !title_val.is_empty()
-            && !stream_url_val.is_empty()
-            && Url::parse(&stream_url_val)
+        let url_ok = if *status_val == "planned" && stream_url_val.trim().is_empty() {
+            true
+        } else {
+            Url::parse(stream_url_val.trim())
                 .map(|u| {
                     let scheme = u.scheme();
-                    scheme == "http" || scheme == "https" || scheme == "rtmp" || scheme == "rtmps"
+                    (scheme == "http" || scheme == "https")
+                        && u.username().is_empty()
+                        && u.password().is_none()
                 })
                 .unwrap_or(false)
-            && !is_pub
+        };
+        !title_val.trim().is_empty() && url_ok && !is_pub
     };
-    let handle_close = move |_| {
-        navigator.push(Route::VideosLive {});
-    };
+
     let handle_publish = move |_| {
         if !can_publish {
             return;
         }
-        let title_val = title.read().clone();
-        let summary_val = summary.read().clone();
-        let image_url_val = image_url.read().clone();
-        let stream_url_val = stream_url.read().clone();
-        let hashtags_val = hashtags.read().clone();
-        let status_val = status.read().clone();
+        let req = PublishStreamRequest {
+            title: title.read().trim().to_string(),
+            summary: summary.read().trim().to_string(),
+            image_url: image_url.read().trim().to_string(),
+            stream_url: stream_url.read().trim().to_string(),
+            recording_url: recording_url.read().trim().to_string(),
+            hashtags: hashtags.read().clone(),
+            status: status.read().clone(),
+            start_offset_mins: *start_offset_mins.read(),
+            custom_relays: custom_relays.read().clone(),
+            content_warning: content_warning.read().trim().to_string(),
+            goal_event_id: goal_event_id.read().trim().to_string(),
+            product_coord: product_coord.read().trim().to_string(),
+            announce_to_feed: *announce_to_feed.read(),
+        };
         is_publishing.set(true);
         error_message.set(None);
         spawn(async move {
-            match publish_live_stream(
-                title_val,
-                summary_val,
-                image_url_val,
-                stream_url_val,
-                hashtags_val,
-                status_val,
-            )
-            .await
-            {
+            match publish_live_stream(req).await {
                 Ok(naddr) => {
-                    log::info!("Live stream published successfully: {}", naddr);
+                    log::info!("Live stream published successfully: {naddr}");
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     navigator.push(Route::AddressViewer { address: naddr });
                 }
                 Err(e) => {
-                    log::error!("Failed to publish live stream: {}", e);
-                    error_message.set(Some(format!("Failed to publish: {}", e)));
+                    log::error!("Failed to publish live stream: {e}");
+                    error_message.set(Some(format!("Failed to publish: {e}")));
                     is_publishing.set(false);
                 }
             }
         });
     };
-    use_effect(move || {
-        if !*is_authenticated.read() {
-            navigator.push(Route::Home {
-                list: String::new(),
-            });
-        }
-    });
-    if !*is_authenticated.read() {
-        return rsx! {
-            div { class: "flex items-center justify-center h-screen", "Redirecting..." }
-        };
-    }
+
+    let submit_label = if *status.read() == "live" {
+        "Go Live".to_string()
+    } else {
+        "Schedule Stream".to_string()
+    };
+
     rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "border-b border-border bg-background sticky top-0 z-10",
-                div { class: "max-w-4xl mx-auto px-4 py-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-4",
-                        button {
-                            class: "text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_close,
-                            crate::components::icons::ArrowLeftIcon { class: "w-6 h-6" }
+        ComposerShell {
+            action: Some(CreateAction::Live),
+            title: "Live Stream Studio".to_string(),
+            subtitle: Some("NIP-53 Kind 30311 · Live broadcast".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::VideosLive {}),
+            submit_label,
+            submitting_label: "Publishing…".to_string(),
+            can_submit: can_publish,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            ComposerCard {
+                title: Some("Broadcast Details".to_string()),
+                description: Some("Configure your live stream status, title, and HLS playback endpoint.".to_string()),
+
+                div { class: "flex flex-wrap items-center justify-between gap-4",
+                    div { class: "space-y-1.5",
+                        span { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                            "Broadcast Status"
                         }
-                        h1 { class: "text-2xl font-bold", "Create Live Stream" }
+                        ComposerSegmentedControl {
+                            options: vec![
+                                SegmentedOption::new("live", "Live Now"),
+                                SegmentedOption::new("planned", "Planned"),
+                            ],
+                            value: status.read().clone(),
+                            on_change: move |v| status.set(v),
+                        }
                     }
-                    button {
-                        class: if can_publish { "px-6 py-2 bg-blue-500 hover:bg-blue-600 text-white font-bold rounded-full transition" } else { "px-6 py-2 bg-gray-300 text-gray-500 font-bold rounded-full cursor-not-allowed" },
-                        disabled: !can_publish,
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            "Publishing..."
-                        } else {
-                            "Publish"
+
+                    if *status.read() == "planned" {
+                        div { class: "min-w-[160px] flex-1 sm:flex-initial",
+                            ComposerField { label: "Starts In".to_string(),
+                                select {
+                                    class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                    value: "{start_offset_mins.read()}",
+                                    onchange: move |e| {
+                                        if let Ok(m) = e.value().parse::<u64>() {
+                                            start_offset_mins.set(m);
+                                        }
+                                    },
+                                    option { value: "15", "15 minutes" }
+                                    option { value: "30", "30 minutes" }
+                                    option { value: "60", "1 hour" }
+                                    option { value: "180", "3 hours" }
+                                    option { value: "1440", "24 hours" }
+                                }
+                            }
                         }
+                    }
+                }
+
+                ComposerField { label: "Title".to_string(), required: true,
+                    input {
+                        r#type: "text",
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                        placeholder: "What are you streaming today?",
+                        value: "{title.read()}",
+                        oninput: move |e| title.set(e.value()),
+                    }
+                }
+
+                ComposerField { label: "Description".to_string(),
+                    textarea {
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 min-h-[100px] resize-y",
+                        placeholder: "Topics, guests, links, schedule...",
+                        value: "{summary.read()}",
+                        oninput: move |e| summary.set(e.value()),
+                    }
+                }
+
+                ComposerField {
+                    label: if *status.read() == "live" {
+                        "Playback Stream URL (HLS .m3u8)".to_string()
+                    } else {
+                        "Playback Stream URL (optional until live)".to_string()
+                    },
+                    required: *status.read() == "live",
+                    helper: Some(
+                        "HTTPS HLS (.m3u8) or direct video playback URL from your streaming server (OBS + Owncast, MediaMTX, Livepeer, etc.).".to_string(),
+                    ),
+                    input {
+                        r#type: "url",
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                        placeholder: "https://your-ingest.example.com/live/stream.m3u8",
+                        value: "{stream_url.read()}",
+                        oninput: move |e| stream_url.set(e.value()),
                     }
                 }
             }
-            div { class: "max-w-4xl mx-auto px-4 py-8",
-                if let Some(err) = error_message.read().as_ref() {
-                    div { class: "mb-4 p-4 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg text-red-800 dark:text-red-200",
-                        "{err}"
-                    }
-                }
-                div { class: "mb-6 p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg",
-                    h3 { class: "font-semibold mb-2 text-blue-900 dark:text-blue-100",
-                        "Getting Started with Live Streaming"
-                    }
-                    ul { class: "list-disc list-inside space-y-1 text-sm text-blue-800 dark:text-blue-200",
-                        li { "Set up your streaming software (OBS, StreamYard, etc.)" }
-                        li { "Get your HLS or RTMP stream URL from your streaming service" }
-                        li { "Enter your stream details below" }
-                        li { "Click Publish to create your livestream event" }
-                        li { "Start streaming when ready!" }
-                    }
-                }
-                div { class: "space-y-6",
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Title *" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            placeholder: "My Awesome Livestream",
-                            value: "{title.read()}",
-                            oninput: move |e| title.set(e.value().clone()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Description" }
-                        textarea {
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 min-h-[120px]",
-                            placeholder: "Describe what you'll be streaming...",
-                            value: "{summary.read()}",
-                            oninput: move |e| summary.set(e.value().clone()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Stream URL (HLS/RTMP) *" }
+
+            ComposerCard {
+                title: Some("Thumbnail & Discovery".to_string()),
+
+                ComposerField { label: "Cover Thumbnail".to_string(),
+                    div { class: "space-y-2.5",
                         input {
                             r#type: "url",
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 font-mono text-sm",
-                            placeholder: "https://example.com/stream.m3u8",
-                            value: "{stream_url.read()}",
-                            oninput: move |e| stream_url.set(e.value().clone()),
-                        }
-                        p { class: "mt-1 text-xs text-muted-foreground",
-                            "Enter the HLS (.m3u8) or RTMP URL from your streaming software"
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Thumbnail Image URL" }
-                        input {
-                            r#type: "url",
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            placeholder: "https://example.com/thumbnail.jpg",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            placeholder: "https://... or upload via Blossom below",
                             value: "{image_url.read()}",
-                            oninput: move |e| image_url.set(e.value().clone()),
+                            oninput: move |e| image_url.set(e.value()),
                         }
-                        if !image_url.read().is_empty() {
-                            div { class: "mt-3",
+                        MediaUploader {
+                            button_label: "Upload Thumbnail to Blossom".to_string(),
+                            accept: "image/*",
+                            on_upload: move |url: String| image_url.set(url),
+                        }
+                        if is_valid_http_url(image_url.read().trim()) {
+                            div { class: "mt-2",
                                 img {
                                     src: "{image_url.read()}",
-                                    class: "w-full max-w-md rounded-lg border border-border",
+                                    class: "w-full max-w-md aspect-video object-cover rounded-xl border border-border",
                                     alt: "Thumbnail preview",
                                 }
                             }
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Tags" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            placeholder: "gaming, music, tech (comma-separated)",
-                            value: "{hashtags.read()}",
-                            oninput: move |e| hashtags.set(e.value().clone()),
-                        }
-                        p { class: "mt-1 text-xs text-muted-foreground",
-                            "Add tags to help people discover your stream"
-                        }
+                }
+
+                ComposerField { label: "Tags".to_string(),
+                    ComposerTagChips {
+                        tags: hashtags,
+                        placeholder: "bitcoin, music, gaming, irl…".to_string(),
+                        suggestions: vec![
+                            "live".to_string(),
+                            "bitcoin".to_string(),
+                            "nostr".to_string(),
+                            "music".to_string(),
+                            "gaming".to_string(),
+                        ],
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Status" }
-                        select {
-                            class: "w-full px-4 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            value: "{status.read()}",
-                            onchange: move |e| status.set(e.value().clone()),
-                            option { value: "planned", "Planned (Upcoming)" }
-                            option { value: "live", "Live (Start streaming now)" }
+                }
+
+                label { class: "flex items-center gap-2.5 pt-1 cursor-pointer select-none",
+                    input {
+                        r#type: "checkbox",
+                        class: "rounded border-border accent-blue-500",
+                        checked: *announce_to_feed.read(),
+                        onchange: move |e| announce_to_feed.set(e.checked()),
+                    }
+                    span { class: "text-sm text-foreground",
+                        "Also publish a kind-1 announcement note to my followers"
+                    }
+                }
+            }
+
+            // Advanced NIP-53 Options (Relays, Goal, Live Shop, Content Warning, Recording)
+            div { class: "rounded-2xl bg-card border border-border overflow-hidden",
+                button {
+                    r#type: "button",
+                    class: "w-full px-5 py-3.5 flex items-center justify-between text-sm font-semibold hover:bg-accent/50 transition cursor-pointer",
+                    onclick: move |_| show_advanced.toggle(),
+                    span { "Advanced Options (Relays, Zap Goal, Live Shop, Content Warning)" }
+                    if *show_advanced.read() {
+                        ChevronUpIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                    } else {
+                        ChevronDownIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                    }
+                }
+                if *show_advanced.read() {
+                    div { class: "px-5 pb-5 pt-3 space-y-4 border-t border-border",
+                        ComposerField { label: "Stream Chat Relays (comma-separated wss://)".to_string(),
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-xl font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "Defaults to your NIP-65 write relays",
+                                value: "{custom_relays.read()}",
+                                oninput: move |e| custom_relays.set(e.value()),
+                            }
                         }
-                        p { class: "mt-1 text-xs text-muted-foreground",
-                            if *status.read() == "live" {
-                                "Make sure your stream is running before setting status to Live"
-                            } else {
-                                "Set to 'Planned' to announce an upcoming stream"
+                        ComposerField { label: "NIP-75 Zap Goal Event ID (hex, optional)".to_string(),
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-xl font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "64-char hex event ID of a kind-9041 zap goal",
+                                value: "{goal_event_id.read()}",
+                                oninput: move |e| goal_event_id.set(e.value()),
+                            }
+                        }
+                        ComposerField { label: "Pinned Live Shop Product (optional NIP-99 coordinate)".to_string(),
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-xl font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "30402:<pubkey>:<product-d-tag>",
+                                value: "{product_coord.read()}",
+                                oninput: move |e| product_coord.set(e.value()),
+                            }
+                        }
+                        ComposerField { label: "Recording / Replay URL (optional)".to_string(),
+                            input {
+                                r#type: "url",
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-xl font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "https://example.com/replay.mp4",
+                                value: "{recording_url.read()}",
+                                oninput: move |e| recording_url.set(e.value()),
+                            }
+                        }
+                        ComposerField { label: "NIP-36 Content Warning (optional)".to_string(),
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "Leave blank for general audience",
+                                value: "{content_warning.read()}",
+                                oninput: move |e| content_warning.set(e.value()),
                             }
                         }
                     }
@@ -209,56 +339,109 @@ pub fn LiveStreamNew() -> Element {
         }
     }
 }
-async fn publish_live_stream(
+
+struct PublishStreamRequest {
     title: String,
     summary: String,
     image_url: String,
     stream_url: String,
-    hashtags: String,
+    recording_url: String,
+    hashtags: Vec<String>,
     status: String,
-) -> Result<String, String> {
+    start_offset_mins: u64,
+    custom_relays: String,
+    content_warning: String,
+    goal_event_id: String,
+    product_coord: String,
+    announce_to_feed: bool,
+}
+
+async fn publish_live_stream(req: PublishStreamRequest) -> Result<String, String> {
     let _client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
-    let now = chrono::Utc::now();
-    let timestamp_ms = now.timestamp_millis();
+    let pubkey = nostr_client::get_cached_pubkey()?;
+    let pubkey_hex = pubkey.to_hex();
+
+    let now_ms = crate::platform::timestamp::now_millis();
+    let now_secs = crate::platform::timestamp::now_secs();
     let random_component = uuid::Uuid::new_v4()
         .to_string()
         .split('-')
         .next()
         .unwrap_or("")
         .to_string();
-    let d_tag = format!("stream-{}-{}", timestamp_ms, random_component);
-    let mut builder = EventBuilder::new(Kind::from(30311), "");
-    builder = builder.tag(Tag::custom("d", vec![d_tag.clone()]));
-    builder = builder.tag(Tag::custom("title", vec![title.clone()]));
-    if !summary.is_empty() {
-        builder = builder.tag(Tag::custom("summary",
-            vec![summary.clone()],
+    let d_tag = format!("stream-{now_ms}-{random_component}");
+
+    let starts_ts = if req.status == "planned" && req.start_offset_mins > 0 {
+        now_secs.saturating_add(req.start_offset_mins.saturating_mul(60))
+    } else {
+        now_secs
+    };
+
+    let mut relay_list: Vec<String> = req
+        .custom_relays
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| nostr::types::url::RelayUrl::parse(s).is_ok())
+        .map(str::to_string)
+        .collect();
+    if relay_list.is_empty() {
+        relay_list = crate::stores::relay::get_write_relays()
+            .into_iter()
+            .take(4)
+            .collect();
+    }
+
+    let mut builder = EventBuilder::new(Kind::LiveEvent, "")
+        .tag(Tag::identifier(d_tag.clone()))
+        .tag(Tag::custom("title", [req.title.clone()]))
+        .tag(Tag::custom("status", [req.status.clone()]))
+        .tag(Tag::custom("starts", [starts_ts.to_string()]))
+        .tag(Tag::custom("p", vec![pubkey_hex.clone(), String::new(), "Host".to_string()]))
+        .tag(Tag::custom("alt", [format!("Live stream: {}", req.title)]));
+
+    if !req.summary.is_empty() {
+        builder = builder.tag(Tag::custom("summary", [req.summary.clone()]));
+    }
+    if is_valid_http_url(&req.image_url) {
+        builder = builder.tag(Tag::custom("image", [req.image_url.clone()]));
+    }
+    if is_valid_http_url(&req.stream_url) {
+        builder = builder.tag(Tag::custom("streaming", [req.stream_url.clone()]));
+    }
+    if is_valid_http_url(&req.recording_url) {
+        builder = builder.tag(Tag::custom("recording", [req.recording_url.clone()]));
+    }
+    if !relay_list.is_empty() {
+        builder = builder.tag(Tag::custom(
+            "relays",
+            relay_list.iter().map(String::as_str),
         ));
     }
-    if !image_url.is_empty() {
-        builder = builder.tag(Tag::custom("image",
-            vec![image_url.clone()],
-        ));
+    if !req.content_warning.is_empty() {
+        builder = builder.tag(Tag::custom("content-warning", [req.content_warning.clone()]));
     }
-    builder = builder.tag(Tag::custom("streaming",
-        vec![stream_url.clone()],
-    ));
-    builder = builder.tag(Tag::custom("status", vec![status.clone()]));
-    let now = Timestamp::now().as_secs();
-    builder = builder.tag(Tag::custom("starts",
-        vec![now.to_string()],
-    ));
-    if !hashtags.is_empty() {
-        for tag in hashtags.split(',') {
-            let trimmed = tag.trim();
-            if !trimmed.is_empty() {
-                builder = builder.tag(Tag::custom("t", vec![trimmed.to_string()]));
-            }
+    if !req.goal_event_id.is_empty()
+        && let Ok(eid) = EventId::from_hex(&req.goal_event_id)
+    {
+        builder = builder.tag(Tag::custom("goal", [eid.to_hex()]));
+    }
+    if req.product_coord.starts_with("30402:") {
+        builder = builder.tag(Tag::custom("a", [req.product_coord.clone()]));
+    }
+
+    // Lowercase & deduplicate hashtags per NIP-53
+    let mut seen_tags = std::collections::HashSet::new();
+    for raw_tag in &req.hashtags {
+        let normalized = raw_tag.trim().trim_start_matches('#').to_ascii_lowercase();
+        if !normalized.is_empty() && seen_tags.insert(normalized.clone()) {
+            builder = builder.tag(Tag::custom("t", [normalized]));
         }
     }
+
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
+        .map_err(|e| format!("Failed to sign: {e}"))?;
+    live_store::record_observed_live_streams(std::slice::from_ref(&event));
     crate::stores::publish_queue::enqueue_and_await(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("livestream".to_string()),
@@ -266,7 +449,22 @@ async fn publish_live_stream(
         std::collections::HashMap::new(),
     )
     .await?;
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    let naddr = format!("30311:{}:{}", pubkey.to_hex(), d_tag);
+
+    let naddr = build_stream_naddr(&pubkey_hex, &d_tag, &relay_list);
+
+    if req.announce_to_feed {
+        let note_content = if req.status == "live" {
+            format!("🔴 Going live now: {}\n\nnostr:{}", req.title, naddr)
+        } else {
+            format!("📅 Upcoming live stream: {}\n\nnostr:{}", req.title, naddr)
+        };
+        let note_builder = EventBuilder::new(Kind::TextNote, note_content);
+        let _ = crate::stores::publish_queue::enqueue_builder(
+            note_builder,
+            crate::stores::publish_queue::types::QueueEventType::Note,
+        )
+        .await;
+    }
+
     Ok(naddr)
 }

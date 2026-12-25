@@ -7,57 +7,14 @@
 //! These functions reimplement them on top of the 0.45 builder APIs with
 //! identical semantics (see nostr-database 0.44 `ext.rs`).
 
-use std::time::Duration;
 
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Metadata;
 use nostr_sdk::client::Client;
 use nostr_sdk::prelude::{Filter, Kind};
 
-/// Fetch the latest kind 0 metadata for `pubkey` **from indexer relays**.
-///
-/// Replacement for the removed `Client::fetch_metadata(pubkey, timeout)`.
-///
-/// **Deprecated in favor of the batched profile pipeline** — UI-driven
-/// profile loads must use `stores::profiles::fetch_profile` /
-/// `queue_profile_request` (PROFILE_CACHE with LRU + TTL). This direct fetch
-/// remains only for callers that need a single explicit lookup outside the
-/// cache; it routes through the sanctioned indexer helper
-/// (`relay::nip65::fetch_events_from_indexers`), per AGENTS.md's relay
-/// taxonomy.
-#[allow(dead_code)]
-pub async fn fetch_metadata(
-    client: &Client,
-    pubkey: PublicKey,
-    timeout: Duration,
-) -> Result<Option<Metadata>, String> {
-    let filter = Filter::new().author(pubkey).kind(Kind::Metadata).limit(1);
-    let events =
-        crate::stores::relay::nip65::fetch_events_from_indexers(client, filter, timeout).await?;
-    Ok(latest_metadata(&events.into_iter().collect::<std::collections::BTreeSet<_>>()))
-}
 
-/// Read the latest kind 0 metadata for `pubkey` from the local database.
-///
-/// Replacement for the removed `NostrDatabaseExt::metadata`. Prefer the
-/// `PROFILE_CACHE` pipeline (`stores::profiles::fetch_profile`, which is
-/// already DB-first) — kept as the raw DB shim for that module.
-#[allow(dead_code)]
-pub async fn db_metadata(
-    client: &Client,
-    pubkey: PublicKey,
-) -> Result<Option<Metadata>, nostr_database::error::Error> {
-    let filter = Filter::new().author(pubkey).kind(Kind::Metadata).limit(1);
-    let events = client.database().query(filter).await?;
-    Ok(latest_metadata(&events))
-}
 
-fn latest_metadata(events: &std::collections::BTreeSet<nostr::event::Event>) -> Option<Metadata> {
-    events
-        .iter()
-        .max_by_key(|e| e.created_at)
-        .and_then(|e| Metadata::from_json(&e.content).ok())
-}
 
 /// Contact-list pubkeys for `pubkey` from the local database (kind 3 p-tags).
 ///

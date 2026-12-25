@@ -17,13 +17,11 @@
 //! through here — they only exist on DISCOVERY-only indexer relays that plain
 //! REQs cannot reach. Use `relay::nip65::fetch_events_from_indexers` (or the
 //! batched profile pipeline in `stores::profiles`) instead.
-use super::eose;
 use super::error::Error;
 use super::fetching::fetch_event_targeted;
+use super::signals::get_client;
 use crate::utils::nips::nip19::parse_event_id;
-use super::signals::NOSTR_CLIENT;
 use crate::stores::relay;
-use dioxus::prelude::ReadableExt;
 use nostr::filter::{Filter, MatchEventOptions};
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::Nip19;
@@ -53,6 +51,7 @@ pub enum FetchProfile {
     /// Cross-relay content with sparse coverage: 15s.
     Slow,
     /// Large feed backfills: 30s, raised event ceiling (no 10k error).
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     Backfill,
     /// NIP-50 full-text search: 5s; validation relaxes nip50 matching (R1).
     Search,
@@ -61,7 +60,6 @@ pub enum FetchProfile {
     /// these kinds, so fast-EOSE empty relays must not satisfy the quorum
     /// before the content-heavy ones finish streaming. `Backfill`'s floor
     /// without its 30s window.
-    #[allow(dead_code)] // constructed in the cashu-gated mint discovery (mint_mgmt.rs)
     Discovery,
 }
 
@@ -193,12 +191,16 @@ pub async fn fetch_with_client(
                 .iter()
                 .flat_map(|(_, fs)| fs.iter().cloned())
                 .collect();
-            let events = client
-                .fetch_events(targets)
-                .timeout(profile.timeout())
-                .max_events(profile.max_events())
-                .await?;
-            Ok(validate_against_filters(&filters, events.into_iter().collect()))
+            let events = super::fetching::fetch_events_quorum_targeted(
+                client,
+                targets,
+                profile.timeout(),
+                profile.max_events(),
+                profile.min_collect(),
+            )
+            .await
+            .map_err(Error::Relay)?;
+            Ok(validate_against_filters(&filters, events))
         }
     }
 }
@@ -219,7 +221,7 @@ pub async fn fetch(
     // relays are applied fire against an incomplete pool. No-op when logged
     // out. (See AGENTS.md "Signer & Relay Readiness Gating".)
     relay::wait_for_user_relays(USER_RELAYS_GATE_TIMEOUT, "nostr_client::facade::fetch").await;
-    let client: std::sync::Arc<Client> = NOSTR_CLIENT.peek().clone().ok_or(Error::NotInitialized)?;
+    let client: std::sync::Arc<Client> = get_client().ok_or(Error::NotInitialized)?;
     fetch_with_client(&client, target.into(), profile).await
 }
 
@@ -265,17 +267,10 @@ pub fn parse_event_ref(input: &str) -> Option<EventRef> {
     None
 }
 
-/// An event located through the facade, with best-effort provenance.
+/// An event located through the facade.
 #[derive(Clone, Debug)]
 pub struct LocatedEvent {
     pub event: Event,
-    /// Relays known to have served the event. Currently best-effort (empty
-    /// until the underlying fetch ladder grows provenance plumbing).
-    #[allow(dead_code)] // consumed by Phase 2 provenance/observability work
-    pub seen_on: Vec<String>,
-    /// `"ladder"` (store-first multi-phase id lookup) or `"coordinate"`.
-    #[allow(dead_code)] // consumed by Phase 2 provenance/observability work
-    pub source: &'static str,
 }
 
 /// Locate a single event by any NIP-19 reference (`hex`/`note1`/`nevent1`/
@@ -305,11 +300,7 @@ pub async fn fetch_event_by_id(
                     let opts = FetchProfile::validation_opts(std::slice::from_ref(&filter));
                     filter.match_event(ev, opts)
                 })
-                .map(|event| LocatedEvent {
-                    event,
-                    seen_on: Vec::new(),
-                    source: "ladder",
-                }))
+                .map(|event| LocatedEvent { event }))
         }
         Some(EventRef::Coordinate {
             kind,
@@ -333,28 +324,26 @@ pub async fn fetch_event_by_id(
             // no validation of their own and relays are untrusted: kind,
             // author AND `d` must all match, else a relay can satisfy any
             // lookup with an arbitrary event carrying the same `d` value.
+            let requested_kind = Kind::from(kind);
             let event = event.filter(|ev| {
-                ev.kind.as_u16() == kind
+                ev.kind == requested_kind
                     && author.is_ok_and(|a| ev.pubkey == a)
-                    && match identifier.as_str() {
-                        // Replaceable kinds carry no `d`: an absent
-                        // identifier still matches an empty request.
-                        "" => true,
-                        d => ev.tags.identifier().map(|v| v.as_str() == d).unwrap_or(false),
+                    && if requested_kind.is_addressable() {
+                        // Addressable kinds (30000..40000): `d` tag must match
+                        // verbatim, including when `identifier` is empty.
+                        ev.tags.identifier().as_deref().unwrap_or("")
+                            == identifier.as_str()
+                    } else {
+                        true
                     }
             });
-            Ok(event.map(|event| LocatedEvent {
-                event,
-                seen_on: Vec::new(),
-                source: "coordinate",
-            }))
+            Ok(event.map(|event| LocatedEvent { event }))
         }
         None => Ok(None),
     }
 }
 
 // Re-export for callers that want the threshold policies next to the facade.
-pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 
 #[cfg(test)]
 mod tests {
@@ -568,18 +557,50 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn quorum_floor_blocks_break_until_min_collect_elapses() {
-        // Regression shape of the marketplace browse bug: relays EOSE
-        // instantly with an event already collected, so the quorum is met
-        // milliseconds into the fetch. With a floor, the break must wait for
-        // the floor timer (not fire on the early EOSE), and the timer branch
-        // must end the fetch at the floor instead of running to the timeout.
+        // Regression shape of the marketplace browse bug: 2 of 3 relays EOSE
+        // instantly with an event already collected while a 3rd relay is still
+        // open (answered == 2 >= threshold, answered < target). With a floor,
+        // the break must wait for the floor timer (not fire on the early
+        // partial quorum), and the timer branch must end the fetch at the floor
+        // instead of running to the timeout.
+        use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        #[derive(Debug)]
+        struct SlowRelay;
+
+        impl QueryPolicy for SlowRelay {
+            fn admit_query<'a>(
+                &'a self,
+                _query: &'a mut Filter,
+                _addr: &'a std::net::SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
         let keys = nostr::key::Keys::generate();
-        let (client, urls) = mock_setup(3).await;
+        let fast1 = LocalRelay::builder().build();
+        let fast2 = LocalRelay::builder().build();
+        let slow = LocalRelay::builder().query_policy(SlowRelay).build();
+        fast1.run().await.unwrap();
+        fast2.run().await.unwrap();
+        slow.run().await.unwrap();
+        let fast1_url = fast1.url().await.to_string();
+        let fast2_url = fast2.url().await.to_string();
+        let slow_url = slow.url().await.to_string();
+
+        let client = Client::default();
+        for url in [&fast1_url, &fast2_url, &slow_url] {
+            client.add_relay(url).await.unwrap();
+        }
+        client.connect().await;
 
         let event = mock_note(&keys, "floored");
         client
             .send_event(&event)
-            .to(urls.iter())
+            .to([&fast1_url, &fast2_url])
             .ok_timeout(Duration::from_secs(5))
             .await
             .unwrap();
@@ -601,11 +622,49 @@ mod tests {
         assert_eq!(events.len(), 1, "floored fetch still collects the event");
         assert!(
             elapsed >= floor,
-            "quorum+event must NOT break before the floor (broke at {elapsed:?})"
+            "partial quorum+event must NOT break before the floor (broke at {elapsed:?})"
         );
         assert!(
             elapsed < Duration::from_secs(5),
             "floor timer must end the fetch at the floor, not the timeout ({elapsed:?})"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn all_relays_eose_exits_immediately_even_with_floor() {
+        // When 100% of reached relays have already answered EOSE, no further
+        // events can arrive on this REQ, so we must exit immediately rather
+        // than waiting out `min_collect`.
+        let keys = nostr::key::Keys::generate();
+        let (client, urls) = mock_setup(3).await;
+
+        let event = mock_note(&keys, "all answered");
+        client
+            .send_event(&event)
+            .to(urls.iter())
+            .ok_timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let filter = Filter::new().kind(nostr::event::Kind::TextNote).limit(10);
+        let floor = Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        let events = super::super::fetching::fetch_events_quorum_multi(
+            &client,
+            vec![filter],
+            Duration::from_secs(10),
+            usize::MAX,
+            floor,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(events.len(), 1, "all-EOSE fetch collects the event");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "100% EOSE must exit immediately without waiting out the 3s floor (took {elapsed:?})"
         );
     }
 

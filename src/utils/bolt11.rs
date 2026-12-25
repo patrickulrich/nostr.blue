@@ -1,7 +1,6 @@
-//! Bolt11 (Lightning invoice) parsing and pre-payment validation.
+//! Bolt11 (Lightning invoice) pre-payment validation.
 //!
-//! [`parse_bolt11`] / [`parse_bolt11_amount_msats`] only read fields. A
-//! payment site must instead hand the invoice it is about to pay to
+//! Every payment site hands the invoice it is about to pay to
 //! [`validate_invoice`] together with an [`InvoiceExpectation`] describing
 //! what the user approved: the payee chooses the invoice string, so its
 //! currency, expiry, amount and — for zaps — description hash are
@@ -9,31 +8,6 @@
 
 use bitcoin::hashes::{Hash as _, sha256::Hash as Sha256};
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef, Currency};
-
-#[allow(dead_code)]
-pub struct ParsedBolt11 {
-    pub amount_sats: u64,
-    pub payment_hash: bitcoin_hashes::sha256::Hash,
-}
-
-#[allow(dead_code)]
-pub fn parse_bolt11(invoice: &str) -> Result<ParsedBolt11, String> {
-    let parsed: Bolt11Invoice = invoice
-        .parse()
-        .map_err(|e| format!("Invalid bolt11 invoice: {}", e))?;
-    let amount_msats = parsed
-        .amount_milli_satoshis()
-        .ok_or("Invoice has no amount")?;
-    Ok(ParsedBolt11 {
-        amount_sats: amount_msats.div_ceil(1000),
-        payment_hash: *parsed.payment_hash(),
-    })
-}
-
-pub fn parse_bolt11_amount_msats(bolt11: &str) -> Option<u64> {
-    let parsed: Bolt11Invoice = bolt11.parse().ok()?;
-    parsed.amount_milli_satoshis()
-}
 
 /// Seconds cut off an invoice's remaining lifetime when deciding whether it
 /// is expired: the payment itself (wallet round trip, forwarding of the NWC
@@ -49,6 +23,10 @@ pub struct InvoiceExpectation<'a> {
     /// For zaps: the JSON of the kind-9734 zap request event. When `Some`,
     /// the invoice must carry `sha256(this string)` as its description hash.
     pub zap_request_json: Option<&'a str>,
+    /// Allowed Lightning currencies. When `None`, defaults to mainnet Bitcoin
+    /// only (`Currency::Bitcoin`). Signet/testnet/regtest daemons pass their
+    /// advertised `lnd_networks` here.
+    pub allowed_currencies: Option<&'a [Currency]>,
 }
 
 impl<'a> InvoiceExpectation<'a> {
@@ -63,6 +41,7 @@ impl<'a> InvoiceExpectation<'a> {
                     .ok_or_else(|| format!("Amount {amount_sats} sats is too large"))?,
             ),
             zap_request_json: None,
+            allowed_currencies: None,
         })
     }
 
@@ -73,6 +52,7 @@ impl<'a> InvoiceExpectation<'a> {
         Self {
             expected_msats: Some(amount_msats),
             zap_request_json: Some(zap_request_json),
+            allowed_currencies: None,
         }
     }
 }
@@ -113,7 +93,15 @@ pub fn validate_invoice(
         .map_err(|e| format!("Invalid bolt11 invoice: {}", e))?;
 
     // 2. Currency.
-    if invoice.currency() != Currency::Bitcoin {
+    if let Some(allowed) = expected.allowed_currencies {
+        if !allowed.contains(&invoice.currency()) {
+            return Err(format!(
+                "Invoice network ({:?}) does not match expected network(s) {:?}",
+                invoice.currency(),
+                allowed
+            ));
+        }
+    } else if invoice.currency() != Currency::Bitcoin {
         return Err("Not a mainnet Bitcoin invoice".to_string());
     }
 
@@ -123,11 +111,10 @@ pub fn validate_invoice(
     //    goes through `std::time::SystemTime`, which panics in the WASM
     //    build (see `platform::timestamp`). `None` means the timestamp
     //    overflowed, which the crate itself reads as "never expires".
-    if let Some(expires_at) = invoice.expires_at() {
-        if invoice_is_expired(expires_at.as_secs(), crate::platform::timestamp::now_secs()) {
+    if let Some(expires_at) = invoice.expires_at()
+        && invoice_is_expired(expires_at.as_secs(), crate::platform::timestamp::now_secs()) {
             return Err("Invoice has expired".to_string());
         }
-    }
 
     // 4. Amount.
     if let Some(expected_msats) = expected.expected_msats {

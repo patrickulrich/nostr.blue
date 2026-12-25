@@ -1,30 +1,33 @@
+use super::results_sheet::{
+    PollResultsOption, PollResultsSheet, PollTallyIntegrity, PollVoterEntry,
+};
 use super::timer::PollTimer;
-use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ShareIcon, ZapIcon};
-use crate::components::{ReplyComposer, ConfirmModal, ReactionButton, RichContent, SensitiveContent, ZapModal};
-use crate::utils::nip36;
-use crate::hooks::{use_reaction, use_relay_subscription};
+use crate::components::icons::{
+    BarChartIcon, BookmarkIcon, CheckCircleIcon, CheckIcon, EyeIcon, MessageCircleIcon,
+    Repeat2Icon, ShareIcon, ZapIcon,
+};
+use crate::components::{
+    AuthorHeader, ConfirmModal, NoteFollowReportBanner, NoteMenu, ReactionButton, ReplyComposer,
+    RichContent, SensitiveContent, UserAvatar, WotAuthorCue, ZapModal,
+};
+use crate::hooks::{use_author_metadata, use_reaction};
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
-use crate::stores::bookmarks;
-use crate::stores::profiles;
 use crate::stores::nostr_client::{self, delete_repost, publish_repost, HAS_SIGNER};
-use crate::stores::relay;
-use crate::platform::clipboard::copy_to_clipboard;
+use crate::stores::{bookmarks, profiles, subscription_coordinator};
 use crate::utils::format::{format_relative_time_or, format_sats_compact};
+use crate::utils::nip36;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::Nip19Event;
 use nostr::nips::nip88::{Nip88Tag, Poll, PollResponse, PollType};
-use nostr::prelude::{
-    Event as NostrEvent, EventId, Filter, Kind,
-    Timestamp, ToBech32,
-};
-use std::collections::hash_map::Entry;
+use nostr::prelude::{Event as NostrEvent, EventId, ToBech32};
 use std::collections::{HashMap, HashSet};
-
+use std::sync::Arc;
 
 #[component]
 pub fn PollCard(
@@ -32,24 +35,25 @@ pub fn PollCard(
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
     #[props(default = None)] replies_count: Option<usize>,
     #[props(default = None)] on_comment_created: Option<EventHandler<NostrEvent>>,
+    #[props(default = false)] show_wot_cue: bool,
+    #[props(default = false)] show_report_banner: bool,
 ) -> Element {
     let author_pubkey = event.pubkey.to_string();
+    let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
     let author_pubkey_for_metadata = author_pubkey.clone();
     let author_pubkey_for_display = author_pubkey.clone();
-    let author_pubkey_for_link = author_pubkey.clone();
     let event_id = event.id;
     let event_id_str = event_id.to_string();
     let event_id_repost = event_id_str.clone();
     let event_id_bookmark = event_id_str.clone();
     let event_clone = event.clone();
+    let event_arc = Arc::new(event.clone());
     let created_at = event.created_at;
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = use_author_metadata(author_pubkey_for_metadata);
     let mut poll_data = use_signal(|| None::<Poll>);
-    let mut votes = use_signal(Vec::<NostrEvent>::new);
-    let mut loading_votes = use_signal(|| true);
-    let mut user_vote = use_signal(|| None::<NostrEvent>);
     let mut selected_options = use_signal(Vec::<String>::new);
     let mut show_results = use_signal(|| false);
+    let mut show_results_sheet = use_signal(|| false);
     let mut is_voting = use_signal(|| false);
     // Interaction bar state
     let mut is_reposting = use_signal(|| false);
@@ -83,18 +87,6 @@ pub fn PollCard(
             is_zapped.set(counts.user_zapped.unwrap_or(false));
         }
     }));
-    let _metadata_task = use_future(move || {
-        let pubkey_str = author_pubkey_for_metadata.clone();
-        async move {
-            // Sanctioned profile pipeline (cache → DB → indexers); the old
-            // sdk_compat::fetch_metadata path could not reach indexers.
-            if let Ok(profile) =
-                crate::stores::profiles::fetch_profile(pubkey_str.clone()).await
-            {
-                author_metadata.set(Some(profiles::profile_to_metadata(&profile)));
-            }
-        }
-    });
     let _poll_parse_task = use_future(move || {
         let evt = event_clone.clone();
         async move {
@@ -104,63 +96,44 @@ pub fn PollCard(
             }
         }
     });
+    let mut acquired_poll_id: Signal<Option<EventId>> = use_signal(|| None);
+
     use_effect(use_reactive(&poll_data, move |pd| {
         let Some(poll) = pd.read().clone() else {
             return;
         };
-        let poll_id = event_id;
-        spawn(async move {
-            loading_votes.set(true);
-            let ends_at = poll.ends_at;
-            match fetch_poll_votes(poll_id, ends_at, vec![], false).await {
-                Ok(vote_events) => {
-                    votes.set(vote_events.clone());
-                    if let Ok(user_pubkey) = nostr_client::get_cached_pubkey() {
-                        let user_pubkey_str = user_pubkey.to_string();
-                        if let Some(user_vote_event) = vote_events
-                            .iter()
-                            .find(|v| v.pubkey.to_string() == user_pubkey_str)
-                        {
-                            user_vote.set(Some(user_vote_event.clone()));
-                            show_results.set(true);
-                        }
-                    }
-                }
-                Err(e) => log::error!("Failed to fetch votes: {}", e),
+        let prev = *acquired_poll_id.peek();
+        if prev != Some(event_id) {
+            if let Some(old_id) = prev {
+                subscription_coordinator::release_poll_votes(&old_id);
             }
-            loading_votes.set(false);
-        });
+            let relay_strs: Vec<String> = poll.relays.iter().map(|r| r.to_string()).collect();
+            subscription_coordinator::acquire_poll_votes(event_id, poll.ends_at, relay_strs);
+            acquired_poll_id.set(Some(event_id));
+        }
     }));
 
-    {
-        let vote_filter = poll_data.read().clone().map(|poll| {
-            let mut f = Filter::new()
-                .kind(Kind::PollResponse)
-                .event(event_id)
-                .since(Timestamp::now())
-                .limit(0);
-            if let Some(until) = poll.ends_at {
-                f = f.until(until);
-            }
-            f
-        });
-        use_relay_subscription(vote_filter, move |event: &nostr::event::Event| {
-            let already_exists = votes.read().iter().any(|e| e.id == event.id);
-            if !already_exists {
-                if let Ok(current_user_pk) = nostr_client::get_cached_pubkey() {
-                    if event.pubkey == current_user_pk {
-                        user_vote.set(Some(event.clone()));
-                        show_results.set(true);
-                    }
-                }
-                votes.with_mut(|current| {
-                    current.push(event.clone());
-                    let deduped = deduplicate_votes(std::mem::take(current));
-                    *current = deduped;
-                });
-            }
-        });
-    }
+    use_drop(move || {
+        if let Some(id) = acquired_poll_id.try_peek().ok().and_then(|v| *v) {
+            subscription_coordinator::release_poll_votes(&id);
+        }
+    });
+
+    let votes = use_memo(move || {
+        subscription_coordinator::get_poll_votes_tracked(&event_id).unwrap_or_default()
+    });
+    let loading_votes = use_memo(move || {
+        !subscription_coordinator::is_poll_votes_loaded_tracked(&event_id)
+            && votes.read().is_empty()
+    });
+    let user_vote = use_memo(move || {
+        let user_pk = nostr_client::get_cached_pubkey().ok()?;
+        votes
+            .read()
+            .iter()
+            .find(|v| v.pubkey == user_pk)
+            .cloned()
+    });
     let results = use_memo(move || {
         let poll = match poll_data.read().clone() {
             Some(p) => p,
@@ -169,7 +142,17 @@ pub fn PollCard(
         let vote_snapshot = votes.read();
         calculate_poll_results(&poll, &vote_snapshot)
     });
-    let submit_vote = move |_| {
+    let voter_entries = use_memo(move || {
+        let poll = match poll_data.read().clone() {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
+        let vote_snapshot = votes.read();
+        extract_poll_voters(&poll, &vote_snapshot)
+    });
+
+    let submit_vote = move |e: MouseEvent| {
+        e.stop_propagation();
         let options = selected_options.read().clone();
         if options.is_empty() {
             return;
@@ -198,23 +181,7 @@ pub fn PollCard(
             match nostr_client::publish_poll_vote(poll_id, response, relays.clone()).await {
                 Ok(_event_id) => {
                     log::info!("Vote published successfully");
-                    match fetch_poll_votes(poll_id, poll.ends_at, relays, false).await {
-                        Ok(vote_events) => {
-                            votes.set(vote_events.clone());
-                            if let Ok(user_pubkey) = nostr_client::get_cached_pubkey() {
-                                let user_pubkey_str = user_pubkey.to_string();
-                                if let Some(user_vote_event) = vote_events
-                                    .iter()
-                                    .find(|v| v.pubkey.to_string() == user_pubkey_str)
-                                {
-                                    user_vote.set(Some(user_vote_event.clone()));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to refresh votes after voting: {}", e);
-                        }
-                    }
+                    subscription_coordinator::refresh_poll_votes(poll_id);
                     selected_options.set(Vec::new());
                 }
                 Err(e) => {
@@ -226,6 +193,7 @@ pub fn PollCard(
             is_voting.set(false);
         });
     };
+
     let poll = poll_data.read().clone();
     let poll_type = poll
         .as_ref()
@@ -238,13 +206,45 @@ pub fn PollCard(
         .as_ref()
         .and_then(crate::stores::profiles::display_name_or_name)
         .unwrap_or_else(|| truncate_pubkey(&author_pubkey_for_display));
+    let author_picture = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.picture.clone());
     let time_ago = format_relative_time_or(created_at.as_secs(), "now");
-    let total_votes: usize = results().values().sum();
+
+    let results_map = results();
+    let voters_list = voter_entries();
+    let total_selections: usize = results_map.values().sum();
+    let unique_voters = voters_list.len();
+    let max_votes = results_map.values().copied().max().unwrap_or(0);
     let has_voted = user_vote.read().is_some();
+    let user_picked: HashSet<String> = user_vote
+        .read()
+        .as_ref()
+        .map(|v| extract_vote_option_ids(v, poll.as_ref()))
+        .unwrap_or_default();
+
+    // Use platform clock (`now_secs()`) instead of raw `Timestamp::now()`.
     let is_expired = poll_ends_at
-        .map(|ends_at| ends_at < Timestamp::now())
+        .map(|ends_at| ends_at.as_secs() < crate::platform::timestamp::now_secs())
         .unwrap_or(false);
     let show_voting_ui = !*show_results.read() && !has_voted && !is_expired;
+    let is_multi = matches!(poll_type, PollType::MultipleChoice);
+
+    let voter_avatars: Vec<(String, String, Option<String>)> = voters_list
+        .iter()
+        .take(4)
+        .map(|v| {
+            let prof = profiles::get_profile(&v.pubkey_hex);
+            let name = prof
+                .as_ref()
+                .and_then(profiles::display_name_or_name)
+                .unwrap_or_else(|| truncate_pubkey(&v.pubkey_hex));
+            let pic = prof.and_then(|m| m.picture);
+            (v.pubkey_hex.clone(), name, pic)
+        })
+        .collect();
+
     let repost_button_class = if *is_reposted.read() {
         "flex items-center text-green-500 transition"
     } else {
@@ -264,9 +264,13 @@ pub fn PollCard(
     let event_id_for_nav = event.id.to_hex();
     let author_for_nav = event.pubkey.to_hex();
     let content_warning = nip36::get_content_warning(&event.tags);
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
+
     rsx! {
         div {
-            class: "p-4 hover:bg-accent/50 transition border-b border-border cursor-pointer",
+            class: "p-4 hover:bg-accent/30 transition border-b border-border cursor-pointer",
             onclick: move |_evt: MouseEvent| {
                 #[cfg(feature = "web")]
                 {
@@ -284,27 +288,42 @@ pub fn PollCard(
                     ),
                 });
             },
-            div { class: "flex items-center gap-2 mb-3",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey_for_link),
-                    },
-                    class: "font-semibold hover:underline",
-                    "{author_name}"
+            if show_report_banner {
+                NoteFollowReportBanner { event_id: event_id.to_hex() }
+            }
+            div { class: "mb-3",
+                AuthorHeader {
+                    pubkey: author_pubkey.clone(),
+                    name: author_name,
+                    picture: author_picture,
+                    avatar_class: "w-9 h-9 rounded-full".to_string(),
+                    badge: show_wot_cue.then(|| rsx! {
+                        WotAuthorCue { author_pubkey: author_pubkey.clone() }
+                    }),
+                    subtitle: Some(rsx! {
+                        span { class: "text-xs text-muted-foreground", "{time_ago}" }
+                    }),
+                    div {
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        NoteMenu {
+                            author_pubkey: event.pubkey.to_hex(),
+                            event_id: event.id.to_hex(),
+                            event: event_arc.clone(),
+                        }
+                    }
                 }
-                span { class: "text-muted-foreground text-sm", "· {time_ago}" }
             }
             {
                 let poll_inner = rsx! {
                     div { class: "mb-3",
-                        div { class: "text-lg font-medium mb-2 break-words",
+                        div { class: "text-[16px] leading-snug font-medium mb-2.5 break-words",
                             RichContent {
                                 content: event.content.clone(),
                                 tags: event.tags.iter().cloned().collect(),
                             }
                         }
-                        div { class: "flex items-center gap-3 text-sm text-muted-foreground",
-                            span { class: "px-2 py-1 rounded bg-accent text-foreground text-xs",
+                        div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                            span { class: "px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium",
                                 {
                                     match poll_type {
                                         PollType::SingleChoice => "Single Choice",
@@ -315,7 +334,11 @@ pub fn PollCard(
                             if let Some(ends_at) = poll_ends_at {
                                 PollTimer { ends_at }
                             }
-                            span { "{total_votes} votes" }
+                            if is_expired {
+                                span { class: "px-2 py-0.5 rounded-full bg-muted text-muted-foreground font-medium",
+                                    "Final"
+                                }
+                            }
                         }
                     }
                     if show_voting_ui {
@@ -328,15 +351,17 @@ pub fn PollCard(
                                     rsx! {
                                         button {
                                             key: "{opt_id}",
+                                            r#type: "button",
                                             class: format!(
-                                                "w-full text-left p-3 rounded-lg border-2 transition {}",
+                                                "w-full text-left px-3.5 py-2.5 rounded-xl border transition flex items-center justify-between gap-2 cursor-pointer {}",
                                                 if is_selected {
-                                                    "border-primary bg-primary/5"
+                                                    "border-blue-500 bg-blue-500/10 text-foreground font-medium"
                                                 } else {
-                                                    "border-border hover:border-primary/50"
+                                                    "border-border/80 bg-card/60 hover:border-blue-500/50 hover:bg-accent/40"
                                                 },
                                             ),
-                                            onclick: move |_| {
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
                                                 let poll = match poll_data.read().as_ref() {
                                                     Some(p) => p.clone(),
                                                     None => return,
@@ -356,44 +381,93 @@ pub fn PollCard(
                                                     }
                                                 }
                                             },
-                                            "{opt_text}"
+                                            span { class: "text-sm break-words", "{opt_text}" }
+                                            if is_selected {
+                                                CheckCircleIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                                            }
                                         }
                                     }
                                 }
                             }
-                            button {
-                                class: "w-full mt-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground font-medium hover:bg-primary/90 disabled:opacity-50",
-                                disabled: selected_options.read().is_empty() || *is_voting.read(),
-                                onclick: submit_vote,
-                                if *is_voting.read() {
-                                    "Submitting..."
-                                } else {
-                                    "Submit Vote"
+                            div { class: "flex items-center gap-2 pt-1",
+                                button {
+                                    r#type: "button",
+                                    class: "flex-1 px-4 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-sm font-semibold shadow-xs hover:opacity-95 transition disabled:opacity-50 cursor-pointer",
+                                    disabled: selected_options.read().is_empty() || *is_voting.read() || !has_signer,
+                                    onclick: submit_vote,
+                                    if *is_voting.read() {
+                                        "Submitting..."
+                                    } else if !has_signer {
+                                        "Sign in to Vote"
+                                    } else {
+                                        "Submit Vote"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-border hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        show_results.set(true);
+                                    },
+                                    EyeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Results"
                                 }
                             }
                         }
                     }
                     if *show_results.read() || has_voted || is_expired {
-                        div { class: "space-y-2",
+                        div { class: "space-y-2 mb-3",
                             for option in poll_options.iter() {
                                 {
                                     let opt_id = option.id.clone();
                                     let opt_text = option.text.clone();
-                                    let vote_count = *results().get(&opt_id).unwrap_or(&0);
-                                    let percentage = if total_votes > 0 {
-                                        (vote_count as f32 / total_votes as f32) * 100.0
+                                    let vote_count = *results_map.get(&opt_id).unwrap_or(&0);
+                                    let denom = if is_multi { unique_voters.max(1) } else { total_selections.max(1) };
+                                    let percentage = if total_selections > 0 {
+                                        ((vote_count as f32 / denom as f32) * 100.0).min(100.0)
                                     } else {
                                         0.0
                                     };
+                                    let is_winner = max_votes > 0 && vote_count == max_votes;
+                                    let is_user_pick = user_picked.contains(&opt_id);
+                                    let border_cls = if is_winner && is_expired {
+                                        "border-emerald-500/50 bg-emerald-500/5"
+                                    } else if is_user_pick {
+                                        "border-blue-500/50 bg-blue-500/5"
+                                    } else {
+                                        "border-border/80 bg-card/40"
+                                    };
+                                    let bar_cls = if is_winner && is_expired {
+                                        "bg-emerald-500/20"
+                                    } else if is_winner {
+                                        "bg-emerald-500/12"
+                                    } else {
+                                        "bg-blue-500/12"
+                                    };
                                     rsx! {
-                                        div { key: "{opt_id}", class: "relative p-3 rounded-lg border overflow-hidden",
+                                        div {
+                                            key: "{opt_id}",
+                                            class: "relative px-3.5 py-2.5 rounded-xl border overflow-hidden {border_cls}",
                                             div {
-                                                class: "absolute inset-0 bg-primary/10",
-                                                style: format!("width: {percentage}%"),
+                                                class: "absolute inset-y-0 left-0 transition-all duration-300 pointer-events-none {bar_cls}",
+                                                style: "width: {percentage:.1}%",
                                             }
-                                            div { class: "relative flex justify-between",
-                                                span { "{opt_text}" }
-                                                span { class: "font-medium", "{vote_count} ({percentage:.1}%)" }
+                                            div { class: "relative flex items-center justify-between gap-2",
+                                                div { class: "flex items-center gap-2 min-w-0",
+                                                    if is_winner && is_expired {
+                                                        CheckIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
+                                                    }
+                                                    span { class: "text-sm font-medium break-words", "{opt_text}" }
+                                                    if is_user_pick {
+                                                        span { class: "px-1.5 py-0.5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-semibold shrink-0",
+                                                            "Your pick"
+                                                        }
+                                                    }
+                                                }
+                                                span { class: "text-xs font-semibold tabular-nums shrink-0",
+                                                    "{percentage:.0}% ({vote_count})"
+                                                }
                                             }
                                         }
                                     }
@@ -401,10 +475,53 @@ pub fn PollCard(
                             }
                             if !is_expired && !has_voted {
                                 button {
-                                    class: "w-full mt-2 text-sm text-primary hover:underline",
-                                    onclick: move |_| show_results.set(false),
-                                    "Hide results and vote"
+                                    r#type: "button",
+                                    class: "w-full mt-1 py-1 text-xs font-medium text-blue-500 hover:underline cursor-pointer",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        show_results.set(false);
+                                    },
+                                    "Back to voting"
                                 }
+                            }
+                        }
+                    }
+
+                    // Results summary + voter avatar stack + Breakdown trigger
+                    div { class: "flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-2 min-w-0",
+                            if !voter_avatars.is_empty() {
+                                div { class: "flex -space-x-1.5 shrink-0",
+                                    for (pk, name, pic) in voter_avatars.iter() {
+                                        UserAvatar {
+                                            key: "va-{pk}",
+                                            picture: pic.clone(),
+                                            name: name.clone(),
+                                            class: "w-5 h-5 rounded-full ring-2 ring-background".to_string(),
+                                        }
+                                    }
+                                }
+                            }
+                            span { class: "truncate",
+                                if *loading_votes.read() {
+                                    "Loading votes..."
+                                } else if is_multi {
+                                    "{unique_voters} voter(s) · {total_selections} selection(s)"
+                                } else {
+                                    "{unique_voters} vote(s)"
+                                }
+                            }
+                        }
+                        if unique_voters > 0 {
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 text-xs font-medium text-blue-500 hover:underline shrink-0 cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    show_results_sheet.set(true);
+                                },
+                                BarChartIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Breakdown"
                             }
                         }
                     }
@@ -416,11 +533,11 @@ pub fn PollCard(
                 }
             }
             // Interaction bar
-            div { class: "flex items-center justify-between max-w-md mt-2 -ml-2",
+            div { class: "flex items-center justify-between max-w-md mt-2.5 -ml-2",
                 button {
                     r#type: "button",
                     aria_label: "Comment",
-                    class: "flex items-center gap-1 hover:text-blue-500 hover:bg-blue-500/10 transition px-2 py-1.5 rounded text-muted-foreground",
+                    class: "flex items-center gap-1 hover:text-blue-500 hover:bg-blue-500/10 transition px-2 py-1.5 rounded text-muted-foreground cursor-pointer",
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
                         show_comment_composer.set(true);
@@ -446,7 +563,7 @@ pub fn PollCard(
                     button {
                         r#type: "button",
                         aria_label: "Repost",
-                        class: "{repost_button_class} hover:bg-green-500/10 gap-1 px-2 py-1.5 rounded",
+                        class: "{repost_button_class} hover:bg-green-500/10 gap-1 px-2 py-1.5 rounded cursor-pointer",
                         disabled: !has_signer || *is_reposting.read(),
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
@@ -472,16 +589,10 @@ pub fn PollCard(
                         }
                     }
                     if *show_repost_menu.read() {
-                        div {
-                            class: "fixed inset-0 z-40",
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                show_repost_menu.set(false);
-                            },
-                        }
-                        div {
-                            class: "absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50",
-                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                        crate::components::ActionMenuPanel {
+                            label: "Repost options".to_string(),
+                            is_open: show_repost_menu,
+                            class: Some("absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50".to_string()),
                             button {
                                 class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
                                 onclick: move |e: MouseEvent| {
@@ -554,7 +665,7 @@ pub fn PollCard(
                             button {
                                 r#type: "button",
                                 aria_label: "Zap",
-                                class: "{zap_button_class}",
+                                class: "{zap_button_class} cursor-pointer",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     show_zap_modal.set(true);
@@ -575,7 +686,7 @@ pub fn PollCard(
                 button {
                     r#type: "button",
                     aria_label: "Bookmark",
-                    class: "{bookmark_button_class} hover:bg-blue-500/10 px-2 py-1.5 rounded",
+                    class: "{bookmark_button_class} hover:bg-blue-500/10 px-2 py-1.5 rounded cursor-pointer",
                     disabled: !has_signer || *is_bookmarking.read(),
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
@@ -605,7 +716,7 @@ pub fn PollCard(
                 button {
                     r#type: "button",
                     aria_label: "Share",
-                    class: "flex items-center text-muted-foreground hover:text-blue-500 hover:bg-blue-500/10 px-2 py-1.5 rounded transition",
+                    class: "flex items-center text-muted-foreground hover:text-blue-500 hover:bg-blue-500/10 px-2 py-1.5 rounded transition cursor-pointer",
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
                         let nevent = Nip19Event::new(event_id).author(event.pubkey);
@@ -623,6 +734,117 @@ pub fn PollCard(
                     ShareIcon {
                         class: "h-4 w-4".to_string(),
                         filled: false,
+                    }
+                }
+                {
+                    #[cfg(feature = "ai_chat")]
+                    {
+                        let poll_q = event.content.clone();
+                        let opts_snap: Vec<(String, usize)> = poll_options
+                            .iter()
+                            .map(|o| (o.text.clone(), *results_map.get(&o.id).unwrap_or(&0)))
+                            .collect();
+                        let total_votes_snap = unique_voters;
+                        let expired_snap = is_expired;
+                        let note_id_snap = event_id.to_bech32().unwrap_or_else(|_| event_id.to_hex());
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                aria_label: "Ask AI about this poll",
+                                title: "Ask AI about this poll",
+                                class: "flex items-center text-muted-foreground hover:text-blue-500 hover:bg-blue-500/10 px-2 py-1.5 rounded transition cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    let options_block = opts_snap
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(idx, (lbl, cnt))| format!("{}. {} ({} votes)", idx + 1, lbl, cnt))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let status = if expired_snap { "Closed" } else { "Open" };
+                                    let system_context = format!(
+                                        "Nostr Poll (NIP-88 kind 1068)\nStatus: {status}\nUnique voters: {total_votes_snap}\n\nQuestion:\n{poll_q}\n\nOptions & current tallies:\n{options_block}"
+                                    );
+                                    let excerpt = if poll_q.chars().count() > 240 {
+                                        format!("{}…", poll_q.chars().take(240).collect::<String>())
+                                    } else {
+                                        poll_q.clone()
+                                    };
+                                    crate::stores::ai_chat_seed_store::open_quick_ai(
+                                        crate::stores::ai_chat_seed_store::AiContextPayload {
+                                            kind: crate::stores::ai_chat_seed_store::AiContextKind::Poll,
+                                            title: "Nostr Poll".to_string(),
+                                            subtitle: Some(format!("{status} · {total_votes_snap} voter(s)")),
+                                            excerpt,
+                                            system_context,
+                                            source_route: Some(Route::Note {
+                                                note_id: note_id_snap.clone(),
+                                                from_voice: None,
+                                            }),
+                                            suggested_prompts: vec![
+                                                crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                    "Analyze options",
+                                                    "Compare the trade-offs between each option in this poll neutrally.",
+                                                ),
+                                                crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                    "Pros & cons",
+                                                    "List the main pros and cons for the leading options.",
+                                                ),
+                                                crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                    "Missing nuances",
+                                                    "What important context or alternative option might be missing from this poll?",
+                                                ),
+                                            ],
+                                            auto_prompt: None,
+                                        },
+                                    );
+                                },
+                                crate::components::icons::SparklesIcon { class: "h-4 w-4".to_string() }
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "ai_chat"))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
+        }
+        if *show_results_sheet.read() {
+            {
+                let denom = if is_multi { unique_voters.max(1) } else { total_selections.max(1) };
+                let sheet_options: Vec<PollResultsOption> = poll_options
+                    .iter()
+                    .map(|opt| {
+                        let vc = *results_map.get(&opt.id).unwrap_or(&0);
+                        let pct = if total_selections > 0 {
+                            ((vc as f32 / denom as f32) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        PollResultsOption {
+                            id: opt.id.clone(),
+                            label: opt.text.clone(),
+                            vote_count: vc,
+                            sats: None,
+                            percentage: pct,
+                        }
+                    })
+                    .collect();
+                rsx! {
+                    PollResultsSheet {
+                        title: event.content.clone(),
+                        options: sheet_options,
+                        voters: voters_list.clone(),
+                        integrity: PollTallyIntegrity {
+                            verified_votes: total_selections,
+                            unique_voters,
+                            pending: 0,
+                            rejected: 0,
+                            truncated: false,
+                            is_zap_poll: false,
+                        },
+                        on_close: move |_| show_results_sheet.set(false),
                     }
                 }
             }
@@ -643,32 +865,34 @@ pub fn PollCard(
                         lud16: lud16,
                         lud06: lud06,
                         event_id: Some(event_id.to_hex()),
+                        zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                        zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                         on_close: move |_| show_zap_modal.set(false),
                     }
                 }
             }
+        }
+        if *show_comment_composer.read() {
+            ReplyComposer {
+                target: event.clone(),
+                root_event: None,
+                on_close: move |_| {
+                    show_comment_composer.set(false);
+                },
+                on_success: move |comment_event: NostrEvent| {
+                    if on_comment_created.is_none() {
+                        let current = *reply_count.read();
+                        reply_count.set((current + 1).min(501));
+                    }
+                    if let Some(handler) = on_comment_created.as_ref() {
+                        handler.call(comment_event);
+                    }
+                    show_comment_composer.set(false);
+                },
             }
-            if *show_comment_composer.read() {
-                ReplyComposer {
-                    target: event.clone(),
-                    root_event: None,
-                    on_close: move |_| {
-                        show_comment_composer.set(false);
-                    },
-                    on_success: move |comment_event: NostrEvent| {
-                        if on_comment_created.is_none() {
-                            let current = *reply_count.read();
-                            reply_count.set((current + 1).min(501));
-                        }
-                        if let Some(handler) = on_comment_created.as_ref() {
-                            handler.call(comment_event);
-                        }
-                        show_comment_composer.set(false);
-                    },
-                }
-            }
-            if *show_undo_repost_confirm.read() {
-                ConfirmModal {
+        }
+        if *show_undo_repost_confirm.read() {
+            ConfirmModal {
                 title: "Undo Repost".to_string(),
                 message: "Are you sure you want to undo this repost?".to_string(),
                 confirm_text: Some("Undo".to_string()),
@@ -703,83 +927,69 @@ pub fn PollCard(
         }
     }
 }
-/// Fetches poll votes from relays. When `keep_relays` is true, callers are responsible
-/// for managing relay connections; when false, this function handles connect/disconnect.
-async fn fetch_poll_votes(
-    poll_id: EventId,
-    ends_at: Option<Timestamp>,
-    poll_relays: Vec<nostr::types::url::RelayUrl>,
-    keep_relays: bool,
-) -> Result<Vec<NostrEvent>, String> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let mut filter = Filter::new().kind(Kind::PollResponse).event(poll_id);
-    if let Some(until) = ends_at {
-        filter = filter.until(until);
-    }
-    let events = if !poll_relays.is_empty() {
-        let added_relays = relay::add_relays(&client, &poll_relays).await;
-        if !added_relays.is_empty() {
-            nostr_client::ensure_relays_ready(&client).await;
-        }
-        let relay_urls: Vec<nostr::types::url::Url> = poll_relays
-            .iter()
-            .filter_map(|r| nostr::types::url::Url::parse(r.as_str()).ok())
-            .collect();
-        let result = if !relay_urls.is_empty() {
-            let targets: Vec<_> = relay_urls
-                .into_iter()
-                .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-                .map(|u| (u, vec![filter.clone()]))
-                .collect();
-            nostr_client::fetch_with_client(
-                &client,
-                nostr_client::FetchTarget::Targeted(targets),
-                nostr_client::FetchProfile::Std,
-            )
-            .await
-            .map_err(|e| format!("Failed to fetch votes from poll relays: {}", e))
-        } else {
-            nostr_client::fetch_with_client(
-                &client,
-                nostr_client::FetchTarget::Auto(vec![filter]),
-                nostr_client::FetchProfile::Std,
-            )
-            .await
-            .map_err(|e| format!("Failed to fetch votes: {}", e))
-        };
-        if !keep_relays {
-            relay::remove_relays(&client, &added_relays).await;
-        }
-        result?
-    } else {
-        nostr_client::ensure_relays_ready(&client).await;
-        nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(vec![filter]),
-            nostr_client::FetchProfile::Std,
-        )
-        .await
-        .map_err(|e| format!("Failed to fetch votes: {}", e))?
-    };
-    Ok(deduplicate_votes(events.into_iter().collect()))
-}
+
+#[cfg(test)]
 fn deduplicate_votes(events: Vec<NostrEvent>) -> Vec<NostrEvent> {
-    let mut map: HashMap<String, NostrEvent> = HashMap::new();
-    for event in events {
-        let key = event.pubkey.to_string();
-        match map.entry(key) {
-            Entry::Vacant(v) => {
-                v.insert(event);
-            }
-            Entry::Occupied(mut o) => {
-                if event.created_at > o.get().created_at {
-                    o.insert(event);
+    subscription_coordinator::deduplicate_poll_votes(events)
+}
+
+fn extract_vote_option_ids(vote_event: &NostrEvent, poll: Option<&Poll>) -> HashSet<String> {
+    let valid_ids: Option<HashSet<&str>> =
+        poll.map(|p| p.options.iter().map(|o| o.id.as_str()).collect());
+    let is_single = poll.is_none_or(|p| matches!(p.r#type, PollType::SingleChoice));
+    let mut picked = HashSet::new();
+    for tag in vote_event.tags.iter() {
+        let Ok(Nip88Tag::PollResponse(option_id)) = Nip88Tag::try_from(tag) else {
+            continue;
+        };
+        if let Some(ref valid) = valid_ids
+            && !valid.contains(option_id.as_str())
+        {
+            continue;
+        }
+        picked.insert(option_id);
+        if is_single && !picked.is_empty() {
+            break;
+        }
+    }
+    picked
+}
+
+fn extract_poll_voters(poll: &Poll, vote_events: &[NostrEvent]) -> Vec<PollVoterEntry> {
+    let valid_ids: HashSet<&str> = poll.options.iter().map(|o| o.id.as_str()).collect();
+    let is_single_choice = matches!(poll.r#type, PollType::SingleChoice);
+    let mut voters = Vec::new();
+    for vote_event in vote_events {
+        if let Some(ends_at) = poll.ends_at
+            && vote_event.created_at > ends_at
+        {
+            continue;
+        }
+        let mut seen_in_event: HashSet<String> = HashSet::new();
+        let mut ordered_picks: Vec<String> = Vec::new();
+        for tag in vote_event.tags.iter() {
+            let Ok(Nip88Tag::PollResponse(option_id)) = Nip88Tag::try_from(tag) else {
+                continue;
+            };
+            if valid_ids.contains(option_id.as_str()) && seen_in_event.insert(option_id.clone()) {
+                ordered_picks.push(option_id);
+                if is_single_choice {
+                    break;
                 }
             }
         }
+        if !ordered_picks.is_empty() {
+            voters.push(PollVoterEntry {
+                pubkey_hex: vote_event.pubkey.to_hex(),
+                option_ids: ordered_picks,
+                sats: None,
+                created_at: vote_event.created_at.as_secs(),
+            });
+        }
     }
-    map.into_values().collect()
+    voters
 }
+
 fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let valid_ids: HashSet<&str> = poll.options.iter().map(|o| o.id.as_str()).collect();
@@ -788,6 +998,11 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
     }
     let is_single_choice = matches!(poll.r#type, PollType::SingleChoice);
     for vote_event in vote_events.iter() {
+        if let Some(ends_at) = poll.ends_at
+            && vote_event.created_at > ends_at
+        {
+            continue;
+        }
         let mut seen_in_event: HashSet<String> = HashSet::new();
         for tag in vote_event.tags.iter() {
             let Ok(Nip88Tag::PollResponse(option_id)) = Nip88Tag::try_from(tag) else {
@@ -796,9 +1011,6 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
             if valid_ids.contains(option_id.as_str())
                 && seen_in_event.insert(option_id.clone())
             {
-                // Lenient handling of multi-vote in single-choice polls: we count the first
-                // response option and silently drop subsequent ones, rather than rejecting
-                // the entire event. This allows tallying partial results from non-conforming clients.
                 if is_single_choice && seen_in_event.len() > 1 {
                     break;
                 }
@@ -807,4 +1019,62 @@ fn calculate_poll_results(poll: &Poll, vote_events: &[NostrEvent]) -> HashMap<St
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+    use nostr::prelude::Timestamp;
+
+    #[test]
+    fn deduplicate_votes_tiebreaks_same_timestamp_by_lowest_event_id() {
+        let voter = Keys::generate();
+        let ts = Timestamp::from(1_700_000_000);
+        let v1 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["opt-a"]))
+            .finalize(&voter)
+            .unwrap();
+        let v2 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["opt-b"]))
+            .finalize(&voter)
+            .unwrap();
+        let expected_id = v1.id.min(v2.id);
+
+        let d1 = deduplicate_votes(vec![v1.clone(), v2.clone()]);
+        let d2 = deduplicate_votes(vec![v2, v1]);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d1[0].id, expected_id);
+        assert_eq!(d2[0].id, expected_id);
+    }
+
+    #[test]
+    fn extract_poll_voters_respects_single_and_multi_choice_rules() {
+        let author = Keys::generate();
+        let voter = Keys::generate();
+        let poll_ev = EventBuilder::new(Kind::Poll, "Pick languages")
+            .tags([
+                Tag::custom("option", ["a", "Rust"]),
+                Tag::custom("option", ["b", "Zig"]),
+                Tag::custom("polltype", ["multiplechoice"]),
+            ])
+            .finalize(&author)
+            .unwrap();
+        let poll = Poll::from_event(&poll_ev).unwrap();
+        let vote = EventBuilder::new(Kind::PollResponse, "")
+            .tags([
+                Tag::custom("response", ["a"]),
+                Tag::custom("response", ["b"]),
+                Tag::custom("response", ["invalid"]),
+            ])
+            .finalize(&voter)
+            .unwrap();
+        let voters = extract_poll_voters(&poll, &[vote]);
+        assert_eq!(voters.len(), 1);
+        assert_eq!(voters[0].option_ids, vec!["a".to_string(), "b".to_string()]);
+    }
 }

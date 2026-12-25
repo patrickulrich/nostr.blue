@@ -15,13 +15,15 @@ pub fn HiddenPostBanner(
     rsx! {
         div { class: "{class}",
             div { class: "flex-1 text-muted-foreground text-sm", "{reason.label()}" }
-            button {
-                class: "px-3 py-1 text-sm text-primary hover:underline",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    on_show.call(());
-                },
-                "Show anyway"
+            if reason.allow_reveal() {
+                button {
+                    class: "px-3 py-1 text-sm text-primary hover:underline",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        on_show.call(());
+                    },
+                    "Show anyway"
+                }
             }
         }
     }

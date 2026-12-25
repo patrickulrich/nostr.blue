@@ -195,7 +195,7 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
     use super::types::{PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt};
 
     let mint_signals: Vec<SignalQuoteRef> = {
-        let store = PENDING_MINT_QUOTES.read();
+        let store = PENDING_MINT_QUOTES.resolve();
         let data = store.data();
         let quotes: Vec<MintQuoteInfo> = data.read().clone();
         quotes
@@ -207,7 +207,7 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
             .collect()
     };
     let melt_signals: Vec<SignalQuoteRef> = {
-        let store = PENDING_MELT_QUOTES.read();
+        let store = PENDING_MELT_QUOTES.resolve();
         let data = store.data();
         let quotes: Vec<MeltQuoteInfo> = data.read().clone();
         quotes
@@ -234,7 +234,8 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
         .collect();
 
     let mut native_txs: Vec<NativeTxRef> = Vec::new();
-    if let Some(repo) = crate::stores::cashu_cdk_bridge::MULTI_WALLET.read().as_ref() {
+    let multi_wallet = crate::stores::cashu_cdk_bridge::MULTI_WALLET.peek().clone();
+    if let Some(repo) = multi_wallet.as_ref() {
         for wallet in repo.get_wallets().await {
             // Pending native rows only — Completed/Failed rows are history.
             match wallet.list_transactions(None).await {

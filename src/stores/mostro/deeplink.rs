@@ -12,6 +12,22 @@ use dioxus::prelude::*;
 /// the root component's `use_effect`.
 pub static PENDING_DEEP_LINK: GlobalSignal<Option<String>> = Signal::global(|| None);
 
+/// Pending user confirmation prompt before switching the active Mostro escrow
+/// daemon from an untrusted `mostro:` deep link.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingDaemonSwitchPrompt {
+    pub order_id: String,
+    pub naddr: String,
+    pub current_pubkey: Option<String>,
+    pub target_pubkey: String,
+    pub target_relays: Vec<String>,
+}
+
+/// Pending Mostro daemon-switch confirmation prompt, rendered by
+/// `MostroDeepLinkHandler` inside a `Modal`. Cleared on logout.
+pub static PENDING_DAEMON_SWITCH_PROMPT: GlobalSignal<Option<PendingDaemonSwitchPrompt>> =
+    Signal::global(|| None);
+
 /// Set a pending deep link target. The root component will navigate
 /// to `P2POrderDetail { order_id }` on the next render.
 pub fn set_pending_deep_link(order_id: String) {
@@ -25,4 +41,31 @@ pub fn take_pending_deep_link() -> Option<String> {
         *PENDING_DEEP_LINK.write() = None;
     }
     pending
+}
+
+/// Queue a daemon-switch confirmation prompt for user approval.
+pub fn set_pending_daemon_switch_prompt(prompt: PendingDaemonSwitchPrompt) {
+    *PENDING_DAEMON_SWITCH_PROMPT.write() = Some(prompt);
+}
+
+/// Clear any pending daemon-switch confirmation prompt.
+pub fn clear_pending_daemon_switch_prompt() {
+    *PENDING_DAEMON_SWITCH_PROMPT.write() = None;
+}
+
+#[cfg(not(feature = "web"))]
+static NATIVE_DEEPLINK_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake the native Mostro deep-link handler after writing `"mostro_pending_deeplink"`.
+#[cfg(not(feature = "web"))]
+#[allow(dead_code)]
+pub fn notify_native_deeplink() {
+    NATIVE_DEEPLINK_NOTIFY.notify_waiters();
+}
+
+/// Suspend until a native Mostro deep-link wake signal arrives (replaces 2s disk polling).
+#[cfg(not(feature = "web"))]
+pub async fn wait_for_native_deeplink_signal() {
+    NATIVE_DEEPLINK_NOTIFY.notified().await;
 }

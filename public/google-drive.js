@@ -20,15 +20,16 @@ window.nostrBlueDrive = {
   BACKUP_SUFFIX: ".bin",
   GIS_URL: "https://accounts.google.com/gsi/client",
   // Hosts allowed to receive the resumable-upload PUT. The session URI
-  // arrives in a response `Location` header, so it is validated against this
-  // list before the (encrypted) backup body is sent anywhere.
-  UPLOAD_HOSTS: ["www.googleapis.com"],
-  UPLOAD_HOST_SUFFIX: ".googleusercontent.com",
+  // arrives in a response `Location` header, so it is validated strictly
+  // against these exact Google Drive API hosts (`D8`).
+  UPLOAD_HOSTS: ["www.googleapis.com", "upload.googleapis.com"],
 
   tokenClient: null,
   _gisLoaded: false,
+  _gisLoadPromise: null,
+  _pendingTokenPromise: null,
 
-  // True only for an https URL on an allowlisted Google host, with no
+  // True only for an https URL on an allowlisted Google API host, with no
   // embedded credentials and no port other than the default.
   _isAllowedUploadUrl(rawUrl) {
     let u;
@@ -40,23 +41,27 @@ window.nostrBlueDrive = {
     if (u.protocol !== "https:") return false;
     if (u.username || u.password) return false;
     if (u.port && u.port !== "443") return false;
-    const host = u.hostname;
-    if (this.UPLOAD_HOSTS.includes(host)) return true;
-    return host.endsWith(this.UPLOAD_HOST_SUFFIX);
+    const host = u.hostname.toLowerCase();
+    return this.UPLOAD_HOSTS.includes(host);
   },
 
   async _loadGIS() {
     if (this._gisLoaded) return;
-    return new Promise((resolve, reject) => {
+    if (this._gisLoadPromise) return this._gisLoadPromise;
+    this._gisLoadPromise = new Promise((resolve, reject) => {
       const script = document.createElement("script");
       script.src = this.GIS_URL;
       script.onload = () => {
         this._gisLoaded = true;
         resolve();
       };
-      script.onerror = () => reject(new Error("Failed to load Google Identity Services"));
+      script.onerror = () => {
+        this._gisLoadPromise = null;
+        reject(new Error("Failed to load Google Identity Services"));
+      };
       document.head.appendChild(script);
     });
+    return this._gisLoadPromise;
   },
 
   async _initTokenClient() {
@@ -66,21 +71,46 @@ window.nostrBlueDrive = {
       client_id: this.CLIENT_ID,
       scope: this.SCOPE,
       callback: "",
+      error_callback: "",
     });
   },
 
   async _getAccessToken() {
-    await this._initTokenClient();
-    return new Promise((resolve, reject) => {
-      this.tokenClient.callback = (resp) => {
-        if (resp.error) {
-          reject(new Error(resp.error));
-          return;
-        }
-        resolve(resp.access_token);
-      };
-      this.tokenClient.requestAccessToken({ prompt: "consent" });
-    });
+    if (this._pendingTokenPromise) {
+      return this._pendingTokenPromise;
+    }
+    const pending = (async () => {
+      await this._initTokenClient();
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        this.tokenClient.callback = (resp) => {
+          if (settled) return;
+          settled = true;
+          if (resp.error) {
+            reject(new Error(resp.error));
+            return;
+          }
+          resolve(resp.access_token);
+        };
+        this.tokenClient.error_callback = (err) => {
+          if (settled) return;
+          settled = true;
+          const msg =
+            (err && (err.message || err.type)) ||
+            "Google sign-in popup closed or failed";
+          reject(new Error(msg));
+        };
+        this.tokenClient.requestAccessToken({ prompt: "consent" });
+      });
+    })();
+    this._pendingTokenPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this._pendingTokenPromise === pending) {
+        this._pendingTokenPromise = null;
+      }
+    }
   },
 
   async signIn() {
@@ -102,13 +132,31 @@ window.nostrBlueDrive = {
 
   async list(accessToken) {
     const query = `name contains '${this.BACKUP_PREFIX}'`;
-    const url = `${this.DRIVE_FILES_URL}?spaces=appDataFolder&q=${encodeURIComponent(query)}&fields=files(id,name,modifiedTime)&pageSize=100`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!resp.ok) throw new Error(`Drive list failed: ${resp.status}`);
-    const data = await resp.json();
-    return (data.files || []).map((f) => ({ fileId: f.id, name: f.name }));
+    const allFiles = [];
+    let pageToken = null;
+    const MAX_PAGES = 20;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let url = `${this.DRIVE_FILES_URL}?spaces=appDataFolder&q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100`;
+      if (pageToken) {
+        url += `&pageToken=${encodeURIComponent(pageToken)}`;
+      }
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!resp.ok) throw new Error(`Drive list failed: ${resp.status}`);
+      const data = await resp.json();
+      for (const f of data.files || []) {
+        allFiles.push({
+          fileId: f.id,
+          name: f.name,
+          modifiedTime: f.modifiedTime || "",
+        });
+      }
+      pageToken = data.nextPageToken || null;
+      if (!pageToken) break;
+    }
+    allFiles.sort((a, b) => (b.modifiedTime || "").localeCompare(a.modifiedTime || ""));
+    return allFiles;
   },
 
   async upload(accessToken, npub, payload) {
@@ -170,12 +218,19 @@ window.nostrBlueDrive = {
       throw new Error(`Drive upload failed: ${resp.status} ${text}`);
     }
 
+    const failedDeletes = [];
     for (const oldId of oldFileIds) {
       try {
         await this._rawDelete(accessToken, oldId);
       } catch (e) {
         console.warn("[nostrBlueDrive] Failed to delete old backup:", e);
+        failedDeletes.push(`${oldId}: ${e && e.message ? e.message : String(e)}`);
       }
+    }
+    if (failedDeletes.length > 0) {
+      throw new Error(
+        `New backup uploaded, but failed to delete ${failedDeletes.length} previous backup(s): ${failedDeletes.join("; ")}`
+      );
     }
   },
 

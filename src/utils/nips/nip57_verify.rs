@@ -39,6 +39,28 @@ pub struct ZapExpectation<'a> {
     pub target_event: Option<&'a EventId>,
     /// The profile the zap request must reference with its `p` tag.
     pub target_pubkey: Option<&'a PublicKey>,
+    /// The set of allowed recipient pubkeys (event author plus any NIP-57
+    /// `zap` split recipients). When `Some`, fails closed if empty or if the
+    /// zap request's `p` tag is not in the slice.
+    pub allowed_recipients: Option<&'a [PublicKey]>,
+    /// The addressable coordinate (`kind:pubkey:d`) the zap request must
+    /// reference with an `a` tag.
+    pub target_coordinate: Option<&'a str>,
+}
+
+/// Compute the deduplicated set of allowed NIP-57 zap recipients for `event`:
+/// always includes `event.pubkey` plus any valid pubkeys declared in NIP-57
+/// `["zap", pubkey, relay, weight]` split tags.
+pub fn allowed_zap_recipients(event: &Event) -> Vec<PublicKey> {
+    let mut recipients = vec![event.pubkey];
+    for split in nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()) {
+        if let Ok(pk) = PublicKey::parse(&split.pubkey_hex)
+            && !recipients.contains(&pk)
+        {
+            recipients.push(pk);
+        }
+    }
+    recipients
 }
 
 /// A receipt that passed every check.
@@ -103,6 +125,7 @@ pub fn zap_request_from_receipt(receipt: &Event) -> Result<Event, ZapError> {
     if receipt.kind != Kind::ZapReceipt {
         return Err(ZapError::NotZapReceipt);
     }
+    receipt.verify().map_err(|_| ZapError::ReceiptSignerMismatch)?;
     let description = tag_content(receipt, "description").ok_or(ZapError::MissingTag("description"))?;
     let request = Event::from_json(description).map_err(|_| ZapError::InvalidZapRequest)?;
     if request.kind != Kind::ZapRequest {
@@ -145,28 +168,71 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
         _ => return Err(ZapError::DescriptionHashMismatch),
     }
 
-    let request_amount: u64 = request
-        .tags
-        .iter()
-        .find(|tag| tag.kind() == "amount")
-        .and_then(|tag| tag.content())
-        .and_then(|amount| amount.parse().ok())
-        .ok_or(ZapError::InvalidZapRequest)?;
-    match invoice.amount_milli_satoshis() {
-        Some(msats) if msats == request_amount => {}
-        _ => return Err(ZapError::AmountMismatch),
+    // Per NIP-57, the bolt11 invoice is the authoritative amount and MUST
+    // specify an amount; the zap request's `amount` tag is optional, and when
+    // present MUST match the invoice amount exactly.
+    let invoice_msats = invoice
+        .amount_milli_satoshis()
+        .filter(|&msats| msats > 0)
+        .ok_or(ZapError::AmountMismatch)?;
+    if let Some(amount_tag) = request.tags.iter().find(|tag| tag.kind() == "amount") {
+        let request_amount: u64 = amount_tag
+            .content()
+            .and_then(|amount| amount.parse().ok())
+            .ok_or(ZapError::InvalidZapRequest)?;
+        if invoice_msats != request_amount {
+            return Err(ZapError::AmountMismatch);
+        }
     }
 
-    if let Some(target) = expected.target_event {
-        if !request.tags.event_ids().any(|id| id == *target) {
+    // Per NIP-57 (`E9`), a zap request MUST target at most one event (`e` tag)
+    // and at most one addressable coordinate (`a` tag); rejecting multi-`e` /
+    // multi-`a` requests prevents a single 1-sat zap from amplifying totals
+    // across dozens of unrelated notes.
+    let mut e_tags = request.tags.event_ids();
+    if let Some(first_e) = e_tags.next()
+        && e_tags.any(|other| other != first_e)
+    {
+        return Err(ZapError::InvalidZapRequest);
+    }
+    let mut a_tags = request
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "a")
+        .filter_map(|tag| tag.content());
+    if let Some(first_a) = a_tags.next()
+        && a_tags.any(|other| other != first_a)
+    {
+        return Err(ZapError::InvalidZapRequest);
+    }
+
+    if let Some(target) = expected.target_event
+        && !request.tags.event_ids().any(|id| id == *target) {
+            return Err(ZapError::TargetMismatch);
+        }
+    if let Some(expected_coord) = expected.target_coordinate {
+        let has_matching_coord = request
+            .tags
+            .iter()
+            .any(|tag| tag.kind() == "a" && tag.content() == Some(expected_coord));
+        if !has_matching_coord {
             return Err(ZapError::TargetMismatch);
         }
     }
-    let recipient = request.tags.public_keys().next().ok_or(ZapError::InvalidZapRequest)?;
-    if let Some(target) = expected.target_pubkey {
-        if recipient != *target {
+    // Per NIP-57, a zap request must name a single unambiguous recipient `p` tag.
+    let mut p_tags = request.tags.public_keys();
+    let recipient = p_tags.next().ok_or(ZapError::InvalidZapRequest)?;
+    if p_tags.any(|other| other != recipient) {
+        return Err(ZapError::InvalidZapRequest);
+    }
+    if let Some(target) = expected.target_pubkey
+        && recipient != *target {
             return Err(ZapError::TargetMismatch);
         }
+    if let Some(allowed) = expected.allowed_recipients
+        && (allowed.is_empty() || !allowed.contains(&recipient))
+    {
+        return Err(ZapError::TargetMismatch);
     }
 
     match cached_lnurl_pubkey(&recipient) {
@@ -181,7 +247,7 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
 
     let anonymous = request.tags.iter().any(|tag| tag.kind() == "anon");
     Ok(VerifiedZap {
-        amount_msats: request_amount,
+        amount_msats: invoice_msats,
         sender: (!anonymous).then_some(request.pubkey),
         recipient,
     })
@@ -347,6 +413,8 @@ mod tests {
         ZapExpectation {
             target_event: Some(&fx.note),
             target_pubkey: Some(&fx.recipient),
+            allowed_recipients: None,
+            target_coordinate: None,
         }
     }
 
@@ -547,6 +615,7 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&other_note),
                     target_pubkey: Some(&fx.recipient),
+                    ..Default::default()
                 }
             )
             .unwrap_err(),
@@ -559,6 +628,42 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&fx.note),
                     target_pubkey: Some(&other_profile),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            ZapError::TargetMismatch
+        );
+        // `allowed_recipients` accepts author/split recipients and fails closed on empty/unrelated.
+        let split_peer = Keys::generate().public_key();
+        assert!(verify_zap_receipt(
+            &fx.receipt,
+            &ZapExpectation {
+                target_event: Some(&fx.note),
+                allowed_recipients: Some(&[split_peer, fx.recipient]),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+        assert_eq!(
+            verify_zap_receipt(
+                &fx.receipt,
+                &ZapExpectation {
+                    target_event: Some(&fx.note),
+                    allowed_recipients: Some(&[other_profile]),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            ZapError::TargetMismatch
+        );
+        assert_eq!(
+            verify_zap_receipt(
+                &fx.receipt,
+                &ZapExpectation {
+                    target_event: Some(&fx.note),
+                    allowed_recipients: Some(&[]),
+                    ..Default::default()
                 }
             )
             .unwrap_err(),
@@ -612,5 +717,70 @@ mod tests {
             recipient: Keys::generate().public_key(),
         };
         assert_eq!(verified.amount_sats(), 3);
+    }
+
+    #[test]
+    fn zap_request_without_amount_tag_uses_invoice_amount() {
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let request = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(vec![
+                Tag::parse(["p", &recipient.public_key().to_hex()]).unwrap(),
+                Tag::parse(["relays", "wss://relay.example"]).unwrap(),
+            ])
+            .finalize(&zapper)
+            .unwrap();
+        let request_json = request.as_json();
+        let bolt11 = invoice(42_000, &request_json, Currency::Bitcoin);
+        let rec = receipt(&provider, &request, Some(bolt11), Some(request_json));
+
+        let verified = verify_zap_receipt(&rec, &ZapExpectation::default()).unwrap();
+        assert_eq!(verified.amount_msats, 42_000);
+        assert_eq!(verified.amount_sats(), 42);
+        clear_seeded();
+    }
+
+    #[test]
+    fn target_coordinate_is_verified_when_expected() {
+        use nostr::nips::nip01::Coordinate;
+
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let coord = Coordinate::new(Kind::LongFormTextNote, recipient.public_key())
+            .identifier("my-article");
+        let coord_str = coord.to_string();
+        let request = zap_request_for_coordinate(&zapper, &recipient.public_key(), &coord, 10_000);
+        let request_json = request.as_json();
+        let bolt11 = invoice(10_000, &request_json, Currency::Bitcoin);
+        let rec = receipt(&provider, &request, Some(bolt11), Some(request_json));
+
+        let ok = verify_zap_receipt(
+            &rec,
+            &ZapExpectation {
+                target_pubkey: Some(&recipient.public_key()),
+                target_coordinate: Some(&coord_str),
+                ..Default::default()
+            },
+        );
+        assert!(ok.is_ok());
+
+        let mismatch = verify_zap_receipt(
+            &rec,
+            &ZapExpectation {
+                target_pubkey: Some(&recipient.public_key()),
+                target_coordinate: Some("30023:0000:other"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(mismatch.unwrap_err(), ZapError::TargetMismatch);
+        clear_seeded();
     }
 }

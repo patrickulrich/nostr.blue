@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus_core::use_drop;
 #[cfg(feature = "web")]
-use gloo_events::EventListener;
+use crate::platform::dom::EventListener;
 
 // Viewport size + readiness are intentionally `GlobalSignal`s (not
 // component-local `use_signal`): the lightbox is unmounted/remounted when the
@@ -96,6 +96,8 @@ fn read_window_viewport_size() -> Option<(f64, f64)> {
 
 #[component]
 pub fn MediaLightbox() -> Element {
+    let overlay = crate::components::overlay::use_overlay(120);
+    crate::components::overlay::use_focus_return(overlay);
     let state = media::LIGHTBOX_STATE.read().clone();
     let mut zoom_level = use_signal(|| 1.0f64);
     let mut pan_offset = use_signal(|| (0.0f64, 0.0f64));
@@ -105,6 +107,9 @@ pub fn MediaLightbox() -> Element {
     let mut pinch_start_distance = use_signal(|| None::<f64>);
     let mut pinch_start_zoom = use_signal(|| 1.0f64);
     let mut image_intrinsic_size = use_signal(|| (1200.0f64, 800.0f64));
+    let mut active_image_src = use_signal(String::new);
+    let mut failover_idx = use_signal(|| 0usize);
+    let mut report_feedback = use_signal(|| None::<String>);
     #[cfg(feature = "web")]
     let mut viewport_resize_listeners = use_signal(|| None::<(EventListener, EventListener)>);
     #[cfg(feature = "web")]
@@ -119,6 +124,9 @@ pub fn MediaLightbox() -> Element {
             swipe_start.set(None);
             pinch_start_distance.set(None);
             image_intrinsic_size.set((1200.0, 800.0));
+            active_image_src.set(String::new());
+            failover_idx.set(0);
+            report_feedback.set(None);
         },
     ));
 
@@ -222,8 +230,10 @@ pub fn MediaLightbox() -> Element {
 
     rsx! {
         div {
-            class: "fixed inset-0 z-[120] bg-black/90 backdrop-blur-sm flex items-center justify-center px-4 pb-4 pt-safe-top",
+            class: "fixed inset-0 bg-black/90 backdrop-blur-sm flex items-center justify-center px-4 pb-4 pt-safe-top",
+            style: "z-index: {overlay.z_index()}",
             onclick: move |_| media::close_lightbox(),
+            crate::components::overlay::OverlayShown { overlay }
             div {
                 class: "relative flex h-full w-full max-w-7xl flex-col items-center justify-center",
                 role: "dialog",
@@ -267,6 +277,59 @@ pub fn MediaLightbox() -> Element {
                         _ => {}
                     }
                 },
+                {
+                    let blossom_sha = current_image
+                        .sha256
+                        .clone()
+                        .or_else(|| {
+                            media::active_media::extract_blossom_sha256_and_ext(&current_image.url)
+                                .map(|(h, _)| h)
+                        });
+                    let origin = url::Url::parse(&current_image.url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization())
+                        .filter(|o| o.starts_with("https://") || o.starts_with("http://"));
+                    if let Some(sha) = blossom_sha
+                        && crate::stores::auth_store::is_authenticated()
+                    {
+                        rsx! {
+                            div { class: "absolute left-0 top-0 z-10 flex items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "rounded-full bg-black/60 px-3 py-1.5 text-xs font-medium text-white/90 hover:bg-black/80 transition cursor-pointer",
+                                    onclick: move |evt: MouseEvent| {
+                                        evt.stop_propagation();
+                                        let sha = sha.clone();
+                                        let targets: Vec<String> = origin.clone().into_iter().collect();
+                                        report_feedback.set(Some("Reporting…".to_string()));
+                                        spawn(async move {
+                                            match media::blossom_store::report_blob_dual(
+                                                &sha,
+                                                nostr::nips::nip56::Report::Other,
+                                                "Reported from media lightbox",
+                                                &targets,
+                                                None,
+                                                None,
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => report_feedback.set(Some("Reported (BUD-09)".to_string())),
+                                                Err(e) => report_feedback.set(Some(format!("Report failed: {e}"))),
+                                            }
+                                        });
+                                    },
+                                    if let Some(msg) = report_feedback.read().as_ref() {
+                                        "{msg}"
+                                    } else {
+                                        "Report Blob"
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
                 button {
                     class: "absolute right-0 top-0 z-10 rounded-full bg-black/60 px-3 py-2 text-xl text-white hover:bg-black/80 transition",
                     onclick: move |evt: MouseEvent| {
@@ -415,8 +478,8 @@ pub fn MediaLightbox() -> Element {
                             let first = touches[0].client_coordinates();
                             let second = touches[1].client_coordinates();
                             let distance = distance_between((first.x, first.y), (second.x, second.y));
-                            if let Some(start_distance) = *pinch_start_distance.read() {
-                                if start_distance > 0.0 {
+                            if let Some(start_distance) = *pinch_start_distance.read()
+                                && start_distance > 0.0 {
                                     let next_zoom =
                                         clamp_zoom(*pinch_start_zoom.read() * (distance / start_distance));
                                     let current_pan = *pan_offset.read();
@@ -434,7 +497,6 @@ pub fn MediaLightbox() -> Element {
                                         pan_offset.set(current_pan);
                                     }
                                 }
-                            }
                         } else if touches.len() == 1 && *zoom_level.read() > 1.0 {
                             evt.stop_propagation();
                             evt.prevent_default();
@@ -488,37 +550,76 @@ pub fn MediaLightbox() -> Element {
                         swipe_start.set(None);
                         pinch_start_distance.set(None);
                     },
-                    img {
-                        key: "lightbox-image-{current_image.url}",
-                        src: "{current_image.url}",
-                        alt: "{current_alt}",
-                        class: "max-h-full max-w-full select-none object-contain transition-transform duration-100 ease-out",
-                        draggable: "false",
-                        style: "{transform}",
-                        onmounted: move |evt| async move {
-                            if let Ok(rect) = evt.data().get_client_rect().await {
-                                if rect.width() > 0.0 && rect.height() > 0.0 {
-                                    image_intrinsic_size.set((rect.width(), rect.height()));
-                                }
+                    {
+                        let effective_src = {
+                            let override_src = active_image_src.read().clone();
+                            if override_src.is_empty() {
+                                current_image.url.clone()
+                            } else {
+                                override_src
                             }
-                            #[cfg(feature = "web")]
-                            {
-                                if let Some(element) = evt.data().downcast::<web_sys::HtmlElement>() {
-                                    update_image_intrinsic_size(element, image_intrinsic_size);
-                                    let element_for_load = element.clone();
-                                    image_load_listener.set(Some(EventListener::new(
-                                        element,
-                                        "load",
-                                        move |_| {
-                                            update_image_intrinsic_size(
-                                                &element_for_load,
-                                                image_intrinsic_size,
-                                            );
-                                        },
-                                    )));
-                                }
+                        };
+                        let img_for_err = current_image.clone();
+                        rsx! {
+                            img {
+                                key: "lightbox-image-{effective_src}",
+                                src: "{effective_src}",
+                                alt: "{current_alt}",
+                                class: "max-h-full max-w-full select-none object-contain transition-transform duration-100 ease-out",
+                                draggable: "false",
+                                style: "{transform}",
+                                onerror: move |_| {
+                                    let sha = img_for_err
+                                        .sha256
+                                        .clone()
+                                        .or_else(|| {
+                                            media::active_media::extract_blossom_sha256_and_ext(
+                                                &img_for_err.url,
+                                            )
+                                            .map(|(h, _)| h)
+                                        });
+                                    let cached = sha
+                                        .as_deref()
+                                        .and_then(media::blossom_uri::cached_url);
+                                    let servers = media::blossom_store::get_servers();
+                                    let candidates = media::active_media::build_blossom_failover_urls(
+                                        &img_for_err.url,
+                                        &img_for_err.fallbacks,
+                                        sha.as_deref(),
+                                        cached.as_deref(),
+                                        &servers,
+                                    );
+                                    let idx = *failover_idx.peek();
+                                    if let Some(next_url) = candidates.get(idx).cloned() {
+                                        failover_idx.set(idx + 1);
+                                        active_image_src.set(next_url);
+                                    }
+                                },
+                                onmounted: move |evt| async move {
+                                    if let Ok(rect) = evt.data().get_client_rect().await
+                                        && rect.width() > 0.0 && rect.height() > 0.0 {
+                                            image_intrinsic_size.set((rect.width(), rect.height()));
+                                        }
+                                    #[cfg(feature = "web")]
+                                    {
+                                        if let Some(element) = evt.data().downcast::<web_sys::HtmlElement>() {
+                                            update_image_intrinsic_size(element, image_intrinsic_size);
+                                            let element_for_load = element.clone();
+                                            image_load_listener.set(Some(EventListener::new(
+                                                element,
+                                                "load",
+                                                move |_| {
+                                                    update_image_intrinsic_size(
+                                                        &element_for_load,
+                                                        image_intrinsic_size,
+                                                    );
+                                                },
+                                            )));
+                                        }
+                                    }
+                                },
                             }
-                        },
+                        }
                     }
                 }
                 div { class: "mt-4 flex flex-col items-center gap-3 text-white",

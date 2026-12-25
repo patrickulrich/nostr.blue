@@ -25,14 +25,15 @@
 //! This module is pure and I/O-free (Phase-1 style): unit-testable without
 //! a client, relay pool, or database.
 
+use crate::feeds::definition::FeedSortOrder;
+use crate::feeds::ordering::{cmp_feed_items, sort_feed_items};
 use crate::feeds::types::FeedItem;
 use nostr::event::EventId;
 use std::collections::HashSet;
 
-/// Default live-item cap for feed surfaces (the common feed cap is 500; we keep
-/// headroom because our pagination model refetches instead of rescanning a
-/// local store).
-pub const DEFAULT_FEED_CAP: usize = 1000;
+/// Default live-item cap for feed surfaces (bounded to 500 so top-accept and
+/// refresh trim aggressively while pagination refetches seamlessly on demand).
+pub const DEFAULT_FEED_CAP: usize = 500;
 
 /// An ordered, deduplicated view of feed items.
 #[derive(Debug, Clone, Default)]
@@ -72,16 +73,14 @@ impl FeedList {
     }
 
     /// The ordered items, newest first.
-    pub fn items(&self) -> &[FeedItem] {
+    #[cfg(test)]
+    fn items(&self) -> &[FeedItem] {
         &self.items
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     /// The gap-proof backward pagination cursor for the current contents
@@ -95,34 +94,62 @@ impl FeedList {
         crate::utils::pagination::safe_cursor_from_timestamps(&timestamps)
     }
 
-    /// Incrementally merge a batch into the list, returning the items that
-    /// actually landed (in insertion order, newest-first after the internal
-    /// sort). See [`FeedList::insert_batch`] for the semantics.
-    pub fn insert_batch_returning(&mut self, batch: Vec<FeedItem>) -> Vec<FeedItem> {
-        // Filter to genuinely-new items first (also dedups within the batch).
+    /// Incrementally merge a batch into the list, returning `(landed, existing_mutated)`.
+    ///
+    /// Duplicate reposts of the same underlying note from distinct reposters are
+    /// bundled into a single `FeedItem::Composite` row (`existing_mutated = true`)
+    /// instead of being dropped.
+    pub fn insert_batch_with_mutation(&mut self, batch: Vec<FeedItem>) -> (Vec<FeedItem>, bool) {
         let mut landed: Vec<FeedItem> = Vec::with_capacity(batch.len());
-        let mut batch_seen = HashSet::new();
+        let mut batch_index: std::collections::HashMap<EventId, usize> =
+            std::collections::HashMap::new();
+        let mut existing_mutated = false;
+
         for item in batch {
             let id = item.event().id;
-            if self.seen.contains(&id) || !batch_seen.insert(id) {
+            if self.seen.contains(&id) {
+                // Bundle additional reposts onto an already-present Repost / Composite item.
+                if let FeedItem::Repost {
+                    reposted_by,
+                    repost_timestamp,
+                    ..
+                } = item
+                    && let Some(existing) = self.items.iter_mut().find(|e| e.event().id == id)
+                        && existing.merge_repost(reposted_by, repost_timestamp) {
+                            existing_mutated = true;
+                        }
                 continue;
             }
+            if let Some(&idx) = batch_index.get(&id) {
+                if let FeedItem::Repost {
+                    reposted_by,
+                    repost_timestamp,
+                    ..
+                } = item
+                {
+                    landed[idx].merge_repost(reposted_by, repost_timestamp);
+                }
+                continue;
+            }
+            batch_index.insert(id, landed.len());
             landed.push(item);
         }
+        if existing_mutated {
+            sort_feed_items(&mut self.items);
+        }
         if landed.is_empty() {
-            return landed;
+            return (landed, existing_mutated);
         }
         for item in &landed {
             self.seen.insert(item.event().id);
         }
-        landed.sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
+        sort_feed_items(&mut landed);
         // The merge consumes the landed items; clone them for the return
         // value (bounded by batch size — callers use it for prefetch/count
         // bookkeeping and would clone anyway).
         let landed_ret = landed.clone();
-        // Merge-insert two newest-first sequences in O(n + m) — no re-sort
-        // of the surviving prefix, no re-ordering of untouched items, and
-        // (via the peekable iterators) no deep clones of moved items.
+        // Merge-insert two newest-first sequences in O(n + m) using deterministic
+        // `(desc sort_timestamp, asc event_id)` tiebreaking.
         let old = std::mem::take(&mut self.items);
         let mut old_iter = old.into_iter().peekable();
         let mut new_iter = landed.into_iter().peekable();
@@ -130,7 +157,7 @@ impl FeedList {
         loop {
             match (old_iter.peek(), new_iter.peek()) {
                 (Some(o), Some(n)) => {
-                    if o.sort_timestamp() >= n.sort_timestamp() {
+                    if cmp_feed_items(o, n) != std::cmp::Ordering::Greater {
                         merged.push(old_iter.next().unwrap());
                     } else {
                         merged.push(new_iter.next().unwrap());
@@ -142,7 +169,28 @@ impl FeedList {
             }
         }
         self.items = merged;
-        landed_ret
+        (landed_ret, existing_mutated)
+    }
+
+    /// Merge a batch while honoring `sort_order` (preserving
+    /// [`FeedSortOrder::Engagement`] instead of clobbering it chronologically).
+    pub fn insert_batch_with_sort(
+        &mut self,
+        batch: Vec<FeedItem>,
+        sort_order: FeedSortOrder,
+    ) -> (Vec<FeedItem>, bool) {
+        let (landed, mutated) = self.insert_batch_with_mutation(batch);
+        if sort_order == FeedSortOrder::Engagement && (!landed.is_empty() || mutated) {
+            crate::feeds::planner::sort_custom_feed_items(&mut self.items, sort_order);
+        }
+        (landed, mutated)
+    }
+
+    /// Incrementally merge a batch into the list, returning the items that
+    /// actually landed (in insertion order, newest-first after the internal
+    /// sort).
+    pub fn insert_batch_returning(&mut self, batch: Vec<FeedItem>) -> Vec<FeedItem> {
+        self.insert_batch_with_mutation(batch).0
     }
 
     /// Incrementally merge a batch into the list.
@@ -172,6 +220,7 @@ impl FeedList {
     }
 
     /// Oldest item's sort timestamp (the pre-trim pagination `until`).
+    #[cfg(test)]
     pub fn oldest_timestamp(&self) -> Option<u64> {
         self.items.last().map(|item| item.sort_timestamp().as_secs())
     }
@@ -222,7 +271,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .expect("signed test note");
-        FeedItem::OriginalPost(event)
+        FeedItem::original(event)
     }
 
     fn repost_at(secs: u64, original: &FeedItem) -> FeedItem {
@@ -235,11 +284,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .expect("signed repost");
-        FeedItem::Repost {
-            original: event.clone(),
-            reposted_by: repost.pubkey,
-            repost_timestamp: repost.created_at,
-        }
+        FeedItem::repost(event.clone(), repost.pubkey, repost.created_at)
     }
 
     fn stamps(list: &FeedList) -> Vec<u64> {
@@ -261,7 +306,7 @@ mod tests {
     }
 
     fn item_from(event: &nostr::event::Event) -> FeedItem {
-        FeedItem::OriginalPost(event.clone())
+        FeedItem::original(event.clone())
     }
 
     fn event_at(secs: u64, content: &str) -> nostr::event::Event {
@@ -405,5 +450,33 @@ mod tests {
             300,
             "repost must partition by its own timestamp"
         );
+    }
+
+    #[test]
+    fn multiple_reposts_of_same_note_bundle_into_composite_cluster() {
+        let original = post(100, "viral note");
+        let r1 = repost_at(200, &original);
+        let r2 = repost_at(350, &original);
+        let r3 = repost_at(275, &original);
+
+        let mut list = FeedList::new();
+        assert_eq!(list.insert_batch(vec![r1, r2]), 1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.items()[0].repost_others_count(), 1);
+        assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
+
+        // A third distinct reposter arriving in a later batch merges into the existing item
+        // and sets `existing_mutated = true` even though `landed` is empty.
+        let (landed, mutated) = list.insert_batch_with_mutation(vec![r3.clone()]);
+        assert!(landed.is_empty());
+        assert!(mutated);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.items()[0].repost_others_count(), 2);
+        assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
+
+        // Re-inserting an already-seen reposter does NOT mutate the list.
+        let (landed_dup, mutated_dup) = list.insert_batch_with_mutation(vec![r3]);
+        assert!(landed_dup.is_empty());
+        assert!(!mutated_dup);
     }
 }

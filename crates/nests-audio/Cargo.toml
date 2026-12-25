@@ -1,0 +1,34 @@
+[package]
+name = "nostrblue-nests-audio"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Native MoQ/WebTransport/Opus/cpal live audio engine for NIP-53 Nests in nostr.blue"
+license = "MIT"
+
+[features]
+default = []
+native = [
+    "dep:cpal",
+    "dep:log",
+    "dep:moq-lite",
+    "dep:opus",
+    "dep:tokio",
+    "dep:universal-time",
+    "dep:url",
+    "dep:web-transport-quinn",
+]
+
+[dependencies]
+cpal = { version = "0.15", optional = true }
+log = { workspace = true, optional = true }
+moq-lite = { version = "0.16", optional = true }
+opus = { version = "0.4", optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"], optional = true }
+universal-time = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+# Ring-only TLS provider: default features pull aws-lc-rs which, unified with
+# the ring features used everywhere else (reqwest, cdk, tokio-rustls), leaves
+# rustls with two CryptoProviders and panics at first TLS use (issue #381).
+web-transport-quinn = { version = "0.11", default-features = false, features = ["ring"], optional = true }

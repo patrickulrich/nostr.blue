@@ -1,11 +1,9 @@
 use crate::stores::nostr_client::{self, PublishResult};
 use crate::stores::profiles;
-use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap_to};
+use crate::services::aggregation::{prime_zap_recipient_pubkeys, verified_zap_to};
 use crate::utils::nips::nip57_verify::{VerifiedZap, ZapError};
 use ::url::Url;
-use chrono::{DateTime, Utc};
 use nostr_sdk::prelude::*;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -73,7 +71,7 @@ pub fn project_author_hex() -> Result<String, String> {
 }
 
 fn now_ts() -> u64 {
-    Utc::now().timestamp().max(0) as u64
+    crate::platform::timestamp::now_secs()
 }
 
 fn parse_u64_tag(event: &Event, name: &str) -> Option<u64> {
@@ -161,7 +159,7 @@ async fn fetch_zap_goal_events_paginated(
     let mut previous_oldest_created_at = None;
 
     loop {
-        let page = nostr_client::fetch_events_aggregated(filter.clone().limit(batch_size), timeout)
+        let page = nostr_client::fetch_events_db_merge(filter.clone().limit(batch_size), timeout)
             .await?;
         if page.is_empty() {
             break;
@@ -195,24 +193,83 @@ async fn fetch_zap_goal_events_paginated(
             break;
         }
         previous_oldest_created_at = Some(oldest_created_at);
-        filter = filter.until(Timestamp::from(oldest_created_at));
+        filter = filter.until(Timestamp::from(oldest_created_at.saturating_sub(1)));
     }
 
     Ok(events)
 }
 
 const SAFETY_MAX_RECEIPTS: usize = 5_000;
+const SAFETY_MAX_RECEIPT_PAGES: usize = 20;
 
-async fn fetch_zap_receipts_paginated(goal_event_id: EventId) -> Result<Vec<Event>, String> {
+async fn fetch_zap_receipts_paginated(
+    goal_event_id: EventId,
+    goal_author: &PublicKey,
+    goal_relays: &[String],
+) -> Result<Vec<Event>, String> {
     let timeout = Duration::from_secs(10);
     let mut filter = Filter::new().kind(Kind::ZapReceipt).event(goal_event_id);
-    let mut receipts = Vec::new();
+    let mut verified_receipts = Vec::new();
     let mut seen = HashSet::new();
     let mut previous_oldest_created_at = None;
 
-    loop {
-        let page =
-            nostr_client::fetch_events_aggregated(filter.clone().limit(500), timeout).await?;
+    // Connect ephemeral goal relays (NIP-75 `relays` tag) so zaps published to goal-specific
+    // relays are included alongside local DB + connected READ relays.
+    let eph_guard = if !goal_relays.is_empty()
+        && let Some(client) = nostr_client::get_client()
+    {
+        Some((
+            client.clone(),
+            crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, goal_relays)
+                .await,
+        ))
+    } else {
+        None
+    };
+
+    let target_relay_urls: Vec<RelayUrl> = eph_guard
+        .as_ref()
+        .map(|(_, guard)| {
+            guard
+                .connected
+                .iter()
+                .filter_map(|u| RelayUrl::parse(u).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for _page_num in 0..SAFETY_MAX_RECEIPT_PAGES {
+        let page_filter = filter.clone().limit(500);
+        let db_and_read = nostr_client::fetch_events_db_merge(page_filter.clone(), timeout);
+        let goal_relay_fut = async {
+            if target_relay_urls.is_empty() {
+                return Vec::new();
+            }
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = target_relay_urls
+                .iter()
+                .cloned()
+                .map(|url| (url, vec![page_filter.clone()]))
+                .collect();
+            nostr_client::fetch(
+                nostr_client::FetchTarget::Targeted(targets),
+                nostr_client::FetchProfile::Std,
+            )
+            .await
+            .unwrap_or_default()
+        };
+
+        let (read_res, goal_events) = futures::future::join(db_and_read, goal_relay_fut).await;
+        let mut page = match read_res {
+            Ok(ev) => ev,
+            Err(e) if goal_events.is_empty() => {
+                if let Some((_, guard)) = eph_guard {
+                    guard.cleanup().await;
+                }
+                return Err(e);
+            }
+            Err(_) => Vec::new(),
+        };
+        page.extend(goal_events);
         if page.is_empty() {
             break;
         }
@@ -223,15 +280,19 @@ async fn fetch_zap_receipts_paginated(goal_event_id: EventId) -> Result<Vec<Even
             if !seen.insert(receipt.id) {
                 continue;
             }
-            if receipts.len() >= SAFETY_MAX_RECEIPTS {
+            if verified_receipts.len() >= SAFETY_MAX_RECEIPTS {
                 break;
             }
-            if receipt.verify().is_ok() {
-                receipts.push(receipt);
+            // Verify signature + NIP-57 `nostrPubkey` & goal binding BEFORE counting toward cap
+            // so unverified forged zap-receipt spam cannot exhaust `SAFETY_MAX_RECEIPTS`.
+            if receipt.verify().is_ok()
+                && verify_goal_receipt(&receipt, &goal_event_id, goal_author).is_ok()
+            {
+                verified_receipts.push(receipt);
             }
         }
 
-        if receipts.len() >= SAFETY_MAX_RECEIPTS {
+        if verified_receipts.len() >= SAFETY_MAX_RECEIPTS {
             break;
         }
 
@@ -245,10 +306,14 @@ async fn fetch_zap_receipts_paginated(goal_event_id: EventId) -> Result<Vec<Even
             break;
         }
         previous_oldest_created_at = Some(oldest_created_at);
-        filter = filter.until(Timestamp::from(oldest_created_at));
+        filter = filter.until(Timestamp::from(oldest_created_at.saturating_sub(1)));
     }
 
-    Ok(receipts)
+    if let Some((_, guard)) = eph_guard {
+        guard.cleanup().await;
+    }
+
+    Ok(verified_receipts)
 }
 
 pub fn parse_goal_event(event: &Event) -> Option<ZapGoal> {
@@ -279,8 +344,10 @@ pub fn parse_goal_event(event: &Event) -> Option<ZapGoal> {
         amount_msats,
         relays,
         summary: parse_string_tag(event, "summary"),
-        image: parse_string_tag(event, "image"),
-        url: parse_string_tag(event, "r"),
+        image: parse_string_tag(event, "image")
+            .filter(|u| crate::utils::validation::is_valid_http_url(u)),
+        url: parse_string_tag(event, "r")
+            .filter(|u| crate::utils::validation::is_valid_http_url(u)),
         content: event.content.clone(),
         created_at: event.created_at.as_secs(),
         closed_at,
@@ -390,33 +457,18 @@ pub fn dedupe_goals(goals: &mut Vec<ZapGoal>) {
     goals.retain(|goal| seen.insert(goal.event_id.clone()));
 }
 
-fn parse_description_json(event: &Event) -> Option<Value> {
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first().map(|value| value.as_str()) == Some("description") {
-            serde_json::from_str::<Value>(slice.get(1)?.as_str()).ok()
-        } else {
-            None
-        }
-    })
-}
-
 fn msats_to_sats(amount_msats: u64) -> Option<u64> {
     (amount_msats > 0 && amount_msats.is_multiple_of(1000)).then_some(amount_msats / 1000)
 }
 
 fn extract_zap_comment(event: &Event) -> Option<String> {
-    parse_description_json(event)?
-        .get("content")
-        .and_then(|value| value.as_str())
-        .and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
+    let request = crate::utils::nips::nip57_verify::zap_request_from_receipt(event).ok()?;
+    let trimmed = request.content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Verify a zap receipt against the goal it claims to fund.
@@ -438,12 +490,13 @@ fn verify_goal_receipt(
 pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, String> {
     let goal_event_id = EventId::parse(&goal.event_id)
         .map_err(|e| format!("Invalid goal event id {}: {e}", goal.event_id))?;
-    let receipts = fetch_zap_receipts_paginated(goal_event_id).await?;
-    // Receipts can only be verified once their recipients' LNURL provider
-    // keys are known: resolve them before counting.
-    prime_zap_recipient_keys(&receipts).await;
     let goal_author = PublicKey::parse(&goal.author_pubkey)
         .map_err(|e| format!("Invalid goal author {}: {e}", goal.author_pubkey))?;
+    // Receipts can only be verified once the goal author's LNURL provider
+    // key is known: resolve it BEFORE paginating so unverified spam cannot
+    // exhaust `SAFETY_MAX_RECEIPTS`.
+    prime_zap_recipient_pubkeys(&[goal_author]).await;
+    let receipts = fetch_zap_receipts_paginated(goal_event_id, &goal_author, &goal.relays).await?;
 
     let mut total_sats = 0u64;
     let mut contributors: HashMap<String, ZapGoalContributor> = HashMap::new();
@@ -589,15 +642,19 @@ pub async fn publish_zap_goal_tracked(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        builder = builder.tag(Tag::custom("image",
-            vec![image.to_string()],
-        ));
+        if !crate::utils::validation::is_valid_http_url(image) {
+            return Err("Image URL must be a valid http(s) URL".to_string());
+        }
+        builder = builder.tag(Tag::custom("image", vec![image.to_string()]));
     }
     if let Some(url) = url
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
+        if !crate::utils::validation::is_valid_http_url(url) {
+            return Err("Goal URL must be a valid http(s) URL".to_string());
+        }
         builder = builder.tag(Tag::custom("r", vec![url.to_string()]));
     }
     if let Some(closed_at) = closed_at {
@@ -638,7 +695,7 @@ pub fn format_time_remaining(closed_at: Option<u64>) -> String {
 
 pub fn format_goal_date(timestamp: u64) -> String {
     let timestamp = timestamp.min(253_402_300_799);
-    DateTime::<Utc>::from_timestamp(timestamp as i64, 0)
+    chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp as i64, 0)
         .map(|date| date.format("%b %-d, %Y").to_string())
         .unwrap_or_else(|| "Unknown date".to_string())
 }

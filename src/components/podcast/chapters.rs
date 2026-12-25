@@ -28,10 +28,37 @@ pub struct PodcastChaptersProps {
 /// Podcast chapters display component
 #[component]
 pub fn PodcastChapters(props: PodcastChaptersProps) -> Element {
-    let chapters_url = props.chapters_url.clone();
+    let mut url_sig = use_signal(|| props.chapters_url.clone());
+    if *url_sig.peek() != props.chapters_url {
+        url_sig.set(props.chapters_url.clone());
+    }
     let chapters = use_resource(move || {
-        let url = chapters_url.clone();
-        async move { fetch_chapters_proxied(&url).await }
+        let url = url_sig();
+        async move {
+            #[cfg(feature = "native")]
+            {
+                let cached_id = {
+                    let state = crate::stores::downloads::store::DOWNLOADS.peek();
+                    state.items.iter().find_map(|item| {
+                        if item.track.chapters_url.as_deref() == Some(url.as_str()) {
+                            Some(item.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(tid) = cached_id
+                    && let Ok(Some(bundle)) =
+                        crate::stores::downloads::db::get_offline_bundle(&tid).await
+                    && let Some(raw_json) = bundle.chapters_json
+                    && let Ok(parsed) =
+                        serde_json::from_str::<crate::utils::podcast::ChaptersFile>(&raw_json)
+                {
+                    return Ok(parsed);
+                }
+            }
+            fetch_chapters_proxied(&url).await
+        }
     });
     let chapters_read = chapters.read();
     match &*chapters_read {
@@ -180,7 +207,9 @@ fn ChapterItem(props: ChapterItemProps) -> Element {
             }
             div { class: "text-xs text-muted-foreground shrink-0 font-mono", "{timestamp}" }
             if props.is_current {
-                div { class: "text-primary", dangerous_inner_html: icons::PLAY }
+                div { class: "text-primary",
+                    icons::PlayIcon { class: "w-5 h-5" }
+                }
             }
         }
     }
@@ -204,78 +233,4 @@ pub fn ChapterListSkeleton() -> Element {
             }
         }
     }
-}
-/// Inline chapter progress indicator for the player
-#[component]
-pub fn ChapterProgressIndicator(
-    chapters: Vec<Chapter>,
-    current_time: f64,
-    total_duration: f64,
-) -> Element {
-    let visible_chapters: Vec<_> = chapters
-        .iter()
-        .filter(|ch| ch.toc.unwrap_or(true))
-        .collect();
-    if visible_chapters.is_empty() {
-        return rsx! {};
-    }
-    let current_chapter_idx = find_current_chapter(&visible_chapters, current_time);
-    rsx! {
-        div { class: "relative w-full h-1 bg-muted rounded-full overflow-hidden",
-            for (idx , chapter) in visible_chapters.iter().enumerate() {
-                {
-                    let position = if total_duration > 0.0 {
-                        (chapter.start_time / total_duration * 100.0).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    let is_current = Some(idx) == current_chapter_idx;
-                    rsx! {
-                        div {
-                            key: "{idx}",
-                            class: if is_current { "absolute w-1 h-2 bg-primary -top-0.5 transform -translate-x-1/2" } else { "absolute w-0.5 h-1.5 bg-muted-foreground/50 -top-0.25 transform -translate-x-1/2" },
-                            style: "left: {position}%",
-                            title: "{chapter.title.as_deref().unwrap_or(\"Chapter\")}",
-                        }
-                    }
-                }
-            }
-            {
-                let progress_width = if total_duration > 0.0 {
-                    (current_time / total_duration * 100.0).min(100.0)
-                } else {
-                    0.0
-                };
-                rsx! {
-                    div {
-                        class: "absolute left-0 top-0 h-full bg-primary rounded-full",
-                        style: "width: {progress_width}%",
-                    }
-                }
-            }
-        }
-    }
-}
-/// Mini chapter display for the player (shows current chapter name)
-#[component]
-pub fn CurrentChapterDisplay(chapters: Vec<Chapter>, current_time: f64) -> Element {
-    let visible_chapters: Vec<_> = chapters
-        .iter()
-        .filter(|ch| ch.toc.unwrap_or(true))
-        .collect();
-    if let Some(idx) = find_current_chapter(&visible_chapters, current_time) {
-        if let Some(chapter) = visible_chapters.get(idx) {
-            let title = chapter.title.as_deref().unwrap_or("Untitled");
-            return rsx! {
-                div { class: "flex items-center gap-2 text-xs text-muted-foreground truncate",
-                    span {
-                        class: "text-primary",
-                        dangerous_inner_html: icons::MUSIC_NOTE,
-                    }
-                    span { class: "truncate", "{title}" }
-                }
-            };
-        }
-    }
-    rsx! {}
 }

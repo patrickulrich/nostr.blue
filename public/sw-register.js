@@ -11,6 +11,7 @@ if ('serviceWorker' in navigator) {
         });
     } else {
         window.addEventListener('load', () => {
+            const hadController = Boolean(navigator.serviceWorker.controller);
             navigator.serviceWorker.register('/sw.js')
                 .then(reg => {
                     console.log('[PWA] Service Worker registered:', reg.scope);
@@ -39,8 +40,12 @@ if ('serviceWorker' in navigator) {
                 })
                 .catch(err => console.error('[PWA] Service Worker registration failed:', err));
 
-            // Auto-reload when new service worker takes control
+            // Reload only when an existing controller is replaced by an updated SW
+            // (never on first visit when controller transitions from null -> active).
+            let reloading = false;
             navigator.serviceWorker.addEventListener('controllerchange', () => {
+                if (!hadController || reloading) return;
+                reloading = true;
                 console.log('[PWA] Controller changed, reloading for update...');
                 window.location.reload();
             });

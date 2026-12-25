@@ -43,6 +43,7 @@ impl<T> FeedPage<T> {
     }
 
     /// A page of a feed that ends at its first empty page.
+    #[cfg(test)]
     pub fn until_empty(items: Vec<T>, after: impl Fn(&T) -> u64) -> Self {
         Self::ending_at(items, after, None)
     }
@@ -140,7 +141,7 @@ pub enum PagingMode {
     Sentinel,
     /// Load subsequent pages only when the page calls `feed.load_more`; keeps
     /// scroll observers and polling inactive.
-    #[allow(dead_code)]
+    #[cfg(test)]
     Manual,
 }
 
@@ -166,7 +167,6 @@ pub struct PaginatedFeed<T: 'static> {
     /// Load the first page again.
     pub refresh: Callback<()>,
     /// Load the next page (used by manual paging buttons or sentinel triggers).
-    #[allow(dead_code)]
     pub load_more: Callback<()>,
     /// Clear `load_more_error` and retry loading the failed page at the same cursor.
     pub retry_load_more: Callback<()>,
@@ -233,6 +233,63 @@ where
     Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
     K: Fn(&T) -> Q + Copy + 'static,
 {
+    use_paginated_feed_inner(
+        params,
+        ready,
+        None::<fn(P) -> std::future::Ready<Vec<T>>>,
+        fetch,
+        key,
+        mode,
+    )
+}
+
+/// Like [`use_paginated_feed_with_mode`], additionally accepting a fast
+/// offline-first `read_local_cache` phase that paints locally cached items as
+/// soon as `CLIENT_INITIALIZED` is true — even while `USER_RELAYS_APPLIED` is
+/// still settling on cold boot — without setting `settled = true` or flashing
+/// an empty state before the network phase runs.
+#[allow(dead_code)]
+pub fn use_paginated_feed_with_local_cache<T, Q, P, RF, C, CFut, F, Fut, K>(
+    params: P,
+    ready: RF,
+    read_local_cache: C,
+    fetch: F,
+    key: K,
+    mode: PagingMode,
+) -> PaginatedFeed<T>
+where
+    T: Clone + PartialEq + 'static,
+    Q: std::hash::Hash + Eq + 'static,
+    P: PartialEq + Clone + 'static,
+    RF: Fn() -> bool + Copy + 'static,
+    C: Fn(P) -> CFut + Clone + 'static,
+    CFut: Future<Output = Vec<T>> + 'static,
+    F: Fn(P, Option<u64>, Paint<T>) -> Fut + Clone + 'static,
+    Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
+    K: Fn(&T) -> Q + Copy + 'static,
+{
+    use_paginated_feed_inner(params, ready, Some(read_local_cache), fetch, key, mode)
+}
+
+fn use_paginated_feed_inner<T, Q, P, RF, C, CFut, F, Fut, K>(
+    params: P,
+    ready: RF,
+    read_local_cache: Option<C>,
+    fetch: F,
+    key: K,
+    mode: PagingMode,
+) -> PaginatedFeed<T>
+where
+    T: Clone + PartialEq + 'static,
+    Q: std::hash::Hash + Eq + 'static,
+    P: PartialEq + Clone + 'static,
+    RF: Fn() -> bool + Copy + 'static,
+    C: Fn(P) -> CFut + Clone + 'static,
+    CFut: Future<Output = Vec<T>> + 'static,
+    F: Fn(P, Option<u64>, Paint<T>) -> Fut + Clone + 'static,
+    Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
+    K: Fn(&T) -> Q + Copy + 'static,
+{
     let items = use_signal(Vec::<T>::new);
     let loading = use_signal(|| false);
     let loading_more = use_signal(|| false);
@@ -247,10 +304,13 @@ where
     // What the first page on screen was loaded for: its parameters, the
     // refresh stamp, the signed-in account, and the client generation.
     let loaded_for = use_signal(|| Option::<(P, u64, String, u64)>::None);
+    let cache_painted_for = use_signal(|| Option::<(P, String, u64)>::None);
 
-    // Tracked reads for the canonical readiness triple-gate, account, and
-    // client rebuilds (`rebuild_client` increments `CLIENT_GENERATION` before
-    // swapping `NOSTR_CLIENT`).
+    // Tracked reads for the local-cache gate (`CLIENT_INITIALIZED && ready()`)
+    // and the canonical network readiness triple-gate (`USER_RELAYS_APPLIED`).
+    let local_ready_memo = use_memo(move || {
+        ready() && *nostr_client::CLIENT_INITIALIZED.read()
+    });
     let ready_memo = use_memo(move || {
         let extra_ready = ready();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -269,6 +329,7 @@ where
                 && !has_signer)
             && !(has_signer && !relays_applied)
     });
+    let local_ready = *local_ready_memo.read();
     let canonical_ready = *ready_memo.read();
     let account = auth_store::AUTH_STATE
         .read()
@@ -280,13 +341,14 @@ where
     let refreshed = refresh_request.track();
     let fetch_first = fetch.clone();
     use_effect(use_reactive(
-        (&params, &canonical_ready, &refreshed, &account, &client_gen),
-        move |(params, canonical_ready, refreshed, account, client_gen)| {
+        (&params, &local_ready, &canonical_ready, &refreshed, &account, &client_gen),
+        move |(params, local_ready, canonical_ready, refreshed, account, client_gen)| {
             // Written through copies: this closure runs again.
             let (mut items_sig, mut loaded_for, mut loading, mut loading_more, mut settled_sig) =
                 (items, loaded_for, loading, loading_more, settled);
             let (mut error, mut load_more_error, mut has_more, mut next) =
                 (error, load_more_error, has_more, next);
+            let mut cache_painted_for = cache_painted_for;
 
             let prev = loaded_for.peek().clone();
             let account_changed = prev
@@ -304,11 +366,29 @@ where
                 has_more.set(true);
                 next.set(None);
                 loaded_for.set(None);
+                cache_painted_for.set(None);
                 request.bump();
                 list_generation.bump();
             }
 
             if !canonical_ready {
+                if local_ready
+                    && let Some(ref read_cache) = read_local_cache
+                    && cache_painted_for.peek().as_ref()
+                        != Some(&(params.clone(), account.clone(), client_gen))
+                {
+                    cache_painted_for.set(Some((params.clone(), account.clone(), client_gen)));
+                    loading.set(true);
+                    let current = request.bump();
+                    let read_cache = read_cache.clone();
+                    let mut items = items_sig;
+                    spawn(async move {
+                        let cached_items = read_cache(params).await;
+                        if !request.is_stale(current) && !cached_items.is_empty() {
+                            items.set(cached_items);
+                        }
+                    });
+                }
                 return;
             }
             if prev.as_ref() == Some(&(params.clone(), refreshed, account.clone(), client_gen)) {

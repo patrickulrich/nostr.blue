@@ -9,7 +9,6 @@ use crate::hooks::use_profile_typeahead::{
 };
 use crate::services::content_search::{search_articles, search_text_notes, ContentSearchResult};
 use crate::services::profile_search::ProfileSearchResult;
-use crate::stores::profiles::PROFILE_CACHE;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
 use dioxus_core::Task;
@@ -19,19 +18,6 @@ use nostr_sdk::prelude::*;
 pub struct MentionSelection {
     /// The nostr: URI to insert (e.g., "nostr:npub1...")
     pub uri: String,
-    /// Display text (for preview purposes) - kept for future mention preview feature
-    #[allow(dead_code)]
-    pub display_text: String,
-    /// Type of mention - kept for future mention type differentiation in UI
-    #[allow(dead_code)]
-    pub mention_type: MentionType,
-}
-/// Type of Nostr mention
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MentionType {
-    User,
-    Note,
-    Article,
 }
 /// Tab selection for the dialog
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -177,12 +163,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| profile.pubkey.to_hex());
         let uri = format!("nostr:{}", npub);
-        let display_text = profile.get_display_name();
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text,
-            mention_type: MentionType::User,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let mut handle_note_select = move |result: ContentSearchResult| {
@@ -191,17 +172,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| result.event.id.to_hex());
         let uri = format!("nostr:{}", nevent);
-        let truncated: String = result.event.content.chars().take(50).collect();
-        let display_text = if result.event.content.chars().count() > 50 {
-            format!("{truncated}...")
-        } else {
-            truncated
-        };
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text,
-            mention_type: MentionType::Note,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let mut handle_article_select = move |result: ContentSearchResult| {
@@ -219,19 +190,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| result.event.id.to_hex());
         let uri = format!("nostr:{}", naddr);
-        let title = result
-            .event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "title")
-            .and_then(|t| t.content())
-            .map(String::from)
-            .unwrap_or_else(|| "Untitled".to_string());
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text: title,
-            mention_type: MentionType::Article,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let close_modal = move |_| {
@@ -308,7 +267,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
                             }
                         }
                     }
-                    div { class: "flex-1 overflow-y-auto",
+                    div { class: "flex-1 overflow-y-auto scrollbar-styled",
                         match *active_tab.read() {
                             MentionTab::Users => {
                                 let results = &user_results;
@@ -489,9 +448,7 @@ struct NoteResultRowProps {
 fn NoteResultRow(props: NoteResultRowProps) -> Element {
     let author_name = {
         let pubkey_hex = props.result.event.pubkey.to_hex();
-        let cache = PROFILE_CACHE.read();
-        cache
-            .peek(&pubkey_hex)
+        crate::stores::profiles::get_cached_profile_tracked(&pubkey_hex)
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| format!("{}...", &pubkey_hex[..8]))
     };
@@ -547,9 +504,7 @@ fn ArticleResultRow(props: ArticleResultRowProps) -> Element {
         .map(String::from);
     let author_name = {
         let pubkey_hex = props.result.event.pubkey.to_hex();
-        let cache = PROFILE_CACHE.read();
-        cache
-            .peek(&pubkey_hex)
+        crate::stores::profiles::get_cached_profile_tracked(&pubkey_hex)
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| format!("{}...", &pubkey_hex[..8]))
     };

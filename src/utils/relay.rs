@@ -17,6 +17,9 @@ pub fn default_relay_urls() -> Vec<RelayUrl> {
 /// canonical ones in [`crate::utils::validation::is_public_host`] (the union
 /// of the two blocklists that used to live here and there).
 pub fn is_public_relay_url(url: &str) -> bool {
+    if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return true;
+    }
     Url::parse(url).is_ok_and(|parsed| crate::utils::validation::is_public_host(&parsed))
 }
 
@@ -72,6 +75,9 @@ pub fn relay_http_url(relay_url: &str) -> Result<String, String> {
 }
 
 pub fn upgrade_to_secure_relay_url(url: &str) -> String {
+    if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return url.to_string();
+    }
     if let Some(stripped) = url.strip_prefix("ws://") {
         format!("wss://{}", stripped)
     } else {
@@ -336,7 +342,7 @@ pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
 
 pub async fn check_nip42_support() -> bool {
     let write_relays: Vec<String> = {
-        let pool = RELAY_POOL.read();
+        let pool = RELAY_POOL.resolve();
         pool.data()
             .read()
             .iter()
@@ -353,21 +359,17 @@ pub async fn check_nip42_support() -> bool {
     };
 
     for url in &write_relays {
-        if let Ok(http_url) = relay_http_url(url) {
-            if let Ok(body) = fetch_nip11_body(&http_url).await {
-                if let Ok(doc) =
+        if let Ok(http_url) = relay_http_url(url)
+            && let Ok(body) = fetch_nip11_body(&http_url).await
+                && let Ok(doc) =
                     nostr::nips::nip11::RelayInformationDocument::from_json(&body)
-                {
-                    if doc
+                    && doc
                         .supported_nips
                         .as_ref()
                         .is_some_and(|nips| nips.contains(&42))
                     {
                         return true;
                     }
-                }
-            }
-        }
     }
     false
 }

@@ -10,10 +10,12 @@
 //! - Progress is throttled into the reactive store for UI, and periodically
 //!   flushed to SQLite so restarts resume cleanly.
 
+use super::identity;
 use super::model::{
-    extension_for_url, safe_component, show_key_for_track, DownloadItem, DownloadStatus,
-    MediaKind,
+    extension_for_url, safe_component, select_cleanup_victims, show_key_for_track, DownloadItem,
+    DownloadStatus, MediaKind, OfflineBundle,
 };
+use crate::platform::timestamp::{now_millis, now_secs};
 use crate::stores::audio::music_player::MusicTrack;
 use dioxus::prelude::*;
 use std::collections::HashMap;
@@ -22,7 +24,6 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use crate::platform::timestamp::now_secs;
 
 const MAX_CONCURRENT: usize = 2;
 /// Cancel flag values.
@@ -50,11 +51,7 @@ fn with_cancel_registry<R>(f: impl FnOnce(&mut HashMap<String, CancelFlag>) -> R
 }
 
 fn now_ms() -> u64 {
-    chrono::Utc::now()
-        .timestamp_millis()
-        .max(0)
-        .try_into()
-        .unwrap_or(u64::MAX)
+    now_millis()
 }
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
@@ -67,32 +64,38 @@ fn network_metered() -> bool {
     false
 }
 
-fn download_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // Per-read stall bound (not a total deadline): large media
-            // transfers may legitimately run for minutes, but a server that
-            // stops sending must not hold one of the MAX_CONCURRENT slots
-            // forever.
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to build download client")
-    })
+fn download_client() -> Result<reqwest::Client, String> {
+    crate::platform::http::download_http_client()
 }
 
 /// Relative file path (posix separators) for a track under the media root.
 pub fn file_path_for(track: &MusicTrack) -> String {
+    let canonical = identity::canonical_track_id(track);
     let ext = extension_for_url(&track.media_url);
-    let name = format!("{}.{}", safe_component(&track.id), ext);
+    let name = format!("{}.{}", safe_component(&canonical), ext);
     let kind = MediaKind::for_track(track);
     match (kind, show_key_for_track(track)) {
         (MediaKind::Podcast, Some(show)) => {
             format!("podcasts/{}/{}", safe_component(&show), name)
         }
+        (MediaKind::Scripture, Some(collection)) => {
+            format!("scripture/{}/{}", safe_component(&collection), name)
+        }
+        (MediaKind::Scripture, None) => format!("scripture/{name}"),
         _ => format!("music/{name}"),
     }
+}
+
+fn artwork_path_for(track: &MusicTrack, art_url: &str) -> String {
+    let key = show_key_for_track(track).unwrap_or_else(|| identity::canonical_track_id(track));
+    let path = art_url.split(['?', '#']).next().unwrap_or(art_url);
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+        .unwrap_or_else(|| "jpg".to_string());
+    format!("artwork/{}.{}", safe_component(&key), ext)
 }
 
 fn absolute_media_path(rel: &str) -> PathBuf {
@@ -103,6 +106,97 @@ fn tmp_path_for(rel: &str) -> PathBuf {
     let mut s = std::path::PathBuf::from(rel).into_os_string();
     s.push(".tmp");
     super::resolver::media_dir().join(s)
+}
+
+fn validator_path_for(rel: &str) -> PathBuf {
+    let mut s = std::path::PathBuf::from(rel).into_os_string();
+    s.push(".tmp.meta");
+    super::resolver::media_dir().join(s)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ResumeValidator {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl ResumeValidator {
+    fn if_range_value(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .or_else(|| self.last_modified.as_deref().filter(|v| !v.is_empty()))
+    }
+
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        let etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.starts_with("W/"))
+            .map(str::to_string);
+        let last_modified = headers
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if etag.is_none() && last_modified.is_none() {
+            None
+        } else {
+            Some(Self {
+                etag,
+                last_modified,
+            })
+        }
+    }
+}
+
+/// Parse RFC 9110 `Content-Range: bytes <start>-<end>/<total_or_*>` and return `Some(start)`
+/// only when `<start> <= <end>` (and if total is numeric, `<end> < total`).
+fn parse_content_range_start(header: &str) -> Option<u64> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_str = total_part.trim();
+    if total_str != "*" {
+        let total: u64 = total_str.parse().ok()?;
+        if end >= total {
+            return None;
+        }
+    }
+    Some(start)
+}
+
+async fn read_resume_validator(path: &std::path::Path) -> Option<ResumeValidator> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_resume_validator(path: &std::path::Path, validator: &ResumeValidator) {
+    if let Ok(bytes) = serde_json::to_vec(validator) {
+        let _ = tokio::fs::write(path, bytes).await;
+    }
+}
+
+/// RAII guard for an active download transfer slot: guarantees `ACTIVE_COUNT` is
+/// decremented, the cancel registry entry is removed, and the worker is woken even
+/// if `run_download` returns early or unwinds on panic.
+struct ActiveDownloadGuard {
+    id: String,
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        cleanup_cancel(&self.id);
+        ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+        wake_worker();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +251,7 @@ pub fn spawn_loader() {
                     state.items = items;
                     state.storage_used_bytes = used;
                 }
+                refresh_downloads_browse_cache();
                 // The boot-time queue restore (init_player) runs before this
                 // loader finishes, so re-resolve local media for the restored
                 // queue now (only meaningful while playback has not started).
@@ -189,46 +284,135 @@ pub fn spawn_loader() {
     });
 }
 
+/// Maximum allowed file size for manual native media downloads (1 GiB).
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum allowed file size for automatic background podcast downloads (512 MiB).
+const MAX_AUTO_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum allowed size for cached offline artwork (5 MiB).
+const MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum allowed size for cached offline chapter/transcript JSON/text (2 MiB).
+const MAX_EXTRAS_BYTES: usize = 2 * 1024 * 1024;
+
 /// Enqueue a track for download. Returns `false` when it cannot be enqueued
-/// (live stream, empty URL, already known).
+/// (live stream, empty URL, unsafe/private SSRF URL, or already known).
 pub fn enqueue(track: &MusicTrack, auto: bool) -> bool {
-    if track.is_live_stream || track.media_url.is_empty() {
-        return false;
-    }
-    if !track.media_url.starts_with("http") {
-        return false;
-    }
+    enqueue_many(std::slice::from_ref(track), auto) > 0
+}
+
+/// Bulk enqueue a collection of tracks (e.g. "Download Album", "Download Playlist",
+/// "Download Surah") in a single DB transaction. Returns the number newly enqueued.
+pub fn enqueue_many(tracks: &[MusicTrack], auto: bool) -> usize {
+    let mut new_items = Vec::new();
+    let now = now_secs();
     {
-        let state = super::store::DOWNLOADS.read();
-        if let Some(existing) = state.items.iter().find(|i| i.id == track.id) {
-            // Allow re-enqueueing terminal states (retry path rewrites auto).
-            if existing.status != DownloadStatus::Failed {
-                return false;
+        let mut state = super::store::DOWNLOADS.write();
+        for track in tracks {
+            if track.is_live_stream || track.media_url.is_empty() {
+                continue;
             }
+            if let Err(reason) =
+                crate::platform::http::validate_media_download_url(&track.media_url, true)
+            {
+                log::warn!(
+                    "Refusing to enqueue download for unsafe URL ({}): {}",
+                    track.id,
+                    reason
+                );
+                continue;
+            }
+            let candidates = identity::lookup_id_candidates(track);
+            let existing_non_failed = state.items.iter().any(|i| {
+                candidates.iter().any(|c| c == &i.id) && i.status != DownloadStatus::Failed
+            });
+            if existing_non_failed {
+                continue;
+            }
+            let canonical_id = identity::canonical_track_id(track);
+            let mut normalized_track = track.clone();
+            normalized_track.id = canonical_id.clone();
+            let item = DownloadItem {
+                id: canonical_id.clone(),
+                kind: MediaKind::for_track(&normalized_track),
+                status: DownloadStatus::Queued,
+                remote_url: normalized_track.media_url.clone(),
+                file_path: Some(file_path_for(&normalized_track)),
+                artwork_path: None,
+                bytes_downloaded: 0,
+                bytes_total: None,
+                error: None,
+                auto,
+                created_at: now,
+                completed_at: None,
+                last_played_at: None,
+                play_completed: false,
+                track: normalized_track,
+            };
+            match state.items.iter().position(|i| i.id == item.id) {
+                Some(idx) => state.items[idx] = item.clone(),
+                None => state.items.push(item.clone()),
+            }
+            new_items.push(item);
         }
     }
-    let item = DownloadItem {
-        id: track.id.clone(),
-        kind: MediaKind::for_track(track),
-        status: DownloadStatus::Queued,
-        remote_url: track.media_url.clone(),
-        file_path: Some(file_path_for(track)),
-        bytes_downloaded: 0,
-        bytes_total: None,
-        error: None,
-        auto,
-        created_at: now_secs(),
-        completed_at: None,
-        track: track.clone(),
+    let count = new_items.len();
+    if count > 0 {
+        crate::platform::spawn::spawn_detached(async move {
+            let _ = super::db::upsert_items_batch(new_items).await;
+        });
+        ensure_worker();
+        wake_worker();
+    }
+    count
+}
+
+/// Record that a track completed playback (≥95% or natural end). Updates
+/// `play_completed` + `last_played_at` and runs cleanup if auto-delete is enabled.
+pub fn on_track_playback_completed(track_id: &str) {
+    let now = now_secs();
+    let matched_id = {
+        let mut state = super::store::DOWNLOADS.write();
+        let mut found = None;
+        for item in state.items.iter_mut() {
+            if item.id == track_id || item.track.id == track_id {
+                item.play_completed = true;
+                item.last_played_at = Some(now);
+                found = Some(item.id.clone());
+                break;
+            }
+        }
+        found
     };
-    super::store::upsert_item_in_store(item.clone());
-    let item_for_db = item;
-    crate::platform::spawn::spawn_detached(async move {
-        let _ = super::db::upsert_item(&item_for_db).await;
+    if let Some(id) = matched_id {
+        let id_for_db = id.clone();
+        crate::platform::spawn::spawn_detached(async move {
+            let _ = super::db::mark_item_played(&id_for_db, now).await;
+        });
+        run_cleanup_pass();
+    }
+}
+
+/// Evaluate pure retention / auto-delete-played / storage-cap cleanup rules
+/// over all downloaded items (manual downloads are NEVER evicted).
+pub fn run_cleanup_pass() {
+    spawn_engine("downloads-cleanup", async move {
+        let (items, settings) = {
+            let state = super::store::DOWNLOADS.read();
+            (state.items.clone(), state.settings.clone())
+        };
+        let per_show_keep: HashMap<String, u32> = super::db::get_all_show_settings()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.keep_episodes.map(|k| (s.show_key, k)))
+            .collect();
+        let victims = select_cleanup_victims(&items, &settings, now_secs(), &per_show_keep);
+        if !victims.is_empty() {
+            log::info!("Downloads cleanup evicting {} auto-downloaded item(s)", victims.len());
+            for id in victims {
+                delete(&id);
+            }
+        }
     });
-    ensure_worker();
-    wake_worker();
-    true
 }
 
 pub fn pause(id: &str) {
@@ -383,6 +567,7 @@ fn delete_now(id: &str) {
         if let Some(rel) = rel {
             let _ = tokio::fs::remove_file(absolute_media_path(&rel)).await;
             let _ = tokio::fs::remove_file(tmp_path_for(&rel)).await;
+            let _ = tokio::fs::remove_file(validator_path_for(&rel)).await;
         }
         refresh_storage_used().await;
         refresh_downloads_browse_cache();
@@ -433,23 +618,33 @@ async fn run_tick() {
         if active >= MAX_CONCURRENT {
             return;
         }
-        let next = {
-            let state = super::store::DOWNLOADS.read();
-            state
+        // Atomically claim the next Queued item AND register its cancel flag
+        // synchronously before spawning so the next loop iteration (or a concurrent
+        // pause()/delete()) can never spawn a duplicate task or miss cancellation.
+        let claimed: Option<(String, CancelFlag)> = {
+            let mut state = super::store::DOWNLOADS.write();
+            if let Some(item) = state
                 .items
-                .iter()
+                .iter_mut()
                 .find(|i| i.status == DownloadStatus::Queued)
-                .cloned()
+            {
+                let id = item.id.clone();
+                let flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
+                with_cancel_registry(|registry| registry.insert(id.clone(), flag.clone()));
+                item.status = DownloadStatus::Downloading;
+                item.error = None;
+                Some((id, flag))
+            } else {
+                None
+            }
         };
-        let Some(item) = next else {
+        let Some((id, flag)) = claimed else {
             return;
         };
         ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
-        let id = item.id.clone();
         spawn_engine("downloads-transfer", async move {
-            run_download(&id).await;
-            ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
-            wake_worker();
+            let _slot_guard = ActiveDownloadGuard { id: id.clone() };
+            run_download(&id, flag).await;
         });
     }
 }
@@ -517,7 +712,7 @@ async fn truncate_and_reopen(
         .map_err(|e| format!("Failed to reopen temp file: {e}"))
 }
 
-async fn run_download(id: &str) {
+async fn run_download(id: &str, flag: CancelFlag) {
     let item = match super::store::get_item_from_store(id) {
         Some(item) => item,
         None => return,
@@ -526,27 +721,26 @@ async fn run_download(id: &str) {
         set_status(id, DownloadStatus::Failed, Some("No file path".into()));
         return;
     };
-    let flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
-    with_cancel_registry(|registry| registry.insert(id.to_string(), flag.clone()));
-
-    // A racing pause() may have flipped the item to Paused between the
-    // worker pick and this point (before the cancel flag was registered).
-    // The store is the source of truth: only proceed while still Queued.
-    let still_queued = {
-        let state = super::store::DOWNLOADS.read();
-        state
-            .items
-            .iter()
-            .any(|i| i.id == id && i.status == DownloadStatus::Queued)
-    };
-    if !still_queued {
-        cleanup_cancel(id);
-        return;
-    }
-    set_status(id, DownloadStatus::Downloading, None);
 
     let final_path = absolute_media_path(&rel_path);
     let tmp_path = tmp_path_for(&rel_path);
+    let validator_path = validator_path_for(&rel_path);
+
+    let initial_cancel = flag.load(Ordering::SeqCst);
+    if initial_cancel != CANCEL_RUN {
+        match initial_cancel {
+            CANCEL_DELETE => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&validator_path).await;
+                delete_now(id);
+            }
+            _ => {
+                set_status(id, DownloadStatus::Paused, None);
+            }
+        }
+        return;
+    }
+
     if let Some(parent) = final_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -561,38 +755,149 @@ async fn run_download(id: &str) {
         Ok(file) => file,
         Err(e) => {
             finish_with_error(id, format!("Failed to open temp file: {e}"));
-            cleanup_cancel(id);
             return;
         }
     };
     start_offset = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
 
-    // Request phase: honor a resume `Range` when a partial exists, with
-    // explicit 416 handling (retry once from byte 0 without the header) and
-    // range-ignoring 2xx handling (truncate, then stream the full body).
+    // Re-validate the target URL right before fetching so persisted queue
+    // entries from earlier versions cannot bypass SSRF / credential checks.
+    if let Err(reason) = crate::platform::http::validate_media_download_url(&item.remote_url, true)
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
+        finish_with_error(id, format!("Blocked unsafe download URL: {reason}"));
+        return;
+    }
+    let max_bytes = if item.auto {
+        MAX_AUTO_DOWNLOAD_BYTES
+    } else {
+        MAX_DOWNLOAD_BYTES
+    };
+    if start_offset > max_bytes {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
+        finish_with_error(
+            id,
+            format!(
+                "Download exceeds maximum allowed size ({} MiB)",
+                max_bytes / (1024 * 1024)
+            ),
+        );
+        return;
+    }
+
+    // Load persisted ETag/Last-Modified validator for conditional `If-Range` resume.
+    // Without a validator we cannot safely prove the remote object is unchanged, so
+    // discard any unvalidated partial and restart cleanly from byte 0.
+    let mut validator = if start_offset > 0 {
+        read_resume_validator(&validator_path).await
+    } else {
+        None
+    };
+    if start_offset > 0
+        && validator
+            .as_ref()
+            .and_then(ResumeValidator::if_range_value)
+            .is_none()
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(&validator_path).await;
+        file = match truncate_and_reopen(&tmp_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                finish_with_error(id, e);
+                return;
+            }
+        };
+        start_offset = 0;
+        validator = None;
+    }
+
+    // Request phase: honor a conditional `Range` + `If-Range` when a validated
+    // partial exists, verify `Content-Range` on 206, handle 416 (retry once from
+    // byte 0 without Range), and truncate on 2xx full-body responses.
     let mut retried_without_range = false;
     let (response, partial) = loop {
-        let mut request = download_client().get(&item.remote_url);
+        let cancel_now = flag.load(Ordering::SeqCst);
+        if cancel_now != CANCEL_RUN {
+            drop(file);
+            match cancel_now {
+                CANCEL_DELETE => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = tokio::fs::remove_file(&validator_path).await;
+                    delete_now(id);
+                }
+                _ => {
+                    set_status(id, DownloadStatus::Paused, None);
+                }
+            }
+            return;
+        }
+        let client = match download_client() {
+            Ok(c) => c,
+            Err(e) => {
+                finish_with_error(id, format!("HTTP client error: {e}"));
+                return;
+            }
+        };
+        let mut request = client.get(&item.remote_url);
         if start_offset > 0 {
             request = request.header("Range", format!("bytes={start_offset}-"));
+            if let Some(if_range) = validator.as_ref().and_then(ResumeValidator::if_range_value) {
+                request = request.header(reqwest::header::IF_RANGE, if_range);
+            }
         }
         let response = match request.send().await {
             Ok(response) => response,
             Err(e) => {
                 finish_with_error(id, format!("Network error: {e}"));
-                cleanup_cancel(id);
                 return;
             }
         };
         match classify_resume_response(response.status(), start_offset, retried_without_range) {
-            ResumeAction::Stream { partial } => break (response, partial),
+            ResumeAction::Stream { partial } => {
+                if partial {
+                    let cr_start = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_start);
+                    if cr_start != Some(start_offset) {
+                        if !retried_without_range {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&validator_path).await;
+                            file = match truncate_and_reopen(&tmp_path).await {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    finish_with_error(id, e);
+                                    return;
+                                }
+                            };
+                            start_offset = 0;
+                            validator = None;
+                            retried_without_range = true;
+                            continue;
+                        }
+                        finish_with_error(
+                            id,
+                            "Server returned 206 Partial Content with invalid Content-Range"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+                break (response, partial);
+            }
             ResumeAction::DiscardPartialAndStream => {
                 drop(file);
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 file = match truncate_and_reopen(&tmp_path).await {
                     Ok(f) => f,
                     Err(e) => {
                         finish_with_error(id, e);
-                        cleanup_cancel(id);
                         return;
                     }
                 };
@@ -601,31 +906,60 @@ async fn run_download(id: &str) {
             }
             ResumeAction::RetryWithoutRange => {
                 drop(file);
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 file = match truncate_and_reopen(&tmp_path).await {
                     Ok(f) => f,
                     Err(e) => {
                         finish_with_error(id, e);
-                        cleanup_cancel(id);
                         return;
                     }
                 };
                 start_offset = 0;
+                validator = None;
                 retried_without_range = true;
             }
             ResumeAction::Fail(msg) => {
                 finish_with_error(id, msg);
-                cleanup_cancel(id);
                 return;
             }
         }
     };
-    let total_from_server: Option<u64> = response
+    if let Some(next_validator) = ResumeValidator::from_headers(response.headers()) {
+        write_resume_validator(&validator_path, &next_validator).await;
+    }
+    let content_length_total: Option<Result<u64, ()>> = response
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .map(|len| len + if partial { start_offset } else { 0 })
-        .or(item.bytes_total);
+        .map(|len| {
+            let offset = if partial { start_offset } else { 0 };
+            len.checked_add(offset).ok_or(())
+        });
+    let total_from_server: Option<u64> = match content_length_total {
+        Some(Err(())) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&validator_path).await;
+            finish_with_error(id, "Invalid Content-Length (size overflow)".to_string());
+            return;
+        }
+        Some(Ok(total)) if total > max_bytes => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&validator_path).await;
+            finish_with_error(
+                id,
+                format!(
+                    "Download exceeds maximum allowed size ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                ),
+            );
+            return;
+        }
+        Some(Ok(total)) => Some(total),
+        None => item.bytes_total,
+    };
 
     update_item(id, |stored| {
         stored.bytes_downloaded = start_offset;
@@ -638,6 +972,7 @@ async fn run_download(id: &str) {
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
     let mut io_error: Option<String> = None;
+    let mut size_exceeded = false;
     let mut cancelled: Option<u8> = None;
     while let Some(chunk) = stream.next().await {
         let cancel = flag.load(Ordering::SeqCst);
@@ -652,11 +987,22 @@ async fn run_download(id: &str) {
                 break;
             }
         };
+        let next_downloaded = match downloaded.checked_add(chunk.len() as u64) {
+            Some(n) if n <= max_bytes => n,
+            _ => {
+                size_exceeded = true;
+                io_error = Some(format!(
+                    "Download exceeded maximum allowed size ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                ));
+                break;
+            }
+        };
         if let Err(e) = file.write_all(&chunk).await {
             io_error = Some(format!("Disk write error: {e}"));
             break;
         }
-        downloaded += chunk.len() as u64;
+        downloaded = next_downloaded;
         let now = now_ms();
         if now.saturating_sub(last_store_ms) >= STORE_UPDATE_MS {
             last_store_ms = now;
@@ -671,11 +1017,16 @@ async fn run_download(id: &str) {
         }
     }
     drop(file);
+    if size_exceeded {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
+    }
 
     if let Some(mode) = cancelled {
         match mode {
             CANCEL_DELETE => {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 delete_now(id);
             }
             _ => {
@@ -686,7 +1037,6 @@ async fn run_download(id: &str) {
                 flush_item_to_db(id);
             }
         }
-        cleanup_cancel(id);
         return;
     }
     if let Some(err) = io_error {
@@ -696,21 +1046,33 @@ async fn run_download(id: &str) {
             stored.error = Some(err.clone());
         });
         flush_item_to_db(id);
-        cleanup_cancel(id);
         return;
     }
 
     if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
         finish_with_error(id, format!("Failed to finalize file: {e}"));
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        cleanup_cancel(id);
+        let _ = tokio::fs::remove_file(&validator_path).await;
         return;
     }
+    let _ = tokio::fs::remove_file(&validator_path).await;
     let completed_at = now_secs();
+    let settings = super::store::DOWNLOADS.read().settings.clone();
+    let cached_art = if settings.include_offline_artwork {
+        cache_offline_artwork(&item.track).await
+    } else {
+        None
+    };
+    if settings.include_offline_extras {
+        cache_offline_extras(id, &item.track).await;
+    }
     update_item(id, |stored| {
         stored.status = DownloadStatus::Completed;
         stored.bytes_downloaded = downloaded;
         stored.completed_at = Some(completed_at);
+        if cached_art.is_some() {
+            stored.artwork_path = cached_art.clone();
+        }
         stored.error = None;
     });
     flush_item_to_db(id);
@@ -720,7 +1082,88 @@ async fn run_download(id: &str) {
     });
     refresh_storage_used().await;
     refresh_downloads_browse_cache();
-    cleanup_cancel(id);
+    run_cleanup_pass();
+}
+
+async fn cache_offline_artwork(track: &MusicTrack) -> Option<String> {
+    let art_url = track
+        .album_art_url
+        .as_deref()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    if crate::platform::http::validate_media_download_url(art_url, true).is_err() {
+        return None;
+    }
+    let rel = artwork_path_for(track, art_url);
+    let dest = absolute_media_path(&rel);
+    if dest.is_file() {
+        return Some(rel);
+    }
+    let client = download_client().ok()?;
+    let resp = crate::platform::http::send_with_timeout(client.get(art_url), "fetch artwork")
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, MAX_ARTWORK_BYTES)
+        .await
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Some(parent) = dest.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let tmp = tmp_path_for(&rel);
+    if tokio::fs::write(&tmp, &bytes).await.is_ok()
+        && tokio::fs::rename(&tmp, &dest).await.is_ok()
+    {
+        return Some(rel);
+    }
+    let _ = tokio::fs::remove_file(&tmp).await;
+    None
+}
+
+async fn fetch_bounded_text(url: &str, max_bytes: usize) -> Option<String> {
+    if crate::platform::http::validate_media_download_url(url, true).is_err() {
+        return None;
+    }
+    let client = download_client().ok()?;
+    let resp = crate::platform::http::send_with_timeout(client.get(url), "fetch offline extras")
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes)
+        .await
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+async fn cache_offline_extras(track_id: &str, track: &MusicTrack) {
+    let chapters_json = match track.chapters_url.as_deref() {
+        Some(url) if !url.is_empty() => fetch_bounded_text(url, MAX_EXTRAS_BYTES).await,
+        _ => None,
+    };
+    let transcript_text = match track.transcripts.first() {
+        Some(t) if !t.url.is_empty() => fetch_bounded_text(&t.url, MAX_EXTRAS_BYTES).await,
+        _ => None,
+    };
+    if chapters_json.is_none() && transcript_text.is_none() {
+        return;
+    }
+    let bundle = OfflineBundle {
+        track_id: track_id.to_string(),
+        chapters_json,
+        transcript_text,
+        show_notes_html: None,
+        updated_at: now_secs(),
+    };
+    let _ = super::db::upsert_offline_bundle(&bundle).await;
 }
 
 fn cleanup_cancel(id: &str) {
@@ -792,7 +1235,7 @@ async fn refresh_storage_used() {
 
 /// Regenerate the "downloads" Android Auto browse cache from completed items.
 fn refresh_downloads_browse_cache() {
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(feature = "android_auto")]
     {
         let tracks: Vec<MusicTrack> = {
             let state = super::store::DOWNLOADS.read();
@@ -806,18 +1249,20 @@ fn refresh_downloads_browse_cache() {
                         track.media_url =
                             format!("file://{}", absolute_media_path(rel).display());
                     }
+                    if let Some(art_rel) = &i.artwork_path {
+                        track.album_art_url =
+                            Some(format!("file://{}", absolute_media_path(art_rel).display()));
+                    }
                     track
                 })
                 .collect()
         };
         if let Ok(json) = serde_json::to_string(&tracks) {
-            crate::platform::spawn::spawn_detached(async move {
+            std::mem::drop(tokio::task::spawn_blocking(move || {
                 let _ = crate::platform::android_media::save_browse_cache("downloads", &json);
-            });
+            }));
         }
     }
-    #[cfg(not(feature = "mobile_platform"))]
-    {}
 }
 
 #[cfg(test)]

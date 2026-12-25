@@ -3,25 +3,16 @@
 <head>
     <base href="/">
     <meta charset="UTF-8">
-    <script>
-        // Disable console.createTask before the wasm module loads.
-        //
-        // js-sys >= 0.3.96 routes every debug-build future poll through
-        // console.createTask (linked async stack traces). In our workload the
-        // native re-entry traps with "RuntimeError: null function" soon after
-        // boot (first relay traffic), killing the whole runtime. Removing the
-        // API is a supported configuration — js-sys falls back to plain
-        // poll() — costing only DevTools async-stack linking.
-        // Verified: 4/4 clean headless boots with this line, 3/3 crashes
-        // without it. Release builds are unaffected either way (the
-        // integration is #[cfg(debug_assertions)]-gated upstream).
-        try { delete Console.prototype.createTask; } catch (e) {}
-        try { console.createTask = undefined; } catch (e) {}
-    </script>
+    <script src="/disable-create-task.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
+    <!-- 'unsafe-eval' and 'wasm-unsafe-eval' MUST remain enabled: Dioxus 0.7's
+         WebDocument (`document::eval` and `WebDocument::set_title`) uses
+         `Function::new_with_args("dioxus", &code)` internally. Mermaid & hls.js
+         are vendored locally under /vendor/ so external CDN origins are removed. -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' https://accounts.google.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
+    <meta name="referrer" content="no-referrer">
     <meta name="description" content="Decentralized social network on the Nostr protocol">
-    <title>nostr.blue - Decentralized Social Network</title>
+    <title>{app_title}</title>
 
     <!-- PWA Meta Tags -->
     <meta name="theme-color" content="#3b82f6">
@@ -33,47 +24,31 @@
     <!-- Apple touch icon (iOS only supports PNG format) -->
     <link rel="apple-touch-icon" href="/icons/icon-192.png">
 
-    <!-- Preconnect to CDNs for faster dynamic loading -->
-    <link rel="preconnect" href="https://cdn.jsdelivr.net">
-    <link rel="preconnect" href="https://unpkg.com">
-    <link rel="preconnect" href="https://vjs.zencdn.net">
-    <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
-    <link rel="dns-prefetch" href="https://unpkg.com">
-    <link rel="dns-prefetch" href="https://vjs.zencdn.net">
-
     <!-- Favicons -->
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
 
-    <!-- Voice recorder manager for handling MediaRecorder API (deferred) -->
-    <script src="/voice-recorder.js" defer></script>
-    <!-- Google Drive backup for encrypted key storage (deferred) -->
-    <script src="/google-drive.js" defer></script>
-    <!-- HLS manager for radio stream playback (deferred) -->
-    <script src="/hls-manager.js" defer></script>
-    <!-- MoQ audio transport for live audio rooms (deferred) -->
-    <script src="/moq-nest.js" defer></script>
+    <!-- Feature scripts (voice-recorder.js, google-drive.js, hls-manager.js,
+         moq-nest.js) are lazy-loaded on first use via platform::dom::ensure_script_loaded. -->
     <style>
-        /* Hide scrollbar but keep scrolling functionality */
-        .hide-scrollbar {
-            scrollbar-width: none; /* Firefox */
-            -ms-overflow-style: none; /* IE and Edge */
-        }
-        .hide-scrollbar::-webkit-scrollbar {
-            display: none; /* Chrome, Safari, Opera */
-        }
-
-        /* Ensure app container is visible */
-        html, body {
+        /* Ensure app container is visible and grows with scrolled content */
+        html {
             margin: 0;
             padding: 0;
             width: 100%;
             height: 100%;
         }
 
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            min-height: 100%;
+        }
+
         #main {
             width: 100%;
-            height: 100%;
+            min-height: 100%;
             display: block;
             position: relative;
         }

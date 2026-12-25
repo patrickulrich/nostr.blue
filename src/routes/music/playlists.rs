@@ -18,7 +18,7 @@ pub fn MusicPlaylists() -> Element {
     let mut loading = use_signal(|| true);
     let mut has_more = use_signal(|| true);
     let mut oldest_ts = use_signal(|| None::<u64>);
-    let mut req_id = use_signal(|| 0u32);
+    let request_guard = use_stale_guard();
     let list_generation = use_stale_guard();
 
     // Page-1 load.
@@ -28,14 +28,10 @@ pub fn MusicPlaylists() -> Element {
         oldest_ts.set(None);
         has_more.set(true);
         loading.set(true);
-        let id = {
-            let mut r = req_id.write();
-            *r += 1;
-            *r
-        };
+        let token = request_guard.bump();
         spawn(async move {
             let result = music_explore::fetch_explore_playlists(PAGE_SIZE, None).await;
-            if *req_id.read() != id {
+            if request_guard.is_stale(token) {
                 return;
             }
             let ts: Vec<u64> = result.iter().map(|p| p.created_at).collect();
@@ -55,16 +51,12 @@ pub fn MusicPlaylists() -> Element {
             return;
         };
         loading.set(true);
-        let id = {
-            let mut r = req_id.write();
-            *r += 1;
-            *r
-        };
+        let token = request_guard.bump();
         spawn(async move {
             let more =
                 music_explore::fetch_explore_playlists(PAGE_SIZE, Some(Timestamp::from(until_secs)))
                     .await;
-            if *req_id.read() != id {
+            if request_guard.is_stale(token) {
                 return;
             }
             if more.is_empty() {

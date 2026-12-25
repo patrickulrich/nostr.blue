@@ -1,8 +1,6 @@
 //! [`MostroPrefsBlob`] — unified Mostro preferences encrypted to self via
 //! the Mostro identity key (sync NIP-44).
 
-use std::sync::Mutex;
-
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +10,7 @@ use crate::stores::mostro::trade_store::Trade;
 use crate::stores::ui::p2p_settings::MostroSettings;
 use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
-use crate::stores::user_prefs::save::{PendingSave, Queue};
+use crate::stores::user_prefs::save::{Queue, SaveQueue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAX_RECENT_TRADES, MOSTRO_SLOT};
 
 /// Unified Mostro preference blob.
@@ -98,7 +96,8 @@ impl MostroPrefsBlob {
     }
 
     /// Merge `remote` into `local` for trades: union by `order_id`,
-    /// keeping the newer `updated_at` per trade.
+    /// enforcing status monotonicity (`trade_store::apply_status`) so an older
+    /// or lagging relay blob can never regress a newer local trade status.
     pub fn merge_trades(local: &[Trade], remote: &[Trade]) -> Vec<Trade> {
         use std::collections::HashMap;
         let mut by_order: HashMap<String, Trade> = HashMap::new();
@@ -112,7 +111,34 @@ impl MostroPrefsBlob {
             match by_order.get(&key) {
                 Some(existing) => {
                     if t.updated_at >= existing.updated_at {
-                        by_order.insert(key, t.clone());
+                        let transition_allowed = crate::stores::mostro::trade_store::is_status_transition_allowed_for_role(
+                            existing.role,
+                            &existing.status,
+                            &t.status,
+                        );
+                        let mut merged = t.clone();
+                        if !transition_allowed {
+                            merged.status = existing.status;
+                            if merged.terminal_at.is_none() {
+                                merged.terminal_at = existing.terminal_at;
+                            }
+                        } else if merged.status.is_terminal() && merged.terminal_at.is_none() {
+                            merged.terminal_at = existing.terminal_at;
+                        }
+                        merged.updated_at = existing.updated_at.max(t.updated_at);
+                        if merged.my_trade_pubkey.is_none() && existing.my_trade_pubkey.is_some() {
+                            merged.my_trade_pubkey = existing.my_trade_pubkey.clone();
+                        }
+                        if merged.scruple_receive_address.is_none()
+                            && existing.scruple_receive_address.is_some()
+                        {
+                            merged.scruple_receive_address =
+                                existing.scruple_receive_address.clone();
+                        }
+                        if merged.scruple_txid.is_none() && existing.scruple_txid.is_some() {
+                            merged.scruple_txid = existing.scruple_txid.clone();
+                        }
+                        by_order.insert(key, merged);
                     }
                 }
                 None => {
@@ -127,7 +153,7 @@ impl MostroPrefsBlob {
 }
 
 /// This blob's save queue (see [`super::save`]).
-static QUEUE: Mutex<PendingSave<MostroPrefsBlob>> = Mutex::new(PendingSave::new());
+static QUEUE: SaveQueue<MostroPrefsBlob> = SaveQueue::new();
 
 impl PrefsBlob for MostroPrefsBlob {
     const SLOT: BlobSlot = MOSTRO_SLOT;
@@ -193,8 +219,12 @@ impl PrefsBlob for MostroPrefsBlob {
                 let role = entry.role;
                 let idx = entry.trade_index;
                 if let Some(existing) = local.iter_mut().find(|e| {
-                    (idx.is_some() && e.trade_index == idx && e.role == role)
-                        || (e.order_id == entry.order_id && e.role == role)
+                    let same_daemon = e.daemon_pubkey.is_empty()
+                        || entry.daemon_pubkey.is_empty()
+                        || e.daemon_pubkey.eq_ignore_ascii_case(&entry.daemon_pubkey);
+                    same_daemon
+                        && ((idx.is_some() && e.trade_index == idx && e.role == role)
+                            || (e.order_id == entry.order_id && e.role == role))
                 }) {
                     // Keep the confirmed/UUID'd version if either side has it.
                     if entry.confirmed && !existing.confirmed {
@@ -227,6 +257,20 @@ impl PrefsBlob for MostroPrefsBlob {
 
     fn open(content: String) -> BoxFuture<Result<Self, String>> {
         Box::pin(async move { encrypt::decrypt_from_self_mostro(&content) })
+    }
+
+    /// Strip sensitive P2P trade history, invoices, and creation ledger before
+    /// writing the plaintext `platform::storage` cache; retain only UI settings,
+    /// node config, and the archive cursor.
+    fn sanitized_for_local_cache(&self) -> Self {
+        Self {
+            version: self.version,
+            settings: self.settings.clone(),
+            node_config: self.node_config.clone(),
+            recent_trades: Vec::new(),
+            archive_cursor: self.archive_cursor.clone(),
+            creation_ledger: Vec::new(),
+        }
     }
 
     fn queue() -> Queue<Self> {

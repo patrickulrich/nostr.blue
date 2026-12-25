@@ -1,13 +1,58 @@
 //! Fuzzy Finder Component
 //!
-//! Modal file finder with fuzzy subsequence search for repository browsing.
+//! Modal file finder with ranked fuzzy subsequence scoring (basename, word-boundary,
+//! consecutive-match, and prefix bonuses), keyboard scroll-into-view, and Unicode-safe
+//! match highlighting.
 use super::file_tree::split_path;
+use crate::components::modal::{DialogTitle, ModalAnchor, ModalSize};
+use crate::components::Modal;
 use crate::routes::Route;
 use dioxus::prelude::*;
-use crate::components::Modal;
-use crate::components::modal::DialogTitle;
-use crate::components::modal::ModalAnchor;
-use crate::components::modal::ModalSize;
+
+/// Compute a fuzzy subsequence match score (`None` if not a subsequence).
+/// Higher scores rank better (basename match > prefix > word boundary > consecutive).
+pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    let p_chars: Vec<char> = path.chars().flat_map(|c| c.to_lowercase()).collect();
+    let basename_start = path
+        .rfind('/')
+        .map(|byte_idx| path[..=byte_idx].chars().count())
+        .unwrap_or(0);
+
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut prev_match_idx: Option<usize> = None;
+
+    for (pi, &pc) in p_chars.iter().enumerate() {
+        if qi < q_chars.len() && pc == q_chars[qi] {
+            score += 10;
+            if pi == 0 || pi == basename_start {
+                score += 25;
+            } else if matches!(p_chars.get(pi.saturating_sub(1)), Some('/' | '_' | '-' | '.')) {
+                score += 15;
+            }
+            if pi >= basename_start {
+                score += 12;
+            }
+            if prev_match_idx == Some(pi.saturating_sub(1)) {
+                score += 14;
+            }
+            prev_match_idx = Some(pi);
+            qi += 1;
+        }
+    }
+
+    if qi == q_chars.len() {
+        // Mild penalty for longer paths so shorter/closer matches win ties
+        score -= (p_chars.len().min(200) as i32) / 4;
+        Some(score)
+    } else {
+        None
+    }
+}
 
 /// Modal fuzzy file finder for repository file navigation
 #[component]
@@ -26,17 +71,32 @@ pub fn FuzzyFinder(
     let git_ref_nav = git_ref.clone();
 
     let filtered = use_memo(use_reactive((&files, &*query.read()), move |(files, q)| {
-        let q = q.to_lowercase();
-        if q.is_empty() {
-            return files.iter().take(20).cloned().collect::<Vec<_>>();
+        let q_trim = q.trim();
+        if q_trim.is_empty() {
+            return files.iter().take(25).cloned().collect::<Vec<_>>();
         }
-        files
+        let mut scored: Vec<(i32, &String)> = files
             .iter()
-            .filter(|f| subsequence_match(&q, &f.to_lowercase()))
-            .take(20)
-            .cloned()
-            .collect::<Vec<_>>()
+            .filter_map(|f| fuzzy_score(q_trim, f).map(|s| (s, f)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored.into_iter().take(25).map(|(_, f)| f.clone()).collect()
     }));
+
+    // Scroll active item into view when keyboard selection changes
+    use_effect(move || {
+        let idx = *selected_index.read();
+        #[cfg(feature = "web")]
+        {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                && let Some(el) = doc.get_element_by_id(&format!("fuzzy-item-{idx}"))
+            {
+                el.scroll_into_view();
+            }
+        }
+        #[cfg(not(feature = "web"))]
+        let _ = idx;
+    });
 
     rsx! {
         Modal {
@@ -47,12 +107,11 @@ pub fn FuzzyFinder(
             on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
             })),
-            // The keys are read here, where the search field has the focus.
             div { class: "flex flex-col",
                 onkeydown: move |evt: Event<KeyboardData>| {
-                    let key = evt.key();
-                    match key {
+                    match evt.key() {
                         Key::ArrowDown => {
+                            evt.prevent_default();
                             let max = filtered.read().len().saturating_sub(1);
                             let cur = *selected_index.read();
                             if cur < max {
@@ -60,6 +119,7 @@ pub fn FuzzyFinder(
                             }
                         }
                         Key::ArrowUp => {
+                            evt.prevent_default();
                             let cur = *selected_index.read();
                             if cur > 0 {
                                 selected_index.set(cur - 1);
@@ -77,16 +137,13 @@ pub fn FuzzyFinder(
                                 on_close.call(());
                             }
                         }
-                        Key::Tab => {
-                            evt.prevent_default();
-                        }
                         _ => {}
                     }
                 },
                 DialogTitle { class: "sr-only", "Jump to file" }
                 input {
                     class: "w-full px-4 py-3 bg-background text-foreground border-b border-border outline-none text-sm",
-                    placeholder: "Search files...",
+                    placeholder: "Search files (fuzzy match)...",
                     autofocus: true,
                     value: "{query}",
                     oninput: move |evt| {
@@ -94,21 +151,22 @@ pub fn FuzzyFinder(
                         selected_index.set(0);
                     },
                 }
-                div { class: "max-h-80 overflow-y-auto",
+                div { class: "max-h-80 overflow-y-auto scrollbar-styled",
                     for (idx , file_path) in filtered.read().iter().enumerate() {
                         {
                             let is_selected = idx == *selected_index.read();
-                            let q = query.read().to_lowercase();
+                            let q = query.read().trim().to_string();
                             let nav_naddr = naddr.clone();
                             let nav_ref = git_ref.clone();
                             let nav_path = file_path.clone();
                             rsx! {
                                 div {
+                                    id: "fuzzy-item-{idx}",
                                     key: "{file_path}",
                                     class: if is_selected {
-                                        "px-4 py-2 text-sm bg-accent text-accent-foreground cursor-pointer"
+                                        "px-4 py-2 text-sm font-mono bg-accent text-accent-foreground cursor-pointer"
                                     } else {
-                                        "px-4 py-2 text-sm cursor-pointer hover:bg-accent transition"
+                                        "px-4 py-2 text-sm font-mono cursor-pointer hover:bg-accent/60 transition"
                                     },
                                     onclick: move |_| {
                                         nav.push(Route::CodeRepoBlob {
@@ -137,43 +195,33 @@ pub fn FuzzyFinder(
     }
 }
 
-fn subsequence_match(query: &str, target: &str) -> bool {
-    let mut chars = target.chars();
-    for qc in query.chars() {
-        loop {
-            match chars.next() {
-                Some(tc) if tc == qc => break,
-                Some(_) => continue,
-                None => return false,
-            }
-        }
-    }
-    true
-}
-
+/// Unicode-safe subsequence match highlighting.
 fn highlight_matches(text: &str, query: &str) -> Element {
     if query.is_empty() {
         return rsx! { span { "{text}" } };
     }
-
+    let q_lower: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut qi = 0usize;
     let mut parts: Vec<(String, bool)> = Vec::new();
     let mut current = String::new();
-    let mut query_chars = query.chars().peekable();
-    let text_lower = text.to_lowercase();
 
-    for (tc, original) in text_lower.chars().zip(text.chars()) {
-        if let Some(&qc) = query_chars.peek() {
-            if tc == qc {
-                if !current.is_empty() {
-                    parts.push((current.clone(), false));
-                    current.clear();
-                }
-                parts.push((original.to_string(), true));
-                query_chars.next();
-                continue;
+    for original in text.chars() {
+        let mut matched = false;
+        if qi < q_lower.len() {
+            let orig_lower: Vec<char> = original.to_lowercase().collect();
+            if orig_lower.len() == 1 && orig_lower[0] == q_lower[qi] {
+                matched = true;
+                qi += 1;
             }
         }
-        current.push(original);
+        if matched {
+            if !current.is_empty() {
+                parts.push((std::mem::take(&mut current), false));
+            }
+            parts.push((original.to_string(), true));
+        } else {
+            current.push(original);
+        }
     }
     if !current.is_empty() {
         parts.push((current, false));
@@ -181,15 +229,15 @@ fn highlight_matches(text: &str, query: &str) -> Element {
 
     rsx! {
         span {
-            for (idx , (text , matched)) in parts.iter().enumerate() {
-                if *matched {
+            for (idx , (segment , is_match)) in parts.iter().enumerate() {
+                if *is_match {
                     span {
                         key: "{idx}",
                         class: "text-primary font-bold",
-                        "{text}"
+                        "{segment}"
                     }
                 } else {
-                    span { key: "{idx}", "{text}" }
+                    span { key: "{idx}", "{segment}" }
                 }
             }
         }

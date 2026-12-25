@@ -1,6 +1,7 @@
 //! GIF Upload Modal Component
 //!
 //! Modal dialog for uploading GIFs to Nostr via NIP-96 or Blossom.
+use crate::components::icons::{CheckCircleIcon, FilmIcon, UploadIcon, XIcon};
 use crate::components::BlossomServerSelect;
 use crate::hooks::{use_file_picker, FilePicked, FileSpec, PickedFile};
 use crate::stores::{blossom_store, gif_store, nip96_store};
@@ -39,7 +40,16 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
     // The file, and its preview's object URL (on the web).
     let mut selected_file = use_signal(|| None::<(PickedFile, Option<String>)>);
     let mut caption = use_signal(String::new);
-    let mut upload_server = use_signal(|| UploadServer::NostrBuild);
+    let mut upload_server = use_signal(|| {
+        #[cfg(feature = "web")]
+        {
+            UploadServer::NostrBuild
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            UploadServer::Blossom
+        }
+    });
     let selected_blossom_server = use_signal(blossom_store::get_primary_server);
     let mut uploading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -230,7 +240,9 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                                     alt: Some(caption_text.clone()),
                                     summary: Some(caption_text.clone()),
                                     description: Some(caption_text),
-                                    created_at: nostr::types::time::Timestamp::now(),
+                                    created_at: nostr::types::time::Timestamp::from(
+                                        crate::platform::timestamp::now_secs(),
+                                    ),
                                 };
                                 gif_store::add_recent_gif(gif_metadata.clone());
                                 if let Some(handler) = on_upload {
@@ -299,10 +311,10 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl mx-4".to_string(),
+            class: "max-h-[90vh] overflow-y-auto scrollbar-styled mx-4".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if *uploading.peek() {
-                return;
+                    return;
                 }
                 upload_session_token.bump();
                 uploading.set(false);
@@ -315,23 +327,25 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                 success.set(false);
                 picker.clear();
             })),
-            div { class: "flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700",
-                DialogTitle { class: "text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2",
-                    span { "🎬" }
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-lg font-bold text-foreground flex items-center gap-2",
+                    FilmIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     "Upload GIF"
                 }
                 button {
-                    class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full p-1 transition",
+                    r#type: "button",
+                    aria_label: "Close",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                     onclick: close_modal,
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-4 space-y-4",
                 if *success.read() {
-                    div { class: "p-4 bg-green-100 dark:bg-green-900/30 border border-green-500/30 rounded-lg text-green-700 dark:text-green-300 text-center",
-                        span { class: "text-2xl", "✓" }
-                        p { class: "font-medium mt-2", "GIF uploaded successfully!" }
-                        p { class: "text-sm opacity-75",
+                    div { class: "p-4 bg-emerald-500/10 border border-emerald-500/25 rounded-xl text-emerald-700 dark:text-emerald-300 text-center flex flex-col items-center gap-1.5",
+                        CheckCircleIcon { class: "w-7 h-7".to_string() }
+                        p { class: "font-medium", "GIF uploaded successfully!" }
+                        p { class: "text-sm opacity-80",
                             "Your GIF is now available in the GIF picker."
                         }
                     }
@@ -342,14 +356,16 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                             // On the web the label stands for the page's file input;
                             // elsewhere the button opens the platform's picker.
                             if cfg!(feature = "web") {
-                                label { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-700/50 transition",
-                                    div { class: "flex flex-col items-center justify-center py-4",
-                                        span { class: "text-5xl mb-3", "🎬" }
-                                        p { class: "mb-2 text-sm text-gray-500 dark:text-gray-400",
-                                            span { class: "font-semibold", "Click to upload" }
+                                label { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-border border-dashed rounded-xl cursor-pointer hover:bg-muted/50 transition",
+                                    div { class: "flex flex-col items-center justify-center py-4 gap-2",
+                                        div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center",
+                                            FilmIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                                        }
+                                        p { class: "text-sm text-muted-foreground",
+                                            span { class: "font-semibold text-foreground", "Click to upload" }
                                             " or drag and drop"
                                         }
-                                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                                        p { class: "text-xs text-muted-foreground",
                                             "GIF files only (max 21MB)"
                                         }
                                     }
@@ -364,15 +380,17 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                             } else {
                                 button {
                                     r#type: "button",
-                                    class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl hover:bg-gray-50 dark:hover:bg-gray-700/50 transition",
+                                    class: "flex flex-col items-center justify-center w-full h-40 border-2 border-border border-dashed rounded-xl hover:bg-muted/50 transition cursor-pointer",
                                     onclick: move |_| picker.pick(GIF_SPEC, picked),
-                                    div { class: "flex flex-col items-center justify-center py-4",
-                                        span { class: "text-5xl mb-3", "🎬" }
-                                        p { class: "mb-2 text-sm text-gray-500 dark:text-gray-400",
-                                            span { class: "font-semibold", "Click to upload" }
+                                    div { class: "flex flex-col items-center justify-center py-4 gap-2",
+                                        div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center",
+                                            FilmIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                                        }
+                                        p { class: "text-sm text-muted-foreground",
+                                            span { class: "font-semibold text-foreground", "Click to upload" }
                                             " a GIF from your device"
                                         }
-                                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                                        p { class: "text-xs text-muted-foreground",
                                             "GIF files only (max 21MB)"
                                         }
                                     }
@@ -381,9 +399,9 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                         }
                     } else {
                         if let Some((file, preview_url)) = selected_file.read().as_ref() {
-                            div { class: "p-4 bg-gray-50 dark:bg-gray-700/50 rounded-xl space-y-3",
+                            div { class: "p-4 bg-muted/50 border border-border rounded-xl space-y-3",
                                 div { class: "flex items-start gap-4",
-                                    div { class: "w-24 h-24 rounded-lg overflow-hidden bg-gray-200 dark:bg-gray-600 shrink-0",
+                                    div { class: "w-24 h-24 rounded-lg overflow-hidden bg-muted shrink-0",
                                         if let Some(url) = preview_url {
                                             img {
                                                 class: "w-full h-full object-cover",
@@ -402,14 +420,15 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                                         }
                                     }
                                     div { class: "flex-1 min-w-0",
-                                        p { class: "text-sm font-medium text-gray-900 dark:text-white truncate",
+                                        p { class: "text-sm font-medium text-foreground truncate",
                                             "{file.name}"
                                         }
-                                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                                        p { class: "text-xs text-muted-foreground",
                                             "{format_bytes(file.bytes.len())}"
                                         }
                                         button {
-                                            class: "mt-2 px-3 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/30 rounded transition",
+                                            r#type: "button",
+                                            class: "mt-2 px-3 py-1 text-xs text-destructive hover:bg-destructive/10 rounded-lg transition cursor-pointer",
                                             onclick: handle_clear,
                                             "Remove"
                                         }
@@ -419,101 +438,103 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                         }
                     }
                     div {
-                            label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                                "Caption / Search Terms"
+                        label { class: "block text-sm font-medium text-foreground mb-2",
+                            "Caption / Search Terms"
+                        }
+                        input {
+                            class: "w-full px-4 py-2.5 border border-border rounded-lg bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "text",
+                            placeholder: "e.g., funny cat, reaction, celebration...",
+                            value: "{caption}",
+                            disabled: *uploading.read(),
+                            oninput: move |evt| caption.set(evt.value().clone()),
+                        }
+                        p { class: "mt-1 text-xs text-muted-foreground",
+                            "This will be used for search and accessibility"
+                        }
+                    }
+                    div {
+                        label { class: "block text-sm font-medium text-foreground mb-2",
+                            "Upload to"
+                        }
+                        select {
+                            class: "w-full px-4 py-2.5 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                            disabled: *uploading.read(),
+                            onchange: move |evt| {
+                                match evt.value().as_str() {
+                                    "nostr.build" => upload_server.set(UploadServer::NostrBuild),
+                                    "blossom" => upload_server.set(UploadServer::Blossom),
+                                    _ => {}
+                                }
+                            },
+                            option {
+                                value: "nostr.build",
+                                selected: *upload_server.read() == UploadServer::NostrBuild,
+                                "nostr.build (Recommended)"
                             }
-                            input {
-                                class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                r#type: "text",
-                                placeholder: "e.g., funny cat, reaction, celebration...",
-                                value: "{caption}",
-                                disabled: *uploading.read(),
-                                oninput: move |evt| caption.set(evt.value().clone()),
-                            }
-                            p { class: "mt-1 text-xs text-gray-500 dark:text-gray-400",
-                                "This will be used for search and accessibility"
+                            option {
+                                value: "blossom",
+                                selected: *upload_server.read() == UploadServer::Blossom,
+                                "Blossom"
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                                "Upload to"
+                    }
+                    if *upload_server.read() == UploadServer::Blossom {
+                        BlossomServerSelect {
+                            selected: selected_blossom_server,
+                            disabled: *uploading.read(),
+                            class: Some("w-full px-4 py-2.5 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500".to_string()),
+                        }
+                    }
+                    if *uploading.read() {
+                        div { class: "space-y-2",
+                            div { class: "w-full bg-muted rounded-full h-2 overflow-hidden",
+                                div {
+                                    class: "bg-blue-500 h-2 rounded-full transition-all duration-300",
+                                    style: format!("width: {}%", progress.read().unwrap_or(0.0)),
+                                }
                             }
-                            select {
-                                class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500",
-                                disabled: *uploading.read(),
-                                onchange: move |evt| {
-                                    match evt.value().as_str() {
-                                        "nostr.build" => upload_server.set(UploadServer::NostrBuild),
-                                        "blossom" => upload_server.set(UploadServer::Blossom),
-                                        _ => {}
+                            p { class: "text-xs text-muted-foreground text-center tabular-nums",
+                                {
+                                    if let Some(p) = *progress.read() {
+                                        format!("Uploading... {:.0}%", p)
+                                    } else {
+                                        "Uploading...".to_string()
                                     }
-                                },
-                                option {
-                                    value: "nostr.build",
-                                    selected: *upload_server.read() == UploadServer::NostrBuild,
-                                    "nostr.build (Recommended)"
-                                }
-                                option {
-                                    value: "blossom",
-                                    selected: *upload_server.read() == UploadServer::Blossom,
-                                    "Blossom"
                                 }
                             }
                         }
-                        if *upload_server.read() == UploadServer::Blossom {
-                            BlossomServerSelect {
-                                selected: selected_blossom_server,
-                                disabled: *uploading.read(),
-                                class: Some("w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500".to_string()),
-                            }
-                        }
-                        if *uploading.read() {
-                            div { class: "space-y-2",
-                                div { class: "w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2",
-                                    div {
-                                        class: "bg-blue-600 h-2 rounded-full transition-all duration-300",
-                                        style: format!("width: {}%", progress.read().unwrap_or(0.0)),
-                                    }
-                                }
-                                p { class: "text-xs text-gray-500 dark:text-gray-400 text-center",
-                                    {
-                                        if let Some(p) = *progress.read() {
-                                            format!("Uploading... {:.0}%", p)
-                                        } else {
-                                            "Uploading...".to_string()
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    }
                     if let Some(err) = error.read().as_ref() {
-                        div { class: "p-3 bg-red-100 dark:bg-red-900/30 border border-red-500/30 rounded-lg text-red-700 dark:text-red-300 text-sm",
+                        div { class: "p-3 bg-destructive/10 border border-destructive/25 rounded-xl text-destructive text-sm",
                             "{err}"
                         }
                     }
                 }
             }
             if !*success.read() {
-                div { class: "flex justify-end gap-3 p-4 border-t border-gray-200 dark:border-gray-700",
+                div { class: "flex justify-end gap-3 p-4 border-t border-border",
                     button {
-                        class: "px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition",
+                        r#type: "button",
+                        class: "px-4 py-2 text-foreground hover:bg-accent rounded-full transition cursor-pointer disabled:opacity-50",
                         disabled: *uploading.read(),
                         onclick: close_modal,
                         "Cancel"
                     }
-                        button {
-                            class: "px-6 py-2 bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                            disabled: *uploading.read() || selected_file.read().is_none()
-                                || caption.read().trim().is_empty(),
-                            onclick: handle_upload,
-                            if *uploading.read() {
-                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                "Uploading..."
-                            } else {
-                                span { "⬆️" }
-                                "Upload GIF"
-                            }
+                    button {
+                        r#type: "button",
+                        class: "px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2 cursor-pointer",
+                        disabled: *uploading.read() || selected_file.read().is_none()
+                            || caption.read().trim().is_empty(),
+                        onclick: handle_upload,
+                        if *uploading.read() {
+                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                            "Uploading..."
+                        } else {
+                            UploadIcon { class: "w-4 h-4".to_string() }
+                            "Upload GIF"
                         }
+                    }
                 }
             }
         }

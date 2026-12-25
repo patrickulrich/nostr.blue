@@ -32,6 +32,7 @@ use crate::stores::relay::wait_for_user_relays;
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, BlobSource};
 use crate::stores::user_prefs::blob::UserPrefsBlob;
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::save;
 use crate::stores::user_prefs::PrefsBlob;
@@ -51,6 +52,7 @@ const RELAY_GATE: Duration = Duration::from_secs(5);
 /// the signals hold the remote blob; `LoadedDefaults` and `Failed` are
 /// deliberately excluded because both can be produced by a fetch that gave
 /// up before the relay holding the blob answered.
+#[cfg_attr(not(any(feature = "mostro", test)), allow(dead_code))]
 pub fn version_watcher_allowed(
     version: u64,
     authenticated: bool,
@@ -74,18 +76,49 @@ pub fn version_watcher_allowed(
 
 // ─── Sidecar enqueue (call from per-store save sites) ───────────────────
 
-/// Enqueue a save of one blob, snapshotted from the current GlobalSignals.
+/// Wait briefly for a slot's initial NIP-78 load to leave `Pending`/`Loading`
+/// so edits made right after login merge onto the remote blob instead of
+/// clobbering it. Returns `true` when settled to `Loaded` or `LoadedDefaults`.
+async fn wait_for_slot_settled<B: PrefsBlob>(session_gen: u64, max_wait: Duration) -> bool {
+    let deadline = crate::platform::timestamp::now_millis()
+        .saturating_add(max_wait.as_millis().min(u64::MAX as u128) as u64);
+    loop {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return false;
+        }
+        let state = B::SLOT.load_state.peek().clone();
+        match state {
+            Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults => return true,
+            Nip78LoadState::Failed(_) => return false,
+            Nip78LoadState::Pending | Nip78LoadState::Loading => {
+                if crate::platform::timestamp::now_millis() >= deadline {
+                    return false;
+                }
+                crate::platform::timer::sleep_ms(150).await;
+            }
+        }
+    }
+}
+
+/// Enqueue a save of one blob, snapshotted fail-closed from the current GlobalSignals.
 /// Call this after any change to a preference that the blob persists.
 pub async fn enqueue_from_signals<B: PrefsBlob>() {
-    let should_start = save::enqueue::<B>(B::snapshot());
-    if should_start {
+    let blob = match B::try_snapshot() {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("user_prefs sidecar: {} snapshot aborted: {e}", B::SLOT.name);
+            return;
+        }
+    };
+    if let Some(guard) = save::enqueue::<B>(blob) {
         // `spawn_forever_catch_unwind`, never a scope-bound spawn: the
         // debounce timer has to survive route changes (the caller's scope
         // may be a route component that unmounts before the debounce
-        // fires).
+        // fires). Passing `guard` ensures every early exit, panic, or task
+        // cancellation releases `in_flight` automatically.
         crate::platform::spawn::spawn_forever_catch_unwind(
             B::SLOT.debounce_task,
-            debounce_and_publish::<B>(),
+            debounce_and_publish::<B>(guard),
         );
     }
 }
@@ -96,20 +129,38 @@ pub async fn enqueue_main_from_signals() {
 }
 
 /// Enqueue a Mostro blob save (`nostr.blue/p2p`) from current GlobalSignals.
+#[cfg(feature = "mostro")]
 pub async fn enqueue_mostro_from_signals() {
     enqueue_from_signals::<MostroPrefsBlob>().await
 }
 
-/// Publish the main blob (`nostr.blue/prefs`) now, snapshotted from the
-/// current GlobalSignals — for a change that must not wait out the debounce.
-/// See [`save::publish_now`] for the failure behavior.
+/// Publish the main blob (`nostr.blue/prefs`) now, snapshotted fail-closed from
+/// the current GlobalSignals — waiting briefly if initial NIP-78 load is still
+/// settling. See [`save::publish_now`] for failure behavior.
 pub async fn publish_main_now() -> Result<(), String> {
-    save::publish_now(UserPrefsBlob::snapshot()).await
+    let session_gen = crate::stores::auth_store::session_generation();
+    if !wait_for_slot_settled::<UserPrefsBlob>(session_gen, Duration::from_secs(10)).await {
+        return Err(format!(
+            "Refusing to publish main prefs before initial NIP-78 load settles (state: {:?})",
+            super::USER_PREFS_STATE.peek()
+        ));
+    }
+    let blob = UserPrefsBlob::try_snapshot()?;
+    save::publish_now(blob).await
 }
 
 /// [`publish_main_now`] for the Mostro blob (`nostr.blue/p2p`).
+#[cfg(feature = "mostro")]
 pub async fn publish_mostro_now() -> Result<(), String> {
-    save::publish_now(MostroPrefsBlob::snapshot()).await
+    let session_gen = crate::stores::auth_store::session_generation();
+    if !wait_for_slot_settled::<MostroPrefsBlob>(session_gen, Duration::from_secs(10)).await {
+        return Err(format!(
+            "Refusing to publish mostro prefs before initial NIP-78 load settles (state: {:?})",
+            super::MOSTRO_PREFS_LOAD_STATE.peek()
+        ));
+    }
+    let blob = MostroPrefsBlob::try_snapshot()?;
+    save::publish_now(blob).await
 }
 
 /// Debounce + publish drain loop for one blob.
@@ -126,39 +177,105 @@ pub async fn publish_mostro_now() -> Result<(), String> {
 /// `take` had already removed the snapshot, silently dropping the save.
 /// While waiting, newer enqueues overwrite `latest` (latest-wins coalescing
 /// is preserved). `flush_all` at logout remains the explicit bypass.
-async fn debounce_and_publish<B: PrefsBlob>() {
+async fn debounce_and_publish<B: PrefsBlob>(mut guard: save::InFlightGuard<B>) {
     let name = B::SLOT.name;
+    let session_gen = crate::stores::auth_store::session_generation();
+    const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+    let mut consecutive_failures: u32 = 0;
+
     loop {
         crate::platform::timer::sleep(B::SLOT.debounce).await;
-        if !wait_for_signer_before_publish(name).await {
-            return; // Logged out: flush_all (or nothing) owns the queue now.
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
         }
-        if let Some((blob, _in_flight)) = save::take::<B>() {
-            if let Err(e) = save::publish(&blob).await {
-                log::warn!("user_prefs sidecar: {name} publish failed: {e}");
+        if !wait_for_signer_before_publish(name, session_gen).await {
+            return; // Logged out or switched account: `guard` drops & releases in_flight.
+        }
+        if !wait_for_slot_settled::<B>(session_gen, Duration::from_secs(30)).await {
+            log::warn!(
+                "user_prefs sidecar: deferring {name} publish because initial NIP-78 load has not settled (state: {:?})",
+                B::SLOT.load_state.peek()
+            );
+            // `guard` drops cleanly releasing `in_flight` without discarding the
+            // pending snapshot, so a later edit or flush once loaded will persist it.
+            return;
+        }
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        // Acquire per-queue drain lock ONLY after debounce sleep and signer wait
+        // so logout flush never stalls waiting behind a sleeping debounce task.
+        let _drain = B::queue().lock_drain().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        match save::take_or_release::<B>(guard) {
+            Ok((_queued_blob, active_guard)) => {
+                guard = active_guard;
+                // Re-snapshot fail-closed after settling so any remote NIP-78 data
+                // loaded during the debounce window is preserved rather than clobbered.
+                let fresh_blob = match B::try_snapshot() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!("user_prefs sidecar: {name} fail-closed snapshot aborted: {e}");
+                        return;
+                    }
+                };
+                match save::publish(&fresh_blob).await {
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                    }
+                    Err(e) => {
+                        log::warn!("user_prefs sidecar: {name} publish failed: {e}");
+                        if crate::stores::auth_store::session_current(session_gen) {
+                            // Re-insert only if no newer edit arrived mid-publish.
+                            save::requeue_if_empty_slot(fresh_blob);
+                        } else {
+                            return;
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            log::warn!(
+                                "user_prefs sidecar: {name} pausing retries after {consecutive_failures} failures (snapshot kept for next edit/flush)"
+                            );
+                            return;
+                        }
+                        drop(_drain);
+                        crate::platform::timer::sleep(Duration::from_secs(
+                            u64::from(consecutive_failures) * 2,
+                        ))
+                        .await;
+                    }
+                }
             }
-        } else {
-            return; // Queue empty — reset in_flight and let the next enqueue spawn.
+            Err(()) => {
+                return; // Queue empty — `in_flight` atomically released under lock.
+            }
         }
     }
 }
 
 /// Hold until the main signer attaches, in bounded 10s windows (mostro
 /// restore-loop convention: re-poll rather than hard give-up). Returns false
-/// once the user is no longer authenticated (logout) so the caller exits
-/// without dropping the snapshot.
-async fn wait_for_signer_before_publish(which: &str) -> bool {
+/// once the session ends or changes so the caller exits without publishing
+/// stale account data.
+async fn wait_for_signer_before_publish(which: &str, session_gen: u64) -> bool {
     loop {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return false;
+        }
         if crate::stores::nostr_client::wait_for_signer(
             Duration::from_secs(10),
             &format!("user_prefs sidecar ({which}) publish"),
         )
         .await
         {
-            return true;
+            return crate::stores::auth_store::session_current(session_gen);
         }
-        if !crate::stores::auth_store::is_authenticated() {
-            log::debug!("user_prefs sidecar: {which} publish aborted — logged out");
+        if !crate::stores::auth_store::is_authenticated()
+            || !crate::stores::auth_store::session_current(session_gen)
+        {
+            log::debug!("user_prefs sidecar: {which} publish aborted — session ended");
             return false;
         }
     }
@@ -191,6 +308,7 @@ pub async fn flush_all() {
 /// bound to the previous session's client.
 pub async fn start_subscriptions() {
     start_slot_subscription::<UserPrefsBlob>().await;
+    #[cfg(feature = "mostro")]
     start_slot_subscription::<MostroPrefsBlob>().await;
 }
 
@@ -198,6 +316,7 @@ pub async fn start_subscriptions() {
 /// re-login's [`start_subscriptions`]. Idempotent.
 pub async fn stop_subscriptions() {
     stop_slot_subscription::<UserPrefsBlob>().await;
+    #[cfg(feature = "mostro")]
     stop_slot_subscription::<MostroPrefsBlob>().await;
 }
 
@@ -205,6 +324,7 @@ async fn start_slot_subscription<B: PrefsBlob>() {
     if !crate::stores::auth_store::is_authenticated() {
         return;
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let slot = B::SLOT;
     if slot.subscription.read().is_some() {
         return; // already running
@@ -213,15 +333,18 @@ async fn start_slot_subscription<B: PrefsBlob>() {
         Ok(pk) => pk,
         Err(_) => return,
     };
-    let client = match crate::stores::nostr_client::get_client() {
-        Some(c) => c,
-        None => return,
-    };
     wait_for_user_relays(
         RELAY_GATE,
         &format!("user_prefs::start_{}_subscription", slot.name),
     )
     .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    let client = match crate::stores::nostr_client::get_client() {
+        Some(c) => c,
+        None => return,
+    };
     let filter = nostr::filter::Filter::new()
         .author(pubkey)
         .kind(nostr::event::Kind::from(30078))
@@ -231,18 +354,22 @@ async fn start_slot_subscription<B: PrefsBlob>() {
         client,
         crate::stores::subscription_manager::SubTarget::Auto(filter),
         None, // stay open indefinitely
-        // App-lifetime listener: no stale check (stop_subscriptions owns
-        // the lifecycle).
         #[allow(clippy::arc_with_non_send_sync)]
-        Arc::new(Mutex::new(Box::new(|| false))),
+        Arc::new(Mutex::new(Box::new(move || {
+            !crate::stores::auth_store::session_current(session_gen)
+        }))),
         #[allow(clippy::arc_with_non_send_sync)]
         Arc::new(Mutex::new(Box::new(
-            move |event: &nostr::event::Event| apply_live_event::<B>(event),
+            move |event: &nostr::event::Event| apply_live_event::<B>(event, session_gen, pubkey),
         ))),
     )
     .await
     {
         Ok(sub) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                sub.shutdown().await;
+                return;
+            }
             *slot.subscription.write() = Some(sub);
             log::info!("user_prefs: live subscription started ({})", slot.name);
         }
@@ -252,22 +379,38 @@ async fn start_slot_subscription<B: PrefsBlob>() {
     }
 }
 
-/// Decrypt + apply a live event of one slot.
-///
-/// Goes through `apply::check_and_lock` — event-id dedup, phantom-self skip
-/// and the apply mutex — exactly like the bootstrap load. Without the dedup,
-/// the relay's replay of the already-applied blob at subscription open would
-/// decrypt again (a NIP-07/46/55 prompt on every login) and re-apply the
-/// remote blob over local edits made since the load.
-///
-/// The async decrypt+apply runs in a root-scoped task, so the sync callback
-/// wrapper keeps the dispatcher listener non-blocking.
-fn apply_live_event<B: PrefsBlob>(event: &nostr::event::Event) {
+fn apply_live_event<B: PrefsBlob>(
+    event: &nostr::event::Event,
+    session_gen: u64,
+    expected_pubkey: nostr::key::PublicKey,
+) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    if event.pubkey != expected_pubkey {
+        log::warn!(
+            "user_prefs live ({}): ignoring event {} authored by unexpected pubkey {}",
+            B::SLOT.name,
+            event.id,
+            event.pubkey
+        );
+        return;
+    }
     let slot = B::SLOT;
     let event_id = event.id;
-    // Phantom-decrypt prevention: skip our own published events, before
-    // anything is spawned.
-    if slot.last_published.peek().as_ref() == Some(&event_id) {
+    let event_ts = event.created_at.as_secs();
+    // Monotonicity: never roll back newer local/relay prefs with an older replay.
+    if slot
+        .event_created_at
+        .peek()
+        .is_some_and(|prev_ts| event_ts < prev_ts)
+    {
+        return;
+    }
+    // Phantom-decrypt prevention: skip our own recently published events
+    // (16-entry ring buffer handles rapid back-to-back & same-second echoes)
+    // before anything is spawned.
+    if slot.was_recently_published(&event_id) {
         return;
     }
     // Event-id dedup: the relay replays the already-applied blob when the
@@ -278,29 +421,34 @@ fn apply_live_event<B: PrefsBlob>(event: &nostr::event::Event) {
     }
     let content = event.content.clone();
     crate::platform::spawn::spawn_forever_catch_unwind("user_prefs_live_apply", async move {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         let Some(guard) = check_and_lock(
             event_id,
+            event_ts,
             BlobSource::LiveSubscription,
-            slot.event_id,
-            slot.last_published,
+            &slot,
         )
         .await
         else {
             return;
         };
-        // Re-check under the apply mutex: `check_and_lock` tests the dedup
-        // signal *before* locking, so two deliveries of the same event (the
-        // SDK emits both `Event` and `Message` notifications) can both pass
-        // it and would otherwise both prompt the signer. `mark_applied`
-        // records the id while still holding the mutex, so this read is
-        // authoritative once the lock is ours.
-        if slot.event_id.peek().as_ref() == Some(&event_id) {
+        if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
         match B::open(content).await {
             Ok(blob) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 blob.apply(BlobSource::LiveSubscription);
-                mark_applied(guard, slot.event_id, slot.load_state);
+                let cache_key = format!("{}{expected_pubkey}", slot.cache_prefix);
+                let cacheable = blob.sanitized_for_local_cache();
+                if let Ok(json) = serde_json::to_string(&cacheable) {
+                    let _ = crate::platform::storage::set(&cache_key, &json);
+                }
+                mark_applied(guard, &slot);
             }
             Err(e) => {
                 log::debug!("user_prefs live ({}): decrypt failed: {e}", slot.name);
@@ -322,7 +470,8 @@ async fn stop_slot_subscription<B: PrefsBlob>() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stores::user_prefs::save::PendingSave;
+    #[cfg(feature = "mostro")]
+    use crate::stores::user_prefs::save::SaveQueue;
 
     #[test]
     fn watcher_skips_version_zero_even_when_loaded() {
@@ -356,9 +505,8 @@ mod tests {
     #[test]
     fn slots_point_at_their_own_d_tags_caches_and_signals() {
         use crate::stores::user_prefs::{
-            LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_CACHE_PREFIX,
-            MOSTRO_PREFS_D_TAG, MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE, PREFS_CACHE_PREFIX,
-            PREFS_D_TAG, USER_PREFS_EVENT_ID, USER_PREFS_STATE,
+            LAST_PUBLISHED_EVENT_ID, PREFS_CACHE_PREFIX, PREFS_D_TAG, USER_PREFS_EVENT_ID,
+            USER_PREFS_STATE,
         };
         let main = UserPrefsBlob::SLOT;
         assert_eq!(main.d_tag, PREFS_D_TAG);
@@ -368,24 +516,34 @@ mod tests {
         assert!(std::ptr::eq(main.last_published, &LAST_PUBLISHED_EVENT_ID));
         assert!(std::ptr::eq(main.load_state, &USER_PREFS_STATE));
 
-        let mostro = MostroPrefsBlob::SLOT;
-        assert_eq!(mostro.d_tag, MOSTRO_PREFS_D_TAG);
-        assert_eq!(mostro.cache_prefix, MOSTRO_PREFS_CACHE_PREFIX);
-        assert_eq!(mostro.debounce, Duration::from_millis(500));
-        assert!(std::ptr::eq(mostro.event_id, &MOSTRO_PREFS_EVENT_ID));
-        assert!(std::ptr::eq(mostro.last_published, &LAST_PUBLISHED_MOSTRO_EVENT_ID));
-        assert!(std::ptr::eq(mostro.load_state, &MOSTRO_PREFS_LOAD_STATE));
+        #[cfg(feature = "mostro")]
+        {
+            use crate::stores::user_prefs::{
+                LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_CACHE_PREFIX, MOSTRO_PREFS_D_TAG,
+                MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE,
+            };
+            let mostro = MostroPrefsBlob::SLOT;
+            assert_eq!(mostro.d_tag, MOSTRO_PREFS_D_TAG);
+            assert_eq!(mostro.cache_prefix, MOSTRO_PREFS_CACHE_PREFIX);
+            assert_eq!(mostro.debounce, Duration::from_millis(500));
+            assert!(std::ptr::eq(mostro.event_id, &MOSTRO_PREFS_EVENT_ID));
+            assert!(std::ptr::eq(
+                mostro.last_published,
+                &LAST_PUBLISHED_MOSTRO_EVENT_ID
+            ));
+            assert!(std::ptr::eq(mostro.load_state, &MOSTRO_PREFS_LOAD_STATE));
 
-        // Each blob has its own save queue, and asking twice yields the same
-        // one (the queues are module-level statics).
-        let main_queue = UserPrefsBlob::queue() as *const Mutex<PendingSave<UserPrefsBlob>>;
-        let mostro_queue =
-            MostroPrefsBlob::queue() as *const Mutex<PendingSave<MostroPrefsBlob>>;
-        assert_ne!(
-            main_queue as *const u8,
-            mostro_queue as *const u8,
-            "each blob has its own save queue"
-        );
+            // Each blob has its own save queue, and asking twice yields the same
+            // one (the queues are module-level statics).
+            let main_queue = UserPrefsBlob::queue() as *const SaveQueue<UserPrefsBlob>;
+            let mostro_queue =
+                MostroPrefsBlob::queue() as *const SaveQueue<MostroPrefsBlob>;
+            assert_ne!(
+                main_queue as *const u8,
+                mostro_queue as *const u8,
+                "each blob has its own save queue"
+            );
+        }
         assert!(std::ptr::eq(
             UserPrefsBlob::queue(),
             <UserPrefsBlob as PrefsBlob>::queue()

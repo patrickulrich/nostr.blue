@@ -1,0 +1,34 @@
+[package]
+name = "nostrblue-marmot"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Marmot MLS group messaging & encrypted media engine for nostr.blue"
+license = "MIT"
+
+[dependencies]
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostrblue-protocol = { path = "../protocol" }
+openmls = { version = "0.10.0-rc.2", features = ["extensions-draft"] }
+openmls_basic_credential = "0.7.0-rc.2"
+# Feature unification only: `openmls_rust_crypto` depends on `openmls_memory_storage`
+# without forwarding `extensions-draft`; enabling it here keeps its `StorageProvider`
+# impl in sync with `openmls/extensions-draft` (no `persistence` feature needed).
+openmls_memory_storage = { version = "0.7.0-rc.2", features = ["extensions-draft"] }
+openmls_rust_crypto = "0.7.0-rc.2"
+openmls_traits = "0.7.0-rc.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tls_codec = "0.5"
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+openmls = { version = "0.10.0-rc.2", features = ["js", "extensions-draft"] }

@@ -49,8 +49,10 @@ yarn-error.log*
 # OpenCode
 .opencode/
 
-# Playwright MCP
+# Playwright MCP & E2E artifacts
 .playwright-mcp/
+/playwright-report/
+/test-results/
 
 # Screenshots
 *.png
@@ -68,9 +70,17 @@ android-release-credentials.txt
 /assets/tailwind.css
 /public/tailwind.css
 /public/git-worker.js
+/public/scruple-prover-worker.js
+/public/scruple-prover/
+crates/scruple-prover-wasm/target/
 vendor/ndk-context/target/
 scripts/cldr-cache/
 
-# Local design/working docs — kept out of the repo
-/docs/
+# Local design/working docs — kept out of the repo (except tracked UI design system, docs/guide, and docs/specs)
+/docs/*
+!/docs/ui-design-system.md
+!/docs/guide/
+!/docs/guide/**
+!/docs/specs/
+!/docs/specs/**
 /design_draft.md

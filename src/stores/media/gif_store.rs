@@ -29,13 +29,13 @@ pub struct GifResultsStore {
 pub struct RecentGifsStore {
     pub data: Vec<GifMetadata>,
 }
-/// Global state for GIF search results
-pub static GIF_RESULTS: GlobalSignal<Store<GifResultsStore>> =
-    Signal::global(|| Store::new(GifResultsStore::default()));
+/// Global store for GIF search results
+pub static GIF_RESULTS: dioxus_stores::GlobalStore<GifResultsStore> =
+    Global::new(GifResultsStore::default);
 pub static GIF_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static GIF_OLDEST_TIMESTAMP: GlobalSignal<Option<Timestamp>> = Signal::global(|| None);
-pub static RECENT_GIFS: GlobalSignal<Store<RecentGifsStore>> =
-    Signal::global(|| Store::new(RecentGifsStore::default()));
+pub static RECENT_GIFS: dioxus_stores::GlobalStore<RecentGifsStore> =
+    Global::new(RecentGifsStore::default);
 pub static CURRENT_SEARCH_QUERY: GlobalSignal<String> = Signal::global(String::new);
 pub static GIF_SEARCH_SEQ: GlobalSignal<u64> = Signal::global(|| 0);
 const MAX_RECENT_GIFS: usize = 20;
@@ -63,15 +63,14 @@ pub async fn fetch_gifs(
         .custom_tag(SingleLetterTag::from_char('m').unwrap(), "image/gif")
         .limit(limit);
     let search_query_lower = search_query.as_ref().map(|q| q.to_lowercase());
-    if let Some(ref query) = search_query {
-        if !query.is_empty() {
+    if let Some(ref query) = search_query
+        && !query.is_empty() {
             filter = filter.search(query);
             log::info!(
                 "Using NIP-50 search for: '{}' (relays without NIP-50 will be filtered client-side)",
                 query
             );
         }
-    }
     if let Some(until_ts) = until {
         filter = filter.until(until_ts);
     }
@@ -210,7 +209,7 @@ pub async fn load_initial_gifs() {
             if let Some(oldest) = gifs.last() {
                 *GIF_OLDEST_TIMESTAMP.write() = Some(oldest.created_at);
             }
-            *GIF_RESULTS.read().data().write() = gifs;
+            *GIF_RESULTS.resolve().data().write() = gifs;
         }
         Err(e) => {
             log::error!("Failed to load initial GIFs: {}", e);
@@ -252,7 +251,7 @@ pub async fn search_gifs(query: String) {
             if let Some(oldest) = gifs.last() {
                 *GIF_OLDEST_TIMESTAMP.write() = Some(oldest.created_at);
             }
-            *GIF_RESULTS.read().data().write() = gifs;
+            *GIF_RESULTS.resolve().data().write() = gifs;
         }
         Err(e) => {
             log::error!("Failed to search GIFs: {}", e);
@@ -304,7 +303,7 @@ pub async fn load_more_gifs() {
             if let Some(oldest) = deduplicated_gifs.last() {
                 *GIF_OLDEST_TIMESTAMP.write() = Some(oldest.created_at);
             }
-            let store = GIF_RESULTS.read();
+            let store = GIF_RESULTS.resolve();
             let mut data = store.data();
             let mut current = data.write();
             current.extend(deduplicated_gifs);
@@ -317,7 +316,7 @@ pub async fn load_more_gifs() {
 }
 /// Add a GIF to recent list
 pub fn add_recent_gif(gif: GifMetadata) {
-    let store = RECENT_GIFS.read();
+    let store = RECENT_GIFS.resolve();
     let mut data = store.data();
     let mut recent = data.write();
     recent.retain(|g| g.url != gif.url);
@@ -385,17 +384,30 @@ pub async fn publish_gif_event(
     let event_id = event.id.to_string();
     log::info!("Created GIF event: {}", event_id);
     crate::stores::nostr_client::ensure_relays_ready(&client).await;
-    if let Err(e) = client.add_relay(GIFBUDDY_RELAY).await {
+    if let Err(e) = client
+        .add_relay(GIFBUDDY_RELAY)
+        .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+        .await
+    {
         log::warn!("Could not add gifbuddy relay: {}", e);
     }
     if let Err(e) = client.connect_relay(GIFBUDDY_RELAY).await {
         log::warn!("Could not connect to gifbuddy relay: {}", e);
     }
+    let mut target_relays: Vec<String> = crate::stores::relay::get_write_relays();
+    if !target_relays.iter().any(|r| r.trim_end_matches('/') == GIFBUDDY_RELAY.trim_end_matches('/')) {
+        target_relays.push(GIFBUDDY_RELAY.to_string());
+    }
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+        "1".to_string(),
+    );
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
+        Some(target_relays),
+        metadata,
     ).await;
     Ok(event_id)
 }

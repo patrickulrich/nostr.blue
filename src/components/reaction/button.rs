@@ -224,9 +224,9 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                     *id
                                 });
                                 let btn_id = button_id.read().clone();
-                                if let Some(window) = web_sys::window() {
-                                    if let Some(document) = window.document() {
-                                        if let Some(element) = document.get_element_by_id(&btn_id) {
+                                if let Some(window) = web_sys::window()
+                                    && let Some(document) = window.document()
+                                        && let Some(element) = document.get_element_by_id(&btn_id) {
                                             let rect = element.get_bounding_client_rect();
                                             let viewport_width = window
                                                 .inner_width()
@@ -258,8 +258,6 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                                             position_below.set(is_below);
                                             show_picker.set(true);
                                         }
-                                    }
-                                }
                             }
                             #[cfg(not(feature = "web"))]
                             {
@@ -278,7 +276,7 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                         let shortcode_display = format!(":{}:", shortcode);
                         rsx! {
                             if *custom_emoji_failed.read() {
-                                span { class: "{icon_class} flex items-center justify-center text-xs text-gray-500",
+                                span { class: "{icon_class} flex items-center justify-center text-xs text-muted-foreground",
                                     "{shortcode_display}"
                                 }
                             } else {
@@ -310,10 +308,8 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
                 }
             }
             if *show_picker.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
+                crate::components::PopoverBackdrop {
+                    on_close: move |_| {
                         picker_session_id.with_mut(|id| *id = id.wrapping_add(1));
                         show_picker.set(false);
                     },

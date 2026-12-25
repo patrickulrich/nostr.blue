@@ -1,22 +1,27 @@
 //! New Repository Page
 //!
 //! Create a new NIP-34 Git repository announcement (Kind 30617).
+use crate::components::code::NostrUserPicker;
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth, NostrOptionsCaps,
+    NostrOptionsState, NostrPublishOptionsBar,
+};
 use crate::components::icons;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::services::git_hosting::publish_repository;
+use crate::services::git_hosting::publish_repository_with_extras;
 use crate::stores::auth_store;
+use crate::stores::create_menu_store::CreateAction;
 use crate::utils::nips::nip34::encode_repo_naddr;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use nostr_sdk::prelude::{Coordinate, Kind, PublicKey};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::types::url::RelayUrl;
+use nostr_sdk::prelude::{Coordinate, Kind, PublicKey, Tag};
 use std::time::Duration;
-use crate::components::ApiAuthRequiredState;
 
 /// New repository page component
 #[component]
 pub fn CodeNew() -> Element {
-    let auth = auth_store::AUTH_STATE.read();
     let mut repo_id = use_signal(String::new);
     let mut repo_id_touched = use_signal(|| false);
     let mut name = use_signal(String::new);
@@ -24,14 +29,40 @@ pub fn CodeNew() -> Element {
     let clone_urls = use_signal(|| vec![(0u64, String::new())]);
     let web_urls = use_signal(|| vec![(0u64, String::new())]);
     let relays = use_signal(|| vec![(0u64, String::new())]);
-    let maintainer_inputs = use_signal(|| vec![(0u64, String::new())]);
-    let mut topics_input = use_signal(String::new);
+    let mut maintainer_pubkeys = use_signal(Vec::<String>::new);
+    let topics = use_signal(Vec::<String>::new);
+    let nostr_opts = use_signal(NostrOptionsState::default);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
     let toast = consume_toast();
     let nav = use_navigator();
 
-    // Auto-generate repo_id from name (only if user hasn't manually edited repo_id)
+    let content_hash = use_memo(move || {
+        let join_list = |sig: Signal<Vec<(u64, String)>>| {
+            sig.read()
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let clone_str = join_list(clone_urls);
+        let web_str = join_list(web_urls);
+        let relays_str = join_list(relays);
+        let maint_str = maintainer_pubkeys.read().join(",");
+        let topics_joined = topics.read().join(",");
+        calculate_multi_hash(&[
+            &repo_id.read(),
+            &name.read(),
+            &description.read(),
+            &topics_joined,
+            &clone_str,
+            &web_str,
+            &relays_str,
+            &maint_str,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
     use_effect(move || {
         let name_val = name.read().clone();
         if !name_val.is_empty() && !*repo_id_touched.read() {
@@ -54,16 +85,6 @@ pub fn CodeNew() -> Element {
         }
     });
 
-    if !auth.is_authenticated {
-        return rsx! {
-ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to create repositories.".to_string()),
-                back_to: Some(Route::CodeHome {}),
-                back_label: "Back to Code".to_string(),
-            }
-        };
-    }
-
     let handle_submit = move |_| {
         if *is_publishing.peek() {
             return;
@@ -76,12 +97,9 @@ ApiAuthRequiredState {
         let clone_val: Vec<String> = clone_urls.read().iter().map(|(_, s)| s.clone()).collect();
         let web_val: Vec<String> = web_urls.read().iter().map(|(_, s)| s.clone()).collect();
         let relay_val: Vec<String> = relays.read().iter().map(|(_, s)| s.clone()).collect();
-        let maint_val: Vec<String> = maintainer_inputs
-            .read()
-            .iter()
-            .map(|(_, s)| s.clone())
-            .collect();
-        let topics_val = topics_input.read().clone();
+        let maint_val = maintainer_pubkeys.read().clone();
+        let topics_val = topics.read().clone();
+        let opts_val = nostr_opts.read().to_publish_options();
 
         spawn(async move {
             if id_val.is_empty() {
@@ -90,7 +108,6 @@ ApiAuthRequiredState {
                 return;
             }
 
-            // Validate kebab-case format
             let is_valid_kebab = !id_val.is_empty()
                 && !id_val.starts_with('-')
                 && !id_val.ends_with('-')
@@ -109,7 +126,6 @@ ApiAuthRequiredState {
 
             error_message.set(None);
 
-            // Filter out empty URLs
             let clone_list: Vec<&str> = clone_val
                 .iter()
                 .map(|s| s.trim())
@@ -123,7 +139,6 @@ ApiAuthRequiredState {
                 .collect();
 
             for url in &clone_list {
-                // Accept scp-style SSH URLs (e.g. git@host:org/repo.git)
                 let is_scp_ssh = if !url.contains("://") {
                     if let Some(at_pos) = url.find('@') {
                         if let Some(colon_rel) = url[at_pos + 1..].find(':') {
@@ -144,14 +159,13 @@ ApiAuthRequiredState {
                             if ["http", "https", "git", "ssh"].contains(&parsed.scheme()) => {}
                         Ok(_) => {
                             error_message.set(Some(format!(
-                                "Unsupported URL scheme in clone URL: '{}'",
-                                url
+                                "Unsupported URL scheme in clone URL: '{url}'"
                             )));
                             is_publishing.set(false);
                             return;
                         }
                         Err(_) => {
-                            error_message.set(Some(format!("Invalid clone URL: '{}'", url)));
+                            error_message.set(Some(format!("Invalid clone URL: '{url}'")));
                             is_publishing.set(false);
                             return;
                         }
@@ -164,8 +178,7 @@ ApiAuthRequiredState {
                     Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {}
                     _ => {
                         error_message.set(Some(format!(
-                            "Invalid web URL: '{}' (must be http or https)",
-                            url
+                            "Invalid web URL: '{url}' (must be http or https)"
                         )));
                         is_publishing.set(false);
                         return;
@@ -182,23 +195,21 @@ ApiAuthRequiredState {
             for relay in &relay_list {
                 if RelayUrl::parse(relay).is_err() {
                     error_message.set(Some(format!(
-                        "Invalid relay URL: '{}'. Must start with wss:// or ws://",
-                        relay
+                        "Invalid relay URL: '{relay}'. Must start with wss:// or ws://"
                     )));
                     is_publishing.set(false);
                     return;
                 }
             }
 
-            // Parse maintainer pubkeys
             let mut maintainers = Vec::new();
-            for input in maint_val.iter() {
+            for input in &maint_val {
                 let trimmed = input.trim();
                 if !trimmed.is_empty() {
                     match PublicKey::parse(trimmed) {
                         Ok(pk) => maintainers.push(pk),
                         Err(e) => {
-                            error_message.set(Some(format!("Invalid pubkey '{}': {}", trimmed, e)));
+                            error_message.set(Some(format!("Invalid pubkey '{trimmed}': {e}")));
                             is_publishing.set(false);
                             return;
                         }
@@ -206,26 +217,18 @@ ApiAuthRequiredState {
                 }
             }
 
-            let name_trimmed = name_val.trim();
-            let name_opt = if name_trimmed.is_empty() {
-                None
-            } else {
-                Some(name_trimmed)
-            };
-            let desc_trimmed = desc_val.trim();
-            let desc_opt = if desc_trimmed.is_empty() {
-                None
-            } else {
-                Some(desc_trimmed)
-            };
+            let name_opt = (!name_val.trim().is_empty()).then_some(name_val.trim());
+            let desc_opt = (!desc_val.trim().is_empty()).then_some(desc_val.trim());
 
-            let topic_list: Vec<&str> = topics_val
-                .split(',')
-                .map(|s| s.trim())
+            let mut extra_tags: Vec<Tag> = topics_val
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
+                .map(Tag::hashtag)
                 .collect();
+            extra_tags.extend(opts_val.to_nostr_tags());
 
-            match publish_repository(
+            match publish_repository_with_extras(
                 &id_val,
                 name_opt,
                 desc_opt,
@@ -233,43 +236,32 @@ ApiAuthRequiredState {
                 &web_list,
                 &relay_list,
                 &maintainers,
-                &topic_list,
+                &extra_tags,
             )
             .await
             {
                 Ok(_event_id) => {
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     toast.success(
                         "Repository created successfully".to_string(),
                         ToastOptions::new().duration(Duration::from_secs(3)),
                     );
-                    // Navigate to the new repository
-                    // Construct the naddr from the coordinate
-                    if let Some(pk_hex) = auth_store::get_pubkey() {
-                        let pk = match PublicKey::parse(&pk_hex) {
-                            Ok(p) => p,
-                            Err(_) => {
-                                nav.push(Route::CodeHome {});
-                                return;
-                            }
-                        };
+                    if let Some(pk_hex) = auth_store::get_pubkey()
+                        && let Ok(pk) = PublicKey::parse(&pk_hex)
+                    {
                         let coordinate =
                             Coordinate::new(Kind::GitRepoAnnouncement, pk).identifier(&id_val);
                         let relay_urls: Vec<RelayUrl> = relay_list
                             .iter()
                             .filter_map(|r| RelayUrl::parse(r).ok())
                             .collect();
-                        match encode_repo_naddr(&coordinate, &relay_urls) {
-                            Ok(naddr) => {
-                                nav.push(Route::AddressViewer { address: naddr });
-                            }
-                            Err(_) => {
-                                nav.push(Route::CodeHome {});
-                            }
+                        if let Ok(naddr) = encode_repo_naddr(&coordinate, &relay_urls) {
+                            nav.push(Route::AddressViewer { address: naddr });
+                            return;
                         }
-                    } else {
-                        nav.push(Route::CodeHome {});
                     }
+                    nav.push(Route::CodeHome {});
                 }
                 Err(e) => {
                     error_message.set(Some(e));
@@ -279,86 +271,60 @@ ApiAuthRequiredState {
         });
     };
 
+    let can_submit = !repo_id.read().trim().is_empty() && !*is_publishing.read();
+
+    let preview_tags = {
+        let mut tags = Vec::new();
+        let id = repo_id.read().trim().to_string();
+        if !id.is_empty() {
+            tags.push(vec!["d".to_string(), id]);
+        }
+        let n = name.read().trim().to_string();
+        if !n.is_empty() {
+            tags.push(vec!["name".to_string(), n]);
+        }
+        for t in topics.read().iter() {
+            tags.push(vec!["t".to_string(), t.to_lowercase()]);
+        }
+        tags
+    };
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::CodeHome {},
-                            class: "text-muted-foreground hover:text-foreground",
-                            aria_label: "Back to code home",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::GitBranchIcon { class: "w-5 h-5".to_string() }
-                            "New Repository"
-                        }
-                    }
-                    button {
-                        class: "px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                        r#type: "button",
-                        disabled: *is_publishing.read(),
-                        onclick: handle_submit,
-                        if *is_publishing.read() {
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                            "Publishing..."
-                        } else {
-                            "Create Repository"
-                        }
-                    }
-                }
-            }
+        ComposerShell {
+            action: Some(CreateAction::CodeRepo),
+            title: "New Repository".to_string(),
+            subtitle: Some("NIP-34 Kind 30617 · Git repository announcement".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::CodeHome {}),
+            submit_label: "Create Repository".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_submit,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
 
-            div { class: "p-4 space-y-6",
-                if let Some(error) = error_message.read().as_ref() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{error}"
-                    }
-                }
+            ComposerCard {
+                title: Some("Repository Identity".to_string()),
+                description: Some("Published as a decentralized NIP-34 Kind 30617 announcement for issues, patches, and pull requests.".to_string()),
 
-                div { class: "bg-card border border-border rounded-lg p-4",
-                    div { class: "flex items-start gap-3",
-                        div { class: "w-8 h-8 rounded-lg bg-muted flex items-center justify-center shrink-0",
-                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-primary".to_string() }
-                        }
-                        div {
-                            p { class: "text-sm",
-                                span { class: "font-medium", "NIP-34 Git Repository" }
-                                span { class: "text-muted-foreground",
-                                    " - Your repository announcement will be published as a Kind 30617 event on Nostr. This creates a decentralized Git repository that can host issues, pull requests, and collaboration."
-                                }
-                            }
-                        }
-                    }
-                }
-
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Repository ID "
-                        span { class: "text-destructive", "*" }
-                    }
+                ComposerField { label: "Display Name (optional)".to_string(),
                     input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                        r#type: "text",
+                        placeholder: "e.g., My Awesome Project",
+                        value: "{name}",
+                        oninput: move |e| name.set(e.value()),
+                    }
+                }
+
+                ComposerField {
+                    label: "Repository ID".to_string(),
+                    required: true,
+                    helper: Some("Unique kebab-case identifier (auto-generated from display name).".to_string()),
+                    input {
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                         r#type: "text",
                         placeholder: "e.g., my-awesome-project",
                         value: "{repo_id}",
@@ -367,51 +333,39 @@ ApiAuthRequiredState {
                             repo_id.set(e.value());
                         },
                     }
-                    p { class: "text-xs text-muted-foreground mt-1",
-                        "Unique identifier (kebab-case). Auto-generated from name."
-                    }
                 }
 
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Display Name "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
-                    input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "e.g., My Awesome Project",
-                        value: "{name}",
-                        oninput: move |e| name.set(e.value()),
-                    }
-                }
-
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Description "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
+                ComposerField { label: "Description (optional)".to_string(),
                     textarea {
-                        class: "w-full h-24 px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary resize-y",
+                        class: "w-full h-24 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
                         placeholder: "Describe your repository...",
                         value: "{description}",
                         oninput: move |e| description.set(e.value()),
                     }
                 }
 
-                div { class: "space-y-2",
-                    label { class: "block text-sm font-medium text-foreground", "Topics" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground",
-                        placeholder: "rust, nostr, git (comma-separated)",
-                        value: "{topics_input}",
-                        oninput: move |e| topics_input.set(e.value()),
+                ComposerField { label: "Topics".to_string(),
+                    ComposerTagChips {
+                        tags: topics,
+                        placeholder: "rust, nostr, git…".to_string(),
+                        suggestions: vec![
+                            "nostr".to_string(),
+                            "rust".to_string(),
+                            "bitcoin".to_string(),
+                            "git".to_string(),
+                            "open-source".to_string(),
+                        ],
                     }
                 }
+            }
+
+            ComposerCard {
+                title: Some("Git Remotes, Relays & Maintainers".to_string()),
+                description: Some("Optional clone URLs, web viewers, NIP-34 relays, and co-maintainers.".to_string()),
 
                 DynamicListField {
                     label: "Clone URLs",
-                    placeholder: "git@host:org/repo.git or https://github.com/user/repo.git",
+                    placeholder: "git@host:org/repo.git or https://example.com/user/repo.git",
                     values: clone_urls,
                 }
 
@@ -427,11 +381,23 @@ ApiAuthRequiredState {
                     values: relays,
                 }
 
-                DynamicListField {
-                    label: "Maintainers",
-                    placeholder: "npub... or hex pubkey",
-                    values: maintainer_inputs,
+                ComposerField {
+                    label: "Maintainers (optional)".to_string(),
+                    helper: Some("Search Nostr profiles or paste npub / hex pubkey to add co-maintainers.".to_string()),
+                    NostrUserPicker {
+                        selected: maintainer_pubkeys,
+                        placeholder: "Search co-maintainers or paste npub...".to_string(),
+                        on_change: move |list: Vec<String>| maintainer_pubkeys.set(list),
+                    }
                 }
+            }
+
+            NostrPublishOptionsBar {
+                state: nostr_opts,
+                caps: NostrOptionsCaps::CODE,
+                event_kind: 30617,
+                preview_tags,
+                disabled: *is_publishing.read(),
             }
         }
     }
@@ -478,10 +444,10 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
                 span { class: "text-muted-foreground font-normal", "(optional)" }
             }
             div { class: "space-y-2",
-                for (id , value) in values.read().iter() {
+                for (id, value) in values.read().iter() {
                     div { key: "{id}", class: "flex items-center gap-2",
                         input {
-                            class: "flex-1 px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "flex-1 px-3 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                             r#type: "text",
                             placeholder: "{props.placeholder}",
                             value: "{value}",
@@ -491,7 +457,11 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
                             },
                         }
                         button {
-                            class: if values.read().len() <= 1 { "p-1 rounded transition text-muted-foreground opacity-30 cursor-not-allowed" } else { "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-destructive" },
+                            class: if values.read().len() <= 1 {
+                                "p-1.5 rounded-lg transition text-muted-foreground opacity-30 cursor-not-allowed"
+                            } else {
+                                "p-1.5 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-destructive cursor-pointer"
+                            },
                             r#type: "button",
                             aria_label: "Remove item",
                             disabled: values.read().len() <= 1,
@@ -499,32 +469,18 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
                                 let id = *id;
                                 move |_| remove_item(id)
                             },
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line { x1: "5", y1: "12", x2: "19", y2: "12" }
-                            }
+                            icons::XIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                 }
                 button {
-                    class: "flex items-center gap-2 text-sm text-primary hover:underline",
+                    class: "flex items-center gap-1.5 text-xs font-medium text-primary hover:underline cursor-pointer",
                     r#type: "button",
                     onclick: add_item,
-                    crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
+                    icons::PlusIcon { class: "w-3.5 h-3.5".to_string() }
                     "Add"
                 }
             }
         }
     }
 }
-

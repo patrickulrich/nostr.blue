@@ -8,8 +8,8 @@
 
 use crate::utils::event::{imeta_fields, imeta_tags};
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
-use dioxus::prelude::*;
 use nostr_blossom::bud03;
 use nostr_blossom::bud10::BlossomUri;
 use nostr_blossom::client::BlossomPaymentRequest;
@@ -23,14 +23,17 @@ use crate::platform::timestamp::now_secs;
 
 /// How long a failed resolution stays memoized before re-probing.
 const MISS_TTL_SECS: u64 = 30;
+/// Maximum entries kept in `BLOSSOM_URL_CACHE` / `BLOSSOM_MISS_CACHE`.
+const MAX_BLOSSOM_URI_CACHE_ENTRIES: usize = 1_000;
 
 /// Verified working URL per blob hash: `sha256 -> (url, resolved_at)`.
 /// Content-addressed (not URL-keyed) so entries survive server flips.
-pub static BLOSSOM_URL_CACHE: GlobalSignal<HashMap<String, (String, u64)>> =
-    Signal::global(HashMap::new);
+pub static BLOSSOM_URL_CACHE: LazyLock<Mutex<HashMap<String, (String, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Negative cache: `sha256 -> failed_at` (short TTL, see `MISS_TTL_SECS` —
 /// a brief outage must not permanently hide a blob).
-static BLOSSOM_MISS_CACHE: GlobalSignal<HashMap<String, u64>> = Signal::global(HashMap::new);
+static BLOSSOM_MISS_CACHE: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// What the renderer should do with a blob of a given file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,15 +76,16 @@ pub fn is_https_page() -> bool {
 /// still within the miss TTL.
 pub fn cached_url(sha256_hex: &str) -> Option<String> {
     let now = now_secs();
-    let misses = BLOSSOM_MISS_CACHE.read();
-    if let Some(&failed_at) = misses.get(sha256_hex) {
-        if now.saturating_sub(failed_at) < MISS_TTL_SECS {
-            return None;
-        }
+    {
+        let misses = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&failed_at) = misses.get(sha256_hex)
+            && now.saturating_sub(failed_at) < MISS_TTL_SECS {
+                return None;
+            }
     }
-    drop(misses);
     BLOSSOM_URL_CACHE
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(sha256_hex)
         .map(|(url, _)| url.clone())
 }
@@ -89,16 +93,78 @@ pub fn cached_url(sha256_hex: &str) -> Option<String> {
 /// Record a verified working URL for the blob hash.
 pub fn record_hit(sha256_hex: &str, url: &str) {
     let now = now_secs();
-    BLOSSOM_URL_CACHE
-        .write()
-        .insert(sha256_hex.to_string(), (url.to_string(), now));
-    BLOSSOM_MISS_CACHE.write().remove(sha256_hex);
+    {
+        let mut cache = BLOSSOM_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_BLOSSOM_URI_CACHE_ENTRIES && !cache.contains_key(sha256_hex) {
+            evict_oldest_url_entries(&mut cache, MAX_BLOSSOM_URI_CACHE_ENTRIES - 1);
+        }
+        cache.insert(sha256_hex.to_string(), (url.to_string(), now));
+    }
+    BLOSSOM_MISS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(sha256_hex);
 }
 
 /// Record that no server currently serves the blob (short-lived).
 pub fn record_miss(sha256_hex: &str) {
     let now = now_secs();
-    BLOSSOM_MISS_CACHE.write().insert(sha256_hex.to_string(), now);
+    let mut cache = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, failed_at| now.saturating_sub(*failed_at) < MISS_TTL_SECS);
+    if cache.len() >= MAX_BLOSSOM_URI_CACHE_ENTRIES && !cache.contains_key(sha256_hex) {
+        let excess = cache.len() + 1 - MAX_BLOSSOM_URI_CACHE_ENTRIES;
+        let mut by_age: Vec<(String, u64)> =
+            cache.iter().map(|(k, &ts)| (k.clone(), ts)).collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        for (k, _) in by_age.into_iter().take(excess) {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(sha256_hex.to_string(), now);
+}
+
+fn evict_oldest_url_entries(cache: &mut HashMap<String, (String, u64)>, target_len: usize) {
+    if cache.len() <= target_len {
+        return;
+    }
+    if target_len == 0 {
+        cache.clear();
+        return;
+    }
+    let excess = cache.len() - target_len;
+    let mut by_age: Vec<(String, u64)> =
+        cache.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+    by_age.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in by_age.into_iter().take(excess) {
+        cache.remove(&k);
+    }
+}
+
+/// Trim Blossom URI caches under memory pressure.
+pub fn trim_caches(max_url_entries: usize) {
+    let now = now_secs();
+    {
+        let mut urls = BLOSSOM_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        evict_oldest_url_entries(&mut urls, max_url_entries);
+    }
+    let mut misses = BLOSSOM_MISS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if max_url_entries == 0 {
+        misses.clear();
+    } else {
+        misses.retain(|_, failed_at| now.saturating_sub(*failed_at) < MISS_TTL_SECS);
+    }
+}
+
+/// Clear all Blossom URI resolution caches (used on logout and critical memory trim).
+pub fn clear_caches() {
+    BLOSSOM_URL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    BLOSSOM_MISS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 fn parse_server_url(s: &str) -> Option<Url> {
@@ -117,17 +183,73 @@ pub fn initial_candidates(uri: &BlossomUri) -> Vec<String> {
     initial_candidates_with(uri, &get_servers())
 }
 
+/// Whether `url` is a safe remote Blossom URL (public host, no embedded
+/// credentials, `https://` or public `http://` when allowed, `.onion` HTTP
+/// gated on an active native proxy).
+pub fn is_safe_remote_blossom_url(url: &Url) -> bool {
+    if is_https_page() && url.scheme() != "https" {
+        return false;
+    }
+    crate::platform::http::validate_media_download_url(url.as_str(), true).is_ok()
+}
+
+/// Whether `raw` points exclusively to the explicitly enabled local Blossom
+/// cache daemon (`http://127.0.0.1:24242/...`).
+pub fn is_allowed_local_cache_url(raw: &str) -> bool {
+    if !crate::stores::media::blossom_store::is_local_cache_available() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port() == Some(24242)
+}
+
 /// Pure core of [`initial_candidates`] (no signal reads — unit-testable).
 pub fn initial_candidates_with(uri: &BlossomUri, fallback_servers: &[String]) -> Vec<String> {
-    let fallback = fallback_servers
-        .iter()
+    let mut healthy = Vec::with_capacity(fallback_servers.len());
+    let mut offline = Vec::new();
+    for s in fallback_servers {
+        if crate::stores::media::blossom_store::servers::is_server_known_offline(s) {
+            offline.push(s);
+        } else {
+            healthy.push(s);
+        }
+    }
+    let fallback = healthy
+        .into_iter()
+        .chain(offline)
         .filter_map(|s| parse_server_url(s));
-    let urls: Vec<String> = uri
+    let mut urls: Vec<String> = uri
         .candidate_urls([], fallback)
         .into_iter()
-        .filter(|u| !is_https_page() || u.scheme() == "https")
+        .filter(is_safe_remote_blossom_url)
         .map(|u| u.to_string())
         .collect();
+    if crate::stores::media::blossom_store::is_local_cache_available() {
+        // Filter untrusted xs= hints before forwarding them to the local cache
+        // daemon so a remote note cannot coax 127.0.0.1:24242 into SSRFing LAN hosts.
+        let xs: Vec<String> = uri
+            .servers
+            .iter()
+            .filter(|s| parse_server_url(s).is_some_and(|u| is_safe_remote_blossom_url(&u)))
+            .cloned()
+            .collect();
+        let authors: Vec<String> = uri.authors.iter().map(|a| a.to_hex()).collect();
+        let ext = (!uri.extension.is_empty()).then_some(uri.extension.as_str());
+        if let Some(local_url) = crate::stores::media::blossom_store::build_local_cache_url(
+            &uri.sha256.to_string(),
+            ext,
+            &xs,
+            &authors,
+        ) {
+            urls.insert(0, local_url);
+        }
+    }
     dedup_preserving_order(urls)
 }
 
@@ -149,7 +271,7 @@ pub fn candidates_with_authors_with(
         .filter_map(|s| parse_server_url(s));
     let mut all = existing;
     for url in uri.candidate_urls(author_servers.iter().cloned(), fallback) {
-        if !is_https_page() || url.scheme() == "https" {
+        if is_safe_remote_blossom_url(&url) {
             let s = url.to_string();
             if !all.contains(&s) {
                 all.push(s);
@@ -176,21 +298,26 @@ pub async fn fetch_author_servers(pubkey: &PublicKey) -> Vec<Url> {
         .kind(Kind::from(KIND_USER_BLOSSOM_SERVERS))
         .limit(1);
     // DB-first, mirroring `blossom_store::fetch_user_servers`.
-    if let Some(client) = nostr_client::get_client() {
-        if let Ok(events) = client.database().query(filter.clone()).await {
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(events) = client.database().query(filter.clone()).await {
             for event in events {
-                let urls = bud03::server_urls(&event);
+                let urls: Vec<Url> = bud03::server_urls(&event)
+                    .into_iter()
+                    .filter(is_safe_remote_blossom_url)
+                    .collect();
                 if !urls.is_empty() {
                     return urls;
                 }
             }
         }
-    }
     match nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
         Ok(events) => events
             .iter()
             .find_map(|e| {
-                let urls = bud03::server_urls(e);
+                let urls: Vec<Url> = bud03::server_urls(e)
+                    .into_iter()
+                    .filter(is_safe_remote_blossom_url)
+                    .collect();
                 (!urls.is_empty()).then_some(urls)
             })
             .unwrap_or_default(),
@@ -225,13 +352,22 @@ pub enum ProbeOutcome {
 /// payment headers additionally need `Access-Control-Expose-Headers`), so
 /// treat `Unknown` as "try anyway / try next", never as proof of absence.
 pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
+    let allowed = is_allowed_local_cache_url(url)
+        || Url::parse(url)
+            .ok()
+            .is_some_and(|u| is_safe_remote_blossom_url(&u));
+    if !allowed {
+        return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
+    }
     let client = match http_client() {
         Ok(c) => c,
         Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
     };
-    let resp = match client.head(url).send().await {
+    let resp = match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
+        .await
+    {
         Ok(r) => r,
-        Err(e) => return ProbeOutcome::Unknown(format!("{e}")),
+        Err(e) => return ProbeOutcome::Unknown(e),
     };
     let status = resp.status();
     if status.is_success() {
@@ -375,6 +511,21 @@ mod tests {
         assert_eq!(sanitize_server_text("ok\u{202e}evil"), "ok evil");
         assert_eq!(sanitize_server_text("a\n\u{7}b   c"), "a b c");
         assert_eq!(sanitize_server_text(&"x".repeat(300)).len(), 200);
+    }
+
+    #[test]
+    fn initial_candidates_reject_private_and_loopback_xs_hints() {
+        let uri: BlossomUri = format!(
+            "blossom:{HASH}.png?xs=127.0.0.1&xs=169.254.169.254&xs=http%3A%2F%2Flocalhost%3A8080&xs=10.0.0.1&xs=%5B64%3Aff9b%3A%3A127.0.0.1%5D&xs=a.example"
+        )
+        .parse()
+        .unwrap();
+        let candidates = initial_candidates_with(&uri, &[]);
+        assert!(
+            candidates.iter().all(|u| u.contains("a.example")),
+            "private/loopback xs hints must be filtered out: {candidates:?}"
+        );
+        assert!(!candidates.is_empty());
     }
 
     #[test]

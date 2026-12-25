@@ -1,0 +1,76 @@
+[package]
+name = "nostrblue-services-api"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Stateless external API clients, weather, scripture, RSS, cloud backup crypto, and pure search/git services for nostr.blue"
+license = "MIT"
+
+[features]
+places = ["dep:chrono"]
+default = ["web"]
+mobile_platform = ["nostrblue-platform/mobile_platform"]
+play_services = ["nostrblue-platform/play_services"]
+web = [
+    "nostrblue-platform/web",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+]
+desktop = [
+    "nostrblue-platform/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-platform/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-platform/playstore",
+    "native",
+    "mobile_platform",
+    "play_services",
+]
+native = [
+    "nostrblue-platform/native",
+    "dep:rusqlite",
+]
+code_hosting = ["dep:git2"]
+
+[dependencies]
+chrono = { workspace = true, features = ["std", "serde"], optional = true }
+nostrblue-protocol = { path = "../protocol" }
+nostrblue-platform = { path = "../platform", default-features = false }
+base64 = { workspace = true }
+bitcoin_hashes = { workspace = true }
+chacha20poly1305 = { workspace = true }
+flate2 = "1"
+futures = { workspace = true, features = ["std", "async-await"] }
+universal-time = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+quick-xml = "0.42"
+rand = { workspace = true }
+reqwest = { workspace = true }
+scrypt = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+url = { workspace = true }
+urlencoding = { workspace = true }
+zeroize = { workspace = true }
+
+# Web-only dependencies (cloud_backup/web.rs; wasm-bindgen-futures is expanded by #[wasm_bindgen] async extern "C")
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+
+# Native-only dependencies (scripture_offline SQLite + git_native libgit2)
+rusqlite = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+git2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

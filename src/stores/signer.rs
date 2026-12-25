@@ -34,8 +34,6 @@ pub trait BlueSigner: Send + Sync {
     async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, String>;
     async fn nip44_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String>;
     async fn nip44_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String>;
-    #[allow(dead_code)]
-    async fn nip04_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String>;
     async fn nip04_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String>;
 }
 
@@ -47,7 +45,21 @@ where
     async fn get_public_key(&self) -> Result<PublicKey, String> {
         self.get_public_key_async().await.map_err(|e| e.to_string())
     }
-    async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, String> {
+    async fn sign_event(&self, mut unsigned: UnsignedEvent) -> Result<Event, String> {
+        // NIP-OA: automatically attach a verified, non-expired owner-to-agent `["auth", ...]`
+        // tag onto NIP-42 relay authentication (`kind 22242`) events before signing.
+        if unsigned.kind == nostr::event::Kind::Authentication
+            && !unsigned.tags.iter().any(|t| t.kind() == "auth")
+            && let Some(auth_tag) =
+                crate::stores::social::agent_attestation_store::current_valid_auth_tag_for_signer(
+                    &unsigned.pubkey.to_hex(),
+                    unsigned.created_at.as_secs(),
+                    unsigned.kind.as_u16(),
+                )
+        {
+            unsigned.tags.push(auth_tag);
+            unsigned.id = None;
+        }
         self.sign_event_async(unsigned).await.map_err(|e| e.to_string())
     }
     async fn nip44_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String> {
@@ -60,11 +72,6 @@ where
             .await
             .map_err(|e| e.to_string())
     }
-    async fn nip04_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String> {
-        self.nip04_encrypt_async(key, plaintext)
-            .await
-            .map_err(|e| e.to_string())
-    }
     async fn nip04_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String> {
         self.nip04_decrypt_async(key, payload)
             .await
@@ -72,47 +79,125 @@ where
     }
 }
 
-/// Unwrap a NIP-59 gift wrap using the unified [`BlueSigner`] abstraction.
+/// Structured classification of NIP-59 gift-wrap unwrap failures so the
+/// cache distinguishes permanent structural/cryptographic errors (never retry)
+/// from transient external-signer timeouts or dismissed prompts (exponential backoff).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnwrapError {
+    Permanent(String),
+    Transient(String),
+}
+
+impl fmt::Display for UnwrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Permanent(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Whether the currently attached signer is a deterministic local `Keys` signer
+/// (no user permission prompt or remote NIP-46 network I/O).
+pub fn is_active_signer_local() -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    matches!(get_signer(), Some(SignerType::Keys(_)))
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event with typed error classification.
 ///
-/// Replacement for the removed `Client::unwrap_gift_wrap` SDK method, following
-/// the upstream `UnwrappedGift::from_gift_wrap` logic: check the event kind,
-/// verify the outer event, decrypt + verify the seal, decrypt the rumor and
-/// ensure the rumor author matches the seal author.
+/// Enforces all NIP-59 invariants:
+/// 1. Outer event has `Kind::GiftWrap` and valid id + Schnorr signature.
+/// 2. Decrypted seal has `Kind::Seal`, valid id + Schnorr signature, and **no tags**
+///    (prevents smuggling a relay-indexed signed event as a seal).
+/// 3. Decrypted rumor has a valid recomputed `id` (`UnsignedEvent::verify_id`) and
+///    `rumor.pubkey == seal.pubkey`.
 ///
-/// TODO(N8/S4): this unwrap path mirrors the pinned nostr 0.45.5
-/// `UnwrappedGift::from_gift_wrap` semantics exactly (kind check, outer
-/// `verify`, seal `verify`, rumor `pubkey == seal.pubkey`). Upstream master
-/// has since hardened the same path with checks that are MISSING here:
-/// (1) the decrypted seal must be `Kind::Seal` and carry NO tags (NIP-59
-/// requires an untagged seal; a tagged seal lets a relay-indexed event be
-/// smuggled through as the "sender"), and (2) `rumor.verify_id()` — the
-/// rumor's embedded `id` must match its recomputed id, so a tampered rumor
-/// body cannot ride inside an otherwise valid seal. Mirror both at the next
-/// nostr bump (or now, if the bump slips) and add negative tests: a seal
-/// with tags, and a rumor whose `id` does not match its content.
-pub async fn unwrap_gift_wrap(
+/// Structural/cryptographic verification failures always return
+/// [`UnwrapError::Permanent`]. `nip44_decrypt` failures return `Permanent` when
+/// `is_local_deterministic_signer` is `true` (local `Keys`) and `Transient` for
+/// external signers (`BrowserExtension`, `NostrConnect`, `AndroidSigner`).
+pub async fn unwrap_gift_wrap_typed(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
-) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    is_local_deterministic_signer: bool,
+) -> Result<nostr::nips::nip59::UnwrappedGift, UnwrapError> {
     use nostr::event::Kind;
+    let classify_decrypt = |e: String| {
+        if is_local_deterministic_signer {
+            UnwrapError::Permanent(e)
+        } else {
+            UnwrapError::Transient(e)
+        }
+    };
     if gift_wrap.kind != Kind::GiftWrap {
-        return Err(format!("not a gift wrap event: kind {}", gift_wrap.kind));
+        return Err(UnwrapError::Permanent(format!(
+            "not a gift wrap event: kind {}",
+            gift_wrap.kind
+        )));
     }
-    gift_wrap.verify().map_err(|e| e.to_string())?;
+    gift_wrap
+        .verify()
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
     let seal_json = signer
         .nip44_decrypt(&gift_wrap.pubkey, &gift_wrap.content)
-        .await?;
-    let seal: Event = serde_json::from_str(&seal_json).map_err(|e| e.to_string())?;
-    seal.verify().map_err(|e| e.to_string())?;
-    let rumor_json = signer.nip44_decrypt(&seal.pubkey, &seal.content).await?;
-    let rumor: UnsignedEvent = serde_json::from_str(&rumor_json).map_err(|e| e.to_string())?;
+        .await
+        .map_err(classify_decrypt)?;
+    let seal: Event =
+        serde_json::from_str(&seal_json).map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    if seal.kind != Kind::Seal {
+        return Err(UnwrapError::Permanent(format!(
+            "inner seal has wrong kind: {}",
+            seal.kind
+        )));
+    }
+    if !seal.tags.is_empty() {
+        return Err(UnwrapError::Permanent(
+            "NIP-59 seal must not carry tags".to_string(),
+        ));
+    }
+    seal.verify()
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    let rumor_json = signer
+        .nip44_decrypt(&seal.pubkey, &seal.content)
+        .await
+        .map_err(classify_decrypt)?;
+    let rumor_val: serde_json::Value = serde_json::from_str(&rumor_json)
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    if rumor_val.get("sig").is_some_and(|v| !v.is_null()) {
+        return Err(UnwrapError::Permanent(
+            "NIP-59 inner rumor must be unsigned (unexpected 'sig' field)".to_string(),
+        ));
+    }
+    let mut rumor: UnsignedEvent = serde_json::from_value(rumor_val)
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    rumor
+        .verify_id()
+        .map_err(|e| UnwrapError::Permanent(format!("rumor id verification failed: {}", e)))?;
+    // `verify_id()` succeeds when `rumor.id` is `None`; compute it so downstream
+    // deduplication always keys by the canonical rumor ID rather than the outer wrap ID.
+    rumor.ensure_id();
     if rumor.pubkey != seal.pubkey {
-        return Err("gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string());
+        return Err(UnwrapError::Permanent(
+            "gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string(),
+        ));
     }
     Ok(nostr::nips::nip59::UnwrappedGift {
         sender: seal.pubkey,
         rumor,
     })
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event using the unified [`BlueSigner`].
+#[allow(dead_code)]
+pub async fn unwrap_gift_wrap(
+    signer: &dyn BlueSigner,
+    gift_wrap: &Event,
+) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    unwrap_gift_wrap_typed(signer, gift_wrap, is_active_signer_local())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Wrap a rumor (NIP-59) for `receiver` using the unified [`BlueSigner`].
@@ -148,8 +233,34 @@ pub async fn gift_wrap(
         nip44::Version::default(),
     )
     .map_err(|e| e.to_string())?;
+    let mut wrap_tags = vec![nostr::event::Tag::public_key(receiver)];
+    // If the inner rumor carries a NIP-40 disappearing expiration tag, attach an
+    // independently jittered, coarsely bucketed expiration tag to each outer gift
+    // wrap so relays prune expired envelopes without leaking exact send times or
+    // linking recipient and self-copy envelopes.
+    if let Some(rumor_exp) = rumor
+        .tags
+        .iter()
+        .find(|t| t.kind() == "expiration")
+        .and_then(|t| t.content())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        use rand::Rng;
+        const BUCKET_SECS: u64 = 6 * 60 * 60;
+        let jitter: u64 = rand::thread_rng().gen_range(0..=(48 * 60 * 60));
+        let raw_exp = rumor_exp
+            .saturating_add(48 * 60 * 60)
+            .saturating_add(jitter);
+        let outer_exp = raw_exp
+            .saturating_add(BUCKET_SECS - 1)
+            .saturating_div(BUCKET_SECS)
+            .saturating_mul(BUCKET_SECS);
+        wrap_tags.push(nostr::event::Tag::expiration(nostr::types::Timestamp::from(
+            outer_exp,
+        )));
+    }
     EventBuilder::new(Kind::GiftWrap, wrap_content)
-        .tags(vec![nostr::event::Tag::public_key(receiver)])
+        .tags(wrap_tags)
         .custom_created_at(tweaked_timestamp())
         .finalize(&one_time)
         .map_err(|e| e.to_string())
@@ -169,8 +280,26 @@ fn tweaked_timestamp() -> nostr::types::Timestamp {
 ///
 /// `SignerAuthenticator` is generic over the concrete signer type; this
 /// adapter lets the rebuilt `Client` authenticate with whichever backend is
-/// active behind `Arc<dyn BlueSigner>`.
-pub struct BlueAuthenticator(pub Arc<dyn BlueSigner>);
+/// active behind `Arc<dyn BlueSigner>` while caching the bound [`PublicKey`]
+/// so NIP-07 / NIP-46 / NIP-55 signers do not pay an extra `get_public_key()`
+/// round-trip on every NIP-42 `AUTH` challenge.
+pub struct BlueAuthenticator {
+    signer: Arc<dyn BlueSigner>,
+    cached_pubkey: tokio::sync::OnceCell<PublicKey>,
+}
+
+impl BlueAuthenticator {
+    pub fn new(signer: Arc<dyn BlueSigner>, cached_pubkey: Option<PublicKey>) -> Self {
+        let cell = match cached_pubkey {
+            Some(pk) => tokio::sync::OnceCell::from(pk),
+            None => tokio::sync::OnceCell::new(),
+        };
+        Self {
+            signer,
+            cached_pubkey: cell,
+        }
+    }
+}
 
 impl fmt::Debug for BlueAuthenticator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,14 +316,22 @@ impl Authenticator for BlueAuthenticator {
         Box::pin(async move {
             use nostr::event::FinalizeUnsignedEvent;
             use nostr::nips::nip42::ClientAuthentication;
-            let public_key = self
-                .0
-                .get_public_key()
-                .await
-                .map_err(SdkError::other)?;
+            let public_key = *self
+                .cached_pubkey
+                .get_or_try_init(|| async {
+                    self.signer
+                        .get_public_key()
+                        .await
+                        .map_err(SdkError::other)
+                })
+                .await?;
             let unsigned = ClientAuthentication::new(challenge, relay_url.clone())
                 .finalize_unsigned(public_key);
-            let event = self.0.sign_event(unsigned).await.map_err(SdkError::other)?;
+            let event = self
+                .signer
+                .sign_event(unsigned)
+                .await
+                .map_err(SdkError::other)?;
             Ok(event)
         })
     }
@@ -216,16 +353,13 @@ pub enum SignerType {
 }
 
 impl SignerType {
-    /// Get the public key for this signer.
-    /// For Keys signers, returns immediately from memory.
-    /// For external signers, falls back to the async call.
+    /// Get the public key for this signer (browser extension login).
+    #[cfg(target_family = "wasm")]
     pub async fn public_key(&self) -> Result<PublicKey, String> {
         match self {
             SignerType::Keys(keys) => Ok(keys.public_key()),
             #[cfg(target_family = "wasm")]
-            SignerType::BrowserExtension(_) => {
-                self.as_nostr_signer().get_public_key().await
-            }
+            SignerType::BrowserExtension(_) => self.as_nostr_signer().get_public_key().await,
             SignerType::NostrConnect(_) => self.as_nostr_signer().get_public_key().await,
             #[cfg(feature = "mobile_platform")]
             SignerType::AndroidSigner(_) => self.as_nostr_signer().get_public_key().await,
@@ -240,18 +374,6 @@ impl SignerType {
             SignerType::NostrConnect(_) => "Remote Signer",
             #[cfg(feature = "mobile_platform")]
             SignerType::AndroidSigner(_) => "Android Signer",
-        }
-    }
-    /// Convert into `Arc<dyn BlueSigner>`
-    #[allow(dead_code)]
-    pub fn into_nostr_signer(self) -> Arc<dyn BlueSigner> {
-        match self {
-            SignerType::Keys(keys) => Arc::new(keys),
-            #[cfg(target_family = "wasm")]
-            SignerType::BrowserExtension(signer) => signer,
-            SignerType::NostrConnect(nostr_connect) => nostr_connect,
-            #[cfg(feature = "mobile_platform")]
-            SignerType::AndroidSigner(signer) => signer,
         }
     }
     /// Get a reference as `Arc<dyn BlueSigner>`
@@ -282,19 +404,6 @@ pub enum SignerBackend {
     #[cfg(feature = "mobile_platform")]
     AndroidSigner,
 }
-impl SignerBackend {
-    #[allow(dead_code)]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SignerBackend::Keys => "keys",
-            #[cfg(target_family = "wasm")]
-            SignerBackend::BrowserExtension => "browser_extension",
-            SignerBackend::RemoteSigner => "remote_signer",
-            #[cfg(feature = "mobile_platform")]
-            SignerBackend::AndroidSigner => "android_signer",
-        }
-    }
-}
 /// Global signal for the current signer
 pub static CURRENT_SIGNER: GlobalSignal<Option<SignerType>> = Signal::global(|| None);
 /// Global signal for signer info (persisted)
@@ -319,84 +428,138 @@ pub async fn set_signer_with_pubkey(
     };
     crate::platform::storage::set("signer_info", &info)
         .map_err(|e| format!("Failed to persist signer info: {}", e))?;
+    // Restore any saved NIP-OA owner-to-agent credential for this account BEFORE
+    // `nostr_client::set_signer` rebuilds the client and responds to NIP-42 AUTH.
+    crate::stores::social::agent_attestation_store::restore_held_attestation_for_account(
+        &public_key.to_hex(),
+    );
     *SIGNER_INFO.write() = Some(info);
     *CURRENT_SIGNER.write() = Some(signer);
     Ok(())
 }
 
-/// Set the current signer and persist session info
-///
-/// Prefer `set_signer_with_pubkey` when the public key is already known
-/// to avoid an unnecessary external signer call.
-#[allow(dead_code)]
-pub async fn set_signer(signer: SignerType) -> Result<(), String> {
-    let public_key = signer.public_key().await?;
-    set_signer_with_pubkey(signer, public_key).await
-}
 /// Clear the current signer and remove persisted session
 pub fn clear_signer() {
+    crate::stores::social::agent_attestation_store::clear_agent_attestation_state();
     let _ = crate::platform::storage::delete("signer_info");
     *SIGNER_INFO.write() = None;
     *CURRENT_SIGNER.write() = None;
 }
 /// Get the current signer
-#[allow(dead_code)]
 pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
-/// Get the current signer info
-#[allow(dead_code)]
-pub fn get_signer_info() -> Option<SignerInfo> {
-    SIGNER_INFO.read().clone()
-}
-/// Check if a signer is currently set
-#[allow(dead_code)]
-pub fn has_signer() -> bool {
-    CURRENT_SIGNER.read().is_some()
-}
-/// Initialize signer from stored session (call on app startup)
-#[allow(dead_code)]
-pub async fn restore_session() -> Result<(), String> {
-    if let Some(info) = get_signer_info() {
-        match info.backend {
-            #[cfg(target_family = "wasm")]
-            SignerBackend::BrowserExtension => match BrowserSigner::new() {
-                Ok(signer) => {
-                    let signer_type = SignerType::BrowserExtension(Arc::new(signer));
-                    let pk = signer_type.public_key().await?;
-                    if pk.to_string() == info.public_key {
-                        *CURRENT_SIGNER.write() = Some(signer_type);
-                        return Ok(());
-                    } else {
-                        clear_signer();
-                        return Err("Public key mismatch with stored session".to_string());
-                    }
-                }
-                Err(_) => {
-                    clear_signer();
-                    return Err("Browser extension no longer available".to_string());
-                }
-            },
-            SignerBackend::Keys => {
-                clear_signer();
-                return Err("Private key session requires re-login".to_string());
-            }
-            SignerBackend::RemoteSigner => {
-                clear_signer();
-                return Err("Remote signer session requires re-login".to_string());
-            }
-            #[cfg(feature = "mobile_platform")]
-            SignerBackend::AndroidSigner => {
-                let pubkey = PublicKey::parse(&info.public_key)
-                    .map_err(|e| format!("Invalid stored public key: {}", e))?;
-                let package = crate::platform::storage::get::<String>("signer_package")
-                    .unwrap_or_else(|_| Nip55Signer::default_package().to_string());
-                let signer = Nip55Signer::new(pubkey, package);
-                let signer_type = SignerType::AndroidSigner(Arc::new(signer));
-                *CURRENT_SIGNER.write() = Some(signer_type);
-                return Ok(());
-            }
-        }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
+    use nostr::nips::nip44::{self, Version};
+
+    fn make_wrap(receiver: &Keys, seal: &Event) -> Event {
+        let ephemeral = Keys::generate();
+        let encrypted_seal = nip44::encrypt(
+            ephemeral.secret_key(),
+            &receiver.public_key(),
+            seal.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        EventBuilder::new(Kind::GiftWrap, encrypted_seal)
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize(&ephemeral)
+            .unwrap()
     }
-    Ok(())
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_accepts_valid_nip59_envelope() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hello")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let wrapped = gift_wrap(&sender, receiver.public_key(), rumor)
+            .await
+            .unwrap();
+        let unwrapped = unwrap_gift_wrap(&receiver, &wrapped).await.unwrap();
+        assert_eq!(unwrapped.sender, sender.public_key());
+        assert_eq!(unwrapped.rumor.content, "hello");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_wrong_seal_kind() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "smuggled")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        // Smuggle a Kind::TextNote instead of Kind::Seal.
+        let fake_seal = EventBuilder::new(Kind::TextNote, encrypted_rumor)
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &fake_seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("non-seal inner kind must be rejected");
+        assert!(err.contains("wrong kind"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_tagged_seal() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "tagged")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        let tagged_seal = EventBuilder::new(Kind::Seal, encrypted_rumor)
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &tagged_seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("tagged seal must be rejected per NIP-59");
+        assert!(err.contains("must not carry tags"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_tampered_rumor_id() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "original")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        rumor.ensure_id();
+        // Mutate content without recomputing id.
+        rumor.content = "tampered".to_string();
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        let seal = EventBuilder::new(Kind::Seal, encrypted_rumor)
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("rumor with tampered id must be rejected");
+        assert!(err.contains("rumor id verification failed"), "{err}");
+    }
 }

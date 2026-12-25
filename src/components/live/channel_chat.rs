@@ -1,577 +1,557 @@
-use crate::components::icons::{MaximizeIcon, XIcon};
-use crate::components::{EmojiPicker, RichContent};
-use crate::hooks::{use_mute_block_cache, use_relay_subscription};
-use crate::routes::Route;
-use crate::stores::nostr_client::{self, fetch_events_aggregated, HAS_SIGNER};
+//! Reusable NIP-28 Public Channel Chat Component.
+//!
+//! Powered by the shared `src/components/chat/` kit:
+//! - Bottom-anchored chronological `ChatTimeline` with true scroll-up pagination
+//! - `ChatMessageRow` with NIP-10 reply quotes, NIP-25 reactions, NIP-57 zaps,
+//!   NIP-56 reports, and NIP-28 client-side moderation (`kind:43` hide / `kind:44` mute)
+//! - `ChatComposerBar` with Blossom media uploads and NIP-30 custom emoji tags
+//! - Zero raw `fixed inset-0` overlays and zero duplicate header/fetches when hosted in `ChatDetail`
+
+use crate::components::chat::{
+    format_chat_day_label, ChatComposerBar, ChatDateDivider, ChatMessageRow, ChatReactionChip,
+    ChatReplyContext, ChatTimeline,
+};
+use crate::components::icons::{EyeOffIcon, VolumeXIcon};
+use crate::hooks::{use_mute_block_cache, use_relay_subscription, use_stale_guard};
+use crate::stores::auth_store;
+use crate::stores::nostr_client::{self, fetch_events_db_merge, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
-    cache_channel, cache_channel_metadata, channel_creation_by_id_filter, channel_messages_filter,
-    channel_messages_realtime_filter, channel_metadata_filter, decode_channel_id,
-    get_cached_channel, get_channel_display_info, get_channel_relay_url, parse_channel_creation,
-    parse_channel_metadata, send_channel_message, Channel,
+    cache_channel, cache_channel_metadata, channel_creation_by_id_filter,
+    channel_messages_realtime_filter_since, channel_metadata_filter, decode_channel_id,
+    extract_reply_target, fetch_channel_messages_page, get_cached_channel,
+    get_channel_effective_info_tracked, get_channel_relay_url, hide_channel_message,
+    mute_channel_user, parse_channel_creation, parse_channel_metadata, send_channel_message,
+    send_channel_reaction, Channel, HIDDEN_CHANNEL_MESSAGES, MUTED_CHANNEL_USERS,
 };
-use crate::utils::custom_emoji::EmojiSelection;
-use crate::utils::profile_prefetch;
-use crate::utils::truncate_pubkey;
-use crate::utils::validation::is_valid_http_url;
+use crate::stores::social::wot_store;
+use crate::utils::{profile_prefetch, truncate_pubkey};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, PublicKey, RelayUrl};
-use std::collections::HashSet;
-use std::rc::Rc;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostr_sdk::prelude::{Event, EventId, PublicKey, RelayUrl};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-#[cfg(feature = "web")]
-use wasm_bindgen::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
 
-#[cfg(feature = "web")]
-#[wasm_bindgen(inline_js = r#"
-export function scrollChannelChatToBottom(elementId) {
-    const element = document.getElementById(elementId);
-    if (element) {
-        element.scrollTop = element.scrollHeight;
-    }
-}
+const MESSAGES_PAGE_SIZE: usize = 80;
 
-export function isChannelChatScrolledNearBottom(elementId, threshold) {
-    const element = document.getElementById(elementId);
-    if (!element) return true;
-    const scrollTop = element.scrollTop;
-    const scrollHeight = element.scrollHeight;
-    const clientHeight = element.clientHeight;
-    return scrollHeight - scrollTop - clientHeight < threshold;
-}
-"#)]
-extern "C" {
-    fn scrollChannelChatToBottom(element_id: &str);
-    fn isChannelChatScrolledNearBottom(element_id: &str, threshold: f64) -> bool;
-}
-
-/// Reusable NIP-28 channel chat component.
-/// Takes a channel_id (hex event ID of the kind 40 channel creation event).
+/// Reusable NIP-28 channel chat stream.
 #[component]
-pub fn ChannelChat(channel_id: String) -> Element {
+pub fn ChannelChat(
+    /// Hex event ID (or `nevent1…`/`note1…`) of the `kind:40` channel creation event.
+    channel_id: String,
+    /// Render compact internal header when embedded standalone (set `false` inside `ChatDetail`).
+    #[props(default = true)]
+    show_header: bool,
+    /// When true, restrict visible messages to Web-of-Trust authors (plus self & followed).
+    #[props(default = false)]
+    wot_only: bool,
+    /// Optional prefetched channel from parent (`ChatDetail`) to avoid duplicate `kind:40`/`41` fetches.
+    #[props(default)]
+    prefetched_channel: Option<Channel>,
+) -> Element {
+    let toast = consume_toast();
     let mut messages = use_signal(Vec::<Event>::new);
-    let mut loading = use_signal(|| false);
-    let mut message_input = use_signal(String::new);
+    let mut loading = use_signal(|| true);
+    let mut loading_older = use_signal(|| false);
+    let mut has_more = use_signal(|| true);
+    let mut oldest_ts = use_signal(|| None::<u64>);
+    let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
-    let mut expanded = use_signal(|| false);
-    let mut channel_info: Signal<Option<Channel>> = use_signal(|| None);
+    let mut reply_target = use_signal(|| None::<Event>);
+    let mut local_reactions = use_signal(HashMap::<String, HashMap<String, Vec<String>>>::new);
+    let mut channel_info: Signal<Option<Channel>> = use_signal(|| prefetched_channel.clone());
     let mut relay_url_for_send: Signal<Option<RelayUrl>> = use_signal(|| None);
-    let has_signer = use_memo(move || *HAS_SIGNER.read());
-    let (_, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
-    let channel_id_for_effect = channel_id.clone();
-    let channel_id_for_send = channel_id.clone();
-    let channel_id_for_send2 = channel_id.clone();
+    let has_signer = *HAS_SIGNER.read();
+    let (_, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
+    let load_guard = use_stale_guard();
+
+    // Sync prefetched channel updates from parent
+    use_effect(use_reactive(&prefetched_channel, move |ch| {
+        if ch.is_some() {
+            channel_info.set(ch);
+        }
+    }));
 
     let chat_container_id = format!(
-        "channel-chat-messages-{}",
-        channel_id.chars().take(8).collect::<String>()
+        "channel-chat-timeline-{}",
+        channel_id.chars().take(12).collect::<String>()
     );
 
-    // Load channel info + historical messages
-    use_effect(use_reactive(&channel_id_for_effect, move |cid| {
+    // Initial history fetch (plus channel info only if not prefetched)
+    let cid_for_load = channel_id.clone();
+    let has_prefetched = prefetched_channel.is_some();
+    use_effect(use_reactive(&cid_for_load, move |cid| {
+        let stamp = load_guard.bump();
         messages.write().clear();
-        channel_info.set(None);
-        relay_url_for_send.set(None);
+        local_reactions.write().clear();
+        reply_target.set(None);
+        oldest_ts.set(None);
+        has_more.set(true);
         loading.set(true);
         spawn(async move {
             let (event_id, relay_hints) = match decode_channel_id(&cid) {
                 Ok(v) => v,
                 Err(e) => {
-                    log::error!("Failed to decode channel ID: {}", e);
-                    loading.set(false);
+                    log::error!("Failed to decode channel ID: {e}");
+                    if !load_guard.is_stale(stamp) {
+                        loading.set(false);
+                    }
                     return;
                 }
             };
 
             let relay = get_channel_relay_url(&relay_hints).await;
-            relay_url_for_send.set(Some(relay));
+            if !load_guard.is_stale(stamp) {
+                relay_url_for_send.set(Some(relay));
+            }
 
-            if let Some(cached) = get_cached_channel(&event_id.to_hex()) {
-                channel_info.set(Some(cached));
-            } else {
-                match fetch_events_aggregated(
+            // Only fetch kind:40/41 here if parent didn't prefetch
+            if !has_prefetched && channel_info.peek().is_none() {
+                if let Some(cached) = get_cached_channel(&event_id.to_hex()) {
+                    if !load_guard.is_stale(stamp) {
+                        channel_info.set(Some(cached));
+                    }
+                } else if let Ok(events) = fetch_events_db_merge(
                     channel_creation_by_id_filter(event_id),
                     Duration::from_secs(10),
                 )
                 .await
+                    && !load_guard.is_stale(stamp)
+                    && let Some(ev) = events.first()
+                    && let Some(ch) = parse_channel_creation(ev)
                 {
-                    Ok(events) => {
-                        if let Some(event) = events.first() {
-                            if let Some(ch) = parse_channel_creation(event) {
-                                cache_channel(ch.clone());
-                                channel_info.set(Some(ch));
-                            }
-                        }
-                    }
-                    Err(e) => log::error!("Failed to fetch channel info: {}", e),
+                    cache_channel(ch.clone());
+                    channel_info.set(Some(ch));
                 }
-            }
 
-            if let Some(ref ch) = *channel_info.peek() {
-                match fetch_events_aggregated(
-                    channel_metadata_filter(event_id),
-                    Duration::from_secs(5),
-                )
-                .await
+                if let Some(ch_pk) = channel_info.peek().as_ref().map(|c| c.pubkey.clone())
+                    && let Ok(events) = fetch_events_db_merge(
+                        channel_metadata_filter(event_id),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    && !load_guard.is_stale(stamp)
+                    && let Some(meta) = events
+                        .iter()
+                        .filter_map(|e| parse_channel_metadata(e, &ch_pk))
+                        .max_by_key(|m| m.updated_at)
                 {
-                    Ok(events) => {
-                        if let Some(event) = events.first() {
-                            if let Some(meta) = parse_channel_metadata(event, &ch.pubkey) {
-                                cache_channel_metadata(meta);
-                            }
-                        }
+                    cache_channel_metadata(meta);
+                }
+            }
+
+            match fetch_channel_messages_page(event_id, MESSAGES_PAGE_SIZE, None).await {
+                Ok(page) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
                     }
-                    Err(e) => log::warn!("Failed to fetch channel metadata: {}", e),
+                    let cleaned = filter_broadcast_spam(page);
+                    has_more.set(cleaned.len() >= MESSAGES_PAGE_SIZE / 2);
+                    oldest_ts.set(cleaned.first().map(|e| e.created_at.as_secs()));
+                    let pubkeys: Vec<PublicKey> = cleaned.iter().map(|e| e.pubkey).collect();
+                    messages.set(cleaned);
+                    loading.set(false);
+                    profile_prefetch::prefetch_pubkeys(pubkeys).await;
+                }
+                Err(e) => {
+                    log::error!("Failed to fetch channel messages: {e}");
+                    if !load_guard.is_stale(stamp) {
+                        loading.set(false);
+                    }
                 }
             }
-
-            match fetch_events_aggregated(
-                channel_messages_filter(event_id, 200),
-                Duration::from_secs(10),
-            )
-            .await
-            {
-                Ok(events) => {
-                    let mut sorted = events;
-                    sorted.sort_by_key(|a| a.created_at);
-                    messages.set(sorted);
-                    log::info!("Loaded {} channel messages", messages.read().len());
-                }
-                Err(e) => log::error!("Failed to fetch channel messages: {}", e),
-            }
-
-            loading.set(false);
         });
     }));
 
+    // Live subscription for incoming kind:42 messages
     {
-        let realtime_filter = decode_channel_id(&channel_id)
-            .ok()
-            .map(|(event_id, _)| channel_messages_realtime_filter(event_id));
-        use_relay_subscription(realtime_filter, move |event: &nostr::event::Event| {
-            let already_exists = messages.read().iter().any(|e| e.id == event.id);
+        let decoded_channel_id = decode_channel_id(&channel_id).ok().map(|(eid, _)| eid);
+        let since = crate::hooks::use_pinned_since(decoded_channel_id);
+        let realtime_filter =
+            decoded_channel_id.map(|eid| channel_messages_realtime_filter_since(eid, since));
+        use_relay_subscription(realtime_filter, move |event: &Event| {
+            if !is_clean_chat_event(event) {
+                return;
+            }
+            let already_exists = messages.peek().iter().any(|e| e.id == event.id);
             if !already_exists {
-                log::info!("New channel message: {}", event.id.to_hex());
                 let mut msgs = messages.write();
-                let insert_at = msgs
+                let pos = msgs
                     .iter()
-                    .position(|msg| msg.created_at > event.created_at)
+                    .position(|m| m.created_at > event.created_at)
                     .unwrap_or(msgs.len());
-                msgs.insert(insert_at, event.clone());
-                let len = msgs.len();
-                if len > 200 {
-                    msgs.drain(0..(len - 200));
-                }
+                msgs.insert(pos, event.clone());
+                let pk = event.pubkey;
+                spawn(async move {
+                    profile_prefetch::prefetch_pubkeys(vec![pk]).await;
+                });
             }
         });
     }
 
-    // Auto-scroll
-    let chat_container_id_for_scroll = chat_container_id.clone();
-    let mut is_first_load = use_signal(|| true);
-    let channel_scroll_gen = use_stale_guard();
-    use_effect(use_reactive(&channel_id, move |_| {
-        is_first_load.set(true);
-        channel_scroll_gen.bump();
-    }));
-    use_effect(move || {
-        let msg_count = messages.read().len();
-        let container_id = chat_container_id_for_scroll.clone();
-        let scroll_gen = channel_scroll_gen.bump();
+    // Load older messages handler (true scroll-up pagination beyond 200 messages)
+    let cid_for_older = channel_id.clone();
+    let handle_load_older = use_callback(move |_: ()| {
+        if *loading_older.peek() || !*has_more.peek() {
+            return;
+        }
+        let Some(until_sec) = *oldest_ts.peek() else {
+            has_more.set(false);
+            return;
+        };
+        if until_sec <= 1 {
+            has_more.set(false);
+            return;
+        }
+        let Ok((event_id, _)) = decode_channel_id(&cid_for_older) else {
+            return;
+        };
+        let stamp = load_guard.current();
+        loading_older.set(true);
         spawn(async move {
-            crate::platform::timer::sleep_ms(50).await;
-            #[cfg(feature = "web")]
+            match fetch_channel_messages_page(
+                event_id,
+                MESSAGES_PAGE_SIZE,
+                Some(until_sec.saturating_sub(1)),
+            )
+            .await
             {
-                let mut did_scroll = false;
-                let should_scroll = msg_count > 0
-                    && (*is_first_load.peek()
-                        || isChannelChatScrolledNearBottom(&container_id, 100.0));
-                if should_scroll {
-                    scrollChannelChatToBottom(&container_id);
-                    did_scroll = true;
-                }
-                if did_scroll && msg_count > 0 && channel_scroll_gen.current() == scroll_gen {
-                    is_first_load.set(false);
-                }
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                let mut did_scroll = false;
-                if msg_count > 0 {
-                    let element_id =
-                        serde_json::to_string(&container_id).unwrap_or_else(|_| "\"\"".to_string());
-                    let near_bottom_script = format!(
-                        "(() => {{ const el = document.getElementById({}); if (!el) return false; return (el.scrollHeight - (el.scrollTop + el.clientHeight)) <= 100; }})()",
-                        element_id
-                    );
-                    let near_bottom = document::eval(&near_bottom_script)
-                        .await
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if *is_first_load.peek() || near_bottom {
-                        let scroll_script = format!(
-                            "(() => {{ const el = document.getElementById({}); if (el) {{ el.scrollTop = el.scrollHeight; return true; }} return false; }})()",
-                            element_id
-                        );
-                        did_scroll = document::eval(&scroll_script)
-                            .await
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                Ok(older) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    let cleaned = filter_broadcast_spam(older);
+                    if cleaned.is_empty() {
+                        has_more.set(false);
+                    } else {
+                        let existing: HashSet<EventId> =
+                            messages.peek().iter().map(|e| e.id).collect();
+                        let fresh: Vec<Event> = cleaned
+                            .into_iter()
+                            .filter(|e| !existing.contains(&e.id))
+                            .collect();
+                        if fresh.is_empty() {
+                            has_more.set(false);
+                        } else {
+                            if let Some(first) = fresh.first() {
+                                oldest_ts.set(Some(first.created_at.as_secs()));
+                            }
+                            let pubkeys: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
+                            let mut current = messages.write();
+                            let mut merged = fresh;
+                            merged.append(&mut *current);
+                            merged.sort_by_key(|e| (e.created_at, e.id));
+                            *current = merged;
+                            drop(current);
+                            profile_prefetch::prefetch_pubkeys(pubkeys).await;
+                        }
                     }
                 }
-                if did_scroll && channel_scroll_gen.current() == scroll_gen {
-                    is_first_load.set(false);
-                }
+                Err(e) => log::warn!("Failed to load older channel messages: {e}"),
             }
-        });
-    });
-
-
-    // Profile prefetch
-    use_effect(move || {
-        let msg_count = messages.read().len();
-        spawn(async move {
-            if msg_count == 0 {
-                return;
+            if !load_guard.is_stale(stamp) {
+                loading_older.set(false);
             }
-            let pubkeys: Vec<PublicKey> = messages.peek().iter().map(|e| e.pubkey).collect();
-            profile_prefetch::prefetch_pubkeys(pubkeys).await;
         });
     });
 
     // Send message handler
-    let perform_send = move |content: String, cid: String| {
+    let cid_for_send = channel_id.clone();
+    let handle_send = use_callback(move |content: String| {
+        if *sending.peek() || !*HAS_SIGNER.peek() {
+            return;
+        }
+        let cid = cid_for_send.clone();
+        let reply_ev = reply_target.peek().clone();
+        let toast_c = toast;
+        sending.set(true);
         spawn(async move {
             let (event_id, relay_hints) = match decode_channel_id(&cid) {
                 Ok(v) => v,
                 Err(e) => {
-                    log::error!("Failed to decode channel ID for send: {}", e);
                     sending.set(false);
+                    toast_c.error(e, ToastOptions::new().duration(Duration::from_secs(3)));
                     return;
                 }
             };
-
             let relay = match relay_url_for_send.peek().clone() {
                 Some(r) => r,
                 None => get_channel_relay_url(&relay_hints).await,
             };
-
-            match send_channel_message(event_id, relay, &content).await {
+            let reply_pair = reply_ev.map(|ev| (ev.id, ev.pubkey));
+            match send_channel_message(event_id, relay, &content, reply_pair).await {
                 Ok(event) => {
-                    message_input.set(String::new());
-                    let already_exists = messages.read().iter().any(|e| e.id == event.id);
-                    if !already_exists {
-                        let mut msgs = messages.write();
-                        msgs.push(event);
-                        let len = msgs.len();
-                        if len > 200 {
-                            msgs.drain(0..(len - 200));
-                        }
+                    draft.set(String::new());
+                    reply_target.set(None);
+                    let exists = messages.peek().iter().any(|e| e.id == event.id);
+                    if !exists {
+                        messages.write().push(event);
                     }
                 }
-                Err(e) => log::error!("Failed to send channel message: {}", e),
+                Err(e) => {
+                    toast_c.error(
+                        format!("Send failed: {e}"),
+                        ToastOptions::new().duration(Duration::from_secs(3)),
+                    );
+                }
             }
             sending.set(false);
         });
-    };
-
-    // Channel display info
-    let channel_name = use_memo(move || {
-        channel_info
-            .read()
-            .as_ref()
-            .map(|ch| {
-                let (name, _, _) = get_channel_display_info(ch);
-                name.unwrap_or_else(|| "Unnamed Channel".to_string())
-            })
-            .unwrap_or_else(|| "Channel".to_string())
     });
 
-    // Escape key handler
-    #[cfg(feature = "web")]
-    let mut escape_cb = use_signal(|| None::<Closure<dyn FnMut(web_sys::KeyboardEvent)>>);
-    #[cfg(feature = "web")]
-    use_effect(move || {
-        // Defensive: if a future edit makes this effect reactive, the prior
-        // listener is unregistered before its Closure drops.
-        if let Some(old) = escape_cb.write().take() {
-            if let Some(window) = web_sys::window() {
-                let _ = window
-                    .remove_event_listener_with_callback("keydown", old.as_ref().unchecked_ref());
+    // Quick reaction handler
+    let handle_react = use_callback(move |(msg_ev, emoji): (Event, String)| {
+        let my_pk = auth_store::get_pubkey().unwrap_or_default();
+        let eid = msg_ev.id.to_hex();
+        let toast_c = toast;
+        // Optimistic update
+        {
+            let mut map = local_reactions.write();
+            let entry = map.entry(eid.clone()).or_default();
+            let authors = entry.entry(emoji.clone()).or_default();
+            if !authors.contains(&my_pk) {
+                authors.push(my_pk);
             }
         }
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let cb = Closure::wrap(Box::new(move |e: web_sys::KeyboardEvent| {
-            if e.key() == "Escape" && expanded() {
-                expanded.set(false);
+        spawn(async move {
+            if let Err(e) = send_channel_reaction(&msg_ev, &emoji).await {
+                toast_c.error(e, ToastOptions::new().duration(Duration::from_secs(3)));
             }
-        }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-        window
-            .add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref())
-            .ok();
-        escape_cb.set(Some(cb));
-    });
-    #[cfg(feature = "web")]
-    use_drop(move || {
-        if let Some(cb) = escape_cb.peek().as_ref() {
-            if let Some(window) = web_sys::window() {
-                let _ = window
-                    .remove_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
-            }
-        }
+        });
     });
 
-    let cid_for_keydown = channel_id_for_send.clone();
-    let cid_for_click = channel_id_for_send2.clone();
+    // Apply client-side filters (blocked users, muted words, kind:43 hidden, kind:44 muted, WoT)
+    let hidden_msgs = HIDDEN_CHANNEL_MESSAGES.read();
+    let muted_users = MUTED_CHANNEL_USERS.read();
+    let blocked_set = cached_blocked_users.read();
+    let muted_words_set = cached_muted_words.read();
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let channel_hex_norm = decode_channel_id(&channel_id)
+        .map(|(eid, _)| eid.to_hex())
+        .unwrap_or_else(|_| channel_id.clone());
+
+    let all_msgs = messages.read();
+    let msg_lookup: HashMap<String, &Event> =
+        all_msgs.iter().map(|e| (e.id.to_hex(), e)).collect();
+
+    let visible_messages: Vec<Event> = all_msgs
+        .iter()
+        .filter(|ev| {
+            let eid = ev.id.to_hex().to_ascii_lowercase();
+            let pk = ev.pubkey.to_hex().to_ascii_lowercase();
+            if hidden_msgs.contains(&eid) || muted_users.contains(&pk) {
+                return false;
+            }
+            if let Some(ref blocked) = *blocked_set
+                && nostr_client::is_user_blocked_cached(&pk, blocked).unwrap_or(false)
+            {
+                return false;
+            }
+            if !pk.eq_ignore_ascii_case(&my_pk)
+                && let Some(ref words) = *muted_words_set
+                && crate::utils::content_filter::contains_muted_word(&ev.content, &[], words)
+            {
+                return false;
+            }
+            !(wot_only
+                && !pk.eq_ignore_ascii_case(&my_pk)
+                && !nostr_client::is_following_cached(&pk)
+                && !wot_store::is_known_or_trusted(&pk))
+        })
+        .cloned()
+        .collect();
+
+    let reply_banner = reply_target.read().as_ref().map(|ev| {
+        let pk = ev.pubkey.to_hex();
+        let author = profiles::get_profile(&pk)
+            .and_then(|m| profiles::display_name_or_name(&m))
+            .unwrap_or_else(|| truncate_pubkey(&pk));
+        let snippet: String = ev.content.chars().take(90).collect();
+        (author, snippet)
+    });
+
+    let header_title = channel_info
+        .read()
+        .as_ref()
+        .and_then(|ch| get_channel_effective_info_tracked(ch).name)
+        .unwrap_or_else(|| "Public Chat".to_string());
+
+    let rx_map = local_reactions.read();
 
     rsx! {
-        div {
-            class: if expanded() {
-                "fixed inset-0 z-50 flex flex-col bg-background"
-            } else {
-                "flex-1 min-h-0 flex flex-col bg-background"
-            },
-            // Header
-            div { class: "shrink-0 px-4 py-3 border-b border-border flex items-center justify-between",
-                h3 { class: "font-bold text-lg truncate", "{channel_name}" }
-                button {
-                    class: "lg:hidden p-2 hover:bg-accent rounded-lg transition",
-                    aria_label: if expanded() { "Collapse chat" } else { "Expand chat" },
-                    aria_expanded: expanded(),
-                    onclick: move |_| expanded.toggle(),
-                    if expanded() {
-                        XIcon { class: "w-5 h-5".to_string() }
-                    } else {
-                        MaximizeIcon { class: "w-5 h-5".to_string() }
-                    }
+        div { class: "flex-1 min-h-0 flex flex-col bg-background",
+            if show_header {
+                div { class: "shrink-0 px-4 py-2.5 border-b border-border/70 flex items-center justify-between",
+                    h3 { class: "font-semibold text-sm truncate", "{header_title}" }
                 }
             }
-            // Messages
-            div {
-                id: "{chat_container_id}",
-                class: "flex-1 overflow-y-auto p-4 space-y-3 scrollbar-hide",
-                if *loading.read() {
-                    div { class: "flex items-center justify-center h-full text-muted-foreground",
-                        "Loading messages..."
-                    }
-                } else if messages.read().is_empty() {
-                    div { class: "flex items-center justify-center h-full text-muted-foreground text-center",
-                        div {
-                            "No messages yet."
-                            br {}
-                            "Be the first to chat!"
-                        }
-                    }
+
+            ChatTimeline {
+                container_id: chat_container_id,
+                room_key: channel_id.clone(),
+                message_count: visible_messages.len(),
+                loading: *loading.read(),
+                has_more: *has_more.read(),
+                loading_more: *loading_older.read(),
+                on_load_older: handle_load_older,
+                empty_title: if wot_only {
+                    "No messages from your Web of Trust".to_string()
                 } else {
-                    for message in messages.read().iter() {
-                        ChannelChatMessage {
-                            key: "{message.id}",
-                            event: message.clone(),
-                            cached_blocked_users: cached_blocked_users.read().clone(),
-                            cached_muted_words: cached_muted_words.read().clone(),
-                        }
-                    }
-                }
-            }
-            // Input
-            if *has_signer.read() {
-                div { class: "shrink-0 p-4 border-t border-border",
-                    div { class: "flex items-center gap-2",
-                        EmojiPicker {
-                            icon_only: true,
-                            on_emoji_selected: move |selection: EmojiSelection| {
-                                let current = message_input.read().clone();
-                                message_input.set(format!("{}{}", current, selection.insertion_text()));
-                            },
-                        }
-                        input {
-                            r#type: "text",
-                            class: "flex-1 px-3 py-2 bg-input border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "Send a message...",
-                            value: "{message_input.read()}",
-                            disabled: *sending.read(),
-                            oninput: move |e| message_input.set(e.value().clone()),
-                            onkeydown: move |e| {
-                                if e.key() == Key::Enter && !e.modifiers().shift() {
-                                    e.prevent_default();
-                                    let content = message_input.read().clone();
-                                    if content.trim().is_empty() || *sending.read() || !*has_signer.read() {
-                                        return;
-                                    }
-                                    sending.set(true);
-                                    perform_send(content, cid_for_keydown.clone());
+                    "No messages yet".to_string()
+                },
+                empty_subtitle: if wot_only {
+                    "Disable the WoT filter in the header to view all room messages.".to_string()
+                } else {
+                    "Say hello and start the conversation.".to_string()
+                },
+                for (idx, msg) in visible_messages.iter().enumerate() {
+                    {
+                        let cur_day = msg.created_at.as_secs() / 86_400;
+                        let prev_day = idx
+                            .checked_sub(1)
+                            .and_then(|i| visible_messages.get(i))
+                            .map(|m| m.created_at.as_secs() / 86_400);
+                        let show_day = prev_day != Some(cur_day);
+                        let day_label = if show_day {
+                            Some(format_chat_day_label(msg.created_at.as_secs()))
+                        } else {
+                            None
+                        };
+
+                        let reply_ctx = extract_reply_target(msg, &channel_hex_norm).and_then(|tid| {
+                            msg_lookup.get(&tid).map(|orig| {
+                                let opk = orig.pubkey.to_hex();
+                                let aname = profiles::get_profile(&opk)
+                                    .and_then(|m| profiles::display_name_or_name(&m))
+                                    .unwrap_or_else(|| truncate_pubkey(&opk));
+                                ChatReplyContext {
+                                    event_id: tid,
+                                    author_name: aname,
+                                    snippet: orig.content.chars().take(120).collect(),
                                 }
-                            },
-                        }
-                        button {
-                            class: "px-4 py-2 bg-primary text-primary-foreground hover:bg-primary/90 font-medium rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed",
-                            disabled: *sending.read() || message_input.read().trim().is_empty(),
-                            onclick: move |_| {
-                                let content = message_input.read().clone();
-                                if content.trim().is_empty() || *sending.read() || !*has_signer.read() {
-                                    return;
+                            })
+                        });
+
+                        let eid_hex = msg.id.to_hex();
+                        let author_hex = msg.pubkey.to_hex();
+                        let chips: Vec<ChatReactionChip> = rx_map
+                            .get(&eid_hex)
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(em, authors)| ChatReactionChip {
+                                        emoji: em.clone(),
+                                        count: authors.len(),
+                                        reacted_by_me: !my_pk.is_empty()
+                                            && authors.iter().any(|a| a.eq_ignore_ascii_case(&my_pk)),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let eid_for_hide = eid_hex.clone();
+                        let pk_for_mute = author_hex.clone();
+                        let is_own = !my_pk.is_empty() && author_hex.eq_ignore_ascii_case(&my_pk);
+
+                        rsx! {
+                            div { key: "{eid_hex}",
+                                if let Some(label) = day_label {
+                                    ChatDateDivider { label }
                                 }
-                                sending.set(true);
-                                perform_send(content, cid_for_click.clone());
-                            },
-                            if *sending.read() {
-                                "Sending..."
-                            } else {
-                                "Send"
+                                ChatMessageRow {
+                                    event: msg.clone(),
+                                    reply_context: reply_ctx,
+                                    reactions: chips,
+                                    show_wot_cue: true,
+                                    on_reply: move |ev: Event| reply_target.set(Some(ev)),
+                                    on_react: handle_react,
+                                    extra_actions: if has_signer {
+                                        Some(rsx! {
+                                            button {
+                                                r#type: "button",
+                                                title: "Hide message (NIP-28)",
+                                                aria_label: "Hide message",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    let id = eid_for_hide.clone();
+                                                    let toast_c = toast;
+                                                    spawn(async move {
+                                                        match hide_channel_message(&id, None).await {
+                                                            Ok(()) => toast_c.success(
+                                                                "Message hidden".to_string(),
+                                                                ToastOptions::new().duration(Duration::from_secs(2)),
+                                                            ),
+                                                            Err(e) => toast_c.error(
+                                                                e,
+                                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                                            ),
+                                                        }
+                                                    });
+                                                },
+                                                EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                            if !is_own {
+                                                button {
+                                                    r#type: "button",
+                                                    title: "Mute user in public chats (NIP-28)",
+                                                    aria_label: "Mute user in chats",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-accent transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let pk = pk_for_mute.clone();
+                                                        let toast_c = toast;
+                                                        spawn(async move {
+                                                            match mute_channel_user(&pk, None).await {
+                                                                Ok(()) => toast_c.success(
+                                                                    "User muted in public chats".to_string(),
+                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                ),
+                                                                Err(e) => toast_c.error(
+                                                                    e,
+                                                                    ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                ),
+                                                            }
+                                                        });
+                                                    },
+                                                    VolumeXIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    },
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                div { class: "p-4 border-t border-border text-center text-sm text-muted-foreground",
-                    "Sign in to chat"
-                }
+            }
+
+            ChatComposerBar {
+                draft,
+                sending: *sending.read(),
+                placeholder: "Message channel…".to_string(),
+                reply_banner,
+                on_cancel_reply: move |_| reply_target.set(None),
+                signed_out_label: "Sign in to chat in this channel".to_string(),
+                on_send: handle_send,
             }
         }
     }
 }
 
-#[component]
-fn ChannelChatMessage(
-    event: Event,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-) -> Element {
-    let author_pubkey = event.pubkey.to_string();
-    let mut is_author_blocked = use_signal(|| None::<bool>);
-    let mut is_word_filtered = use_signal(|| None::<bool>);
-    let mut show_hidden_anyway = use_signal(|| false);
-    let author_pubkey_check = author_pubkey.clone();
-    let content_for_word_filter = event.content.clone();
-    let hashtags_for_word_filter: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind() == "t")
-        .filter_map(|tag| tag.content().map(|s| s.to_string()))
-        .collect();
-    let my_pubkey_for_filter = crate::stores::auth_store::get_pubkey().unwrap_or_default();
+fn is_clean_chat_event(ev: &Event) -> bool {
+    let pk = ev.pubkey.to_hex();
+    let trusted = auth_store::get_pubkey()
+        .as_deref()
+        .is_some_and(|me| me.eq_ignore_ascii_case(&pk))
+        || nostr_client::is_following_cached(&pk)
+        || wot_store::is_known_or_trusted(&pk);
+    matches!(
+        crate::stores::social::content_policy::check_broadcast_spam(ev, trusted),
+        nostrblue_protocol::anti_spam::SpamVerdict::Clean
+    )
+}
 
-    use_effect(use_reactive!(|(
-        cached_blocked_users,
-        cached_muted_words,
-        author_pubkey_check,
-    )| {
-        let author_pubkey = author_pubkey_check.clone();
-        if let Some(ref blocked_set) = cached_blocked_users {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
-                is_author_blocked.set(Some(blocked));
-            }
-        }
-        if let Some(ref words_set) = cached_muted_words {
-            if author_pubkey != my_pubkey_for_filter
-                && crate::utils::content_filter::contains_muted_word(
-                    &content_for_word_filter,
-                    &hashtags_for_word_filter,
-                    words_set,
-                )
-            {
-                is_word_filtered.set(Some(true));
-            } else {
-                is_word_filtered.set(Some(false));
-            }
-        }
-        if cached_blocked_users.is_none() {
-            spawn(async move {
-                match nostr_client::is_user_blocked(author_pubkey).await {
-                    Ok(blocked) => is_author_blocked.set(Some(blocked)),
-                    Err(_) => is_author_blocked.set(Some(false)),
-                }
-            });
-        }
-    }));
-
-    let timestamp = event.created_at;
-    let author_pk_for_metadata = author_pubkey.clone();
-    let author_pk_for_name = author_pubkey.clone();
-    let author_pk_for_display = author_pubkey.clone();
-
-    let metadata = use_memo(move || profiles::get_profile(&author_pk_for_metadata));
-    let author_name = use_memo(move || {
-        if let Some(ref meta) = *metadata.read() {
-            meta.display_name
-                .clone()
-                .or_else(|| meta.name.clone())
-                .unwrap_or_else(|| truncate_pubkey(&author_pk_for_name))
-        } else {
-            truncate_pubkey(&author_pk_for_name)
-        }
-    });
-    let author_picture = use_memo(move || metadata.read().as_ref().and_then(|m| m.picture.clone()));
-
-    let is_hidden = (is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false)) && !*show_hidden_anyway.read();
-
-    rsx! {
-        if is_hidden {
-            div { class: "flex items-center gap-3 py-2",
-                div { class: "flex-1 text-muted-foreground text-sm",
-                    if is_author_blocked.read().unwrap_or(false) {
-                        "Message from blocked user"
-                    } else if is_word_filtered.read().unwrap_or(false) {
-                        "Contains muted word"
-                    }
-                }
-                button {
-                    class: "px-3 py-1 text-sm text-primary hover:underline",
-                    onclick: move |_| {
-                        show_hidden_anyway.set(true);
-                    },
-                    "Show anyway"
-                }
-            }
-        } else {
-            div { class: "flex gap-3",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk_for_display),
-                    },
-                    class: "shrink-0",
-                    if let Some(pic_url) = author_picture.read().as_ref().filter(|u| is_valid_http_url(u)) {
-                        img {
-                            src: "{pic_url}",
-                            class: "w-8 h-8 rounded-full object-cover",
-                            alt: "Avatar",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-accent flex items-center justify-center text-accent-foreground text-xs font-bold",
-                            {
-                                let name = author_name.read();
-                                let first_char = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                                rsx! { "{first_char}" }
-                            }
-                        }
-                    }
-                }
-                div { class: "flex-1 min-w-0",
-                    div { class: "flex items-baseline gap-2",
-                        Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk_for_display),
-                            },
-                            class: "font-semibold text-sm hover:underline truncate",
-                            "{author_name.read()}"
-                        }
-                        span { class: "text-xs text-muted-foreground", "{crate::utils::time::to_human_datetime(timestamp)}" }
-                    }
-                    div { class: "text-sm mt-1",
-                        RichContent {
-                            content: event.content.clone(),
-                            tags: event.tags.to_vec(),
-                        }
-                    }
-                }
-            }
-        }
-    }
+fn filter_broadcast_spam(events: Vec<Event>) -> Vec<Event> {
+    events.into_iter().filter(is_clean_chat_event).collect()
 }

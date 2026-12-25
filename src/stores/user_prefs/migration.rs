@@ -29,6 +29,7 @@ use crate::stores::nostr_client::wait_for_gate;
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::blob::UserPrefsBlob;
 use crate::stores::user_prefs::load::{load_slot, SlotLoad};
+#[cfg(feature = "mostro")]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::{BlobSlot, MAIN_SLOT, MOSTRO_SLOT};
 
@@ -36,6 +37,7 @@ use crate::stores::user_prefs::{BlobSlot, MAIN_SLOT, MOSTRO_SLOT};
 /// route — waits for the session's load to settle before it falls back to
 /// the legacy record. The post-login pipeline can legitimately take ~45 s
 /// on a cold start (relay connect, NIP-65 fetch, two quorum-EOSE fetches).
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub const SETTLE_WAIT: Duration = Duration::from_secs(60);
 
 /// Load every preference for the signed-in account, in order of authority.
@@ -59,13 +61,19 @@ pub const SETTLE_WAIT: Duration = Duration::from_secs(60);
 pub async fn load_preferences() {
     let generation = crate::stores::auth_store::session_generation();
     let main = load_slot::<UserPrefsBlob>().await;
+    #[cfg(feature = "mostro")]
     let mostro = load_slot::<MostroPrefsBlob>().await;
     // A superseded pipeline leaves the fallbacks to the one replacing it.
     if !crate::stores::auth_store::session_current(generation) {
         return;
     }
 
-    if !matches!(main, SlotLoad::Applied(_)) {
+    let main_confirmed_absent = matches!(main, SlotLoad::NotFound)
+        && matches!(
+            *MAIN_SLOT.load_state.peek(),
+            Nip78LoadState::LoadedDefaults
+        );
+    if main_confirmed_absent {
         futures::join!(
             crate::stores::notifications::fetch_and_merge_from_nip78(),
             crate::stores::sidebar_store::load_sidebar_preferences(),
@@ -78,15 +86,26 @@ pub async fn load_preferences() {
         );
     }
     // Skips itself when the blob already supplied the credentials.
-    crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
-    if !matches!(mostro, SlotLoad::Applied(_)) {
-        if let Err(e) = crate::stores::ui::p2p_settings::load_legacy_settings().await {
+    #[cfg(feature = "ai_chat")]
+    if matches!(main, SlotLoad::Applied(_)) || main_confirmed_absent {
+        crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
+    }
+    #[cfg(feature = "mostro")]
+    {
+        let mostro_confirmed_absent = matches!(mostro, SlotLoad::NotFound)
+            && matches!(
+                *MOSTRO_SLOT.load_state.peek(),
+                Nip78LoadState::LoadedDefaults
+            );
+        if mostro_confirmed_absent
+            && let Err(e) = crate::stores::ui::p2p_settings::load_legacy_settings().await
+        {
             log::warn!("Failed to load P2P settings: {e}");
         }
-    }
 
-    if let Err(e) = crate::stores::mostro::nip78::check_p2p_terms_accepted().await {
-        log::warn!("Failed to check Mostro terms: {}", e);
+        if let Err(e) = crate::stores::mostro::nip78::check_p2p_terms_accepted().await {
+            log::warn!("Failed to check Mostro terms: {}", e);
+        }
     }
 }
 
@@ -98,13 +117,21 @@ pub async fn load_preferences() {
 /// alone — as a trigger it would otherwise fire on every relay flap.
 pub fn legacy_load_failed() -> bool {
     let failed = |state: &Nip78LoadState| matches!(state, Nip78LoadState::Failed(_));
+    #[cfg(feature = "ai_chat")]
+    let ai_failed = failed(&crate::stores::ai_provider_store::AI_PROVIDER_STATE.peek());
+    #[cfg(not(feature = "ai_chat"))]
+    let ai_failed = false;
+    #[cfg(feature = "mostro")]
+    let mostro_failed = !slot_applied(MOSTRO_SLOT)
+        && failed(&crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.peek());
+    #[cfg(not(feature = "mostro"))]
+    let mostro_failed = false;
     (!slot_applied(MAIN_SLOT)
         && (failed(&crate::stores::sidebar_store::SIDEBAR_STATE.peek())
             || failed(&crate::stores::reactions_store::REACTIONS_STATE.peek())
             || failed(&crate::stores::settings_store::SETTINGS_STATE.peek())
-            || failed(&crate::stores::ai_provider_store::AI_PROVIDER_STATE.peek())))
-        || (!slot_applied(MOSTRO_SLOT)
-            && failed(&crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.peek()))
+            || ai_failed))
+        || mostro_failed
 }
 
 /// The relay-reconnect retry of the legacy loaders. Only a `Failed` loader
@@ -121,10 +148,12 @@ pub async fn retry_failed_legacy_loads() {
         if failed(&crate::stores::settings_store::SETTINGS_STATE.peek()) {
             let _ = crate::stores::settings_store::load_settings().await;
         }
+        #[cfg(feature = "ai_chat")]
         if failed(&crate::stores::ai_provider_store::AI_PROVIDER_STATE.peek()) {
             crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
         }
     }
+    #[cfg(feature = "mostro")]
     if !slot_applied(MOSTRO_SLOT)
         && failed(&crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.peek())
     {
@@ -148,6 +177,7 @@ pub async fn retry_failed_legacy_loads() {
 /// The legacy event can only turn acceptance *on*: once the blob says
 /// accepted, the answer is accepted whether or not a standalone event
 /// exists, before or after the legacy read.
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub async fn resolve_terms_acceptance(
     cached: bool,
     blob_says_accepted: impl Fn() -> bool,

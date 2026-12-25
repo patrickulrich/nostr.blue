@@ -72,17 +72,19 @@ async fn boosted_show_tiles(only_boosters: Option<&[String]>) -> Result<Vec<Rail
     let since = now_secs().saturating_sub(BOOST_WINDOW_DAYS * DAY);
     let rollups = boost_scan::rollup_shows(&filtered, since);
     let top: Vec<boost_scan::ShowRollup> = rollups.into_iter().take(RAIL_SIZE).collect();
-    let feeds = futures::future::join_all(
-        top.iter()
-            .map(|r| podcast_index::get_podcast_by_guid(&r.podcast_guid)),
-    )
-    .await;
+    let guids: Vec<String> = top.iter().map(|r| r.podcast_guid.clone()).collect();
+    let resolved = podcast_index::get_podcasts_batch_by_guid(&guids)
+        .await
+        .unwrap_or_default();
+    let feeds_by_guid: std::collections::HashMap<String, podcast_index::PodcastFeed> = resolved
+        .into_iter()
+        .map(|(k, f)| (k.to_lowercase(), f))
+        .collect();
     let tiles = top
         .iter()
         .enumerate()
-        .zip(feeds)
-        .filter_map(|((i, rollup), feed)| {
-            let feed = feed.ok()?;
+        .filter_map(|(i, rollup)| {
+            let feed = feeds_by_guid.get(&rollup.podcast_guid.to_lowercase())?;
             Some(RailTileData {
                 key: format!("boost-show-{}", rollup.podcast_guid),
                 title: feed.title.clone(),
@@ -105,7 +107,7 @@ async fn boosted_show_tiles(only_boosters: Option<&[String]>) -> Result<Vec<Rail
                 route: Some(Route::PodcastRssFeedDetail {
                     podcast_id: feed.id.to_string(),
                 }),
-                glyph: "⚡",
+                glyph: "zap",
             })
         })
         .collect();
@@ -262,7 +264,7 @@ pub fn BoostedEpisodesRail() -> Element {
                             podcast_id,
                             episode_id: episode.id.to_string(),
                         }),
-                        glyph: "⚡",
+                        glyph: "zap",
                     })
                 })
                 .collect();
@@ -338,7 +340,7 @@ pub fn TopBoostersRail() -> Element {
                         route: Some(Route::Profile {
                             pubkey: rollup.pubkey,
                         }),
-                        glyph: "👤",
+                        glyph: "user",
                     }
                 })
                 .collect();
@@ -475,9 +477,15 @@ pub fn NewValueFeedsRail() -> Element {
     }
 }
 
+#[derive(Props, Clone, PartialEq)]
+pub struct NostrShowsRailProps {
+    #[props(default = false)]
+    pub wot_only: bool,
+}
+
 /// Native nostr podcast shows. Works signed-out.
 #[component]
-pub fn NostrShowsRail() -> Element {
+pub fn NostrShowsRail(props: NostrShowsRailProps) -> Element {
     let mut shows = use_resource(move || {
         let ready = *nostr_client::CLIENT_INITIALIZED.read();
         async move {
@@ -487,12 +495,24 @@ pub fn NostrShowsRail() -> Element {
             fetch_nostr_podcast_shows().await
         }
     });
+    let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
     let state = shows.read();
     let (tiles, error) = match state.as_ref() {
         Some(Ok(shows)) => (
             Some(
                 shows
                     .iter()
+                    .filter(|show| {
+                        if !props.wot_only {
+                            return true;
+                        }
+                        match &show.source {
+                            crate::utils::podcast::PodcastSource::Nostr { pubkey, .. } => {
+                                crate::stores::social::wot_store::is_known_or_trusted(pubkey)
+                            }
+                            _ => true,
+                        }
+                    })
                     .take(RAIL_SIZE)
                     .map(|show| RailTileData {
                         key: format!("nostr-{}", show.id),
@@ -504,7 +524,7 @@ pub fn NostrShowsRail() -> Element {
                         badge: Some(RailBadge::Nostr),
                         person: false,
                         route: Some(get_show_route(show)),
-                        glyph: "🎙",
+                        glyph: "podcast",
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -523,7 +543,11 @@ pub fn NostrShowsRail() -> Element {
             tiles,
             error,
             on_retry: move |_| shows.restart(),
-            empty_message: "No native nostr podcasts found.".to_string(),
+            empty_message: if props.wot_only {
+                "No native Nostr podcasts from your Web of Trust yet. Toggle WoT off above to browse all.".to_string()
+            } else {
+                "No native nostr podcasts found.".to_string()
+            },
         }
     }
 }

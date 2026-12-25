@@ -24,8 +24,6 @@ pub struct PodcastNostrDetailProps {
 /// Nostr podcast detail page
 #[component]
 pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
-    let naddr = props.naddr.clone();
-
     // State signals
     let mut metadata = use_signal(|| None::<(PodcastMetadata, String)>);
     let mut episodes = use_signal(Vec::<DisplayEpisode>::new);
@@ -37,19 +35,30 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
     // NIP-F4 authorship verification: (author pubkey hex, verified?) pairs.
     let mut verified_authors: Signal<Vec<(String, bool)>> = use_signal(Vec::new);
     let list_generation = use_stale_guard();
+    let load_guard = use_stale_guard();
 
     // Initial load - metadata then first batch of episodes
-    use_effect(move || {
-        let naddr = naddr.clone();
+    use_effect(use_reactive(&props.naddr, move |naddr| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
+        let stamp = load_guard.bump();
+        metadata.set(None);
+        episodes.set(Vec::new());
+        verified_authors.set(Vec::new());
+        oldest_timestamp.set(None);
+        has_more.set(true);
+        loading_more.set(false);
+        error.set(None);
         loading.set(true);
         spawn(async move {
             // First fetch metadata
             match fetch_nostr_podcast_metadata(&naddr).await {
                 Ok((meta, pubkey)) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
                     // NIP-F4 authorship verification (kind 10164 counter-claims).
                     if meta.source_kind == podcast::KIND_F4_PODCAST_META && !meta.authors.is_empty()
                     {
@@ -57,6 +66,9 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                         let pk_verify = pubkey.clone();
                         spawn(async move {
                             let results = verify_authors(&pk_verify, &authors).await;
+                            if load_guard.is_stale(stamp) {
+                                return;
+                            }
                             verified_authors.set(results);
                         });
                     }
@@ -65,6 +77,9 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                     // Then load initial episodes
                     match fetch_nostr_episodes(&pubkey, &meta, 30, None).await {
                         Ok(eps) => {
+                            if load_guard.is_stale(stamp) {
+                                return;
+                            }
                             log::info!("Loaded {} initial Nostr episodes", eps.len());
                             {
                                 let ts: Vec<u64> = eps.iter().map(|e| e.created_at).collect();
@@ -74,17 +89,27 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                             episodes.set(eps);
                             list_generation.bump();
                         }
-                        Err(e) => log::error!("Failed to load episodes: {}", e),
+                        Err(e) => {
+                            if load_guard.is_stale(stamp) {
+                                return;
+                            }
+                            log::error!("Failed to load episodes: {}", e);
+                        }
                     }
                 }
                 Err(e) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
                     log::error!("Failed to load metadata: {}", e);
                     error.set(Some(e));
                 }
             }
-            loading.set(false);
+            if !load_guard.is_stale(stamp) {
+                loading.set(false);
+            }
         });
-    });
+    }));
 
     // Load more callback - only runs after initial load is complete
     let load_more = move || {
@@ -100,12 +125,16 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
         let until = (*oldest_timestamp.peek()).map(|ts| ts.saturating_sub(1));
         let meta = meta.clone();
         let pubkey = pubkey.clone();
+        let stamp = load_guard.current();
 
         loading_more.set(true);
         spawn(async move {
             log::info!("Loading more Nostr episodes, until: {:?}", until);
             match fetch_nostr_episodes(&pubkey, &meta, 30, until).await {
                 Ok(new_eps) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
                     log::info!("Loaded {} more Nostr episodes", new_eps.len());
                     // Deduplicate by checking existing episode IDs
                     let existing_ids: HashSet<_> =
@@ -127,11 +156,16 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                     }
                 }
                 Err(e) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
                     has_more.set(false);
                     log::error!("Load more failed: {}", e);
                 }
             }
-            loading_more.set(false);
+            if !load_guard.is_stale(stamp) {
+                loading_more.set(false);
+            }
         });
     };
 
@@ -183,10 +217,7 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut show_share_modal = use_signal(|| false);
     let image_url = metadata.image.clone().unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-            metadata.title
-        )
+        nostrblue_protocol::identicon::shapes_data_url(&metadata.title)
     });
     let has_v4v = metadata.value.is_some();
     // Subscription coordinate: NIP-F4 (10154:pubkey) or legacy (30078:pubkey:d-tag).
@@ -266,7 +297,7 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                                 if has_v4v {
                                     span {
                                         class: "px-2 py-1 text-xs bg-amber-500/20 text-amber-400 rounded-full font-medium flex items-center gap-1",
-                                        dangerous_inner_html: icons::ZAP,
+                                        icons::ZapIcon { class: "w-5 h-5" }
                                         "V4V Enabled"
                                     }
                                 }
@@ -334,14 +365,54 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                             button {
                                 class: "p-2 hover:bg-muted rounded-full transition text-amber-500",
                                 title: "Send sats",
-                                dangerous_inner_html: icons::ZAP,
+                                onclick: {
+                                    let show_track = crate::stores::music_player::MusicTrack {
+                                        id: format!("nostr-podcast-show:{}", coordinate),
+                                        title: metadata.title.clone(),
+                                        artist: metadata
+                                            .author
+                                            .clone()
+                                            .unwrap_or_else(|| metadata.title.clone()),
+                                        album: None,
+                                        media_url: String::new(),
+                                        album_art_url: metadata.image.clone(),
+                                        artist_art_url: None,
+                                        duration: None,
+                                        artist_id: None,
+                                        album_id: None,
+                                        artist_npub: Some(metadata.pubkey.clone()),
+                                        source: crate::stores::nostr_music::TrackSource::NostrPodcast {
+                                            pubkey: metadata.pubkey.clone(),
+                                            podcast_title: metadata.title.clone(),
+                                            addr: crate::stores::nostr_music::PodcastAddr::Legacy {
+                                                coordinate: coordinate.clone(),
+                                                d_tag: metadata.d_tag.clone(),
+                                            },
+                                        },
+                                        msat_total: None,
+                                        created_at: None,
+                                        is_podcast: true,
+                                        is_live_stream: false,
+                                        value_block: metadata.value.clone(),
+                                        chapters_url: None,
+                                        transcripts: Vec::new(),
+                                        description: metadata.description.clone(),
+                                        alternate_enclosures: Vec::new(),
+                                    };
+                                    move |_| {
+                                        crate::stores::music_player::show_zap_dialog_for_track(
+                                            Some(show_track.clone()),
+                                        );
+                                    }
+                                },
+                                icons::ZapIcon { class: "w-5 h-5" }
                             }
                         }
                         button {
                             class: "p-2 hover:bg-muted rounded-full transition",
                             title: "Share",
                             onclick: move |_| show_share_modal.set(true),
-                            dangerous_inner_html: icons::SHARE,
+                            icons::ShareIcon { class: "w-5 h-5" }
                         }
                     }
                 }
@@ -472,7 +543,7 @@ async fn fetch_nostr_podcast_metadata(
             .author(PublicKey::from_hex(&parsed.pubkey).map_err(|e| e.to_string())?)
             .limit(1);
         let events =
-            nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
+            nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
         let metadata_event = events
             .into_iter()
             .next()
@@ -513,7 +584,7 @@ async fn fetch_nostr_episodes(
         filter = filter.until(Timestamp::from(until_ts));
     }
 
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
 
     let mut episodes = Vec::new();
     for event in events.iter() {
@@ -564,7 +635,7 @@ async fn verify_authors(
             .kind(Kind::from(podcast::KIND_F4_AUTHORED))
             .authors(author_pks)
             .limit(authors.len());
-        match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await {
+        match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await {
             Ok(events) => events
                 .into_iter()
                 .map(|ev| (ev.pubkey, ev))

@@ -1,0 +1,8 @@
+fn bad_donate_link() {
+    let _link = rsx! {
+        a { href: "lightning:test@example.com", "Donate" }
+        a { href: "scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93", "Pay XSL" }
+        a { href: "scash:scashAexample", "Claim" }
+        a { href: "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603", "Pay BCH" }
+    };
+}

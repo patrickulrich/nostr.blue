@@ -9,8 +9,8 @@
 
 use crate::utils::event::{first_tag_value, imeta_fields, imeta_tags};
 use crate::components::icons::{
-    ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, Link2Icon,
-    MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon,
+    ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, ImageAltIcon,
+    Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon, XIcon,
 };
 use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
 use crate::components::{
@@ -30,6 +30,7 @@ static NEXT_TEXTAREA_ID: AtomicU32 = AtomicU32::new(0);
 
 /// What kind of thing is being shared. The words around it depend on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub enum ShareKind {
     Podcast,
     PodcastEpisode,
@@ -116,6 +117,16 @@ impl ShareKind {
     }
 }
 
+/// Raw image bytes (e.g. a generated SVG verse card) ready to upload to the
+/// user's Blossom server on demand when inserted into a Nostr post or sent via DM.
+#[derive(Clone, PartialEq)]
+pub struct PendingImageAttachment {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub alt: Option<String>,
+    pub dim: Option<(u32, u32)>,
+}
+
 /// What is being shared.
 #[derive(Clone, PartialEq)]
 pub struct ShareTarget {
@@ -133,6 +144,9 @@ pub struct ShareTarget {
     pub nostr_uri: Option<String>,
     /// A media file behind it, to put into a post.
     pub media_url: Option<String>,
+    /// Optional generated image bytes to upload via Blossom when the user
+    /// clicks "Add Image" or sends the card via DM.
+    pub pending_image_attachment: Option<PendingImageAttachment>,
 }
 
 impl ShareTarget {
@@ -145,7 +159,16 @@ impl ShareTarget {
             text: None,
             nostr_uri: None,
             media_url: None,
+            pending_image_attachment: None,
         }
+    }
+
+    /// Attach generated image bytes (e.g. an SVG verse card) that can be
+    /// uploaded to Blossom and inserted via "Add Image" or sent via DM.
+    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
+    pub fn with_pending_image(mut self, attachment: PendingImageAttachment) -> Self {
+        self.pending_image_attachment = Some(attachment);
+        self
     }
 
     /// An event. Its title, its page, its Nostr reference and its media are
@@ -175,6 +198,7 @@ impl ShareTarget {
             text: None,
             nostr_uri: reference.map(|reference| format!("nostr:{reference}")),
             media_url,
+            pending_image_attachment: None,
         }
     }
 
@@ -196,6 +220,7 @@ impl ShareTarget {
 
     /// A repository: its page on nostr.blue, and its `naddr` as the Nostr
     /// link offered beside it.
+    #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
     pub fn repository(name: String, naddr: String) -> Self {
         let origin = crate::stores::settings_store::get_canonical_external_origin();
         Self {
@@ -298,6 +323,36 @@ fn append(mut into: Signal<String>, text: &str, mut caret: Signal<usize>) {
     into.set(current);
 }
 
+/// Upload a pending image attachment to the user's Blossom server and register
+/// its NIP-92 `imeta` metadata so the published note carries full image tags.
+async fn upload_pending_image_to_blossom(
+    attachment: PendingImageAttachment,
+) -> Result<String, String> {
+    let meta = crate::stores::blossom_store::upload_file_with_meta(
+        attachment.bytes,
+        attachment.content_type.clone(),
+        None,
+    )
+    .await?;
+    let url = meta.url.clone();
+    let mut imeta: crate::stores::media::imeta::ImetaAttachment = meta.into();
+    if imeta.dim.is_none() {
+        imeta.dim = attachment.dim;
+    }
+    if imeta.alt.is_none() {
+        imeta.alt = attachment.alt;
+    }
+    crate::stores::media::imeta::register_attachment(imeta);
+    Ok(url)
+}
+
+fn format_dm_with_optional_image(base_message: String, image_url: Option<&str>) -> String {
+    match image_url {
+        Some(url) if !url.trim().is_empty() => format!("{base_message}\n\n{url}"),
+        _ => base_message,
+    }
+}
+
 /// Shares `target`. See the module.
 #[component]
 pub fn ShareModal(
@@ -313,6 +368,9 @@ pub fn ShareModal(
     let mut nostr_text = use_signal(String::new);
     let mut dm_recipient = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
+    let mut uploading_attachment = use_signal(|| false);
+    let mut uploaded_image_url = use_signal(|| Option::<String>::None);
+    let mut include_dm_image = use_signal(|| target.pending_image_attachment.is_some());
     let mut dm_error = use_signal(|| Option::<String>::None);
     let mut nostr_error = use_signal(|| Option::<String>::None);
     let mut show_image_uploader = use_signal(|| false);
@@ -340,6 +398,8 @@ pub fn ShareModal(
     let passage = target.text.clone();
     let media_url = target.media_url.clone();
     let nostr_uri = target.nostr_uri.clone();
+    let pending_image = target.pending_image_attachment.clone();
+    let has_pending_image = pending_image.is_some();
 
     let handle_image_uploaded = move |media_url: String| {
         if !*is_publishing.read() {
@@ -377,8 +437,12 @@ pub fn ShareModal(
                 is_publishing.set(false);
                 return;
             }
-            let builder =
-                EventBuilder::new(Kind::TextNote, &text).tags(build_custom_emoji_tags(&text));
+            let mut tags = build_custom_emoji_tags(&text);
+            let imeta_tags = crate::stores::media::imeta::to_nostr_tags(
+                crate::stores::media::imeta::take_imeta_tags_for(&text),
+            );
+            tags.extend(imeta_tags);
+            let builder = EventBuilder::new(Kind::TextNote, &text).tags(tags);
             let posted = match crate::stores::publish_queue::signing::sign_event_builder(builder)
                 .await
             {
@@ -436,7 +500,33 @@ pub fn ShareModal(
                         return;
                     }
                 };
-                let message = target.kind.dm_message(&target.url);
+                let attach_img = *include_dm_image.read();
+                let dm_image_url = if attach_img {
+                    if let Some(existing) = uploaded_image_url.read().clone() {
+                        Some(existing)
+                    } else if let Some(att) = target.pending_image_attachment.clone() {
+                        match upload_pending_image_to_blossom(att).await {
+                            Ok(img_url) => {
+                                uploaded_image_url.set(Some(img_url.clone()));
+                                Some(img_url)
+                            }
+                            Err(e) => {
+                                log::error!("Failed to upload card attachment for DM: {e}");
+                                dm_error.set(Some(format!("Failed to upload image to Blossom: {e}")));
+                                is_publishing.set(false);
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let message = format_dm_with_optional_image(
+                    target.kind.dm_message(&target.url),
+                    dm_image_url.as_deref(),
+                );
                 match dms::send_dm(recipient_hex.clone(), message).await {
                     Ok(_) => {
                         dm_error.set(None);
@@ -466,9 +556,9 @@ pub fn ShareModal(
         Modal {
             open,
             size: ModalSize::Md,
-            class: "max-h-[80vh] overflow-y-auto".to_string(),
+            class: "max-h-[80vh] overflow-y-auto scrollbar-hide".to_string(),
             on_close: Some(EventHandler::new(move |_| {
-                if !*is_publishing.read() {
+                if !*is_publishing.read() && !*uploading_attachment.read() {
                     on_close.call(());
                 }
             })),
@@ -491,15 +581,16 @@ pub fn ShareModal(
                     }
                 }
                 button {
+                    r#type: "button",
                     class: if *is_publishing.read() {
-                        "text-muted-foreground transition opacity-50 cursor-not-allowed"
+                        "p-1.5 rounded-full text-muted-foreground transition opacity-50 cursor-not-allowed"
                     } else {
-                        "text-muted-foreground hover:text-foreground transition"
+                        "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
                     },
                     disabled: *is_publishing.read(),
                     aria_label: "Close share modal",
                     onclick: move |_| on_close.call(()),
-                    "✕"
+                    XIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-6 space-y-4",
@@ -535,7 +626,11 @@ pub fn ShareModal(
                         }
                     } else {
                         div { class: "bg-accent rounded-lg p-4 flex items-center gap-3",
-                            if let Some(image_url) = target.image_url.as_ref() {
+                            if let Some(image_url) = uploaded_image_url
+                                .read()
+                                .clone()
+                                .or_else(|| target.image_url.clone())
+                            {
                                 img {
                                     src: "{image_url}",
                                     alt: "{title}",
@@ -549,7 +644,11 @@ pub fn ShareModal(
                             div { class: "flex-1 min-w-0",
                                 p { class: "font-medium truncate", "{title}" }
                                 p { class: "text-sm text-muted-foreground",
-                                    "nostr.blue {kind_label}"
+                                    if has_pending_image {
+                                        "nostr.blue {kind_label} · Verse Card (.svg) ready"
+                                    } else {
+                                        "nostr.blue {kind_label}"
+                                    }
                                 }
                             }
                         }
@@ -655,6 +754,46 @@ pub fn ShareModal(
                                 Link2Icon { class: "w-3 h-3" }
                                 "Add Link"
                             }
+                            if let Some(attachment) = pending_image.clone() {
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 text-sm border border-border rounded-md hover:bg-accent transition flex items-center gap-1 disabled:opacity-50",
+                                    disabled: *is_publishing.read() || *uploading_attachment.read(),
+                                    onclick: move |_| {
+                                        if *is_publishing.read() || *uploading_attachment.read() {
+                                            return;
+                                        }
+                                        if let Some(existing_url) = uploaded_image_url.read().clone() {
+                                            append(nostr_text, &existing_url, cursor_position);
+                                            return;
+                                        }
+                                        let att = attachment.clone();
+                                        uploading_attachment.set(true);
+                                        nostr_error.set(None);
+                                        spawn(async move {
+                                            match upload_pending_image_to_blossom(att).await {
+                                                Ok(img_url) => {
+                                                    uploaded_image_url.set(Some(img_url.clone()));
+                                                    append(nostr_text, &img_url, cursor_position);
+                                                }
+                                                Err(e) => {
+                                                    log::error!("Blossom verse card upload failed: {e}");
+                                                    nostr_error.set(Some(format!(
+                                                        "Failed to upload image to Blossom: {e}"
+                                                    )));
+                                                }
+                                            }
+                                            uploading_attachment.set(false);
+                                        });
+                                    },
+                                    ImageAltIcon { class: "w-3 h-3".to_string() }
+                                    if *uploading_attachment.read() {
+                                        "Uploading..."
+                                    } else {
+                                        "Add Image"
+                                    }
+                                }
+                            }
                             if let Some(media_url) = media_url {
                                 button {
                                     class: "px-3 py-1.5 text-sm border border-border rounded-md hover:bg-accent transition flex items-center gap-1",
@@ -752,6 +891,24 @@ pub fn ShareModal(
                                 }
                             }
                         }
+                        if has_pending_image {
+                            label { class: "flex items-center gap-2.5 p-3 rounded-lg bg-muted/40 border border-border/70 cursor-pointer text-sm",
+                                input {
+                                    r#type: "checkbox",
+                                    class: "rounded border-border",
+                                    checked: *include_dm_image.read(),
+                                    disabled: *is_publishing.read(),
+                                    onchange: move |e| include_dm_image.set(e.checked()),
+                                }
+                                span { class: "text-foreground",
+                                    if uploaded_image_url.read().is_some() {
+                                        "Include Verse Card image"
+                                    } else {
+                                        "Include Verse Card image (uploads to Blossom)"
+                                    }
+                                }
+                            }
+                        }
                         button {
                             class: if dm_recipient.read().trim().is_empty() || *is_publishing.read() { "w-full px-4 py-2 bg-muted text-muted-foreground rounded-lg cursor-not-allowed flex items-center justify-center gap-2" } else { "w-full px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center justify-center gap-2" },
                             onclick: handle_send_dm,
@@ -818,6 +975,22 @@ mod tests {
             insert(text, caret, "!".to_string(), false);
             assert_eq!(*text.read(), "a https://x.y !🙂b nostr:note1");
         });
+    }
+
+    #[test]
+    fn dm_message_appends_blossom_image_url_when_attached() {
+        let base = ShareKind::BibleVerse.dm_message("https://nostr.blue/faith/bible/BSB/JHN/3");
+        assert_eq!(
+            format_dm_with_optional_image(base.clone(), None),
+            base
+        );
+        assert_eq!(
+            format_dm_with_optional_image(
+                base.clone(),
+                Some("https://blossom.primal.net/abc123.svg")
+            ),
+            format!("{base}\n\nhttps://blossom.primal.net/abc123.svg")
+        );
     }
 
     fn in_runtime(body: impl FnOnce()) {

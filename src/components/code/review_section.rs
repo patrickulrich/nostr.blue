@@ -3,48 +3,29 @@
 //! Displays code reviews for a pull request and allows maintainers
 //! to submit reviews with Approve/Request Changes/Comment states.
 //! Reviews are cached in-memory per PR event ID.
-use crate::services::git_hosting::reviews::fetch_pr_reviews;
-use crate::stores::nostr_client::{get_client, CLIENT_INITIALIZED, HAS_SIGNER};
-use crate::stores::profiles::PROFILE_CACHE;
+use crate::components::UserAvatar;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::services::git_hosting::reviews::{fetch_pr_reviews, publish_pr_review};
+use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER, USER_RELAYS_APPLIED};
+use crate::utils::format::format_npub_short;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::PersistedReview;
-use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;
-use std::borrow::Cow;
 use std::collections::HashSet;
-use crate::hooks::use_stale_guard::use_stale_guard;
 
-/// Publish a review as a Kind 9807 event on Nostr
+/// Publish a structured NIP-22 PR review (Kind 1111 with `L = nostr.git.review`).
 pub async fn publish_review_event(
     pr_event_id: &str,
     pr_author_pubkey: &str,
     state: crate::utils::nip34::ReviewState,
     content: &str,
 ) -> std::result::Result<String, String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
     let event_id =
-        EventId::from_hex(pr_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    let author_pk = PublicKey::from_hex(pr_author_pubkey)
-        .map_err(|e| format!("Invalid author pubkey: {}", e))?;
-    let builder = EventBuilder::new(Kind::Custom(PersistedReview::KIND), content)
-        .tag(Tag::event(event_id))
-        .tag(Tag::public_key(author_pk))
-        .tag(Tag::custom("state",
-            [state.as_str()],
-        ));
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("code_review".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+        EventId::from_hex(pr_event_id).map_err(|e| format!("Invalid event ID: {e}"))?;
+    let author_pk = PublicKey::from_hex(pr_author_pubkey).ok();
+    let published = publish_pr_review(event_id, author_pk, None, state, content).await?;
+    Ok(published.to_hex())
 }
 
 /// Local review state enum for form selection
@@ -220,11 +201,13 @@ pub fn PRReviewSection(
     let mut fetch_error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
-    // Increment the generation and reset local UI state only when the PR changes.
-    let gen = use_stale_guard();
+    // Separate PR-switch guard and fetch guard so submitting a review doesn't race with fetch.
+    let stale_gen = use_stale_guard();
+    let fetch_gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
         let _ = id;
-        gen.bump();
+        stale_gen.bump();
+        fetch_gen.bump();
         reviews.set(Vec::new());
         publish_error.set(None);
         fetch_error.set(None);
@@ -234,59 +217,59 @@ pub fn PRReviewSection(
         selected_state.set(LocalReviewState::Approved);
     }));
 
-    // Fetch persisted reviews when the PR changes or the client becomes ready.
-    use_effect(use_reactive(
-        (&pr_id, &*CLIENT_INITIALIZED.read()),
-        move |(id, is_ready)| {
-            if !is_ready {
-                return;
-            }
-            let current_gen = gen.current();
-            spawn(async move {
-                match fetch_pr_reviews(&id).await {
-                    Ok(persisted) => {
-                        if gen.current() != current_gen {
-                            return;
-                        }
-                        // Clear any previous fetch error on success
-                        fetch_error.set(None);
-                        let mut by_pubkey =
-                            std::collections::HashMap::<String, PersistedReview>::new();
-                        for r in reviews.read().iter().cloned() {
-                            by_pubkey
-                                .entry(r.pubkey.clone())
-                                .and_modify(|existing| {
-                                    if should_replace_review(existing, &r) {
-                                        *existing = r.clone();
-                                    }
-                                })
-                                .or_insert(r);
-                        }
-                        for r in persisted {
-                            by_pubkey
-                                .entry(r.pubkey.clone())
-                                .and_modify(|existing| {
-                                    if should_replace_review(existing, &r) {
-                                        *existing = r.clone();
-                                    }
-                                })
-                                .or_insert(r);
-                        }
-                        let mut sorted: Vec<_> = by_pubkey.into_values().collect();
-                        sorted.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-                        reviews.set(sorted);
+    // Fetch persisted reviews when the PR changes or the client/relays become ready.
+    use_effect(use_reactive(&pr_id, move |id| {
+        let is_ready = *CLIENT_INITIALIZED.read();
+        let has_signer = *HAS_SIGNER.read();
+        let relays_ready = *USER_RELAYS_APPLIED.read();
+        if !is_ready || (has_signer && !relays_ready) {
+            return;
+        }
+        let current_gen = fetch_gen.bump();
+        let pr_gen = stale_gen.current();
+        spawn(async move {
+            match fetch_pr_reviews(&id).await {
+                Ok(persisted) => {
+                    if fetch_gen.current() != current_gen || stale_gen.current() != pr_gen {
+                        return;
                     }
-                    Err(e) => {
-                        if gen.current() != current_gen {
-                            return;
-                        }
-                        log::warn!("Failed to fetch PR reviews for {}: {}", id, e);
-                        fetch_error.set(Some(format!("Failed to load reviews: {}", e)));
+                    fetch_error.set(None);
+                    let mut by_pubkey =
+                        std::collections::HashMap::<String, PersistedReview>::new();
+                    for r in reviews.read().iter().cloned() {
+                        by_pubkey
+                            .entry(r.pubkey.clone())
+                            .and_modify(|existing| {
+                                if should_replace_review(existing, &r) {
+                                    *existing = r.clone();
+                                }
+                            })
+                            .or_insert(r);
                     }
+                    for r in persisted {
+                        by_pubkey
+                            .entry(r.pubkey.clone())
+                            .and_modify(|existing| {
+                                if should_replace_review(existing, &r) {
+                                    *existing = r.clone();
+                                }
+                            })
+                            .or_insert(r);
+                    }
+                    let mut sorted: Vec<_> = by_pubkey.into_values().collect();
+                    sorted.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                    reviews.set(sorted);
                 }
-            });
-        },
-    ));
+                Err(e) => {
+                    if fetch_gen.current() != current_gen || stale_gen.current() != pr_gen {
+                        return;
+                    }
+                    log::warn!("Failed to fetch PR reviews for {id}: {e}");
+                    fetch_error.set(Some(format!("Failed to load reviews: {e}")));
+                }
+            }
+        });
+    }));
 
     let review_list = reviews.read();
     let maintainer_set: HashSet<&String> = HashSet::from_iter(maintainers.iter());
@@ -357,11 +340,11 @@ pub fn PRReviewSection(
             let saved_pubkey = user_pubkey.clone();
             let author_pk = saved_pr_pubkey.clone();
             let on_review_submitted = on_review_submitted;
-            let submit_gen = gen.current();
+            let submit_gen = stale_gen.current();
             spawn(async move {
                 match publish_review_event(&id, &author_pk, review_state, &saved_content).await {
                     Ok(event_id) => {
-                        if gen.current() != submit_gen {
+                        if stale_gen.current() != submit_gen {
                             return;
                         }
                         let mut current = reviews.write();
@@ -379,7 +362,7 @@ pub fn PRReviewSection(
                         }
                     }
                     Err(e) => {
-                        if gen.current() != submit_gen {
+                        if stale_gen.current() != submit_gen {
                             return;
                         }
                         submitting.set(false);
@@ -486,27 +469,22 @@ pub fn PRReviewSection(
                         for review in review_list.iter() {
                             {
                                 let local_state = LocalReviewState::from_persisted(&review.state);
-                                let profile = PROFILE_CACHE.read().peek(&review.pubkey).cloned();
+                                let profile = crate::stores::profiles::get_cached_profile_tracked(&review.pubkey);
                                 let name = profile
                                     .as_ref()
                                     .and_then(|p| p.resolved_name())
-                                    .unwrap_or_else(|| truncate_pubkey(&review.pubkey));
+                                    .unwrap_or_else(|| format_npub_short(&review.pubkey));
                                 let picture = profile.as_ref().and_then(|p| p.picture.clone());
                                 let review_key = if review.event_id.is_empty() { format!("{}_{}", review.pubkey, review.created_at) } else { review.event_id.clone() };
                                 rsx! {
                                     div {
                                         key: "{review_key}",
                                         class: "flex items-start gap-2 p-2 rounded-lg bg-muted/30",
-                                        div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden shrink-0",
-                                            if let Some(pic) = &picture {
-                                                img {
-                                                    class: "w-full h-full object-cover",
-                                                    src: "{pic}",
-                                                    alt: "Reviewer",
-                                                }
-                                            } else {
-                                                span { class: "text-[10px]", "{name.chars().next().unwrap_or('?')}" }
-                                            }
+                                        UserAvatar {
+                                            picture: picture,
+                                            name: name.clone(),
+                                            class: "w-6 h-6 rounded-full shrink-0".to_string(),
+                                            author_pubkey: Some(review.pubkey.clone()),
                                         }
                                         div { class: "flex-1 min-w-0",
                                             div { class: "flex items-center gap-2 flex-wrap",

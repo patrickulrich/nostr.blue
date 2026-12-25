@@ -36,6 +36,7 @@
 //! - `start_health_poll()` spawns the periodic background task
 use super::signals::RelayPoolStoreStoreExt;
 use dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use dioxus_core::spawn_forever;
 use nostr_sdk::prelude::*;
 use nostr_sdk::relay::RelayStatus;
@@ -43,11 +44,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct RelayHealthEntry {
-    pub url: String,
     pub connected: bool,
-    pub success_rate: f64,
     /// Consecutive polls in a failure state (`Disconnected` / `Terminated` /
     /// `Banned` / `Shutdown`, or sustained `Connecting`). Reset by any
     /// healthy poll; held (neither incremented nor reset) by a `Connecting`
@@ -61,10 +59,8 @@ pub struct RelayHealthEntry {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct RelayHealthState {
     pub relays: HashMap<String, RelayHealthEntry>,
-    pub last_poll_ms: u64,
 }
 
 pub static RELAY_HEALTH: GlobalSignal<RelayHealthState> = Signal::global(RelayHealthState::default);
@@ -82,8 +78,10 @@ const REMOVE_THRESHOLD: u32 = 20;
 /// stays `Connecting` this long.
 const CONNECTING_STRIKE_POLLS: u32 = 4;
 
-/// Minimum time (ms) between health polls
-const POLL_INTERVAL_MS: u64 = 30_000;
+/// Minimum time (ms) between background quarantine/maintenance ticks.
+/// UI relay status (`RELAY_POOL` / `RELAY_CONNECTED`) is pushed reactively by
+/// [`start_monitor_sync`] on every `nostr_sdk::monitor::Monitor` transition.
+const POLL_INTERVAL_MS: u64 = 60_000;
 
 fn now_millis() -> u64 {
     crate::platform::timestamp::now_millis()
@@ -145,25 +143,18 @@ pub(crate) fn next_failure_streak(
 /// Returns the number of connected relays.
 pub async fn poll_relay_health(client: &Client) -> usize {
     let relays = client.relays().await;
-    let mut connected = 0usize;
-    let mut new_state = RelayHealthState {
-        last_poll_ms: now_millis(),
-        ..Default::default()
-    };
+    let connected = relays.values().filter(|r| r.status().is_connected()).count();
+    let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+    // E5: Never accrue consecutive failure streaks while offline or when zero
+    // relays are connected (full network outage / device sleep), otherwise a
+    // 20-minute offline window permanently evicts every relay in the pool.
+    let freeze_failures = !is_online || connected == 0;
+    let mut new_state = RelayHealthState::default();
 
     for (url, relay) in &relays {
         let url_str = url.to_string();
-        let stats = relay.stats();
         let status = relay.status();
         let is_connected = status.is_connected();
-        if is_connected {
-            connected += 1;
-        }
-
-        let success_rate = {
-            let rate = stats.success_rate();
-            if rate.is_finite() { rate } else { 0.0 }
-        };
 
         let prev = RELAY_HEALTH
             .peek()
@@ -172,14 +163,17 @@ pub async fn poll_relay_health(client: &Client) -> usize {
             .cloned()
             .unwrap_or_default();
 
-        // R4: only genuine outage states accrue failures — a `Sleeping`
-        // (idle backoff), `Initialized` or `Pending` relay is healthy.
-        let (consecutive_failures, consecutive_connecting_polls) =
+        // R4 + E5: only genuine outage states accrue failures, and only when
+        // the device is online with at least one reachable relay.
+        let (consecutive_failures, consecutive_connecting_polls) = if freeze_failures {
+            (prev.consecutive_failures, prev.consecutive_connecting_polls)
+        } else {
             next_failure_streak(
                 status,
                 prev.consecutive_failures,
                 prev.consecutive_connecting_polls,
-            );
+            )
+        };
 
         let last_connected_at = if is_connected {
             Some(now_millis())
@@ -188,11 +182,9 @@ pub async fn poll_relay_health(client: &Client) -> usize {
         };
 
         new_state.relays.insert(
-            url_str.clone(),
+            url_str,
             RelayHealthEntry {
-                url: url_str,
                 connected: is_connected,
-                success_rate,
                 consecutive_failures,
                 consecutive_connecting_polls,
                 last_connected_at,
@@ -212,12 +204,36 @@ pub async fn poll_relay_health(client: &Client) -> usize {
 ///   (10s -> 60s with jitter) continues retrying automatically.
 ///
 /// Tier 2 (REMOVE_THRESHOLD = 20 failures / 10 min):
-///   Active removal via `client.remove_relay(url)`. Uses the SDK's
-///   `can_remove_relay()` logic: GOSSIP relays get downgraded (READ/WRITE
-///   flags removed, stay in pool), others fully removed + disconnected.
-///   NOT disconnect_relay() which permanently sets Terminated and caused
-///   browser WebSocket "Insufficient resources" exhaustion.
+///   Active removal via `client.remove_relay(url)`. In `nostr-sdk 0.45.7`,
+///   `remove_relay` returns `Ok(())` both when removing a relay and when
+///   downgrading a GOSSIP relay (removing its READ/WRITE flags).
+///   NOT `disconnect_relay()`, which sets `Terminated` without removing it.
+///
+/// E5 safety invariants:
+/// - Skips all quarantine/removal whenever offline or `connected == 0`.
+/// - Never removes the last READ or last WRITE relay in the pool.
 pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
+    if !*crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+        return Vec::new();
+    }
+    let pool_relays = client.relays().await;
+    let connected_count = pool_relays
+        .values()
+        .filter(|r| r.status().is_connected())
+        .count();
+    if connected_count == 0 {
+        return Vec::new();
+    }
+
+    let mut remaining_read = pool_relays
+        .values()
+        .filter(|r| r.capabilities().has_read())
+        .count();
+    let mut remaining_write = pool_relays
+        .values()
+        .filter(|r| r.capabilities().has_write())
+        .count();
+
     let mut to_soft_quarantine: Vec<String> = Vec::new();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -247,18 +263,41 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
         );
     }
 
+    let mut actually_removed: Vec<String> = Vec::new();
     for url in &to_remove {
+        // Maintain a minimum floor of 1 READ relay and 1 WRITE relay in the pool.
+        let (is_read, is_write) = nostr::types::url::RelayUrl::parse(url)
+            .ok()
+            .and_then(|u| pool_relays.get(&u))
+            .map(|r| {
+                let caps = r.capabilities();
+                (caps.has_read(), caps.has_write())
+            })
+            .unwrap_or((false, false));
+        if (is_read && remaining_read <= 1) || (is_write && remaining_write <= 1) {
+            log::debug!(
+                "Skipping removal of dead relay {} to preserve min READ/WRITE pool floor (read={}, write={})",
+                url,
+                remaining_read,
+                remaining_write
+            );
+            continue;
+        }
         log::warn!(
             "Relay {} has {}+ consecutive failures, removing from pool",
             url,
             REMOVE_THRESHOLD
         );
         if let Err(e) = client.remove_relay(url).await {
-            log::debug!(
-                "Relay {} couldn't be fully removed (likely GOSSIP-only, downgraded): {:?}",
-                url,
-                e
-            );
+            log::debug!("Relay {} removal returned error: {:?}", url, e);
+        } else {
+            if is_read {
+                remaining_read = remaining_read.saturating_sub(1);
+            }
+            if is_write {
+                remaining_write = remaining_write.saturating_sub(1);
+            }
+            actually_removed.push(url.clone());
         }
     }
 
@@ -269,27 +308,78 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
                 entry.quarantine_count = 1;
             }
         }
-        for url in &to_remove {
+        for url in &actually_removed {
             if let Some(entry) = state.relays.get_mut(url) {
                 entry.quarantine_count = 2;
             }
         }
     }
 
-    let total = to_soft_quarantine.len() + to_remove.len();
+    let total = to_soft_quarantine.len() + actually_removed.len();
     if total > 0 {
         log::info!(
             "Quarantined {} relays (soft: {}, removed: {})",
             total,
             to_soft_quarantine.len(),
-            to_remove.len()
+            actually_removed.len()
         );
     }
 
     to_soft_quarantine
         .into_iter()
-        .chain(to_remove)
+        .chain(actually_removed)
         .collect()
+}
+
+/// Ensure the pool still has READ and WRITE relays upon online recovery (`E5`):
+/// if an extended outage or prior cleanup left zero READ or WRITE relays,
+/// re-apply `USER_RELAY_METADATA` (or `DEFAULT_RELAYS`) before reconnecting.
+pub async fn ensure_min_relays_on_recovery(client: &Client) {
+    let relays = client.relays().await;
+    let has_read = relays.values().any(|r| r.capabilities().has_read());
+    let has_write = relays.values().any(|r| r.capabilities().has_write());
+    if has_read && has_write {
+        return;
+    }
+    log::warn!(
+        "Online recovery detected empty relay floor (has_read={has_read}, has_write={has_write}); re-applying relays"
+    );
+    let user_relays = super::nip65::USER_RELAY_METADATA
+        .peek()
+        .as_ref()
+        .map(|m| m.relays.clone())
+        .filter(|list| !list.is_empty());
+    if let Some(list) = user_relays {
+        for cfg in list {
+            if !super::coverage::is_connectable_relay_url(&cfg.url) {
+                continue;
+            }
+            if let Ok(url) = nostr::types::url::RelayUrl::parse(&cfg.url) {
+                let caps = match (cfg.read, cfg.write) {
+                    (true, true) => Some(
+                        nostr_sdk::relay::RelayCapabilities::READ
+                            | nostr_sdk::relay::RelayCapabilities::WRITE,
+                    ),
+                    (true, false) => Some(nostr_sdk::relay::RelayCapabilities::READ),
+                    (false, true) => Some(nostr_sdk::relay::RelayCapabilities::WRITE),
+                    (false, false) => None,
+                };
+                if let Some(caps) = caps {
+                    let _ = client.add_relay(url).capabilities(caps).await;
+                }
+            }
+        }
+    } else {
+        for url in super::pool::DEFAULT_RELAYS {
+            let _ = client
+                .add_relay(*url)
+                .capabilities(
+                    nostr_sdk::relay::RelayCapabilities::READ
+                        | nostr_sdk::relay::RelayCapabilities::WRITE,
+                )
+                .await;
+        }
+    }
 }
 
 /// Prune unconnectable relays (ws:// or .onion) found in the pool.
@@ -373,19 +463,58 @@ pub async fn sync_ui_signals(client: &Client) {
         ));
     }
 
+    // Check `.all()` pool members (not just READ|WRITE) so GOSSIP, specialty,
+    // DM, and indexer relays do not have their holder cursors falsely pruned.
+    let all_relays = client.relays().all().await;
+    let connected_urls: std::collections::HashSet<nostr::types::url::RelayUrl> = all_relays
+        .iter()
+        .filter(|(_, relay)| relay.status().is_connected())
+        .map(|(url, _)| url.clone())
+        .collect();
+    crate::stores::subscription_coordinator::prune_disconnected_cursors(&connected_urls);
+
+    // Sort deterministically by URL before comparing so HashMap iteration order
+    // does not churn RELAY_POOL and trigger 30s re-renders across subscribers.
+    relay_infos.sort_by(|a, b| a.url.cmp(&b.url));
+
     // Only write RELAY_POOL if the data actually changed, to avoid
     // re-rendering every UI component subscribed to it every 30s.
-    let current = super::signals::RELAY_POOL.peek().data().read().clone();
+    let current = super::signals::RELAY_POOL.resolve().data().read().clone();
     if current != relay_infos {
         super::signals::RELAY_POOL
-            .read()
+            .resolve()
             .data()
             .write()
             .clone_from(&relay_infos);
     }
 }
 
-/// Start the background health polling loop.
+/// Subscribe to `nostr_sdk::monitor::Monitor` so `RELAY_CONNECTED`,
+/// `RELAY_POOL`, and `RelayCursors` update reactively on every relay status
+/// transition (coalesced over a 100ms burst window) instead of waiting for the
+/// periodic background maintenance timer.
+pub fn start_monitor_sync() {
+    let Some(mut rx) = crate::stores::nostr_client::subscribe_monitor() else {
+        log::warn!("start_monitor_sync: Monitor not initialized yet");
+        return;
+    };
+    crate::platform::spawn::spawn_forever_catch_unwind("relay_monitor_sync", async move {
+        while let Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) = rx.recv().await
+        {
+            // Coalesce burst transitions (e.g., 8 relays connecting at boot).
+            crate::platform::timer::sleep_ms(100).await;
+            while rx.try_recv().is_ok() {}
+            if let Some(client) = crate::stores::nostr_client::get_client() {
+                sync_ui_signals(&client).await;
+            }
+        }
+    });
+    log::info!("Event-driven relay Monitor sync started");
+}
+
+/// Start the background health maintenance loop (quarantine, unconnectable
+/// pruning, and dormant gossip sweep). UI state is driven reactively by
+/// [`start_monitor_sync`].
 /// Call once after client initialization.
 ///
 /// The poll loop re-reads `get_client()` every tick instead of holding the
@@ -442,27 +571,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
     log::info!("Relay health polling started (interval: {}s)", POLL_INTERVAL_MS / 1000);
 }
 
-/// Get the number of currently connected relays from the health signal.
-#[allow(dead_code)]
-pub fn connected_count() -> usize {
-    RELAY_HEALTH
-        .peek()
-        .relays
-        .values()
-        .filter(|r| r.connected)
-        .count()
-}
 
-/// Get the number of quarantined relays.
-#[allow(dead_code)]
-pub fn quarantined_count() -> usize {
-    RELAY_HEALTH
-        .peek()
-        .relays
-        .values()
-        .filter(|r| r.quarantine_count > 0)
-        .count()
-}
 
 #[cfg(test)]
 mod tests {

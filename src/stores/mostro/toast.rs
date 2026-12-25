@@ -10,10 +10,8 @@
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum MostroToastKind {
     Info,
-    Success,
     Warning,
     Error,
 }
@@ -36,15 +34,6 @@ impl MostroToast {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn success(title: impl Into<String>) -> Self {
-        Self {
-            kind: MostroToastKind::Success,
-            title: title.into(),
-            body: None,
-            duration: None,
-        }
-    }
 
     pub fn warning(title: impl Into<String>) -> Self {
         Self {
@@ -75,14 +64,14 @@ impl MostroToast {
     }
 }
 
-/// Emit a slice of `MostroToast` via the dioxus-primitives toast API.
+/// Emit a slice of `MostroToast` via the nostrblue-ui toast API.
 ///
 /// No-op in non-UI contexts (e.g. tests) — `consume_toast` requires a
 /// Dioxus runtime; callers in test contexts should not invoke this.
 pub fn emit_toasts(toasts: &[MostroToast]) {
-    let api = dioxus_primitives::toast::consume_toast();
+    let api = nostrblue_ui::toast::consume_toast();
     for t in toasts {
-        let mut opts = dioxus_primitives::toast::ToastOptions::new();
+        let mut opts = nostrblue_ui::toast::ToastOptions::new();
         if let Some(body) = &t.body {
             opts = opts.description(body.clone());
         }
@@ -91,7 +80,6 @@ pub fn emit_toasts(toasts: &[MostroToast]) {
         }
         match t.kind {
             MostroToastKind::Info => api.info(t.title.clone(), opts),
-            MostroToastKind::Success => api.success(t.title.clone(), opts),
             MostroToastKind::Warning => api.warning(t.title.clone(), opts),
             MostroToastKind::Error => api.error(t.title.clone(), opts),
         }

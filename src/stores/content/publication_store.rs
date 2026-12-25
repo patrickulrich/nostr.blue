@@ -1,36 +1,51 @@
-//! Publication Store
-//! Handles NKBIP-01 Publications - Kind 30040 (index) + Kind 30041 (content sections)
+//! Publication Store — NKBIP-01 Publications (`kind 30040` index + `kind 30041` sections,
+//! mixed leaf kinds `30818` / `30817` / `30023`), NKBIP-06 MIME tags, and NKBIP-08 `book::` search.
 //!
-//! Publications consist of:
-//! - Kind 30040: Index event with empty content, title/d tags, ordered a-tags referencing children
-//! - Kind 30041: Content sections with AsciiDoc markup, title/d tags
-#![allow(dead_code)]
-use dioxus::prelude::*;
-use lru::LruCache;
-use nostr::event::Event as NostrEvent;
-use nostr_sdk::prelude::*;
-use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::time::Duration;
-type StdResult<T, E> = std::result::Result<T, E>;
+//! Architecture:
+//! - Progressive lazy tree loading (`fetch_publication_root` mounts the reader immediately;
+//!   sections and nested `30040` sub-indexes hydrate on demand via batched parallel filters).
+//! - Batched parallel section fetching: groups `(kind, author)` -> `.identifiers(d_tags)` and
+//!   pinned/event-ID refs -> `.ids(...)`, hitting local DB, connected READ relays,
+//!   `KNOWLEDGE_BASE` GOSSIP relays, and per-tag `relay_hint`s in parallel.
+//! - Honors NKBIP-01 4th-element `event_id` version pinning (`auto-update: no | ask | yes`).
+//! - Arbitrary-depth trees with explicit `MAX_TREE_DEPTH = 8` + `HashSet` cycle guards,
+//!   true parent pointers, deduplicated progress computation (never >100%), and `revision`
+//!   tracked in `PartialEq` so reactive views update deterministically.
+//! - Reverse `#a` lookup (`fetch_containing_publications`) for standalone `30041` views.
+
+use crate::stores::nostr_client::publish_options::PublishOptions;
+use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
+use crate::stores::relay;
 use crate::utils::nip54::normalize_wiki_dtag;
 use crate::utils::nkbip06::{
-    build_mime_filter_tag, build_mime_filter_tag_for_kind, extract_mime_from_event, generate_m_tag,
-    generate_mime_tags, generate_nostr_m_tag, NostrMimeType, CATEGORY_ARTICLE, CATEGORY_MEDIA,
-    CATEGORY_METADATA, USE_INDEX, USE_PUBLICATION_CONTENT,
+    build_mime_filter_tag, extract_mime_from_event, generate_mime_tags, NostrMimeType,
+    CATEGORY_ARTICLE, USE_PUBLICATION_CONTENT,
 };
-use crate::utils::nkbip08::extract_book_wikilinks;
-/// Kind 30040 - Publication Index
+use crate::utils::nkbip08::{extract_book_wikilinks, BookReference};
+use dioxus::prelude::ReadableExt;
+use lru::LruCache;
+use nostr::event::Event as NostrEvent;
+use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
+use nostr_sdk::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+type StdResult<T, E> = std::result::Result<T, E>;
+
+/// Kind 30040 — NKBIP-01 Publication Index
 pub const KIND_INDEX: u16 = 30040;
-/// Kind 30041 - Publication Content (Section/Chapter)
+/// Kind 30041 — NKBIP-01 Publication Content Section
 pub const KIND_CONTENT: u16 = 30041;
-/// Kind 30023 - Long-form Article (NIP-23), accepted as publication section per NKBIP-01
-pub const KIND_ARTICLE: u16 = 30023;
-/// Cache sizes
-const PUBLICATION_CACHE_SIZE: usize = 100;
-const SECTION_CACHE_SIZE: usize = 500;
-/// Publication display type
-#[derive(Clone, Debug, PartialEq, Default)]
+
+/// Maximum nested `30040` tree traversal depth.
+pub const MAX_TREE_DEPTH: usize = 8;
+
+const PUBLICATION_CACHE_SIZE: usize = 150;
+const SECTION_CACHE_SIZE: usize = 800;
+
+/// Publication display type (`type` tag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PublicationType {
     #[default]
     Book,
@@ -40,9 +55,10 @@ pub enum PublicationType {
     Academic,
     Blog,
 }
+
 impl PublicationType {
     pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
             "illustrated" => Self::Illustrated,
             "magazine" => Self::Magazine,
             "documentation" | "docs" => Self::Documentation,
@@ -51,6 +67,7 @@ impl PublicationType {
             _ => Self::Book,
         }
     }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Book => "book",
@@ -62,22 +79,25 @@ impl PublicationType {
         }
     }
 }
-/// Auto-update behavior for publication sections
-#[derive(Clone, Debug, PartialEq, Default)]
+
+/// NKBIP-01 `auto-update` policy for pinned section versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AutoUpdate {
     #[default]
     No,
     Yes,
     Ask,
 }
+
 impl AutoUpdate {
     pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
             "yes" => Self::Yes,
             "ask" => Self::Ask,
             _ => Self::No,
         }
     }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Yes => "yes",
@@ -86,7 +106,18 @@ impl AutoUpdate {
         }
     }
 }
-/// Publication Index metadata (from Kind 30040)
+
+/// Reference to a publication child section/sub-index (`a` or `e` tag).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SectionReference {
+    /// Coordinate (`kind:pubkey:d`) or legacy 64-hex event ID.
+    pub address: String,
+    pub relay_hint: Option<String>,
+    /// Optional 4th-element pinned event ID (NKBIP-01 version pinning).
+    pub event_id: Option<String>,
+}
+
+/// Complete NKBIP-01 Publication Index metadata (`kind 30040`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PublicationIndex {
     pub event: NostrEvent,
@@ -94,57 +125,72 @@ pub struct PublicationIndex {
     pub a_tag: String,
     pub d_tag: String,
     pub title: String,
+    /// Primary author name (first `author` tag, kept for ergonomics).
     pub author: Option<String>,
+    /// All `author` tags with optional 3rd-element role (e.g. `("Homer", Some("author"))`, `("Emily Wilson", Some("translator"))`).
+    pub authors: Vec<(String, Option<String>)>,
     pub summary: Option<String>,
     pub cover_image: Option<String>,
+    /// Optional Unix timestamp if `published_on` was numeric.
     pub published_on: Option<u64>,
+    /// Raw `published_on` string (NKBIP-01 ISO 8601 `YYYY-MM-DD`, or numeric string).
+    pub published_on_str: Option<String>,
     pub published_by: Option<String>,
     pub pub_type: PublicationType,
     pub auto_update: AutoUpdate,
     pub version: Option<String>,
+    /// Source URL (`s` tag, with deprecated `source` tag fallback).
     pub source_url: Option<String>,
+    /// First ISBN or `i` identifier (backward compat).
     pub isbn: Option<String>,
+    /// All external `i` identifiers (`isbn:...`, `wikidata:...`, `openlibrary:...`, `gutenberg:...`).
+    pub external_ids: Vec<String>,
+    /// NKBIP-08 / NKBIP-01 title slug (`T` tag) and optional collection (`C` tag).
+    pub title_slug: Option<String>,
+    pub collection: Option<String>,
     pub topics: Vec<String>,
-    /// Ordered list of section addresses
+    /// Ordered list of child section/sub-index references.
     pub section_addresses: Vec<SectionReference>,
-    /// Original author pubkey (for derivative works)
+    /// Derivative work original author pubkey (`p` tag).
     pub original_author: Option<String>,
-    /// Original event address (for derivative works)
+    /// Derivative work original coordinate or event ID (`A` or `E` tag).
     pub original_event: Option<String>,
-    /// NKBIP-06 MIME type information
+    /// NKBIP-06 MIME type information.
     pub mime_type: Option<NostrMimeType>,
+    /// Observed relay provenance (`seen_on` + coordinate hints).
+    pub seen_on: Vec<String>,
 }
-/// Reference to a publication section
-#[derive(Clone, Debug, PartialEq)]
-pub struct SectionReference {
-    pub address: String,
-    pub relay_hint: Option<String>,
-    pub event_id: Option<String>,
-}
-/// Publication Section/Chapter (from Kind 30041 or nested Kind 30040)
-///
-/// This struct can represent either:
-/// - Kind 30041: Content sections with actual text content
-/// - Kind 30040: Nested publication indexes (e.g., books within a Bible)
+
+/// Publication section or nested sub-index (`kind 30041`, `30040`, `30818`, `30817`, `30023`, or note).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PublicationSection {
     pub event: NostrEvent,
+    pub kind: u16,
     pub naddr: String,
     pub a_tag: String,
     pub d_tag: String,
     pub title: String,
+    pub summary: Option<String>,
+    pub author: Option<String>,
     pub content: String,
     pub wikilinks: Vec<String>,
-    /// NKBIP-06 MIME type information
     pub mime_type: Option<NostrMimeType>,
-    /// True if this is a nested index (kind 30040) rather than content (kind 30041)
-    /// Nested indexes may have child sections that should be loaded
+    /// True if this is a nested index (`kind 30040`) rather than leaf content.
     pub is_index: bool,
-    /// Child section addresses (only populated for nested indexes)
+    /// Ordered child references (populated when `is_index == true`).
     pub child_addresses: Vec<SectionReference>,
+    /// Pinned event ID requested by parent `a` tag (when present).
+    pub pinned_event_id: Option<String>,
+    /// True when `auto-update == "ask"` and a newer revision than the pinned event exists.
+    pub has_newer_version: bool,
+    /// Newer revision event available when `has_newer_version == true`.
+    pub newer_event_id: Option<String>,
+    /// Observed relay provenance.
+    pub seen_on: Vec<String>,
 }
-/// Tree node for navigating publication structure
-#[derive(Clone, Debug, PartialEq)]
+
+/// Tree node for arbitrary-depth publication navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicationNode {
     pub address: String,
     pub title: String,
@@ -154,47 +200,67 @@ pub struct PublicationNode {
     pub resolved: bool,
     pub depth: usize,
 }
-/// Complete publication tree with resolved sections
+
+/// Progressive publication tree with true parent pointers, depth/cycle safety, and `revision`.
 #[derive(Clone, Debug)]
 pub struct PublicationTree {
     pub root: PublicationIndex,
     pub nodes: HashMap<String, PublicationNode>,
     pub sections: HashMap<String, PublicationSection>,
     pub bookmark: Option<String>,
+    /// Monotonic revision bumped whenever nodes/sections resolve so `PartialEq` triggers UI updates.
+    pub revision: u64,
 }
+
 impl PartialEq for PublicationTree {
     fn eq(&self, other: &Self) -> bool {
-        self.root.event.id == other.root.event.id && self.bookmark == other.bookmark
+        self.root.event.id == other.root.event.id
+            && self.bookmark == other.bookmark
+            && self.revision == other.revision
+            && self.sections.len() == other.sections.len()
+            && self.nodes.len() == other.nodes.len()
     }
 }
+
 impl PublicationTree {
     pub fn new(root: PublicationIndex) -> Self {
         let mut nodes = HashMap::new();
+        // Filter out self-loops (`section_ref.address == root.a_tag`) so a malformed
+        // index cannot overwrite the root node and wipe the TOC.
+        let root_children: Vec<String> = root
+            .section_addresses
+            .iter()
+            .filter(|s| s.address != root.a_tag)
+            .map(|s| s.address.clone())
+            .collect();
+        let is_root_leaf = root_children.is_empty();
         nodes.insert(
             root.a_tag.clone(),
             PublicationNode {
                 address: root.a_tag.clone(),
                 title: root.title.clone(),
                 parent: None,
-                children: root
-                    .section_addresses
-                    .iter()
-                    .map(|s| s.address.clone())
-                    .collect(),
-                is_leaf: root.section_addresses.is_empty(),
+                children: root_children,
+                is_leaf: is_root_leaf,
                 resolved: true,
                 depth: 0,
             },
         );
         for (idx, section_ref) in root.section_addresses.iter().enumerate() {
+            if section_ref.address == root.a_tag {
+                continue;
+            }
+            let fallback_title = parse_coordinate_address(&section_ref.address)
+                .map(|(_, _, d)| format_d_tag_as_title(&d))
+                .unwrap_or_else(|| format!("Section {}", idx + 1));
             nodes.insert(
                 section_ref.address.clone(),
                 PublicationNode {
                     address: section_ref.address.clone(),
-                    title: format!("Section {}", idx + 1),
+                    title: fallback_title,
                     parent: Some(root.a_tag.clone()),
                     children: vec![],
-                    is_leaf: true,
+                    is_leaf: !section_ref.address.starts_with("30040:"),
                     resolved: false,
                     depth: 1,
                 },
@@ -205,151 +271,452 @@ impl PublicationTree {
             nodes,
             sections: HashMap::new(),
             bookmark: None,
+            revision: 0,
         }
     }
-    /// Get ordered list of section addresses for TOC
-    pub fn get_toc(&self) -> Vec<String> {
-        self.root
-            .section_addresses
-            .iter()
-            .map(|s| s.address.clone())
-            .collect()
-    }
-    /// Update a section node with resolved data
+
+    /// Resolve a fetched section into the tree and register any nested `30040` children
+    /// (enforcing `MAX_TREE_DEPTH` and cycle guards).
     pub fn resolve_section(&mut self, section: PublicationSection) {
-        if let Some(node) = self.nodes.get_mut(&section.a_tag) {
+        let addr = section.a_tag.clone();
+        let ev_hex = section.event.id.to_hex();
+
+        // If the parent referenced this section by legacy raw event ID, alias its node cleanly.
+        if !self.nodes.contains_key(&addr)
+            && let Some(old_node) = self.nodes.remove(&ev_hex)
+        {
+            if let Some(ref p_addr) = old_node.parent
+                && let Some(p_node) = self.nodes.get_mut(p_addr)
+            {
+                for c in &mut p_node.children {
+                    if *c == ev_hex {
+                        *c = addr.clone();
+                    }
+                }
+            }
+            let mut migrated = old_node;
+            migrated.address = addr.clone();
+            self.nodes.insert(addr.clone(), migrated);
+        }
+
+        let depth = self.nodes.get(&addr).map(|n| n.depth).unwrap_or(1);
+        let child_addrs: Vec<String> = section
+            .child_addresses
+            .iter()
+            .map(|c| c.address.clone())
+            .collect();
+
+        if let Some(node) = self.nodes.get_mut(&addr) {
             node.title = section.title.clone();
             node.resolved = true;
+            node.is_leaf = !(section.is_index && !section.child_addresses.is_empty());
+            if section.is_index && !child_addrs.is_empty() {
+                node.children = child_addrs.clone();
+            }
+        } else {
+            self.nodes.insert(
+                addr.clone(),
+                PublicationNode {
+                    address: addr.clone(),
+                    title: section.title.clone(),
+                    parent: Some(self.root.a_tag.clone()),
+                    children: child_addrs.clone(),
+                    is_leaf: !(section.is_index && !section.child_addresses.is_empty()),
+                    resolved: true,
+                    depth,
+                },
+            );
         }
-        self.sections.insert(section.a_tag.clone(), section);
+
+        // Register child nodes for nested `30040` sub-indexes (cycle- & depth-safe).
+        if section.is_index && depth < MAX_TREE_DEPTH {
+            let ancestors = self.ancestor_set(&addr);
+            for (idx, child_ref) in section.child_addresses.iter().enumerate() {
+                if ancestors.contains(&child_ref.address) || child_ref.address == addr {
+                    continue;
+                }
+                self.nodes
+                    .entry(child_ref.address.clone())
+                    .or_insert_with(|| {
+                        let fallback_title = parse_coordinate_address(&child_ref.address)
+                            .map(|(_, _, d)| format_d_tag_as_title(&d))
+                            .unwrap_or_else(|| format!("Section {}", idx + 1));
+                        PublicationNode {
+                            address: child_ref.address.clone(),
+                            title: fallback_title,
+                            parent: Some(addr.clone()),
+                            children: vec![],
+                            is_leaf: !child_ref.address.starts_with("30040:"),
+                            resolved: false,
+                            depth: depth + 1,
+                        }
+                    });
+            }
+        }
+
+        self.sections.insert(addr, section);
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn ancestor_set(&self, start: &str) -> HashSet<String> {
+        let mut set = HashSet::new();
+        let mut cursor = Some(start.to_string());
+        let mut hops = 0usize;
+        while let Some(addr) = cursor {
+            if hops > MAX_TREE_DEPTH + 2 || !set.insert(addr.clone()) {
+                break;
+            }
+            cursor = self.nodes.get(&addr).and_then(|n| n.parent.clone());
+            hops += 1;
+        }
+        set
+    }
+
+    /// Look up the parent coordinate of any node (`None` if root or direct child of root).
+    pub fn parent_section_of(&self, address: &str) -> Option<PublicationSection> {
+        let parent_addr = self.nodes.get(address)?.parent.as_ref()?;
+        if parent_addr == &self.root.a_tag {
+            return None;
+        }
+        self.sections.get(parent_addr).cloned()
+    }
+
+    /// Depth-first pre-order traversal of all navigable sections/leaves (cycle-safe, deduplicated).
+    ///
+    /// When a nested `30040` sub-index has resolved children, its children appear in reading
+    /// order so Prev/Next and Continuous Flow walk cleanly across chapters!
+    pub fn ordered_reading_addresses(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(self.root.a_tag.clone());
+        self.collect_reading_order(&self.root.a_tag, 0, &mut visited, &mut out);
+        out
+    }
+
+    fn collect_reading_order(
+        &self,
+        parent: &str,
+        depth: usize,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if depth > MAX_TREE_DEPTH {
+            return;
+        }
+        let Some(node) = self.nodes.get(parent) else {
+            return;
+        };
+        for child in &node.children {
+            if !visited.insert(child.clone()) {
+                continue;
+            }
+            let has_loaded_children = self
+                .nodes
+                .get(child)
+                .is_some_and(|c| !c.is_leaf && !c.children.is_empty());
+            if has_loaded_children {
+                self.collect_reading_order(child, depth + 1, visited, out);
+            } else {
+                out.push(child.clone());
+            }
+        }
+    }
+
+    /// Exact deduplicated reading progress `(current_1based, total, percent_0_to_100)`.
+    pub fn progress_for(&self, current_addr: Option<&str>) -> (usize, usize, u32) {
+        let ordered = self.ordered_reading_addresses();
+        let total = ordered.len();
+        if total == 0 {
+            return (0, 0, 0);
+        }
+        let idx = current_addr
+            .and_then(|addr| ordered.iter().position(|a| a == addr))
+            .unwrap_or(0);
+        let pct = (((idx + 1) as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u32;
+        (idx + 1, total, pct)
+    }
+
+    /// Look up the `SectionReference` metadata (relay hint + pinned `event_id`) for an address.
+    pub fn find_section_ref(&self, address: &str) -> Option<SectionReference> {
+        if let Some(r) = self
+            .root
+            .section_addresses
+            .iter()
+            .find(|r| r.address == address)
+        {
+            return Some(r.clone());
+        }
+        for sec in self.sections.values() {
+            if let Some(r) = sec.child_addresses.iter().find(|r| r.address == address) {
+                return Some(r.clone());
+            }
+        }
+        None
+    }
+
+    /// Display title for any address (resolved section title, else node fallback title).
+    pub fn title_for(&self, address: &str) -> String {
+        if let Some(sec) = self.sections.get(address) {
+            return sec.title.clone();
+        }
+        if let Some(node) = self.nodes.get(address) {
+            return node.title.clone();
+        }
+        parse_coordinate_address(address)
+            .map(|(_, _, d)| format_d_tag_as_title(&d))
+            .unwrap_or_else(|| "Section".to_string())
     }
 }
-/// Publication index cache (keyed by a_tag)
-pub static PUBLICATIONS_CACHE: GlobalSignal<LruCache<String, PublicationIndex>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PUBLICATION_CACHE_SIZE).unwrap()));
-/// Section cache (keyed by a_tag)
-pub static SECTIONS_CACHE: GlobalSignal<LruCache<String, PublicationSection>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap()));
-/// Active publication tree (for reader view)
-pub static ACTIVE_PUBLICATION: GlobalSignal<Option<PublicationTree>> = GlobalSignal::new(|| None);
-/// Loading states
-pub static LOADING_PUBLICATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_SECTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag
-pub static PUBLICATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Get a publication index from cache
-pub fn get_cached_publication(a_tag: &str) -> Option<PublicationIndex> {
-    PUBLICATIONS_CACHE.read().peek(a_tag).cloned()
+
+/// Result returned by `publish_publication_section` containing canonical NKBIP-01 `a` tag info.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedSectionRef {
+    /// Canonical `"30041:<pubkey_hex>:<d_tag>"` coordinate for parent `30040` `a` tag.
+    pub coordinate: String,
+    /// Hex event ID for NKBIP-01 4th-element version pinning (`["a", coord, relay, event_id]`).
+    pub event_id: String,
+    /// Preferred write relay hint.
+    pub relay_hint: Option<String>,
+    /// Canonical NIP-19 `naddr` for the section.
+    pub naddr: String,
 }
-/// Get a publication by naddr
+
+/// Full NKBIP-01 metadata parameters for publishing a `kind 30040` publication index.
+#[derive(Clone, Debug)]
+pub struct PublicationIndexParams {
+    pub title: String,
+    pub identifier: Option<String>,
+    pub summary: Option<String>,
+    pub cover_image: Option<String>,
+    pub pub_type: PublicationType,
+    pub authors: Vec<(String, Option<String>)>,
+    pub topics: Vec<String>,
+    pub auto_update: AutoUpdate,
+    pub version: Option<String>,
+    pub external_ids: Vec<String>,
+    pub source_url: Option<String>,
+    pub published_on: Option<String>,
+    pub published_by: Option<String>,
+    pub collection: Option<String>,
+    pub derivative_author_pubkey: Option<String>,
+    pub derivative_source_coord: Option<String>,
+    pub section_addresses: Vec<SectionReference>,
+    pub publish_options: Option<PublishOptions>,
+}
+
+/// Combined search result supporting both `kind 30040` books/chapters AND `kind 30041` sections.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PublicationSearchHit {
+    Publication(Box<PublicationIndex>),
+    Section(Box<PublicationSection>),
+}
+
+/// Publication index cache (keyed by canonical `a_tag`).
+pub static PUBLICATIONS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, PublicationIndex>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(PUBLICATION_CACHE_SIZE).unwrap(),
+    ))
+});
+
+/// Section cache (keyed strictly by canonical `a_tag`, holding latest known revision).
+pub static SECTIONS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, PublicationSection>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap(),
+    ))
+});
+
+/// Isolated pinned-version section cache (keyed strictly by `event_id` hex).
+pub static SECTIONS_BY_ID_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, PublicationSection>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap(),
+    ))
+});
+
+pub fn get_cached_publication(a_tag: &str) -> Option<PublicationIndex> {
+    PUBLICATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(a_tag)
+        .cloned()
+}
+
+/// Look up a cached publication by `naddr`, normalizing by `(kind, pubkey, d-tag)` so
+/// relay-hinted `naddr1…` strings always hit the same entry.
 pub fn get_cached_publication_by_naddr(naddr: &str) -> Option<PublicationIndex> {
-    let cache = PUBLICATIONS_CACHE.read();
+    if let Ok(parsed) = crate::utils::nips::nip19::parse_naddr(naddr) {
+        let canonical = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
+        if let Some(hit) = get_cached_publication(&canonical) {
+            return Some(hit);
+        }
+    }
+    let cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, p)| p.naddr == naddr)
         .map(|(_, p)| p.clone())
 }
-/// Cache a publication index
+
 pub fn cache_publication(publication: PublicationIndex) {
-    PUBLICATIONS_CACHE
-        .write()
-        .put(publication.a_tag.clone(), publication);
+    crate::stores::event_cache::ingest_event(&publication.event);
+    let mut cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&publication.a_tag)
+        && existing.event.created_at > publication.event.created_at
+    {
+        return;
+    }
+    cache.put(publication.a_tag.clone(), publication);
 }
-/// Cache multiple publications
+
 pub fn cache_publications(publications: &[PublicationIndex]) {
-    let mut cache = PUBLICATIONS_CACHE.write();
+    let mut cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pub_ in publications {
+        crate::stores::event_cache::ingest_event(&pub_.event);
+        if let Some(existing) = cache.peek(&pub_.a_tag)
+            && existing.event.created_at > pub_.event.created_at
+        {
+            continue;
+        }
         cache.put(pub_.a_tag.clone(), pub_.clone());
     }
 }
-/// Get a section from cache
-pub fn get_cached_section(a_tag: &str) -> Option<PublicationSection> {
-    SECTIONS_CACHE.read().peek(a_tag).cloned()
+
+pub fn get_cached_section(key: &str) -> Option<PublicationSection> {
+    SECTIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .cloned()
 }
-/// Cache a section
-pub fn cache_section(section: PublicationSection) {
-    SECTIONS_CACHE.write().put(section.a_tag.clone(), section);
+
+pub fn get_cached_section_by_id(event_id: &str) -> Option<PublicationSection> {
+    SECTIONS_BY_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&event_id.to_ascii_lowercase())
+        .cloned()
 }
-/// Cache multiple sections
-pub fn cache_sections(sections: &[PublicationSection]) {
-    let mut cache = SECTIONS_CACHE.write();
-    for section in sections {
-        cache.put(section.a_tag.clone(), section.clone());
+
+/// Verify that a Nostr event belongs to the referenced coordinate (`kind:pubkey:d`)
+/// or matches a legacy raw 64-hex event ID reference.
+fn event_matches_ref_address(ev: &NostrEvent, address: &str) -> bool {
+    if let Some((kind, pk, d)) = parse_coordinate_address(address) {
+        ev.kind.as_u16() == kind
+            && ev.pubkey == pk
+            && ev.tags.identifier().is_some_and(|ev_d| ev_d == d)
+    } else {
+        ev.id.to_hex().eq_ignore_ascii_case(address)
     }
 }
-/// Get all cached publications
+
+/// Verify that a parsed section belongs to the referenced coordinate or legacy event ID.
+pub fn section_matches_ref_address(sec: &PublicationSection, address: &str) -> bool {
+    event_matches_ref_address(&sec.event, address)
+}
+
+/// Look up a cached section respecting NKBIP-01 `auto_update` version-pinning rules.
+///
+/// For `AutoUpdate::No` with a pinned `event_id`, ONLY returns the exact pinned event
+/// from `SECTIONS_BY_ID_CACHE` (never silently serving a newer `a_tag` revision).
+pub fn get_cached_section_for_ref(
+    section_ref: &SectionReference,
+    auto_update: AutoUpdate,
+) -> Option<PublicationSection> {
+    match (auto_update, section_ref.event_id.as_deref()) {
+        (AutoUpdate::No, Some(pinned)) => get_cached_section_by_id(pinned)
+            .filter(|s| section_matches_ref_address(s, &section_ref.address)),
+        (AutoUpdate::Ask, Some(pinned)) => {
+            let mut sec = get_cached_section_by_id(pinned)
+                .filter(|s| section_matches_ref_address(s, &section_ref.address))?;
+            if let Some(latest) = get_cached_section(&section_ref.address)
+                && latest.event.id != sec.event.id
+                && latest.event.created_at > sec.event.created_at
+            {
+                sec.has_newer_version = true;
+                sec.newer_event_id = Some(latest.event.id.to_hex());
+            }
+            Some(sec)
+        }
+        _ => get_cached_section(&section_ref.address)
+            .or_else(|| get_cached_section_by_id(&section_ref.address)),
+    }
+}
+
+pub fn cache_section(section: PublicationSection) {
+    crate::stores::event_cache::ingest_event(&section.event);
+    let ev_hex = section.event.id.to_hex();
+    SECTIONS_BY_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(ev_hex, section.clone());
+    let mut cache = SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&section.a_tag)
+        && existing.event.created_at > section.event.created_at
+    {
+        return;
+    }
+    cache.put(section.a_tag.clone(), section);
+}
+
+pub fn cache_sections(sections: &[PublicationSection]) {
+    for section in sections {
+        cache_section(section.clone());
+    }
+}
+
 pub fn get_all_cached_publications() -> Vec<PublicationIndex> {
-    let cache = PUBLICATIONS_CACHE.read();
+    let cache = PUBLICATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, p)| p.clone()).collect()
 }
 
-/// Check whether the publication cache currently has any entries without subscribing to updates.
 pub fn has_cached_publications_snapshot() -> bool {
-    !PUBLICATIONS_CACHE.peek().is_empty()
+    !PUBLICATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
-fn filter_publications_by_query(
-    publications: Vec<PublicationIndex>,
-    query_lower: &str,
-    limit: usize,
-) -> Vec<PublicationIndex> {
-    publications
-        .into_iter()
-        .filter(|p| {
-            if p.title.to_lowercase().contains(query_lower) {
-                return true;
-            }
-            if let Some(ref summary) = p.summary {
-                if summary.to_lowercase().contains(query_lower) {
-                    return true;
-                }
-            }
-            if let Some(ref author) = p.author {
-                if author.to_lowercase().contains(query_lower) {
-                    return true;
-                }
-            }
-            for topic in &p.topics {
-                if topic.to_lowercase().contains(query_lower) {
-                    return true;
-                }
-            }
-            false
-        })
-        .take(limit)
-        .collect()
-}
-/// Clear all caches
 pub fn clear_cache() {
-    PUBLICATIONS_CACHE.write().clear();
-    SECTIONS_CACHE.write().clear();
-    *ACTIVE_PUBLICATION.write() = None;
-    *PUBLICATION_STORE_INITIALIZED.write() = false;
+    PUBLICATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SECTIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SECTIONS_BY_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
-/// Convert a d-tag to a human-readable title
-///
-/// Handles common patterns like:
-/// - "bible-douay-rheims-version-ot-the-bk-genesis" -> "Genesis"
-/// - "chapter-1" -> "Chapter 1"
-/// - "my-article-title" -> "My Article Title"
+
+/// Convert a d-tag slug to a human-readable fallback title.
 fn format_d_tag_as_title(d_tag: &str) -> String {
     let segments: Vec<&str> = d_tag.split('-').collect();
-    if segments.len() > 3 {
-        if let Some(pos) = segments.iter().position(|&s| s == "bk" || s == "book") {
-            let title_parts: Vec<&str> = segments[pos + 1..].to_vec();
-            if !title_parts.is_empty() {
-                return title_parts
-                    .iter()
-                    .map(|s| {
-                        let mut chars = s.chars();
-                        match chars.next() {
-                            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-                            None => String::new(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-            }
+    if segments.len() > 3
+        && let Some(pos) = segments.iter().position(|&s| s == "bk" || s == "book")
+    {
+        let title_parts: Vec<&str> = segments[pos + 1..].to_vec();
+        if !title_parts.is_empty() {
+            return title_parts
+                .iter()
+                .map(|s| {
+                    let mut chars = s.chars();
+                    match chars.next() {
+                        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
         }
     }
     segments
@@ -364,25 +731,49 @@ fn format_d_tag_as_title(d_tag: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-/// Parse a Kind 30040 event into a PublicationIndex
+
+fn build_hinted_naddr(kind: u16, pubkey: PublicKey, d_tag: &str, relays: &[String]) -> Option<String> {
+    let coord = Coordinate::new(Kind::Custom(kind), pubkey).identifier(d_tag);
+    let parsed_relays: Vec<RelayUrl> = relays
+        .iter()
+        .take(3)
+        .filter_map(|r| RelayUrl::parse(r).ok())
+        .collect();
+    if parsed_relays.is_empty() {
+        coord.to_bech32().ok()
+    } else {
+        Nip19Coordinate::new(coord, parsed_relays).to_bech32().ok()
+    }
+}
+
+/// Parse a Kind `30040` event into a full NKBIP-01 [`PublicationIndex`].
 pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
     if event.kind.as_u16() != KIND_INDEX {
         return None;
     }
     let d_tag = event.tags.identifier()?;
-    let title = event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("title") {
-            slice.get(1).map(|s| s.to_string())
-        } else {
-            None
-        }
-    })?;
+    let title = event
+        .tags
+        .iter()
+        .find_map(|tag| {
+            let slice = tag.as_slice();
+            if slice.first().map(|s| s.as_str()) == Some("title") {
+                slice.get(1).filter(|s| !s.trim().is_empty()).cloned()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| format_d_tag_as_title(&d_tag));
+
     let a_tag = format!("{}:{}:{}", KIND_INDEX, event.pubkey.to_hex(), d_tag);
-    let naddr = Coordinate::new(Kind::Custom(KIND_INDEX), event.pubkey)
-        .identifier(d_tag.clone())
-        .to_bech32()
-        .ok()?;
+    let mut seen_on = relay::hint_index::hints_for_event(&event.id);
+    for h in relay::hint_index::hints_for_coordinate(&a_tag) {
+        if !seen_on.contains(&h) {
+            seen_on.push(h);
+        }
+    }
+    let naddr = build_hinted_naddr(KIND_INDEX, event.pubkey, &d_tag, &seen_on)?;
+
     let section_addresses: Vec<SectionReference> = event
         .tags
         .iter()
@@ -390,9 +781,20 @@ pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
             let slice = tag.as_slice();
             match slice.first().map(|s| s.as_str()) {
                 Some("a") => {
-                    let address = slice.get(1)?.to_string();
-                    let relay_hint = slice.get(2).map(|s| s.to_string());
-                    let event_id = slice.get(3).map(|s| s.to_string());
+                    let address = slice.get(1)?.trim().to_string();
+                    if address.is_empty() {
+                        return None;
+                    }
+                    let relay_hint = slice
+                        .get(2)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let event_id = slice
+                        .get(3)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     Some(SectionReference {
                         address,
                         relay_hint,
@@ -400,8 +802,15 @@ pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
                     })
                 }
                 Some("e") => {
-                    let address = slice.get(1)?.to_string();
-                    let relay_hint = slice.get(2).map(|s| s.to_string());
+                    let address = slice.get(1)?.trim().to_string();
+                    if address.is_empty() {
+                        return None;
+                    }
+                    let relay_hint = slice
+                        .get(2)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     Some(SectionReference {
                         address,
                         relay_hint,
@@ -412,29 +821,65 @@ pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
             }
         })
         .collect();
-    let mut author = None;
+
+    let mut authors: Vec<(String, Option<String>)> = Vec::new();
     let mut summary = None;
     let mut cover_image = None;
-    let mut published_on = None;
+    let mut published_on: Option<u64> = None;
+    let mut published_on_str: Option<String> = None;
     let mut published_by = None;
     let mut pub_type = PublicationType::default();
     let mut auto_update = AutoUpdate::default();
     let mut version = None;
-    let mut source_url = None;
-    let mut isbn = None;
-    let mut topics = Vec::new();
+    let mut source_url: Option<String> = None;
+    let mut legacy_source_url: Option<String> = None;
+    let mut external_ids: Vec<String> = Vec::new();
+    let mut title_slug = None;
+    let mut collection = None;
+    let mut topics: Vec<String> = Vec::new();
     let mut original_author = None;
     let mut original_event = None;
+
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
         match slice.first().map(|s| s.as_str()) {
-            Some("author") => author = slice.get(1).map(|s| s.to_string()),
-            Some("summary") => summary = slice.get(1).map(|s| s.to_string()),
-            Some("image") => cover_image = slice.get(1).map(|s| s.to_string()),
-            Some("published_on") => {
-                published_on = slice.get(1).and_then(|s| s.parse().ok());
+            Some("author") => {
+                if let Some(name) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let role = slice
+                        .get(2)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    authors.push((name.to_string(), role));
+                }
             }
-            Some("published_by") => published_by = slice.get(1).map(|s| s.to_string()),
+            Some("summary") => {
+                summary = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("image") => {
+                cover_image = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("published_on") => {
+                if let Some(raw) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    published_on_str = Some(raw.to_string());
+                    published_on = raw.parse::<u64>().ok();
+                }
+            }
+            Some("published_by") => {
+                published_by = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             Some("type") => {
                 if let Some(t) = slice.get(1) {
                     pub_type = PublicationType::from_str(t);
@@ -445,20 +890,79 @@ pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
                     auto_update = AutoUpdate::from_str(v);
                 }
             }
-            Some("version") => version = slice.get(1).map(|s| s.to_string()),
-            Some("source") => source_url = slice.get(1).map(|s| s.to_string()),
-            Some("i") => isbn = slice.get(1).map(|s| s.to_string()),
+            Some("version") => {
+                version = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("s") => {
+                source_url = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("source") => {
+                legacy_source_url = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("i") => {
+                if let Some(id) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    external_ids.push(id.to_string());
+                }
+            }
+            Some("T") => {
+                title_slug = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("C") => {
+                collection = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             Some("t") => {
-                if let Some(t) = slice.get(1) {
+                if let Some(t) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())
+                    && !topics.iter().any(|x| x.eq_ignore_ascii_case(t))
+                {
                     topics.push(t.to_string());
                 }
             }
-            Some("p") => original_author = slice.get(1).map(|s| s.to_string()),
-            Some("E") => original_event = slice.get(1).map(|s| s.to_string()),
+            Some("p") if original_author.is_none() => {
+                original_author = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            Some("A") | Some("E") if original_event.is_none() => {
+                original_event = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
             _ => {}
         }
     }
+
+    let author = authors.first().map(|(n, _)| n.clone());
+    let isbn = external_ids
+        .iter()
+        .find(|id| id.to_ascii_lowercase().starts_with("isbn:"))
+        .cloned()
+        .or_else(|| external_ids.first().cloned());
     let mime_type = extract_mime_from_event(event);
+
     Some(PublicationIndex {
         event: event.clone(),
         naddr,
@@ -466,37 +970,33 @@ pub fn parse_publication_index(event: &NostrEvent) -> Option<PublicationIndex> {
         d_tag: d_tag.to_string(),
         title,
         author,
+        authors,
         summary,
         cover_image,
         published_on,
+        published_on_str,
         published_by,
         pub_type,
         auto_update,
         version,
-        source_url,
+        source_url: source_url.or(legacy_source_url),
         isbn,
+        external_ids,
+        title_slug,
+        collection,
         topics,
         section_addresses,
         original_author,
         original_event,
         mime_type,
+        seen_on,
     })
 }
-/// Parse any Nostr event into a PublicationSection for display.
-///
-/// According to NKBIP-01:
-/// > The events may be any existing note on nostr (including nested kind 30040s)
-///
-/// This function handles:
-/// - Kind 30041: Publication content sections with actual content
-/// - Kind 30040: Nested publication indexes (e.g., books within a Bible)
-/// - Kind 30023: NIP-23 long-form articles used as publication sections
-/// - Any other kind: Generic note content (e.g., kind 1 text notes referenced by e-tags)
+
+/// Parse any Nostr event referenced inside a `30040` publication (`30041`, nested `30040`,
+/// `30818` wiki, `30817` custom NIP, `30023` long-form article, or regular note).
 pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSection> {
     let event_kind = event.kind.as_u16();
-    let is_known_kind =
-        event_kind == KIND_CONTENT || event_kind == KIND_INDEX || event_kind == KIND_ARTICLE;
-
     let d_tag = event.tags.identifier();
     let title = event
         .tags
@@ -504,31 +1004,22 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
         .find_map(|tag| {
             let slice = tag.as_slice();
             if slice.first().map(|s| s.as_str()) == Some("title") {
-                slice.get(1).map(|s| s.to_string())
+                slice.get(1).filter(|s| !s.trim().is_empty()).cloned()
             } else {
                 None
             }
         })
         .or_else(|| {
-            event
-                .tags
-                .iter()
-                .find_map(|tag| {
-                    let slice = tag.as_slice();
-                    if slice.first().map(|s| s.as_str()) == Some("subject") {
-                        slice.get(1).map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
+            event.tags.iter().find_map(|tag| {
+                let slice = tag.as_slice();
+                if slice.first().map(|s| s.as_str()) == Some("subject") {
+                    slice.get(1).filter(|s| !s.trim().is_empty()).cloned()
+                } else {
+                    None
+                }
+            })
         })
-        .or_else(|| {
-            if event_kind == KIND_INDEX {
-                d_tag.as_deref().map(format_d_tag_as_title)
-            } else {
-                None
-            }
-        })
+        .or_else(|| d_tag.as_deref().map(format_d_tag_as_title))
         .or_else(|| {
             let content = event.content.trim();
             if !content.is_empty() {
@@ -538,7 +1029,7 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
                     while !first_line.is_char_boundary(end) && end > 0 {
                         end -= 1;
                     }
-                    format!("{}...", &first_line[..end])
+                    format!("{}…", &first_line[..end])
                 } else {
                     first_line.to_string()
                 })
@@ -547,36 +1038,61 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
             }
         })?;
 
+    let mut seen_on = relay::hint_index::hints_for_event(&event.id);
     let (a_tag, naddr) = if let Some(d) = d_tag.as_deref() {
         let a = format!("{}:{}:{}", event_kind, event.pubkey.to_hex(), d);
-        let n = Coordinate::new(Kind::Custom(event_kind), event.pubkey)
-            .identifier(d)
-            .to_bech32()
-            .ok()?;
+        for h in relay::hint_index::hints_for_coordinate(&a) {
+            if !seen_on.contains(&h) {
+                seen_on.push(h);
+            }
+        }
+        let n = build_hinted_naddr(event_kind, event.pubkey, d, &seen_on)?;
         (a, n)
     } else {
         let event_id_hex = event.id.to_hex();
-        let n = EventId::from_hex(&event_id_hex)
-            .ok()
-            .and_then(|id| Nip19Event::new(id).to_bech32().ok())
-            .unwrap_or_default();
-        (event_id_hex.clone(), n)
+        let n = Nip19Event::new(event.id)
+            .author(event.pubkey)
+            .kind(event.kind)
+            .to_bech32()
+            .unwrap_or_else(|_| event_id_hex.clone());
+        (event_id_hex, n)
     };
 
-    let wikilinks: Vec<String> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let slice = tag.as_slice();
-            if slice.first().map(|s| s.as_str()) == Some("wikilink") {
-                slice.get(1).map(|s| s.to_string())
-            } else {
-                None
+    let mut summary = None;
+    let mut author = None;
+    let mut wikilinks: Vec<String> = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        match slice.first().map(|s| s.as_str()) {
+            Some("summary") => {
+                summary = slice
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
-        })
-        .collect();
+            Some("author") => {
+                if author.is_none() {
+                    author = slice
+                        .get(1)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+            Some("w") | Some("wikilink") => {
+                if let Some(w) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())
+                    && !wikilinks.iter().any(|x| x == w)
+                {
+                    wikilinks.push(w.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mime_type = extract_mime_from_event(event);
-    let is_index = is_known_kind && event_kind == KIND_INDEX;
+    let is_index = event_kind == KIND_INDEX;
     let child_addresses: Vec<SectionReference> = if is_index {
         event
             .tags
@@ -585,9 +1101,20 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
                 let slice = tag.as_slice();
                 match slice.first().map(|s| s.as_str()) {
                     Some("a") => {
-                        let address = slice.get(1)?.to_string();
-                        let relay_hint = slice.get(2).map(|s| s.to_string());
-                        let event_id = slice.get(3).map(|s| s.to_string());
+                        let address = slice.get(1)?.trim().to_string();
+                        if address.is_empty() {
+                            return None;
+                        }
+                        let relay_hint = slice
+                            .get(2)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let event_id = slice
+                            .get(3)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         Some(SectionReference {
                             address,
                             relay_hint,
@@ -595,8 +1122,15 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
                         })
                     }
                     Some("e") => {
-                        let address = slice.get(1)?.to_string();
-                        let relay_hint = slice.get(2).map(|s| s.to_string());
+                        let address = slice.get(1)?.trim().to_string();
+                        if address.is_empty() {
+                            return None;
+                        }
+                        let relay_hint = slice
+                            .get(2)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         Some(SectionReference {
                             address,
                             relay_hint,
@@ -610,65 +1144,30 @@ pub fn parse_publication_section(event: &NostrEvent) -> Option<PublicationSectio
     } else {
         vec![]
     };
+
     Some(PublicationSection {
         event: event.clone(),
+        kind: event_kind,
         naddr,
         a_tag,
         d_tag: d_tag.unwrap_or_default().to_string(),
         title,
+        summary,
+        author,
         content: event.content.clone(),
         wikilinks,
         mime_type,
         is_index,
         child_addresses,
+        pinned_event_id: None,
+        has_newer_version: false,
+        newer_event_id: None,
+        seen_on,
     })
 }
-/// Build filter for publication indexes
-pub fn publications_filter(limit: usize) -> Filter {
-    Filter::new().kind(Kind::Custom(KIND_INDEX)).limit(limit)
-}
-/// Build filter for publication indexes with pagination
-pub fn publications_filter_paginated(limit: usize, until: Option<u64>) -> Filter {
-    let mut filter = Filter::new().kind(Kind::Custom(KIND_INDEX)).limit(limit);
-    if let Some(ts) = until {
-        filter = filter.until(Timestamp::from(ts));
-    }
-    filter
-}
-/// Build filter for publications by author
-pub fn publications_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_INDEX))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for a specific publication by coordinate
-pub fn publication_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_INDEX))
-        .author(pubkey)
-        .identifier(identifier)
-}
-/// Build filter for publication sections
-pub fn sections_filter(limit: usize) -> Filter {
-    Filter::new().kind(Kind::Custom(KIND_CONTENT)).limit(limit)
-}
-/// Build filter for sections by author
-pub fn sections_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_CONTENT))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for a specific section by coordinate
-pub fn section_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_CONTENT))
-        .author(pubkey)
-        .identifier(identifier)
-}
-/// Try to parse an address string as a NIP-01 coordinate (kind:pubkey:d-tag)
-fn parse_coordinate_address(address: &str) -> Option<(u16, PublicKey, String)> {
+
+/// Try to parse an address string as a NIP-01 coordinate (`kind:pubkey:d-tag`).
+pub fn parse_coordinate_address(address: &str) -> Option<(u16, PublicKey, String)> {
     let parts: Vec<&str> = address.split(':').collect();
     if parts.len() < 3 {
         return None;
@@ -679,148 +1178,381 @@ fn parse_coordinate_address(address: &str) -> Option<(u16, PublicKey, String)> {
     Some((kind, pubkey, d_tag))
 }
 
-/// Check if a string looks like a 64-char hex event ID
-fn is_event_id_hex(address: &str) -> bool {
-    address.len() == 64 && address.chars().all(|c| c.is_ascii_hexdigit())
-}
+/// Build batched Nostr filters for a slice of [`SectionReference`]s:
+/// - Groups coordinate refs by `(kind, author)` into a single `.identifiers(d_tags)` filter per group.
+/// - Groups pinned 4th-element `event_id`s and legacy `e`-tag hex IDs into a single `.ids(...)` filter.
+pub fn sections_by_addresses_batched_filters(addresses: &[SectionReference]) -> Vec<Filter> {
+    let mut coord_groups: HashMap<(u16, PublicKey), Vec<String>> = HashMap::new();
+    let mut event_ids: Vec<EventId> = Vec::new();
+    let mut seen_ids: HashSet<EventId> = HashSet::new();
 
-/// Build a mapping from event IDs to coordinate addresses from fetched events.
-/// Used by dynamic section loading to fix sort ordering when refs are event IDs.
-pub fn build_event_id_to_coordinate_map(
-    events: &[NostrEvent],
-) -> HashMap<String, String> {
-    events
-        .iter()
-        .filter_map(|event| {
-            let d_tag = event.tags.identifier()?;
-            let coordinate = format!(
-                "{}:{}:{}",
-                event.kind.as_u16(),
-                event.pubkey.to_hex(),
-                d_tag
-            );
-            Some((event.id.to_hex(), coordinate))
-        })
-        .collect()
-}
-
-/// Extend an address_order map with coordinate→index entries for event-ID keys.
-/// When addresses contain event IDs, fetched sections have coordinate a_tags that
-/// won't match. This adds the coordinate mappings so sorting works correctly.
-pub fn extend_address_order_with_coordinates(
-    address_order: &mut HashMap<String, usize>,
-    event_id_to_coord: &HashMap<String, String>,
-) {
-    let new_entries: Vec<(String, usize)> = event_id_to_coord
-        .iter()
-        .filter_map(|(event_id, coord)| {
-            address_order
-                .get(event_id)
-                .map(|&pos| (coord.clone(), pos))
-        })
-        .collect();
-    for (coord, pos) in new_entries {
-        address_order.insert(coord, pos);
-    }
-}
-
-/// Build filter for multiple sections by their addresses or event IDs
-pub fn sections_by_addresses_filter(addresses: &[SectionReference]) -> Vec<Filter> {
-    addresses
-        .iter()
-        .filter_map(|addr| {
-            if let Some((kind, pubkey, d_tag)) = parse_coordinate_address(&addr.address) {
-                Some(
-                    Filter::new()
-                        .kind(Kind::Custom(kind))
-                        .author(pubkey)
-                        .identifier(d_tag),
-                )
-            } else if let Ok(event_id) = EventId::from_hex(&addr.address) {
-                Some(Filter::new().id(event_id))
-            } else {
-                None
+    for r in addresses {
+        if let Some((kind, pk, d_tag)) = parse_coordinate_address(&r.address) {
+            let entry = coord_groups.entry((kind, pk)).or_default();
+            if !entry.contains(&d_tag) {
+                entry.push(d_tag);
             }
-        })
-        .collect()
+            if let Some(ref pinned) = r.event_id
+                && let Ok(ev_id) = EventId::from_hex(pinned)
+                && seen_ids.insert(ev_id)
+            {
+                event_ids.push(ev_id);
+            }
+        } else if let Ok(ev_id) = EventId::from_hex(&r.address)
+            && seen_ids.insert(ev_id)
+        {
+            event_ids.push(ev_id);
+        }
+    }
+
+    let mut filters: Vec<Filter> = Vec::new();
+    for ((kind, pk), d_tags) in coord_groups {
+        // Chunk large books (e.g., 100+ chapters) to keep relay filter payloads compact.
+        for chunk in d_tags.chunks(100) {
+            filters.push(
+                Filter::new()
+                    .kind(Kind::Custom(kind))
+                    .author(pk)
+                    .identifiers(chunk.to_vec()),
+            );
+        }
+    }
+    for chunk in event_ids.chunks(100) {
+        filters.push(Filter::new().ids(chunk.to_vec()));
+    }
+    filters
 }
-/// Build filter for publication reactions
-pub fn publication_reactions_filter(a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Reaction)
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
+
+/// Deduplicate raw kind `30040` events by `(pubkey, d-tag)` keeping newest `created_at`.
+pub fn dedup_publication_events(events: Vec<NostrEvent>) -> Vec<PublicationIndex> {
+    let mut latest: HashMap<(PublicKey, String), PublicationIndex> = HashMap::new();
+    for ev in events {
+        let Some(p) = parse_publication_index(&ev) else {
+            continue;
+        };
+        let key = (p.event.pubkey, p.d_tag.clone());
+        match latest.get(&key) {
+            Some(prev) if prev.event.created_at >= p.event.created_at => {}
+            _ => {
+                latest.insert(key, p);
+            }
+        }
+    }
+    let mut out: Vec<PublicationIndex> = latest.into_values().collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    out
 }
-/// Build filter for publication comments (kind 1111)
-pub fn publication_comments_filter(a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(1111))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
+
+/// Fetch raw events across DB + connected READ relays + `KNOWLEDGE_BASE` GOSSIP relays + extra hints in parallel.
+async fn fetch_events_with_kb(
+    filters: Vec<Filter>,
+    relay_hints: &[String],
+    timeout: Duration,
+) -> StdResult<Vec<NostrEvent>, String> {
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let db_and_read_futs = filters.iter().map(|f| {
+        let f_clone = f.clone();
+        async move {
+            nostr_client::fetch_events_db_merge(f_clone, timeout)
+                .await
+                .unwrap_or_default()
+        }
+    });
+
+    let kb_fut = async {
+        let Some(client) = nostr_client::get_client() else {
+            return Vec::new();
+        };
+        let mut urls = relay::specialty::ensure_knowledge_relays_connected(
+            &client,
+            relay_hints,
+            Duration::from_secs(4),
+        )
+        .await;
+        for h in relay_hints {
+            if let Ok(u) = RelayUrl::parse(h)
+                && !urls.contains(&u)
+            {
+                urls.push(u);
+            }
+        }
+        if urls.is_empty() {
+            return Vec::new();
+        }
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+            .into_iter()
+            .map(|u| (u, filters.clone()))
+            .collect();
+        nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+            .await
+            .unwrap_or_default()
+    };
+
+    let (read_batches, kb_events) =
+        futures::future::join(futures::future::join_all(db_and_read_futs), kb_fut).await;
+
+    let mut combined = Vec::new();
+    let mut seen = HashSet::new();
+    for batch in read_batches {
+        for ev in batch {
+            if seen.insert(ev.id) {
+                combined.push(ev);
+            }
+        }
+    }
+    for ev in kb_events {
+        if seen.insert(ev.id) {
+            combined.push(ev);
+        }
+    }
+    Ok(combined)
 }
-/// Build filter for publications by MIME category (NKBIP-06)
-///
-/// Filters publications by their M tag (Nostr MIME type).
-/// Example: Filter for all publication indexes with category "meta-data"
-pub fn publications_by_mime_category_filter(
-    category: &str,
-    use_case: &str,
-    limit: usize,
-) -> Filter {
-    let m_tag_value = build_mime_filter_tag(category, use_case, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_INDEX))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
-        .limit(limit)
+
+/// Batched parallel fetch of sections for `refs`, honoring `SECTIONS_CACHE`, `relay_hint`s,
+/// NKBIP-01 4th-element `event_id` pinning, and `AutoUpdate` policy (`No` / `Ask` / `Yes`).
+pub async fn fetch_sections_batch(
+    refs: &[SectionReference],
+    auto_update: AutoUpdate,
+) -> StdResult<Vec<PublicationSection>, String> {
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut resolved_map: HashMap<String, PublicationSection> = HashMap::new();
+    let mut missing_refs: Vec<SectionReference> = Vec::new();
+    let mut relay_hints: Vec<String> = Vec::new();
+
+    for r in refs {
+        if let Some(ref h) = r.relay_hint
+            && !relay_hints.contains(h)
+        {
+            relay_hints.push(h.clone());
+        }
+        // Check cache strictly honoring `auto_update` + pinned `event_id` isolation.
+        let cached = get_cached_section_for_ref(r, auto_update);
+        if let Some(mut sec) = cached {
+            sec.pinned_event_id = r.event_id.clone();
+            resolved_map.insert(r.address.clone(), sec);
+        } else {
+            missing_refs.push(r.clone());
+        }
+    }
+
+    if !missing_refs.is_empty() {
+        let filters = sections_by_addresses_batched_filters(&missing_refs);
+        let events = fetch_events_with_kb(filters, &relay_hints, Duration::from_secs(10)).await?;
+
+        // Index fetched events by event_id AND by newest per coordinate (NEVER `.first()`!).
+        let mut by_event_id: HashMap<String, NostrEvent> = HashMap::new();
+        let mut latest_by_coord: HashMap<String, NostrEvent> = HashMap::new();
+
+        for ev in events {
+            let id_hex = ev.id.to_hex();
+            if let Some(d) = ev.tags.identifier() {
+                let coord = format!("{}:{}:{}", ev.kind.as_u16(), ev.pubkey.to_hex(), d);
+                match latest_by_coord.get(&coord) {
+                    Some(prev) if prev.created_at >= ev.created_at => {}
+                    _ => {
+                        latest_by_coord.insert(coord, ev.clone());
+                    }
+                }
+            }
+            by_event_id.insert(id_hex, ev);
+        }
+
+        for r in &missing_refs {
+            // Verify pinned event actually matches the referenced `(kind, pubkey, d)` coordinate
+            // so a forged/mismatched `event_id` cannot inject unrelated content under another coordinate.
+            let pinned_ev = r
+                .event_id
+                .as_deref()
+                .and_then(|id| by_event_id.get(&id.to_ascii_lowercase()))
+                .filter(|ev| event_matches_ref_address(ev, &r.address));
+            let latest_ev = latest_by_coord
+                .get(&r.address)
+                .or_else(|| by_event_id.get(&r.address.to_ascii_lowercase()))
+                .filter(|ev| event_matches_ref_address(ev, &r.address));
+
+            // Cache both latest and pinned separately when available.
+            if let Some(l) = latest_ev
+                && let Some(l_sec) = parse_publication_section(l)
+            {
+                cache_section(l_sec);
+            }
+
+            let chosen = match auto_update {
+                AutoUpdate::No => pinned_ev.or(latest_ev),
+                AutoUpdate::Ask => pinned_ev.or(latest_ev),
+                AutoUpdate::Yes => latest_ev.or(pinned_ev),
+            };
+
+            if let Some(ev) = chosen
+                && let Some(mut sec) = parse_publication_section(ev)
+            {
+                sec.pinned_event_id = r.event_id.clone();
+                if auto_update == AutoUpdate::Ask
+                    && let (Some(p), Some(l)) = (pinned_ev, latest_ev)
+                    && l.id != p.id
+                    && l.created_at > p.created_at
+                {
+                    sec.has_newer_version = true;
+                    sec.newer_event_id = Some(l.id.to_hex());
+                }
+                cache_section(sec.clone());
+                resolved_map.insert(r.address.clone(), sec);
+            }
+        }
+    }
+
+    // Preserve the exact input ordering of `refs`.
+    let mut ordered = Vec::new();
+    for r in refs {
+        if let Some(sec) = resolved_map.get(&r.address) {
+            ordered.push(sec.clone());
+        }
+    }
+    Ok(ordered)
 }
-/// Build filter for publication indexes by MIME type
-pub fn publications_by_mime_filter(limit: usize) -> Filter {
-    let m_tag_value = build_mime_filter_tag(CATEGORY_METADATA, USE_INDEX, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_INDEX))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
-        .limit(limit)
+
+/// Fetch a single section by address + optional pinned `event_id` and `relay_hint`, bypassing
+/// pinned version when `force_latest == true` (for `auto-update: ask` "Load latest" CTA).
+pub async fn fetch_single_section(
+    section_ref: &SectionReference,
+    auto_update: AutoUpdate,
+    force_latest: bool,
+) -> StdResult<Option<PublicationSection>, String> {
+    if force_latest {
+        let unpinned = SectionReference {
+            address: section_ref.address.clone(),
+            relay_hint: section_ref.relay_hint.clone(),
+            event_id: None,
+        };
+        let filters = sections_by_addresses_batched_filters(std::slice::from_ref(&unpinned));
+        let hints: Vec<String> = unpinned.relay_hint.into_iter().collect();
+        let events = fetch_events_with_kb(filters, &hints, Duration::from_secs(10)).await?;
+        let best = events.iter().max_by_key(|e| e.created_at);
+        if let Some(ev) = best
+            && let Some(sec) = parse_publication_section(ev)
+        {
+            cache_section(sec.clone());
+            return Ok(Some(sec));
+        }
+        return Ok(None);
+    }
+    let list = fetch_sections_batch(std::slice::from_ref(section_ref), auto_update).await?;
+    Ok(list.into_iter().next())
 }
-/// Build filter for publication sections by MIME type
-pub fn sections_by_mime_filter(limit: usize) -> Filter {
-    let m_tag_value = build_mime_filter_tag(CATEGORY_ARTICLE, USE_PUBLICATION_CONTENT, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_CONTENT))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
-        .limit(limit)
-}
-/// Fetch publications with pagination
+
+/// Fetch publications with pagination (DB + connected READ + `KNOWLEDGE_BASE` relays).
 pub async fn fetch_publications(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<PublicationIndex>, String> {
-    *LOADING_PUBLICATIONS.write() = true;
-    struct ResetPublicationsLoading;
-    impl Drop for ResetPublicationsLoading {
-        fn drop(&mut self) {
-            *LOADING_PUBLICATIONS.write() = false;
-        }
+    let mut filter = Filter::new().kind(Kind::Custom(KIND_INDEX)).limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
     }
-    let _reset_loading = ResetPublicationsLoading;
-    let filter = publications_filter_paginated(limit, until);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    match result {
-        Ok(events) => {
-            let publications: Vec<PublicationIndex> =
-                events.iter().filter_map(parse_publication_index).collect();
-            cache_publications(&publications);
-            *PUBLICATION_STORE_INITIALIZED.write() = true;
-            log::info!("Fetched {} publications", publications.len());
-            Ok(publications)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch publications: {}", e);
-            Err(e)
-        }
-    }
+    let events = fetch_events_with_kb(vec![filter], &[], Duration::from_secs(12)).await?;
+    let publications = dedup_publication_events(events);
+    cache_publications(&publications);
+    Ok(publications)
 }
-/// Fetch a single publication by naddr
+
+/// Fetch publications by a list of authors (`Following` / `My Publications` lenses).
+pub async fn fetch_publications_by_authors(
+    authors: Vec<PublicKey>,
+    limit: usize,
+    until: Option<u64>,
+) -> StdResult<Vec<PublicationIndex>, String> {
+    if authors.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(KIND_INDEX))
+        .authors(authors)
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    let events = fetch_events_with_kb(vec![filter], &[], Duration::from_secs(12)).await?;
+    let publications = dedup_publication_events(events);
+    cache_publications(&publications);
+    Ok(publications)
+}
+
+/// Fetch publications matching a `#t` hashtag topic.
+pub async fn fetch_publications_by_hashtag(
+    tag: &str,
+    limit: usize,
+    until: Option<u64>,
+) -> StdResult<Vec<PublicationIndex>, String> {
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(KIND_INDEX))
+        .hashtag(tag)
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    let events = fetch_events_with_kb(vec![filter], &[], Duration::from_secs(12)).await?;
+    let publications = dedup_publication_events(events);
+    cache_publications(&publications);
+    Ok(publications)
+}
+
+/// Batch-fetch multiple `kind 30040` publications by coordinate list (used by NKBIP-04 Bookshelf!).
+pub async fn fetch_publications_by_coordinates(
+    coords: &[String],
+) -> StdResult<Vec<PublicationIndex>, String> {
+    if coords.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found: HashMap<String, PublicationIndex> = HashMap::new();
+    let mut missing_by_author: HashMap<PublicKey, Vec<String>> = HashMap::new();
+
+    for coord in coords {
+        if let Some(cached) = get_cached_publication(coord) {
+            found.insert(coord.clone(), cached);
+            continue;
+        }
+        if let Some((kind, pk, d_tag)) = parse_coordinate_address(coord)
+            && kind == KIND_INDEX
+        {
+            missing_by_author.entry(pk).or_default().push(d_tag);
+        }
+    }
+
+    if !missing_by_author.is_empty() {
+        let filters: Vec<Filter> = missing_by_author
+            .into_iter()
+            .map(|(pk, d_tags)| {
+                Filter::new()
+                    .kind(Kind::Custom(KIND_INDEX))
+                    .author(pk)
+                    .identifiers(d_tags)
+            })
+            .collect();
+        let events = fetch_events_with_kb(filters, &[], Duration::from_secs(10)).await?;
+        let parsed = dedup_publication_events(events);
+        cache_publications(&parsed);
+        for p in parsed {
+            found.insert(p.a_tag.clone(), p);
+        }
+    }
+
+    let mut ordered = Vec::new();
+    for coord in coords {
+        if let Some(p) = found.get(coord) {
+            ordered.push(p.clone());
+        }
+    }
+    Ok(ordered)
+}
+
+/// Fetch a single `kind 30040` publication by `naddr` (normalized cache + hinted + KB relays).
 pub async fn fetch_publication_by_naddr(
     naddr: &str,
 ) -> StdResult<Option<PublicationIndex>, String> {
@@ -832,474 +1564,564 @@ pub async fn fetch_publication_by_naddr(
     if identifier.is_empty() {
         return Err("No identifier in naddr".to_string());
     }
-    let result =
-        crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
-            parsed.kind,
-            parsed.pubkey,
-            identifier,
-            parsed.relay_hints,
-        )
-        .await;
-    match result {
-        Ok(Some(event)) => {
-            if let Some(pub_) = parse_publication_index(&event) {
-                cache_publication(pub_.clone());
-                return Ok(Some(pub_));
-            }
-            Ok(None)
-        }
-        Ok(None) => Ok(None),
-        Err(e) => {
-            log::error!("Failed to fetch publication: {}", e);
-            Err(e)
-        }
+    if let Ok(Some(event)) = nostr_client::fetch_event_by_coordinate_with_relays(
+        parsed.kind,
+        parsed.pubkey.clone(),
+        identifier.clone(),
+        parsed.relay_hints.clone(),
+    )
+    .await
+        && let Some(pub_) = parse_publication_index(&event)
+    {
+        cache_publication(pub_.clone());
+        return Ok(Some(pub_));
     }
+
+    // Fallback directly to KNOWLEDGE_BASE relays if user's READ relays lacked the event.
+    let author_pk = PublicKey::from_hex(&parsed.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let filter = Filter::new()
+        .kind(Kind::Custom(parsed.kind))
+        .author(author_pk)
+        .identifier(&identifier);
+    let events = fetch_events_with_kb(vec![filter], &parsed.relay_hints, Duration::from_secs(10)).await?;
+    if let Some(best) = events.iter().max_by_key(|e| e.created_at)
+        && let Some(pub_) = parse_publication_index(best)
+    {
+        cache_publication(pub_.clone());
+        return Ok(Some(pub_));
+    }
+    Ok(None)
 }
-/// Fetch all sections for a publication
-pub async fn fetch_publication_sections(
-    publication: &PublicationIndex,
-) -> StdResult<Vec<PublicationSection>, String> {
-    if publication.section_addresses.is_empty() {
-        return Ok(vec![]);
-    }
-    *LOADING_SECTIONS.write() = true;
-    let filters = sections_by_addresses_filter(&publication.section_addresses);
-    let mut all_sections = Vec::new();
-    for filter in filters {
-        let result =
-            crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-                .await;
-        if let Ok(events) = result {
-            for event in events {
-                if let Some(section) = parse_publication_section(&event) {
-                    all_sections.push(section);
-                }
-            }
+
+/// Progressive root loader: fetches ONLY the root `30040` index so `PublicationViewer`
+/// mounts immediately without blocking on a 100-chapter book!
+pub async fn fetch_publication_root(naddr: &str) -> StdResult<PublicationTree, String> {
+    let publication = fetch_publication_by_naddr(naddr)
+        .await?
+        .ok_or("Publication not found")?;
+    let mut tree = PublicationTree::new(publication.clone());
+    // Seed any already-cached sections synchronously for instant 0ms paint.
+    for r in &publication.section_addresses {
+        if let Some(sec) = get_cached_section_for_ref(r, publication.auto_update) {
+            tree.resolve_section(sec);
         }
     }
-    *LOADING_SECTIONS.write() = false;
-    cache_sections(&all_sections);
-    log::info!("Fetched {} sections", all_sections.len());
-    Ok(all_sections)
+    Ok(tree)
 }
-/// Resolve event-ID section references to coordinate addresses
+
+/// Fetch root + batched first-level sections (eliminates the old N+1 sequential loop).
+pub async fn fetch_publication_tree(naddr: &str) -> StdResult<PublicationTree, String> {
+    let mut tree = fetch_publication_root(naddr).await?;
+    let sections =
+        fetch_sections_batch(&tree.root.section_addresses, tree.root.auto_update).await?;
+    for section in sections {
+        tree.resolve_section(section);
+    }
+    Ok(tree)
+}
+
+/// Reverse `#a` lookup: find all parent `kind 30040` publications containing a `30041` section!
+pub async fn fetch_containing_publications(
+    section_a_tag: &str,
+    limit: usize,
+) -> StdResult<Vec<PublicationIndex>, String> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_INDEX))
+        .custom_tag(SingleLetterTag::from_char('a').unwrap(), section_a_tag)
+        .limit(limit);
+    let events = fetch_events_with_kb(vec![filter], &[], Duration::from_secs(8)).await?;
+    let pubs = dedup_publication_events(events);
+    cache_publications(&pubs);
+    Ok(pubs)
+}
+
+/// Search publications AND sections using an NKBIP-08 `BookReference` filter and/or text query.
 ///
-/// NKBIP-01 uses `e` tags for section references, which contain event IDs.
-/// This function fetches those events and converts them to coordinate-based
-/// references so the rest of the pipeline works uniformly.
-async fn normalize_event_id_refs(publication: &mut PublicationIndex) -> StdResult<(), String> {
-    let event_id_indices: Vec<usize> = publication
-        .section_addresses
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| is_event_id_hex(&r.address) && !r.address.contains(':'))
-        .map(|(i, _)| i)
-        .collect();
-
-    if event_id_indices.is_empty() {
-        return Ok(());
+/// Fixes the 0-results bug where `parse_publication_index` dropped all `kind 30041` matches,
+/// and adds NIP-50 + `KNOWLEDGE_BASE` relay fallback!
+pub async fn search_publications_and_sections(
+    text_query: Option<&str>,
+    book_ref: Option<&BookReference>,
+    limit: usize,
+) -> StdResult<Vec<PublicationSearchHit>, String> {
+    let mut filters: Vec<Filter> = Vec::new();
+    if let Some(bref) = book_ref {
+        filters.push(bref.to_filter(None).limit(limit));
+        // Also query by normalized d-tag when title is present so books without explicit `T` tags match!
+        if !bref.title.is_empty() {
+            filters.push(
+                Filter::new()
+                    .kinds([Kind::Custom(KIND_INDEX), Kind::Custom(KIND_CONTENT)])
+                    .identifier(&bref.title)
+                    .limit(limit),
+            );
+        }
     }
 
-    for idx in &event_id_indices {
-        let section_ref = &publication.section_addresses[*idx];
-        let event_id = match EventId::from_hex(&section_ref.address) {
-            Ok(id) => id,
-            Err(e) => {
-                log::warn!("Invalid event ID in section ref: {} ({})", section_ref.address, e);
-                continue;
-            }
-        };
-        let filter = Filter::new().id(event_id);
-        match crate::stores::nostr_client::fetch_events_aggregated(
-            filter,
-            Duration::from_secs(10),
-        )
-        .await
-        {
-            Ok(events) => {
-                if let Some(event) = events.first() {
-                    if let Some(d_tag) = event.tags.identifier() {
-                        let coordinate = format!(
-                            "{}:{}:{}",
-                            event.kind.as_u16(),
-                            event.pubkey.to_hex(),
-                            d_tag
-                        );
-                        let relay_hint = section_ref.relay_hint.clone();
-                        publication.section_addresses[*idx] = SectionReference {
-                            address: coordinate,
-                            relay_hint,
-                            event_id: None,
-                        };
-                        if let Some(section) = parse_publication_section(event) {
-                            cache_section(section);
+    let search_text = text_query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| book_ref.map(|b| b.display_text()));
+
+    if let Some(ref q) = search_text {
+        filters.push(
+            Filter::new()
+                .kinds([Kind::Custom(KIND_INDEX), Kind::Custom(KIND_CONTENT)])
+                .search(q)
+                .limit(limit),
+        );
+    }
+
+    // Query connected + KNOWLEDGE_BASE + search relays in parallel.
+    let mut search_urls: Vec<String> = Vec::new();
+    if let Some(client) = nostr_client::get_client() {
+        search_urls =
+            crate::services::search::search_relays::get_connected_search_relays(&client).await;
+    }
+    let events = fetch_events_with_kb(filters, &search_urls, Duration::from_secs(10)).await?;
+
+    let mut pubs_by_key: HashMap<(PublicKey, String), PublicationIndex> = HashMap::new();
+    let mut secs_by_key: HashMap<(PublicKey, String), PublicationSection> = HashMap::new();
+
+    for ev in events {
+        match ev.kind.as_u16() {
+            KIND_INDEX => {
+                if let Some(p) = parse_publication_index(&ev) {
+                    let key = (p.event.pubkey, p.d_tag.clone());
+                    match pubs_by_key.get(&key) {
+                        Some(prev) if prev.event.created_at >= p.event.created_at => {}
+                        _ => {
+                            pubs_by_key.insert(key, p);
                         }
                     }
                 }
             }
-            Err(e) => {
-                log::warn!(
-                    "Failed to resolve event ID ref {}: {}",
-                    section_ref.address,
-                    e
-                );
+            KIND_CONTENT => {
+                if let Some(s) = parse_publication_section(&ev) {
+                    let key = (s.event.pubkey, s.d_tag.clone());
+                    match secs_by_key.get(&key) {
+                        Some(prev) if prev.event.created_at >= s.event.created_at => {}
+                        _ => {
+                            secs_by_key.insert(key, s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Local cache fallback for instant responsiveness when search relays are sparse.
+    if let Some(ref q) = search_text {
+        let q_lower = q.to_lowercase();
+        for p in get_all_cached_publications() {
+            let matched = p.title.to_lowercase().contains(&q_lower)
+                || p.d_tag.to_lowercase().contains(&q_lower)
+                || p.summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&q_lower))
+                || p.author
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(&q_lower))
+                || p.topics.iter().any(|t| t.to_lowercase().contains(&q_lower));
+            if matched {
+                pubs_by_key
+                    .entry((p.event.pubkey, p.d_tag.clone()))
+                    .or_insert(p);
             }
         }
     }
-    Ok(())
+
+    let mut pub_list: Vec<PublicationIndex> = pubs_by_key.into_values().collect();
+    pub_list.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    cache_publications(&pub_list);
+
+    let mut sec_list: Vec<PublicationSection> = secs_by_key.into_values().collect();
+    sec_list.sort_by_key(|s| std::cmp::Reverse(s.event.created_at));
+    cache_sections(&sec_list);
+
+    let mut hits: Vec<PublicationSearchHit> = pub_list
+        .into_iter()
+        .map(|p| PublicationSearchHit::Publication(Box::new(p)))
+        .chain(
+            sec_list
+                .into_iter()
+                .map(|s| PublicationSearchHit::Section(Box::new(s))),
+        )
+        .collect();
+    hits.truncate(limit);
+    Ok(hits)
 }
 
-/// Fetch and build complete publication tree
-pub async fn fetch_publication_tree(naddr: &str) -> StdResult<PublicationTree, String> {
-    let mut publication = fetch_publication_by_naddr(naddr)
-        .await?
-        .ok_or("Publication not found")?;
-    normalize_event_id_refs(&mut publication).await?;
-    let mut tree = PublicationTree::new(publication.clone());
-    let sections = fetch_publication_sections(&publication).await?;
-    for section in sections {
-        tree.resolve_section(section);
-    }
-    *ACTIVE_PUBLICATION.write() = Some(tree.clone());
-    Ok(tree)
-}
-/// Fetch publications by author
-pub async fn fetch_publications_by_author(
-    pubkey_hex: &str,
-    limit: usize,
-) -> StdResult<Vec<PublicationIndex>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = publications_by_author_filter(pubkey, limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let publications: Vec<PublicationIndex> =
-                events.iter().filter_map(parse_publication_index).collect();
-            cache_publications(&publications);
-            Ok(publications)
-        }
-        Err(e) => Err(e),
-    }
-}
-/// Search publications using a specific filter (for NKBIP-08 book reference queries)
-pub async fn search_publications_with_filter(
-    filter: Filter,
-    limit: usize,
-) -> StdResult<Vec<PublicationIndex>, String> {
-    *LOADING_PUBLICATIONS.write() = true;
-    struct ResetPublicationsLoading;
-    impl Drop for ResetPublicationsLoading {
-        fn drop(&mut self) {
-            *LOADING_PUBLICATIONS.write() = false;
-        }
-    }
-    let _reset_loading = ResetPublicationsLoading;
-    let result = crate::stores::nostr_client::fetch_events_aggregated(
-        filter.limit(limit),
-        Duration::from_secs(15),
-    )
-    .await;
-    match result {
-        Ok(events) => {
-            let publications: Vec<PublicationIndex> =
-                events.iter().filter_map(parse_publication_index).collect();
-            cache_publications(&publications);
-            log::info!("Search found {} publications", publications.len());
-            Ok(publications)
-        }
-        Err(e) => {
-            log::error!("Failed to search publications: {}", e);
-            Err(e)
-        }
-    }
-}
-/// Search publications by title or summary
+/// Search publications by query string (supports both plain NIP-50 text AND `book::` queries!).
 pub async fn search_publications(
     query: &str,
     limit: usize,
 ) -> StdResult<Vec<PublicationIndex>, String> {
-    let query_lower = query.to_lowercase();
-    if has_cached_publications_snapshot() {
-        return Ok(filter_publications_by_query(
-            get_all_cached_publications(),
-            &query_lower,
-            limit,
-        ));
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
     }
+    let book_refs = extract_book_wikilinks(trimmed);
+    let hits =
+        search_publications_and_sections(Some(trimmed), book_refs.first(), limit).await?;
+    Ok(hits
+        .into_iter()
+        .filter_map(|h| match h {
+            PublicationSearchHit::Publication(p) => Some(*p),
+            PublicationSearchHit::Section(_) => None,
+        })
+        .collect())
+}
 
-    if *LOADING_PUBLICATIONS.peek() {
-        for _ in 0..50 {
-            crate::platform::timer::sleep_ms(50).await;
-            if has_cached_publications_snapshot() {
-                return Ok(filter_publications_by_query(
-                    get_all_cached_publications(),
-                    &query_lower,
-                    limit,
-                ));
-            }
-            if !*LOADING_PUBLICATIONS.peek() {
-                break;
-            }
-        }
-    }
-
-    let publications = if has_cached_publications_snapshot() {
-        get_all_cached_publications()
-    } else {
-        fetch_publications(200, None).await?
-    };
-
-    Ok(filter_publications_by_query(
-        publications,
-        &query_lower,
-        limit,
-    ))
-}
-/// Get the MIME filter tag value for querying publications by content type
-///
-/// Uses NKBIP-06 M tag format for content-type based filtering.
-/// Returns the M tag value (e.g., "meta-data/index/replaceable") that can be
-/// used in filter queries.
-pub fn get_publication_mime_filter_value(kind: u16) -> String {
-    build_mime_filter_tag_for_kind(kind)
-}
-/// Get individual MIME tags for a publication kind
-///
-/// Returns (m_tag, M_tag) for adding to events individually
-pub fn get_publication_mime_tags(kind: u16) -> (Tag, Tag) {
-    (generate_m_tag(kind), generate_nostr_m_tag(kind))
-}
-/// Check if a publication contains media content
-///
-/// Uses CATEGORY_MEDIA for content classification
-pub fn is_media_publication(mime_type: &Option<NostrMimeType>) -> bool {
-    mime_type
-        .as_ref()
-        .map(|m| m.category == CATEGORY_MEDIA)
-        .unwrap_or(false)
-}
-/// Publish a new publication index
-pub async fn publish_publication_index(
-    title: &str,
-    summary: Option<&str>,
-    cover_image: Option<&str>,
-    pub_type: PublicationType,
-    topics: &[String],
-    section_addresses: &[SectionReference],
-) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let d_tag = normalize_wiki_dtag(title);
-    let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("title", vec![title]),
-        Tag::custom("type",
-            vec![pub_type.as_str().to_string()],
-        ),
-        Tag::custom("auto-update",
-            vec!["no".to_string()],
-        ),
-    ];
-    for mime_tag in generate_mime_tags(KIND_INDEX) {
-        tags.push(mime_tag);
-    }
-    if let Some(s) = summary {
-        tags.push(Tag::custom("summary",
-            vec![s.to_string()],
-        ));
-    }
-    if let Some(img) = cover_image {
-        if let Ok(url) = Url::parse(img) {
-            tags.push(Tag::custom("image", vec![url.to_string()]));
-        }
-    }
-    for topic in topics {
-        tags.push(Tag::hashtag(topic));
-    }
-    for section_ref in section_addresses {
-        let mut tag_values = vec![section_ref.address.clone()];
-        if let Some(ref relay) = section_ref.relay_hint {
-            tag_values.push(relay.clone());
-        }
-        if let Some(ref event_id) = section_ref.event_id {
-            if section_ref.relay_hint.is_none() {
-                tag_values.push(String::new());
-            }
-            tag_values.push(event_id.clone());
-        }
-        tags.push(Tag::custom("a", tag_values));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_INDEX), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("publication".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await?;
-    Ok(event_id)}
-/// Publish a publication section
+/// Publish a NKBIP-01 section (`kind 30041`), returning canonical [`PublishedSectionRef`]
+/// with `"30041:<pubkey>:<d>"` coordinate AND 4th-element `event_id` for version pinning!
 pub async fn publish_publication_section(
     title: &str,
     content: &str,
     identifier: Option<&str>,
-) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    publish_options: Option<&PublishOptions>,
+) -> StdResult<PublishedSectionRef, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
     let d_tag = identifier
-        .map(|s| s.to_string())
+        .map(normalize_wiki_dtag)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| normalize_wiki_dtag(title));
-    let mut tags: Vec<Tag> = vec![Tag::identifier(&d_tag), Tag::custom("title", vec![title])];
-    for mime_tag in generate_mime_tags(KIND_CONTENT) {
-        tags.push(mime_tag);
+    if d_tag.is_empty() {
+        return Err("Section identifier could not be derived".to_string());
     }
-    let wikilinks = crate::utils::nip54::extract_wikilinks(content);
-    for link in &wikilinks {
-        tags.push(Tag::custom("wikilink",
-            vec![link.target.clone()],
-        ));
+    let title_slug = normalize_wiki_dtag(title);
+
+    let mut tags: Vec<Tag> = vec![
+        Tag::identifier(&d_tag),
+        Tag::custom("title", vec![title.trim().to_string()]),
+        Tag::custom("m", vec!["text/asciidoc".to_string()]),
+        Tag::custom(
+            "M",
+            vec![build_mime_filter_tag(
+                CATEGORY_ARTICLE,
+                USE_PUBLICATION_CONTENT,
+                true,
+            )],
+        ),
+        Tag::custom("alt", vec![format!("Publication section: {}", title.trim())]),
+    ];
+    if !title_slug.is_empty() {
+        tags.push(Tag::custom("T", vec![title_slug]));
     }
-    let book_refs = extract_book_wikilinks(content);
-    for book_ref in &book_refs {
-        let book_tags = book_ref.to_tags();
-        tags.extend(book_tags);
+
+    // Emit relay-indexable `["w", normalized_slug]` backlink tags shared with `/wiki`!
+    let mut emitted_w: HashSet<String> = HashSet::new();
+    for link in crate::utils::nip54::extract_wikilinks(content) {
+        let norm = normalize_wiki_dtag(&link.target);
+        if !norm.is_empty() && emitted_w.insert(norm.clone()) {
+            tags.push(Tag::custom("w", vec![norm]));
+        }
     }
+
+    for book_ref in extract_book_wikilinks(content) {
+        tags.extend(book_ref.to_tags());
+    }
+
+    if let Some(opts) = publish_options {
+        tags.extend(opts.to_nostr_tags());
+    }
+
     let builder = EventBuilder::new(Kind::Custom(KIND_CONTENT), content).tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("publication".to_string()),
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)}
-/// Update publication index with new section order
-pub async fn update_publication_sections(
-    publication: &PublicationIndex,
-    new_section_addresses: &[SectionReference],
-) -> StdResult<String, String> {
-    publish_publication_index(
-        &publication.title,
-        publication.summary.as_deref(),
-        publication.cover_image.as_deref(),
-        publication.pub_type.clone(),
-        &publication.topics,
-        new_section_addresses,
-    )
-    .await
+    .map_err(|e| format!("Failed to sign section: {e}"))?;
+
+    let write_relays = relay::get_write_relays();
+    let relay_hint = write_relays.first().cloned();
+    let coordinate = format!("{}:{}:{}", KIND_CONTENT, event.pubkey.to_hex(), d_tag);
+    let naddr = build_hinted_naddr(KIND_CONTENT, event.pubkey, &d_tag, &write_relays)
+        .unwrap_or_else(|| coordinate.clone());
+
+    if let Some(mut sec) = parse_publication_section(&event) {
+        sec.seen_on = write_relays;
+        cache_section(sec);
+    }
+
+    Ok(PublishedSectionRef {
+        coordinate,
+        event_id: event.id.to_hex(),
+        relay_hint,
+        naddr,
+    })
 }
+
+/// Publish a full NKBIP-01 Publication Index (`kind 30040`), warming caches and returning
+/// the canonical relay-hinted bech32 `naddr`.
+pub async fn publish_publication_index_full(
+    params: PublicationIndexParams,
+) -> StdResult<String, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err("Title is required".to_string());
+    }
+    let d_tag = params
+        .identifier
+        .as_deref()
+        .map(normalize_wiki_dtag)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_wiki_dtag(title));
+    if d_tag.is_empty() {
+        return Err("Identifier could not be derived from title".to_string());
+    }
+    let title_slug = normalize_wiki_dtag(title);
+
+    let mut tags: Vec<Tag> = vec![
+        Tag::identifier(&d_tag),
+        Tag::custom("title", vec![title.to_string()]),
+        Tag::custom("type", vec![params.pub_type.as_str().to_string()]),
+        Tag::custom("auto-update", vec![params.auto_update.as_str().to_string()]),
+        Tag::custom("alt", vec![format!("NKBIP-01 publication: {title}")]),
+    ];
+    if !title_slug.is_empty() {
+        tags.push(Tag::custom("T", vec![title_slug]));
+    }
+    if let Some(ref coll) = params.collection
+        && !coll.trim().is_empty()
+    {
+        tags.push(Tag::custom("C", vec![normalize_wiki_dtag(coll)]));
+    }
+    tags.extend(generate_mime_tags(KIND_INDEX));
+
+    for (name, role) in &params.authors {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut vals = vec![trimmed.to_string()];
+        if let Some(r) = role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            vals.push(r.to_string());
+        }
+        tags.push(Tag::custom("author", vals));
+    }
+    if let Some(ref s) = params.summary
+        && !s.trim().is_empty()
+    {
+        tags.push(Tag::custom("summary", vec![s.trim().to_string()]));
+    }
+    if let Some(ref img) = params.cover_image {
+        let trimmed = img.trim();
+        if nostrblue_protocol::validation::is_valid_http_url(trimmed) {
+            tags.push(Tag::custom("image", vec![trimmed.to_string()]));
+        }
+    }
+    if let Some(ref ver) = params.version
+        && !ver.trim().is_empty()
+    {
+        tags.push(Tag::custom("version", vec![ver.trim().to_string()]));
+    }
+    if let Some(ref src) = params.source_url {
+        let trimmed = src.trim();
+        if nostrblue_protocol::validation::is_valid_http_url(trimmed) {
+            tags.push(Tag::custom("s", vec![trimmed.to_string()]));
+        }
+    }
+    if let Some(ref pub_on) = params.published_on
+        && !pub_on.trim().is_empty()
+    {
+        tags.push(Tag::custom("published_on", vec![pub_on.trim().to_string()]));
+    }
+    if let Some(ref pub_by) = params.published_by
+        && !pub_by.trim().is_empty()
+    {
+        tags.push(Tag::custom("published_by", vec![pub_by.trim().to_string()]));
+    }
+    for ext_id in &params.external_ids {
+        let trimmed = ext_id.trim();
+        if !trimmed.is_empty() {
+            tags.push(Tag::custom("i", vec![trimmed.to_string()]));
+        }
+    }
+    if let Some(ref orig_pk) = params.derivative_author_pubkey
+        && let Ok(pk) = PublicKey::parse(orig_pk.trim())
+    {
+        tags.push(Tag::custom("p", vec![pk.to_hex()]));
+    }
+    if let Some(ref orig_coord) = params.derivative_source_coord
+        && !orig_coord.trim().is_empty()
+    {
+        let trimmed = orig_coord.trim();
+        if trimmed.contains(':') {
+            tags.push(Tag::custom("A", vec![trimmed.to_string()]));
+        } else {
+            tags.push(Tag::custom("E", vec![trimmed.to_string()]));
+        }
+    }
+    for topic in &params.topics {
+        let t = topic.trim();
+        if !t.is_empty() {
+            tags.push(Tag::hashtag(t));
+        }
+    }
+    for section_ref in &params.section_addresses {
+        let is_legacy_event_id = !section_ref.address.contains(':')
+            && EventId::from_hex(&section_ref.address).is_ok();
+        let mut tag_values = vec![section_ref.address.clone()];
+        let relay = section_ref.relay_hint.as_deref().unwrap_or("");
+        if is_legacy_event_id {
+            if !relay.is_empty() {
+                tag_values.push(relay.to_string());
+            }
+            tags.push(Tag::custom("e", tag_values));
+        } else {
+            if let Some(ref ev_id) = section_ref.event_id {
+                tag_values.push(relay.to_string());
+                tag_values.push(ev_id.clone());
+            } else if !relay.is_empty() {
+                tag_values.push(relay.to_string());
+            }
+            tags.push(Tag::custom("a", tag_values));
+        }
+    }
+    if let Some(ref opts) = params.publish_options {
+        tags.extend(opts.to_nostr_tags());
+    }
+
+    let builder = EventBuilder::new(Kind::Custom(KIND_INDEX), "").tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign publication: {e}"))?;
+
+    let write_relays = relay::get_write_relays();
+    let naddr = build_hinted_naddr(KIND_INDEX, event.pubkey, &d_tag, &write_relays)
+        .ok_or("Failed to encode publication naddr")?;
+
+    let published_event = event.clone();
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("publication".to_string()),
+        None,
+        HashMap::new(),
+    )
+    .await?;
+
+    if let Some(mut parsed) = parse_publication_index(&published_event) {
+        parsed.naddr = naddr.clone();
+        parsed.seen_on = write_relays;
+        cache_publication(parsed);
+    }
+
+    Ok(naddr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn test_publication_type_from_str() {
-        assert_eq!(PublicationType::from_str("book"), PublicationType::Book);
-        assert_eq!(
-            PublicationType::from_str("illustrated"),
-            PublicationType::Illustrated,
-        );
-        assert_eq!(
-            PublicationType::from_str("documentation"),
-            PublicationType::Documentation,
-        );
-        assert_eq!(
-            PublicationType::from_str("docs"),
-            PublicationType::Documentation
-        );
-        assert_eq!(PublicationType::from_str("unknown"), PublicationType::Book);
-    }
-    #[test]
-    fn test_auto_update_from_str() {
-        assert_eq!(AutoUpdate::from_str("yes"), AutoUpdate::Yes);
+    fn test_publication_type_and_auto_update() {
+        assert_eq!(PublicationType::from_str("docs"), PublicationType::Documentation);
+        assert_eq!(PublicationType::from_str("academic"), PublicationType::Academic);
         assert_eq!(AutoUpdate::from_str("ask"), AutoUpdate::Ask);
-        assert_eq!(AutoUpdate::from_str("no"), AutoUpdate::No);
-        assert_eq!(AutoUpdate::from_str("unknown"), AutoUpdate::No);
+        assert_eq!(AutoUpdate::from_str("yes"), AutoUpdate::Yes);
+        assert_eq!(AutoUpdate::from_str("other"), AutoUpdate::No);
     }
+
     #[test]
-    fn test_section_reference() {
-        let addr = "30041:abc123:chapter-1";
-        let section_ref = SectionReference {
-            address: addr.to_string(),
-            relay_hint: Some("wss://relay.example.com".to_string()),
-            event_id: Some("event123".to_string()),
-        };
-        assert_eq!(section_ref.address, addr);
-        assert_eq!(
-            section_ref.relay_hint,
-            Some("wss://relay.example.com".to_string())
-        );
-    }
-    #[test]
-    fn test_parse_coordinate_address() {
-        let (kind, _pubkey, d_tag) = parse_coordinate_address(
-            "30041:b5d34eedc7d8f81ceaa5ed377b5a2d534ee949fae0c5ab3bae0a576aa7475cbf:chapter-1",
-        )
-        .unwrap();
-        assert_eq!(kind, 30041);
-        assert_eq!(d_tag, "chapter-1");
-        let (kind2, _pubkey2, d_tag2) = parse_coordinate_address(
-            "30040:b5d34eedc7d8f81ceaa5ed377b5a2d534ee949fae0c5ab3bae0a576aa7475cbf:book:genesis",
-        )
-        .unwrap();
-        assert_eq!(kind2, 30040);
-        assert_eq!(d_tag2, "book:genesis");
-        assert!(parse_coordinate_address("not-a-coordinate").is_none());
-        assert!(parse_coordinate_address("70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5").is_none());
-    }
-    #[test]
-    fn test_is_event_id_hex() {
-        assert!(is_event_id_hex(
-            "70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5"
-        ));
-        assert!(is_event_id_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        ));
-        assert!(!is_event_id_hex("30041:abc:chapter-1"));
-        assert!(!is_event_id_hex("short"));
-        assert!(!is_event_id_hex(""));
-        assert!(!is_event_id_hex(
-            "70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5extra"
-        ));
-    }
-    #[test]
-    fn test_sections_by_addresses_filter_mixed() {
+    fn test_batched_filters_group_by_kind_and_author() {
+        let pk = Keys::generate().public_key().to_hex();
         let refs = vec![
             SectionReference {
-                address: "30041:b5d34eedc7d8f81ceaa5ed377b5a2d534ee949fae0c5ab3bae0a576aa7475cbf:chapter-1".to_string(),
+                address: format!("30041:{pk}:ch-1"),
                 relay_hint: None,
                 event_id: None,
             },
             SectionReference {
-                address: "70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5".to_string(),
-                relay_hint: Some("wss://relay.example.com".to_string()),
+                address: format!("30041:{pk}:ch-2"),
+                relay_hint: None,
+                event_id: Some("a".repeat(64)),
+            },
+            SectionReference {
+                address: "b".repeat(64),
+                relay_hint: None,
                 event_id: None,
             },
         ];
-        let filters = sections_by_addresses_filter(&refs);
+        // 2 coordinates from same (30041, pk) collapse into ONE filter + 1 batched .ids filter = 2 total!
+        let filters = sections_by_addresses_batched_filters(&refs);
         assert_eq!(filters.len(), 2);
     }
+
     #[test]
-    fn test_extend_address_order_with_coordinates() {
-        let mut address_order: HashMap<String, usize> = HashMap::new();
-        address_order.insert("aaa111bbb222".to_string(), 0);
-        address_order.insert("ccc333ddd444".to_string(), 1);
-        let mut event_id_map: HashMap<String, String> = HashMap::new();
-        event_id_map.insert(
-            "aaa111bbb222".to_string(),
-            "30041:pubkey:section-a".to_string(),
-        );
-        extend_address_order_with_coordinates(&mut address_order, &event_id_map);
-        assert_eq!(address_order.get("30041:pubkey:section-a"), Some(&0));
-        assert_eq!(address_order.get("aaa111bbb222"), Some(&0));
-        assert_eq!(address_order.get("ccc333ddd444"), Some(&1));
+    fn test_tree_progress_never_exceeds_100_and_breaks_cycles() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let root_a = format!("30040:{pk}:book");
+        let ch1 = format!("30040:{pk}:part-1");
+        let sec1 = format!("30041:{pk}:sec-1");
+        let sec2 = format!("30041:{pk}:sec-2");
+
+        let root_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("book"),
+                Tag::custom("title", vec!["Book"]),
+                Tag::custom("a", vec![ch1.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let root = parse_publication_index(&root_ev).unwrap();
+        let mut tree = PublicationTree::new(root);
+
+        // Nested 30040 index containing sec1, sec2, AND a hostile cycle back to root_a!
+        let part_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("part-1"),
+                Tag::custom("title", vec!["Part 1"]),
+                Tag::custom("a", vec![sec1.clone()]),
+                Tag::custom("a", vec![sec2.clone()]),
+                Tag::custom("a", vec![root_a.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        tree.resolve_section(parse_publication_section(&part_ev).unwrap());
+
+        let ordered = tree.ordered_reading_addresses();
+        assert_eq!(ordered, vec![sec1.clone(), sec2.clone()]);
+        assert_eq!(tree.progress_for(Some(&sec1)), (1, 2, 50));
+        assert_eq!(tree.progress_for(Some(&sec2)), (2, 2, 100));
+    }
+
+    #[test]
+    fn test_parse_full_nkbip01_metadata() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("odyssey"),
+                Tag::custom("title", vec!["The Odyssey"]),
+                Tag::custom("author", vec!["Homer", "author"]),
+                Tag::custom("author", vec!["Emily Wilson", "translator"]),
+                Tag::custom("s", vec!["https://example.org/odyssey"]),
+                Tag::custom("i", vec!["isbn:9780393089059"]),
+                Tag::custom("i", vec!["wikidata:Q35160"]),
+                Tag::custom("published_on", vec!["2017-11-07"]),
+                Tag::custom("auto-update", vec!["ask"]),
+                Tag::custom("T", vec!["odyssey"]),
+                Tag::custom("C", vec!["classics"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_publication_index(&ev).unwrap();
+        assert_eq!(parsed.authors.len(), 2);
+        assert_eq!(parsed.authors[1], ("Emily Wilson".to_string(), Some("translator".to_string())));
+        assert_eq!(parsed.source_url.as_deref(), Some("https://example.org/odyssey"));
+        assert_eq!(parsed.external_ids.len(), 2);
+        assert_eq!(parsed.published_on_str.as_deref(), Some("2017-11-07"));
+        assert_eq!(parsed.auto_update, AutoUpdate::Ask);
     }
 }

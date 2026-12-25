@@ -1,14 +1,22 @@
-use crate::platform::http::http_client;
+use crate::platform::http::{
+    http_client, read_response_json_bounded, read_response_text_bounded, send_with_timeout,
+    validate_outbound_url,
+};
+
+/// Hard ceiling on LNURL JSON responses (256 KiB).
+const MAX_LNURL_JSON_BYTES: usize = 256 * 1024;
+/// Hard ceiling on LNURL HTTP error bodies (4 KiB).
+const MAX_LNURL_ERROR_BYTES: usize = 4 * 1024;
 // `instant`, NOT `std::time`: wasm32-unknown-unknown has no std clock
 // (`std::time::Instant::now` panics there with "time not implemented on
 // this platform"); the `instant` crate polyfills to `performance.now()` on
 // web and is a plain alias for `std::time::Instant` on native.
-use instant::Instant;
+use universal_time::Instant;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use url::Url;
 /// LNURL Pay Response
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -75,21 +83,35 @@ impl std::fmt::Display for LnUrlError {
         }
     }
 }
-/// Validate that a URL is safe for LNURL requests
-/// Validates scheme and blocks private/local IP addresses to prevent SSRF attacks
+/// Validate that a URL is safe for LNURL requests.
+///
+/// Requires `https://` on clearnet (allowing `http://` only for `.onion` hosts
+/// when a native Tor/SOCKS5 proxy is configured), forbids embedded credentials,
+/// and blocks private/local/CGNAT/link-local/single-label hosts (SSRF).
 pub(crate) fn validate_url(url: &str) -> Result<(), LnUrlError> {
-    if !crate::utils::validation::is_valid_http_url(url) {
-        return Err(LnUrlError::InvalidUrl(format!(
-            "URL must be a valid HTTP/HTTPS URL: {}",
-            url
-        )));
-    }
-    let parsed = url::Url::parse(url)
+    let parsed = url::Url::parse(url.trim())
         .map_err(|e| LnUrlError::InvalidUrl(format!("Failed to parse URL: {}", e)))?;
-    // Host rules live in `utils::validation::is_public_host` (loopback,
-    // unspecified, private, CGNAT, link-local, IPv4-mapped IPv6). The prefix
-    // list that used to live here missed `0.0.0.0`, `100.64/10` and
-    // `::ffff:127.0.0.1`.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LnUrlError::InvalidUrl(
+            "Embedded credentials in LNURL are not allowed".to_string(),
+        ));
+    }
+    let is_onion = parsed.host_str().is_some_and(|h| {
+        h.strip_suffix('.')
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+            .ends_with(".onion")
+    });
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_onion && crate::platform::http::is_proxy_active() => {}
+        other => {
+            return Err(LnUrlError::InvalidUrl(format!(
+                "URL must use HTTPS (got '{other}'): {}",
+                url
+            )));
+        }
+    }
     if !crate::utils::validation::is_public_host(&parsed) {
         return Err(LnUrlError::UntrustedDomain(format!(
             "Private/local addresses not allowed: {}",
@@ -122,21 +144,28 @@ async fn ensure_success_response(
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.text().await.unwrap_or_default();
+    let body = read_response_text_bounded(response, MAX_LNURL_ERROR_BYTES)
+        .await
+        .unwrap_or_default();
     Err(LnUrlError::FetchError(format!("HTTP {}: {}", status, body)))
 }
 /// Convert lud16 (Lightning Address) to LNURL endpoint
 /// Example: username@domain.com -> https://domain.com/.well-known/lnurlp/username
 pub fn lud16_to_url(lud16: &str) -> Result<String, LnUrlError> {
-    let parts: Vec<&str> = lud16.split('@').collect();
+    let parts: Vec<&str> = lud16.trim().split('@').collect();
     if parts.len() != 2 {
         return Err(LnUrlError::InvalidLud16("Invalid format".to_string()));
     }
-    let username = parts[0];
-    let domain = parts[1];
+    let username = parts[0].trim();
+    if username.is_empty() || username.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'\\') {
+        return Err(LnUrlError::InvalidLud16("Invalid username".to_string()));
+    }
+    let domain = crate::utils::validation::validate_public_domain(parts[1])
+        .map_err(LnUrlError::UntrustedDomain)?;
     Ok(format!(
         "https://{}/.well-known/lnurlp/{}",
-        domain, username
+        domain,
+        urlencoding::encode(username)
     ))
 }
 /// Decode lud06 (bech32-encoded LNURL) to URL
@@ -151,18 +180,16 @@ pub fn decode_lud06(lud06: &str) -> Result<String, LnUrlError> {
 /// GET `url` — validated by the caller — and parse its JSON: the request
 /// every call here makes of a pay point.
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, LnUrlError> {
+    validate_outbound_url(url, true).map_err(LnUrlError::InvalidUrl)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
-    let response = client
-        .get(url)
-        .send()
+    let response = send_with_timeout(client.get(url), "fetch LNURL metadata")
         .await
-        .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
+        .map_err(LnUrlError::FetchError)?;
     let response = ensure_success_response(response).await?;
-    response
-        .json()
+    read_response_json_bounded(response, MAX_LNURL_JSON_BYTES)
         .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))
+        .map_err(LnUrlError::ParseError)
 }
 
 /// Fetch LNURL pay information, for a zap: the pay point must accept them.
@@ -199,6 +226,7 @@ pub fn create_zap_request_unsigned(
     message: Option<String>,
     event_id: Option<EventId>,
     event_coordinate: Option<Coordinate>,
+    extra_tags: &[nostr::event::Tag],
 ) -> EventBuilder {
     let mut data = ZapRequestData::new(recipient_pubkey, relays).amount(amount_msats);
     if let Some(msg) = message {
@@ -210,7 +238,12 @@ pub fn create_zap_request_unsigned(
     if let Some(coord) = event_coordinate {
         data = data.event_coordinate(coord);
     }
-    data.into_event_builder()
+    let builder = data.into_event_builder();
+    if extra_tags.is_empty() {
+        builder
+    } else {
+        builder.tags(extra_tags.iter().cloned())
+    }
 }
 /// Build an LNURL callback request URL, appending `params` to whatever
 /// query string the callback already carries.
@@ -223,14 +256,9 @@ pub fn build_callback_url(
     callback_url: &str,
     params: &[(&str, &str)],
 ) -> Result<Url, LnUrlError> {
-    let mut url = Url::parse(callback_url)
+    validate_url(callback_url)?;
+    let mut url = Url::parse(callback_url.trim())
         .map_err(|e| LnUrlError::InvalidUrl(format!("Invalid LNURL callback URL: {e}")))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(LnUrlError::InvalidUrl(format!(
-            "Unsupported LNURL callback scheme: {}",
-            url.scheme()
-        )));
-    }
     {
         let mut query = url.query_pairs_mut();
         for (key, value) in params {
@@ -261,6 +289,7 @@ async fn request_invoice(
         crate::utils::bolt11::InvoiceExpectation {
             expected_msats: Some(amount_msats),
             zap_request_json,
+            allowed_currencies: None,
         },
     )?;
     Ok(invoice)
@@ -301,6 +330,7 @@ pub async fn fetch_lnurl_pay_info_simple(url: &str) -> Result<LnUrlPayResponse, 
 }
 /// Request a simple invoice (non-zap) from LNURL callback
 /// Used for merchant payments where we don't need a zap receipt
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
 pub async fn request_simple_invoice(
     callback_url: &str,
     amount_msats: u64,
@@ -323,6 +353,7 @@ fn msats_within_limits(pay_info: &LnUrlPayResponse, amount_sats: u64) -> Result<
 
 /// Get a Lightning invoice from a lud16 address for a specific amount
 /// Returns the bolt11 invoice string
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
 pub async fn get_invoice_from_lud16(
     lud16: &str,
     amount_sats: u64,
@@ -339,6 +370,7 @@ pub async fn get_invoice_from_lud16(
 /// Check whether a Lightning Address (lud16) is reachable by fetching its
 /// LNURL-pay metadata without generating an invoice. Returns `Ok(())` if
 /// the address resolves and the pay endpoint responds.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     let url = lud16_to_url(lud16).map_err(|e| e.to_string())?;
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;
@@ -376,7 +408,7 @@ enum LnurlPubkeyState {
 
 struct LnurlNostrPubkeyEntry {
     state: LnurlPubkeyState,
-    /// `instant::Instant`: both the stamp and the freshness check
+    /// `universal_time::Instant`: both the stamp and the freshness check
     /// (`elapsed()`) must work on wasm, where std has no clock.
     checked_at: Instant,
 }
@@ -391,12 +423,24 @@ pub enum LnurlPubkeyLookup {
     Unknown,
 }
 
+const MAX_LNURL_PUBKEY_CACHE_ENTRIES: usize = 2_048;
+
 static LNURL_PUBKEY_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PublicKey, LnurlNostrPubkeyEntry>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::Mutex<lru::LruCache<PublicKey, LnurlNostrPubkeyEntry>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(MAX_LNURL_PUBKEY_CACHE_ENTRIES).expect("cap > 0"),
+    ))
+});
 /// Recipients with a resolution attempt in flight (deduplicates callers).
 static LNURL_PUBKEY_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<PublicKey>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Clear cached LNURL provider pubkeys on logout/account switch.
+pub fn clear_lnurl_pubkey_cache() {
+    lock(&LNURL_PUBKEY_CACHE).clear();
+    lock(&LNURL_PUBKEY_IN_FLIGHT).clear();
+}
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -426,7 +470,7 @@ fn resolution_due(recipient: &PublicKey) -> bool {
     if lock(&LNURL_PUBKEY_IN_FLIGHT).contains(recipient) {
         return false;
     }
-    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+    match lock(&LNURL_PUBKEY_CACHE).peek(recipient) {
         Some(entry) => !entry_is_fresh(entry),
         None => true,
     }
@@ -437,7 +481,7 @@ fn begin_resolution(recipient: &PublicKey) -> bool {
 }
 
 fn finish_resolution(recipient: &PublicKey, state: LnurlPubkeyState) {
-    lock(&LNURL_PUBKEY_CACHE).insert(
+    lock(&LNURL_PUBKEY_CACHE).put(
         *recipient,
         LnurlNostrPubkeyEntry {
             state,
@@ -478,6 +522,16 @@ async fn fetch_provider_key(recipient: &PublicKey) -> LnurlPubkeyState {
     }
 }
 
+/// RAII guard removing `recipient` from [`LNURL_PUBKEY_IN_FLIGHT`] on drop
+/// (including cancellation across `futures::select!` timeouts or panics).
+struct InFlightResolutionGuard(PublicKey);
+
+impl Drop for InFlightResolutionGuard {
+    fn drop(&mut self) {
+        lock(&LNURL_PUBKEY_IN_FLIGHT).remove(&self.0);
+    }
+}
+
 /// Resolve `recipient`'s provider key unless it is already cached. At most
 /// one attempt is made per call; concurrent callers for the same recipient
 /// collapse into the first attempt.
@@ -486,6 +540,7 @@ pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
         return known;
     }
     if begin_resolution(recipient) {
+        let _in_flight = InFlightResolutionGuard(*recipient);
         let state = fetch_provider_key(recipient).await;
         finish_resolution(recipient, state);
     }
@@ -497,6 +552,11 @@ pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
 /// [`LNURL_PUBKEY_RETRY`]; bumps [`LNURL_PUBKEY_VERSION`] when a key
 /// becomes known so reactive display paths can re-evaluate their receipts.
 pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
+    // Under full Tor/SOCKS5 privacy mode, avoid silent background HTTP probing
+    // of arbitrary LNURL domains during passive feed scrolling.
+    if crate::platform::http::is_full_proxy_active() {
+        return;
+    }
     if !resolution_due(recipient) {
         return;
     }
@@ -515,7 +575,7 @@ pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
 /// [`resolve_lnurl_pubkey`].
 #[cfg(test)]
 pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<PublicKey>) {
-    lock(&LNURL_PUBKEY_CACHE).insert(
+    lock(&LNURL_PUBKEY_CACHE).put(
         recipient,
         LnurlNostrPubkeyEntry {
             state: LnurlPubkeyState::Provider(key),
@@ -527,7 +587,7 @@ pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<
 /// Drop a recipient's cache entry. Test-only.
 #[cfg(test)]
 pub(crate) fn forget_lnurl_pubkey_for_tests(recipient: &PublicKey) {
-    lock(&LNURL_PUBKEY_CACHE).remove(recipient);
+    lock(&LNURL_PUBKEY_CACHE).pop(recipient);
 }
 
 /// Bumped whenever a provider key becomes known. Display paths that verify
@@ -584,11 +644,11 @@ mod callback_url_tests {
     }
 
     #[test]
-    fn non_http_schemes_and_garbage_are_rejected() {
+    fn non_https_schemes_and_garbage_are_rejected() {
         assert!(build_callback_url("ws://relay.example/x", &[("amount", "1")]).is_err());
         assert!(build_callback_url("javascript:alert(1)", &[("amount", "1")]).is_err());
         assert!(build_callback_url("not a url", &[("amount", "1")]).is_err());
-        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_ok());
+        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_err());
     }
 }
 
@@ -597,9 +657,12 @@ mod validate_url_tests {
     use super::*;
 
     #[test]
-    fn public_http_hosts_are_accepted() {
+    fn public_https_hosts_are_accepted() {
         assert!(validate_url("https://lnurl.example/.well-known/lnurlp/alice").is_ok());
-        assert!(validate_url("http://lnurl.example/cb").is_ok());
+        assert!(matches!(
+            validate_url("http://lnurl.example/cb"),
+            Err(LnUrlError::InvalidUrl(_))
+        ));
         // Just outside the private ranges is public.
         assert!(validate_url("https://172.15.0.1/cb").is_ok());
         assert!(validate_url("https://172.32.0.1/cb").is_ok());
@@ -649,6 +712,23 @@ mod validate_url_tests {
             );
         }
     }
+
+    #[test]
+    fn in_flight_resolution_guard_cleans_up_on_drop() {
+        let recipient = nostr::key::Keys::generate().public_key();
+        assert!(begin_resolution(&recipient));
+        assert!(
+            !resolution_due(&recipient),
+            "in-flight recipient must not be due while guard is alive"
+        );
+        {
+            let _guard = InFlightResolutionGuard(recipient);
+        }
+        assert!(
+            resolution_due(&recipient),
+            "dropping InFlightResolutionGuard must release LNURL_PUBKEY_IN_FLIGHT"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +745,7 @@ mod returned_invoice_tests {
                 crate::utils::bolt11::InvoiceExpectation {
                     expected_msats: Some(21_000),
                     zap_request_json: None,
+                    allowed_currencies: None,
                 },
             ),
             Err(LnUrlError::ParseError(_))

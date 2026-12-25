@@ -1,18 +1,18 @@
 //! Code Notifications Page
 //!
 //! View code-related notifications (issues, PRs, reviews, mentions, comments).
-use crate::components::icons;
+use crate::components::code::{CodeAuthorRow, CodeHubShell, CodeHubTab};
+use crate::components::wot::wot_author_tier;
+use crate::components::{icons, ApiAuthRequiredState};
+use crate::hooks::{use_mute_block_cache, use_stale_guard};
 use crate::routes::Route;
 use crate::services::git_hosting::notifications::{
     fetch_code_notifications, CodeNotification, CodeNotificationType,
 };
-use crate::stores::profiles::PROFILE_CACHE;
-use crate::stores::{auth_store, nostr_client};
-use crate::utils::format::truncate_pubkey;
+use crate::stores::social::wot_store;
+use crate::stores::{auth_store, code_store::CODE_PREFS, nostr_client};
 use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::ApiAuthRequiredState;
 /// Code notifications page component
 #[component]
 pub fn CodeNotifications() -> Element {
@@ -21,9 +21,14 @@ pub fn CodeNotifications() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut filter = use_signal(|| None::<CodeNotificationType>);
     let request_gen = use_stale_guard();
+    let mut show_muted = use_signal(|| false);
+    let mut wot_only = use_signal(|| false);
+    let (_, cached_blocked_users, _) = use_mute_block_cache();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_ready = !has_signer || *nostr_client::USER_RELAYS_APPLIED.read();
+        if !client_initialized || !relays_ready {
             return;
         }
         // Track auth pubkey so effect re-runs on account switch
@@ -32,69 +37,109 @@ pub fn CodeNotifications() -> Element {
         if pubkey.is_empty() {
             return;
         }
-        let gen = request_gen.bump();
+        let generation = request_gen.bump();
         notifications.set(Vec::new());
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_code_notifications(50).await {
                 Ok(notifs) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     notifications.set(notifs);
                 }
                 Err(e) => {
-                    if request_gen.current() != gen {
+                    if request_gen.current() != generation {
                         return;
                     }
                     error.set(Some(e));
                 }
             }
-            if request_gen.current() == gen {
+            if request_gen.current() == generation {
                 loading.set(false);
             }
         });
     });
     if !auth_store::AUTH_STATE.read().is_authenticated {
         return rsx! {
-            ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to view your notifications.".to_string()),
-                back_to: Some(Route::CodeHome {}),
-                back_label: "Back to Code".to_string(),
+            CodeHubShell { active_tab: CodeHubTab::Notifications,
+                ApiAuthRequiredState {
+                    description: Some("Connect with your Nostr identity to view your notifications.".to_string()),
+                    back_to: Some(Route::CodeHome {}),
+                    back_label: "Back to Code".to_string(),
+                }
             }
         };
     }
 
     let current_filter = filter.read().clone();
-    let filtered: Vec<CodeNotification> = notifications
+    let prefs = CODE_PREFS.read().clone();
+    let include_muted = *show_muted.read();
+    let wot_active = *wot_only.read();
+    let blocked = cached_blocked_users.read().clone();
+    let my_pk = auth_store::get_pubkey();
+    let is_muted_by_prefs = |nt: &CodeNotificationType| -> bool {
+        match nt {
+            CodeNotificationType::IssueOpened => !prefs.notify_issues,
+            CodeNotificationType::PullRequestOpened => !prefs.notify_pull_requests,
+            CodeNotificationType::ReviewReceived => !prefs.notify_review_requests,
+            _ => false,
+        }
+    };
+    let muted_count = notifications
+        .read()
+        .iter()
+        .filter(|n| is_muted_by_prefs(&n.notification_type))
+        .count();
+    let mut filtered: Vec<CodeNotification> = notifications
         .read()
         .iter()
         .filter(|n| {
-            current_filter
+            if let Some(ref set) = blocked
+                && set.contains(&n.author_pubkey)
+            {
+                return false;
+            }
+            if wot_active
+                && wot_store::is_wot_active()
+                && !wot_store::is_known_or_trusted(&n.author_pubkey)
+            {
+                return false;
+            }
+            let matches_chip = current_filter
                 .as_ref()
                 .map(|f| &n.notification_type == f)
-                .unwrap_or(true)
+                .unwrap_or(true);
+            if !matches_chip {
+                return false;
+            }
+            if current_filter.is_some() || include_muted {
+                true
+            } else {
+                !is_muted_by_prefs(&n.notification_type)
+            }
         })
         .cloned()
         .collect();
+    if wot_store::is_wot_active() {
+        filtered.sort_by(|a, b| {
+            let a_tier = wot_author_tier(&a.author_pubkey, None, my_pk.as_deref());
+            let b_tier = wot_author_tier(&b.author_pubkey, None, my_pk.as_deref());
+            a_tier
+                .cmp(&b_tier)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+    }
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        aria_label: "Back to code home",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::BellOutlineIcon { class: "w-5 h-5".to_string() }
-                        "Notifications"
-                    }
-                }
-            }
-            div { class: "p-4 space-y-4",
+        CodeHubShell {
+            active_tab: CodeHubTab::Notifications,
+            wot_only: Some(wot_active),
+            on_toggle_wot: Some(EventHandler::new(move |_| {
+                wot_only.with_mut(|v| *v = !*v);
+            })),
+            max_width: "max-w-4xl".to_string(),
+            div { class: "space-y-4",
                 // Filter chips
                 div { class: "flex flex-wrap gap-2",
                     FilterChip {
@@ -132,6 +177,21 @@ pub fn CodeNotifications() -> Element {
                         active: current_filter.as_ref() == Some(&CodeNotificationType::StatusChanged),
                         onclick: move |_| filter.set(Some(CodeNotificationType::StatusChanged)),
                     }
+                    if muted_count > 0 && current_filter.is_none() {
+                        button {
+                            r#type: "button",
+                            class: "ml-auto text-xs text-muted-foreground hover:text-foreground underline",
+                            onclick: move |_| {
+                                let next = !*show_muted.peek();
+                                show_muted.set(next);
+                            },
+                            if include_muted {
+                                "Hide muted ({muted_count})"
+                            } else {
+                                "Show {muted_count} muted by settings"
+                            }
+                        }
+                    }
                 }
                 if *loading.read() {
                     LoadingSkeleton {}
@@ -168,14 +228,6 @@ fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<MouseEven
 }
 #[component]
 fn NotificationCard(notification: CodeNotification) -> Element {
-    let author_profile = PROFILE_CACHE
-        .read()
-        .peek(&notification.author_pubkey)
-        .cloned();
-    let author_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&notification.author_pubkey));
     let (icon_color, icon_bg) = match notification.notification_type {
         CodeNotificationType::IssueOpened => ("text-green-500", "bg-green-500/10"),
         CodeNotificationType::PullRequestOpened => ("text-purple-500", "bg-purple-500/10"),
@@ -220,47 +272,25 @@ fn NotificationCard(notification: CodeNotification) -> Element {
             class: "block bg-card border border-border rounded-lg p-4 hover:bg-accent/50 transition",
             div { class: "flex items-start gap-3",
                 div { class: "w-8 h-8 rounded-full {icon_bg} flex items-center justify-center shrink-0",
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-4 h-4 {icon_color}",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        match notification.notification_type {
-                            CodeNotificationType::IssueOpened => rsx! {
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                            },
-                            CodeNotificationType::PullRequestOpened => rsx! {
-                                circle { cx: "18", cy: "18", r: "3" }
-                                circle { cx: "6", cy: "6", r: "3" }
-                                path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                                line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                            },
-                            CodeNotificationType::ReviewReceived => rsx! {
-                                path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }
-                                polyline { points: "14 2 14 8 20 8" }
-                                line { x1: "16", y1: "13", x2: "8", y2: "13" }
-                                line { x1: "16", y1: "17", x2: "8", y2: "17" }
-                            },
-                            CodeNotificationType::Mentioned => rsx! {
-                                circle { cx: "12", cy: "12", r: "4" }
-                                path { d: "M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" }
-                            },
-                            CodeNotificationType::StatusChanged => rsx! {
-                                polyline { points: "22 12 18 12 15 21 9 3 6 12 2 12" }
-                            },
-                            CodeNotificationType::CommentAdded => rsx! {
-                                path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                            },
-                        }
+                    match notification.notification_type {
+                        CodeNotificationType::IssueOpened => rsx! {
+                            icons::InfoCircleIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
+                        CodeNotificationType::PullRequestOpened => rsx! {
+                            icons::PullRequestIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
+                        CodeNotificationType::ReviewReceived => rsx! {
+                            icons::FileTextIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
+                        CodeNotificationType::Mentioned => rsx! {
+                            icons::AtSignIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
+                        CodeNotificationType::StatusChanged => rsx! {
+                            icons::BoltIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
+                        CodeNotificationType::CommentAdded => rsx! {
+                            icons::MessageCircleIcon { class: format!("w-4 h-4 {icon_color}") }
+                        },
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -278,8 +308,12 @@ fn NotificationCard(notification: CodeNotification) -> Element {
                             "{notification.summary}"
                         }
                     }
-                    p { class: "text-xs text-muted-foreground mt-1",
-                        "by {author_name}"
+                    div { class: "mt-1.5",
+                        CodeAuthorRow {
+                            pubkey: notification.author_pubkey.clone(),
+                            show_wot_cue: true,
+                            avatar_class: "w-4 h-4".to_string(),
+                        }
                     }
                 }
             }

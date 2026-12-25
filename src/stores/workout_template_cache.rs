@@ -15,23 +15,37 @@ use nostr_sdk::prelude::*;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-pub static WORKOUT_TEMPLATE_CACHE: GlobalSignal<LruCache<String, Option<ExerciseTemplate>>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(500).unwrap()));
+pub static WORKOUT_TEMPLATE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, Option<ExerciseTemplate>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(500).unwrap()))
+});
 
 /// Bumped on every cache insert (LruCache mutation alone is not reactive).
 pub static WORKOUT_TEMPLATE_CACHE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// In-flight fetch dedup so concurrent cards don't double-fetch.
-static IN_FLIGHT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| {
-        tokio::sync::Mutex::new(std::collections::HashSet::new())
-    });
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// RAII guard ensuring `reference` is always removed from `IN_FLIGHT` even on task
+/// cancellation or panic.
+struct InFlightGuard(String);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 
 /// Best-effort display title for a template coordinate: the `title` tag,
 /// else the slug prettified. `None` when not yet cached (caller falls
 /// back to the workout-side slug).
 pub fn cached_title(reference: &str) -> Option<String> {
-    let cache = WORKOUT_TEMPLATE_CACHE.read();
+    let cache = WORKOUT_TEMPLATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.peek(reference).and_then(|opt| {
         opt.as_ref()
             .and_then(|t| t.title.clone().or_else(|| Some(nip101e::slug_to_title(&t.d_tag))))
@@ -42,20 +56,24 @@ pub fn cached_title(reference: &str) -> Option<String> {
 /// that genuinely does not exist is cached as `None`; network errors
 /// leave the entry uncached so a later mount can retry.
 pub async fn fetch_template(reference: String) {
-    if WORKOUT_TEMPLATE_CACHE.read().contains(&reference) {
+    if WORKOUT_TEMPLATE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&reference)
+    {
         return;
     }
     {
-        let mut in_flight = IN_FLIGHT.lock().await;
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if !in_flight.insert(reference.clone()) {
             return;
         }
     }
+    let _in_flight_guard = InFlightGuard(reference.clone());
     let coordinate = match Coordinate::parse(&reference) {
         Ok(c) => c,
         Err(_) => {
             insert(reference.clone(), None).await;
-            IN_FLIGHT.lock().await.remove(&reference);
             return;
         }
     };
@@ -80,12 +98,11 @@ pub async fn fetch_template(reference: String) {
             log::debug!("Exercise template fetch failed (will retry later): {}", e);
         }
     }
-    IN_FLIGHT.lock().await.remove(&reference);
 }
 
 async fn insert(reference: String, template: Option<ExerciseTemplate>) {
     {
-        let mut cache = WORKOUT_TEMPLATE_CACHE.write();
+        let mut cache = WORKOUT_TEMPLATE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(reference, template);
     }
     WORKOUT_TEMPLATE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));

@@ -1,12 +1,12 @@
-//! Mostro notification history list.
+//! Mostro Activity & Notifications page (`/mostro/notifications`).
 //!
-//! Shows all persisted notifications (`NOTIFICATIONS` global signal),
-//! grouped by day. Tap a row to mark read and navigate to the source
-//! trade or dispute. Clear-all button wipes the list (also publishes an
-//! empty NIP-78 record so the state syncs across devices).
+//! Shows persisted Mostro notifications grouped by day with active-daemon
+//! vs all-daemons scope toggle, mark-all-read, and clear controls.
 
+use crate::components::icons::{ArrowsExchangeIcon, BellIcon, CheckCircleIcon};
 use crate::components::mostro::notification_row::NotificationRow;
 use crate::components::ClientInitializing;
+use crate::routes::mostro::header::{MostroHeader, MostroHubTab};
 use crate::routes::Route;
 use crate::stores::mostro::notification_store;
 use crate::utils::format;
@@ -14,12 +14,31 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn MostroNotifications() -> Element {
-    // Read the signal so we re-render on push/mark_read/clear_all.
-    let notifications: Vec<notification_store::MostroNotification> =
+    let mut show_all_daemons = use_signal(|| false);
+    let active_daemon_pk = crate::stores::mostro::MOSTRO_NODE_CONFIG
+        .read()
+        .as_ref()
+        .map(|c| c.pubkey.clone())
+        .unwrap_or_default();
+
+    let all_notifications: Vec<notification_store::MostroNotification> =
         notification_store::NOTIFICATIONS.read().clone();
+    let notifications: Vec<notification_store::MostroNotification> = if *show_all_daemons.read()
+        || active_daemon_pk.is_empty()
+    {
+        all_notifications.clone()
+    } else {
+        all_notifications
+            .iter()
+            .filter(|n| {
+                n.daemon_pubkey.is_empty()
+                    || n.daemon_pubkey.eq_ignore_ascii_case(&active_daemon_pk)
+            })
+            .cloned()
+            .collect()
+    };
     let unread = notifications.iter().filter(|n| n.read_at.is_none()).count();
 
-    // Group by day (Today / Yesterday / YYYY-MM-DD). Sort newest-first.
     let mut grouped: Vec<(String, Vec<notification_store::MostroNotification>)> = Vec::new();
     let mut sorted = notifications.clone();
     sorted.sort_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -32,68 +51,106 @@ pub fn MostroNotifications() -> Element {
     }
 
     rsx! {
-        div { class: "min-h-screen p-4 max-w-3xl mx-auto",
+        div { class: "min-h-screen bg-background pb-24",
+            MostroHeader { active_tab: MostroHubTab::Activity }
+
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
-                ClientInitializing {}
+                div { class: "max-w-3xl mx-auto px-4 py-8",
+                    ClientInitializing {}
+                }
             } else {
-                div { class: "space-y-4",
-                    div { class: "flex items-center justify-between",
-                        div { class: "flex items-center gap-3",
-                            button {
-                                class: "p-2 hover:bg-accent rounded-lg",
-                                title: "Back to P2P",
-                                onclick: move |_| {
-                                    let _ = navigator().push(Route::MostroHome {});
-                                },
-                                crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
-                            }
-                            h1 { class: "text-xl font-bold", "Notifications" }
+                div { class: "max-w-3xl mx-auto px-4 py-5 space-y-4",
+                    // Toolbar
+                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                        div { class: "flex items-center gap-2",
+                            h2 { class: "text-base font-bold text-foreground", "Activity" }
                             if unread > 0 {
-                                span {
-                                    class: "text-xs font-medium px-2 py-0.5 rounded-full bg-primary text-primary-foreground",
+                                span { class: "text-xs font-semibold px-2 py-0.5 rounded-full bg-primary/15 text-primary tabular-nums",
                                     "{unread} unread"
                                 }
                             }
                         }
-                        if !notifications.is_empty() {
-                            button {
-                                class: "p-2 hover:bg-accent rounded-lg text-sm text-muted-foreground",
-                                title: "Mark all as read",
-                                onclick: move |_| {
-                                    notification_store::mark_all_read();
-                                },
-                                "Mark all read"
+                        div { class: "flex items-center gap-1.5 flex-wrap",
+                            if !active_daemon_pk.is_empty() {
+                                div { class: "inline-flex p-0.5 rounded-full bg-muted/70 border border-border/60 text-xs",
+                                    button {
+                                        r#type: "button",
+                                        class: if !*show_all_daemons.read() {
+                                            "px-2.5 py-1 rounded-full font-semibold bg-background text-foreground shadow-xs cursor-pointer"
+                                        } else {
+                                            "px-2.5 py-1 rounded-full font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                                        },
+                                        onclick: move |_| show_all_daemons.set(false),
+                                        "Active Daemon"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if *show_all_daemons.read() {
+                                            "px-2.5 py-1 rounded-full font-semibold bg-background text-foreground shadow-xs cursor-pointer"
+                                        } else {
+                                            "px-2.5 py-1 rounded-full font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                                        },
+                                        onclick: move |_| show_all_daemons.set(true),
+                                        "All Daemons"
+                                    }
+                                }
                             }
-                            button {
-                                class: "p-2 hover:bg-accent rounded-lg text-sm text-muted-foreground",
-                                title: "Clear all notifications",
-                                onclick: move |_| {
-                                    notification_store::clear_all();
-                                },
-                                "Clear"
+                            if !notifications.is_empty() {
+                                {
+                                    let scope_pk_read = if *show_all_daemons.read() {
+                                        None
+                                    } else {
+                                        Some(active_daemon_pk.clone())
+                                    };
+                                    let scope_pk_clear = scope_pk_read.clone();
+                                    rsx! {
+                                        if unread > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    notification_store::mark_all_read_for_daemon(
+                                                        scope_pk_read.as_deref(),
+                                                    );
+                                                },
+                                                CheckCircleIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                                                "Mark all read"
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-2.5 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer",
+                                            onclick: move |_| {
+                                                notification_store::clear_all_for_daemon(
+                                                    scope_pk_clear.as_deref(),
+                                                );
+                                            },
+                                            "Clear"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
                     if notifications.is_empty() {
-                        div { class: "p-8 text-center",
-                            div { class: "text-4xl mb-4", "🔔" }
-                            h3 { class: "text-lg font-medium mb-2", "No notifications yet" }
-                            p { class: "text-muted-foreground mb-4",
-                                "Trade updates, chat messages, and dispute events will appear here."
+                        div { class: "nb-orb-surface rounded-2xl border border-border p-10 text-center space-y-3",
+                            BellIcon { class: "w-10 h-10 text-primary mx-auto".to_string() }
+                            h3 { class: "text-base font-bold text-foreground", "No activity yet" }
+                            p { class: "text-xs sm:text-sm text-muted-foreground max-w-sm mx-auto",
+                                "Trade updates, escrow locks, chat messages, and dispute events will appear here."
                             }
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg",
-                                onclick: move |_| {
-                                    let _ = navigator().push(Route::MostroHome {});
-                                },
-                                "Browse Orders"
+                            Link {
+                                to: Route::MostroHome {},
+                                class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition",
+                                ArrowsExchangeIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Browse Order Book"
                             }
                         }
                     } else {
                         for (label, group) in grouped {
-                            div { class: "space-y-1",
-                                div { class: "text-xs font-medium text-muted-foreground uppercase tracking-wide mt-3 mb-1",
+                            div { key: "{label}", class: "space-y-2",
+                                div { class: "text-[11px] font-semibold text-muted-foreground uppercase tracking-wider pt-2",
                                     "{label}"
                                 }
                                 for n in group {
@@ -102,13 +159,32 @@ pub fn MostroNotifications() -> Element {
                                         n: n.clone(),
                                         on_click: move |id: String| {
                                             notification_store::mark_read(&id);
-                                            // Navigate to the source trade if we know it.
-                                            if let Some(order_id) = notification_for_id(&id)
-                                                .and_then(|n| n.order_id)
-                                            {
-                                                let _ = navigator().push(Route::MostroTradeDetail {
-                                                    order_id,
-                                                });
+                                            if let Some(record) = notification_for_id(&id) {
+                                                let is_solver_notif =
+                                                    record.action_str == "serbero-handoff"
+                                                        || record.action_str.starts_with("admin-");
+                                                let has_local_trade = record
+                                                    .order_id
+                                                    .as_deref()
+                                                    .is_some_and(|oid| {
+                                                        crate::stores::mostro::find_by_order_id(oid)
+                                                            .is_some()
+                                                    });
+                                                if (is_solver_notif || !has_local_trade)
+                                                    && let Some(dispute_id) = record.dispute_id
+                                                {
+                                                    let _ = navigator().push(
+                                                        Route::MostroAdminDisputeDetail { dispute_id },
+                                                    );
+                                                } else if let Some(order_id) = record.order_id {
+                                                    let _ = navigator().push(Route::MostroTradeDetail {
+                                                        order_id,
+                                                    });
+                                                } else if let Some(dispute_id) = record.dispute_id {
+                                                    let _ = navigator().push(
+                                                        Route::MostroAdminDisputeDetail { dispute_id },
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -122,7 +198,6 @@ pub fn MostroNotifications() -> Element {
     }
 }
 
-/// Look up a notification by id in the current signal state.
 fn notification_for_id(id: &str) -> Option<notification_store::MostroNotification> {
     notification_store::NOTIFICATIONS
         .read()
@@ -131,7 +206,6 @@ fn notification_for_id(id: &str) -> Option<notification_store::MostroNotificatio
         .cloned()
 }
 
-/// Human-friendly day label for grouping.
 fn day_label(created_at: i64) -> String {
     let now = crate::platform::timestamp::now_secs() as i64;
     let day_secs = 24 * 60 * 60;

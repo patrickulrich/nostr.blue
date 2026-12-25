@@ -1,6 +1,7 @@
 //! Create Cookbook Modal
 //! Modal for creating a new cookbook (pinboard tagged with "cookbook")
 use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::pin_boards_store::{self, PinboardInput};
 use crate::utils::validation::is_valid_http_url;
@@ -19,6 +20,17 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
     let mut additional_tags = use_signal(String::new);
     let mut is_submitting = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let img = image_url.read();
+        let image = img.as_deref().unwrap_or_default();
+        calculate_multi_hash(&[
+            &title.read(),
+            &description.read(),
+            image,
+            &additional_tags.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let handle_submit = move |evt: Event<FormData>| {
         evt.prevent_default();
         if *is_submitting.read() {
@@ -60,11 +72,14 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
             description: description_value,
             image: image_url.read().clone(),
             tags,
+            kind_hints: vec![30023],
+            attachments: vec![],
             collaborative: false,
         };
         spawn(async move {
             match pin_boards_store::publish_pinboard(input, None).await {
                 Ok(naddr) => {
+                    unsaved.mark_saved(*content_hash.peek());
                     is_submitting.set(false);
                     navigator.push(Route::PinBoardDetail { naddr });
                 }
@@ -79,10 +94,11 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "rounded-xl max-h-[90vh] overflow-y-auto".to_string(),
+            class: "rounded-xl max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*is_submitting.read() {
-                on_close.call(());
+                    unsaved.reset();
+                    on_close.call(());
                 }
             })),
             div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
@@ -96,6 +112,7 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
                     disabled: *is_submitting.read(),
                     onclick: move |_| {
                         if !*is_submitting.read() {
+                            unsaved.reset();
                             on_close.call(());
                         }
                     },

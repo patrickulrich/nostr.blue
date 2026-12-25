@@ -1,6 +1,7 @@
-use crate::components::SensitiveContent;
+use crate::components::{NoteFollowReportBanner, SensitiveContent, WotAuthorCue};
 use crate::stores::profiles;
 use crate::stores::zap_goals_store::{self, ZapGoalProgress};
+use crate::utils::format::format_npub_short;
 use crate::utils::nip36;
 use dioxus::prelude::*;
 use url::Url;
@@ -10,26 +11,28 @@ pub struct ZapGoalCardProps {
     pub progress: ZapGoalProgress,
     #[props(default = false)]
     pub compact: bool,
+    #[props(default = false)]
+    pub show_wot_cue: bool,
     pub on_contribute: EventHandler<()>,
 }
 
 #[component]
 pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
-    let profile = profiles::get_cached_profile(&props.progress.goal.author_pubkey);
+    let visibility =
+        crate::stores::social::content_policy::use_event_visibility(props.progress.goal.event.clone());
+    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+        return rsx! {};
+    }
+    let profile = profiles::get_cached_profile_tracked(&props.progress.goal.author_pubkey);
     let display_name = profile
         .as_ref()
         .map(|profile| profile.get_display_name())
-        .unwrap_or_else(|| {
-            crate::utils::format::truncate_pubkey(&props.progress.goal.author_pubkey)
-        });
+        .unwrap_or_else(|| format_npub_short(&props.progress.goal.author_pubkey));
     let avatar_url = profile
         .as_ref()
         .map(|profile| profile.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                props.progress.goal.author_pubkey
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&props.progress.goal.author_pubkey)
         });
     let content_warning = nip36::get_content_warning(&props.progress.goal.event.tags);
     let card_class = if props.progress.goal.is_project_goal {
@@ -61,6 +64,7 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
 
     rsx! {
         article { class: "{card_class}",
+            NoteFollowReportBanner { event_id: props.progress.goal.event_id.clone() }
             div { class: "flex items-start justify-between gap-4",
                 div { class: "flex items-center gap-3 min-w-0",
                     img {
@@ -75,10 +79,12 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
                                 span { class: "rounded-full bg-sky-500/15 px-2 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300",
                                     "nostr.blue"
                                 }
+                            } else if props.show_wot_cue {
+                                WotAuthorCue { author_pubkey: props.progress.goal.author_pubkey.clone() }
                             }
                         }
                         div { class: "text-xs text-muted-foreground flex flex-wrap items-center gap-2",
-                            span { "{crate::utils::format::truncate_pubkey(&props.progress.goal.author_pubkey)}" }
+                            span { "{format_npub_short(&props.progress.goal.author_pubkey)}" }
                             span { "•" }
                             span { "Created {zap_goals_store::format_goal_date(props.progress.goal.created_at)}" }
                         }
@@ -165,19 +171,16 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
                         div { class: "space-y-2",
                             for contributor in props.progress.recent_contributors.iter() {
                                 {
-                                    let contributor_profile = profiles::get_cached_profile(&contributor.pubkey);
+                                    let contributor_profile = profiles::get_cached_profile_tracked(&contributor.pubkey);
                                     let contributor_name = contributor_profile
                                         .as_ref()
                                         .map(|profile| profile.get_display_name())
-                                        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&contributor.pubkey));
+                                        .unwrap_or_else(|| format_npub_short(&contributor.pubkey));
                                     let contributor_avatar = contributor_profile
                                         .as_ref()
                                         .map(|profile| profile.get_avatar_url())
                                         .unwrap_or_else(|| {
-                                            format!(
-                                                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                                                contributor.pubkey
-                                            )
+                                            nostrblue_protocol::identicon::identicon_data_url(&contributor.pubkey)
                                         });
                                     rsx! {
                                         div {

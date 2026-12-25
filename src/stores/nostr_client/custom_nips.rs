@@ -1,11 +1,13 @@
 //! Custom NIPs (kind 30817)
 //!
 //! Functions for community NIP proposals - addressable events for custom NIPs.
+use super::facade::{fetch, fetch_event_by_id, FetchProfile, FetchTarget};
 use super::fetching::{fetch_custom_nip_events, fetch_events_aggregated, get_client};
 use super::signals::HAS_SIGNER;
 use super::types::PublishResult;
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
+use std::collections::HashMap;
 use std::time::Duration;
 /// Kind 30817 - Custom NIP (addressable event)
 ///
@@ -43,7 +45,8 @@ use std::time::Duration;
 /// - NIP-33: Parameterized Replaceable Events
 /// - NIP-31: Alt tag for unknown event kinds
 pub const KIND_CUSTOM_NIP: u16 = 30817;
-/// Fetch custom NIPs (kind 30817) from relays
+/// Fetch custom NIPs (kind 30817) from connected READ relays + GOSSIP knowledge-base relays,
+/// deduplicated by `(pubkey, d-tag)` keeping the newest revision.
 pub async fn fetch_custom_nips(
     limit: usize,
     until: Option<u64>,
@@ -57,14 +60,84 @@ pub async fn fetch_custom_nips(
         }
         f
     };
-    fetch_custom_nip_events(filter, Duration::from_secs(10)).await
+
+    let mut events = fetch_custom_nip_events(filter.clone(), Duration::from_secs(10))
+        .await
+        .unwrap_or_default();
+
+    // Also query GOSSIP-only knowledge-base relays (hosts for NKBIP / NIPs-on-Nostr specs).
+    if let Some(client) = get_client() {
+        let kb_relays = crate::stores::relay::specialty::ensure_knowledge_relays_connected(
+            &client,
+            &[],
+            Duration::from_secs(4),
+        )
+        .await;
+        if !kb_relays.is_empty() {
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = kb_relays
+                .into_iter()
+                .map(|url| (url, vec![filter.clone()]))
+                .collect();
+            if let Ok(kb_events) = fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery).await {
+                events.extend(kb_events);
+            }
+        }
+    }
+
+    // Deduplicate addressable kind 30817 events by (pubkey, d-tag), keeping latest created_at.
+    let mut by_coord: HashMap<(PublicKey, String), nostr::event::Event> = HashMap::new();
+    for ev in events {
+        let d = ev.tags.identifier().unwrap_or_default().to_string();
+        let key = (ev.pubkey, d);
+        match by_coord.get(&key) {
+            Some(existing) if existing.created_at >= ev.created_at => {}
+            _ => {
+                by_coord.insert(key, ev);
+            }
+        }
+    }
+    let mut deduped: Vec<nostr::event::Event> = by_coord.into_values().collect();
+    deduped.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    Ok(deduped)
 }
-/// Fetch a specific custom NIP by decoding an naddr identifier
+
+/// Fetch a live protocol specification event (`kind 30817` NIPs on Nostr OR `kind 30818`
+/// wiki-hosted NKBIP) by `naddr`, preserving all `naddr` relay hints and falling back to
+/// author outbox + knowledge/wiki specialty relays via [`fetch_event_by_id`].
+pub async fn fetch_live_spec_event_by_naddr(
+    naddr: &str,
+) -> std::result::Result<Option<nostr::event::Event>, String> {
+    use nostr::nips::nip19::Nip19;
+    let clean = naddr.trim().strip_prefix("nostr:").unwrap_or(naddr.trim());
+    let nip19 = Nip19::from_bech32(clean).map_err(|e| format!("Invalid naddr: {}", e))?;
+    match nip19 {
+        Nip19::Coordinate(nip19_coord) => {
+            let kind_u16 = nip19_coord.coordinate.kind.as_u16();
+            if kind_u16 != KIND_CUSTOM_NIP && kind_u16 != 30818 {
+                return Err(format!(
+                    "Invalid kind for specification event: expected {} or 30818, got {}",
+                    KIND_CUSTOM_NIP, kind_u16,
+                ));
+            }
+            let located = fetch_event_by_id(clean, FetchProfile::Std)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(located.map(|l| l.event))
+        }
+        _ => Err("Not a coordinate (naddr) identifier".to_string()),
+    }
+}
+
+/// Fetch a specific custom NIP (`kind 30817`) by decoding an `naddr` identifier.
+///
+/// Uses [`fetch_event_by_id`] so `naddr` relay hints, author outbox relays, and
+/// knowledge-base fallback relays are all honored with fail-closed validation.
 pub async fn fetch_custom_nip_by_naddr(
     naddr: &str,
 ) -> std::result::Result<Option<nostr::event::Event>, String> {
     use nostr::nips::nip19::Nip19;
-    let nip19 = Nip19::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
+    let clean = naddr.trim().strip_prefix("nostr:").unwrap_or(naddr.trim());
+    let nip19 = Nip19::from_bech32(clean).map_err(|e| format!("Invalid naddr: {}", e))?;
     match nip19 {
         Nip19::Coordinate(nip19_coord) => {
             let coord = nip19_coord.coordinate;
@@ -75,24 +148,24 @@ pub async fn fetch_custom_nip_by_naddr(
                     coord.kind.as_u16(),
                 ));
             }
-            let filter = Filter::new()
-                .kind(coord.kind)
-                .author(coord.public_key)
-                .identifier(coord.identifier)
-                .limit(1);
-            let events = fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
-            Ok(events.into_iter().max_by_key(|e| e.created_at))
+            let located = fetch_event_by_id(clean, FetchProfile::Std)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(located.map(|l| l.event))
         }
         _ => Err("Not a coordinate (naddr) identifier".to_string()),
     }
 }
-/// Publish a custom NIP as a kind 30817 addressable event with relay tracking
-pub async fn publish_custom_nip_tracked(
+/// Publish a custom NIP as a kind 30817 addressable event, returning both the
+/// queue tracking handle and the signed event so callers can immediately warm
+/// `event_cache` and avoid a post-publish cold-load race.
+pub async fn publish_custom_nip_with_event(
     title: String,
     content: String,
     identifier: String,
     related_kinds: Vec<u32>,
-) -> std::result::Result<PublishResult, String> {
+    options: Option<super::publish_options::PublishOptions>,
+) -> std::result::Result<(PublishResult, nostr::event::Event), String> {
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -111,10 +184,10 @@ pub async fn publish_custom_nip_tracked(
         .tag(Tag::custom("title", vec![title]))
         .tag(Tag::custom("alt", vec![format!("Custom NIP proposal: {}", title)]));
     for kind in related_kinds {
-        builder = builder.tag(Tag::custom(
-            "k",
-            vec![kind.to_string()],
-        ));
+        builder = builder.tag(Tag::custom("k", vec![kind.to_string()]));
+    }
+    if let Some(ref opts) = options {
+        builder = builder.tags(opts.to_nostr_tags());
     }
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
@@ -122,21 +195,11 @@ pub async fn publish_custom_nip_tracked(
     )
     .await
     .map_err(|e| format!("Failed to sign custom NIP: {}", e))?;
+    crate::stores::event_cache::ingest_event(&event);
     let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Custom NIP queued: {}", result.event_id);
-    Ok(result)
-}
-/// Publish a custom NIP as a kind 30817 addressable event
-pub async fn publish_custom_nip(
-    title: String,
-    content: String,
-    identifier: String,
-    related_kinds: Vec<u32>,
-) -> std::result::Result<String, String> {
-    publish_custom_nip_tracked(title, content, identifier, related_kinds)
-        .await
-        .map(|result| result.event_id)
+    Ok((result, event))
 }
 /// Generate an naddr for a custom NIP event
 pub fn generate_custom_nip_naddr(
@@ -187,33 +250,52 @@ pub async fn search_custom_nips(
         .kind(Kind::Custom(KIND_CUSTOM_NIP))
         .search(query)
         .limit(limit);
-    let results = fetch_events_aggregated(filter, timeout).await?;
-    if results.is_empty() {
-        log::info!("NIP-50 search returned empty, trying client-side filter");
-        let fallback_filter = Filter::new().kind(Kind::Custom(KIND_CUSTOM_NIP)).limit(200);
-        let all_events = fetch_events_aggregated(fallback_filter, timeout).await?;
+    let mut results = fetch_events_aggregated(filter.clone(), timeout)
+        .await
+        .unwrap_or_default();
+
+    // Also probe GOSSIP knowledge-base relays + client-side filter when NIP-50 is sparse.
+    if results.len() < 5 {
         let query_lower = query.to_lowercase();
-        return Ok(all_events
-            .into_iter()
-            .filter(|e| {
-                let content_matches =
-                    e.content.contains(query) || e.content.to_lowercase().contains(&query_lower);
-                let title_matches = e.tags.iter().any(|tag| {
-                    if tag.kind() == "title" {
-                        tag.content()
-                            .map(|title| {
-                                title.contains(query)
-                                    || title.to_lowercase().contains(&query_lower)
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    }
-                });
-                content_matches || title_matches
-            })
-            .take(limit)
-            .collect());
+        let fallback_events = fetch_custom_nips(200, None).await.unwrap_or_default();
+        for ev in fallback_events {
+            let content_matches = ev.content.to_lowercase().contains(&query_lower);
+            let title_matches = ev.tags.iter().any(|tag| {
+                tag.kind() == "title"
+                    && tag
+                        .content()
+                        .is_some_and(|t| t.to_lowercase().contains(&query_lower))
+            });
+            let d_matches = ev
+                .tags
+                .identifier()
+                .is_some_and(|d| d.to_lowercase().contains(&query_lower));
+            let kind_matches = ev.tags.iter().any(|tag| {
+                tag.kind() == "k"
+                    && tag
+                        .content()
+                        .is_some_and(|k| k.to_lowercase().contains(&query_lower))
+            });
+            if content_matches || title_matches || d_matches || kind_matches {
+                results.push(ev);
+            }
+        }
     }
-    Ok(results)
+
+    // Addressable dedup by (pubkey, d-tag) keeping newest revision.
+    let mut by_coord: HashMap<(PublicKey, String), nostr::event::Event> = HashMap::new();
+    for ev in results {
+        let d = ev.tags.identifier().unwrap_or_default().to_string();
+        let key = (ev.pubkey, d);
+        match by_coord.get(&key) {
+            Some(existing) if existing.created_at >= ev.created_at => {}
+            _ => {
+                by_coord.insert(key, ev);
+            }
+        }
+    }
+    let mut deduped: Vec<nostr::event::Event> = by_coord.into_values().collect();
+    deduped.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    deduped.truncate(limit);
+    Ok(deduped)
 }

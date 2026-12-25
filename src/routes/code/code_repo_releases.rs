@@ -1,29 +1,33 @@
-//! Repository Releases Page
+//! Repository Releases Page (NIP-82 Kind 30063 + Kind 3063 Assets)
 //!
-//! View and create releases for a repository.
-//! Follows patterns from code_repo_issues.rs.
-use crate::components::code::RepoTabNav;
-use crate::components::icons;
-use crate::routes::Route;
+//! View, create, edit, and delete NIP-82 software releases with Markdown notes,
+//! direct Blossom binary asset upload (auto SHA-256 + MIME + size), and `ConfirmModal` delete.
+use crate::components::code::{CodeAuthorRow, CodeMarkdownBody, CodeRepoShell};
+use crate::components::{icons, ConfirmModal};
+use crate::hooks::use_file_picker::{use_file_picker, FileSpec};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::services::git_hosting::fetch_repository;
 use crate::services::git_hosting::releases::{
-    delete_release, fetch_repo_releases, publish_release,
+    delete_release, fetch_repo_releases, publish_release_with_assets, ReleaseAssetInput,
 };
-use crate::stores::profiles::PROFILE_CACHE;
-use crate::stores::{auth_store, nostr_client};
-use crate::utils::format_relative_time_or;
+use crate::stores::{auth_store, blossom_store, nostr_client};
 use crate::utils::nip34::{decode_naddr, Release, Repository};
 use crate::utils::permissions;
-use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::EventId;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use crate::hooks::use_stale_guard::use_stale_guard;
-/// Repository releases page component
+
+const RELEASE_ASSET_SPEC: FileSpec = FileSpec {
+    accept: "*/*",
+    max_bytes: 100_000_000,
+};
+
 #[component]
 pub fn CodeRepoReleases(naddr: String) -> Element {
-    let mut releases = use_signal(Vec::new);
+    let mut releases = use_signal(Vec::<Release>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut show_new_form = use_signal(|| false);
@@ -31,6 +35,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
     let mut repo_error = use_signal(|| None::<String>);
     let mut fetch_trigger = use_signal(|| 0u32);
     let request_gen = use_stale_guard();
+
     use_effect(use_reactive(&naddr, move |n| {
         let _trigger = *fetch_trigger.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -44,8 +49,9 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
         loading.set(true);
         spawn(async move {
             let n_clone = n.clone();
-            let (repo_res, releases_res) =
-                futures::join!(fetch_repository(&n), fetch_repo_releases(&n_clone));
+            // Serialize `fetch_repository` first so repo-specific relays are cached
+            // before querying releases.
+            let repo_res = fetch_repository(&n).await;
             if request_gen.current() != captured_gen {
                 return;
             }
@@ -55,12 +61,15 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                     repo_error.set(None);
                 }
                 Err(e) => {
-                    repo_error.set(Some(format!("Failed to load repository: {}", e)));
+                    repo_error.set(Some(format!("Failed to load repository: {e}")));
                 }
+            }
+            let releases_res = fetch_repo_releases(&n_clone).await;
+            if request_gen.current() != captured_gen {
+                return;
             }
             match releases_res {
                 Ok(fetched) => {
-                    // Deduplicate by tag_name, keeping the newest release per tag
                     let mut by_tag: HashMap<String, Release> = HashMap::new();
                     for release in fetched {
                         by_tag
@@ -91,76 +100,78 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
             loading.set(false);
         });
     }));
+
     let auth = auth_store::AUTH_STATE.read();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
     let user_pubkey = auth.pubkey.clone().unwrap_or_default();
-    let is_authenticated = auth.is_authenticated;
-    let can_create_release = is_authenticated
+    let can_write = auth.is_authenticated && has_signer;
+    let is_owner = repo_data
+        .read()
+        .as_ref()
+        .is_some_and(|r| permissions::is_owner(&user_pubkey, r));
+    let can_create_release = can_write
         && repo_data
             .read()
             .as_ref()
-            .map(|r| permissions::is_owner(&user_pubkey, r))
-            .unwrap_or(false);
+            .is_some_and(|r| permissions::is_maintainer(&user_pubkey, r));
     let all_releases = releases.read();
+
+    let trailing = can_create_release.then(|| {
+        rsx! {
+            button {
+                r#type: "button",
+                class: "px-3 py-1.5 text-xs font-semibold bg-primary text-primary-foreground rounded-full hover:bg-primary/90 transition inline-flex items-center gap-1 cursor-pointer",
+                onclick: move |_| show_new_form.toggle(),
+                icons::PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                if *show_new_form.read() { "Close Form" } else { "New Release" }
+            }
+        }
+    });
+
+    let subtitle = if !*loading.read() {
+        Some(format!("{} release(s) · NIP-82", all_releases.len()))
+    } else {
+        None
+    };
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::AddressViewer {
-                                address: naddr.clone(),
-                            },
-                            class: "text-muted-foreground hover:text-foreground",
-                            aria_label: "Back to repository",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        div {
-                            h1 { class: "text-xl font-bold flex items-center gap-2",
-                                crate::components::icons::LayersIcon { class: "w-5 h-5".to_string() }
-                                "Releases"
-                            }
-                            p { class: "text-sm text-muted-foreground",
-                                if !*loading.read() {
-                                    "{all_releases.len()} releases"
-                                }
-                            }
-                        }
-                    }
-                    if can_create_release {
-                        button {
-                            r#type: "button",
-                            class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                            onclick: move |_| {
-                                let current = *show_new_form.read();
-                                show_new_form.set(!current);
-                            },
-                            crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
-                            "New Release"
-                        }
-                    }
-                }
-            }
-            RepoTabNav {
-                naddr: naddr.clone(),
-                active_tab: "releases".to_string(),
-            }
-            div { class: "p-4 space-y-6",
+        CodeRepoShell {
+            naddr: naddr.clone(),
+            title: "Releases".to_string(),
+            subtitle,
+            title_icon: Some(rsx! { icons::TagIcon { class: "w-4 h-4".to_string() } }),
+            active_tab: Some("releases".to_string()),
+            is_owner,
+            trailing,
+            max_width: "max-w-4xl".to_string(),
+
+            div { class: "space-y-5",
                 if let Some(err) = repo_error.read().as_ref() {
-                    div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
+                    div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive text-sm",
                         "{err}"
                     }
                 }
                 if *show_new_form.read() {
-                    NewReleaseForm {
+                    ReleaseEditorForm {
                         naddr: naddr.clone(),
-                        on_published: move |_| {
+                        existing: None,
+                        on_cancel: move |_| show_new_form.set(false),
+                        on_saved: move |_| {
                             show_new_form.set(false);
                             fetch_trigger.with_mut(|v| *v = v.wrapping_add(1));
                         },
                     }
                 }
                 if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center text-red-400 py-4", "{err}" }
+                    div { class: "nb-orb-surface rounded-2xl border border-destructive/30 p-8 text-center space-y-3",
+                        p { class: "text-sm text-destructive", "{err}" }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                            onclick: move |_| fetch_trigger.with_mut(|v| *v = v.wrapping_add(1)),
+                            "Retry"
+                        }
+                    }
                 } else if *loading.read() {
                     LoadingSkeleton {}
                 } else if all_releases.is_empty() {
@@ -177,7 +188,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                                         naddr: naddr.clone(),
                                         repo: repo_clone.clone(),
                                         user_pubkey: user_pubkey.clone(),
-                                        is_authenticated: is_authenticated,
+                                        can_write,
                                         on_mutated: move |_| {
                                             fetch_trigger.with_mut(|v| *v = v.wrapping_add(1));
                                         },
@@ -191,38 +202,36 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
         }
     }
 }
+
 #[component]
 fn ReleaseCard(
     release: Release,
     naddr: String,
     #[props(default = None)] repo: Option<Repository>,
     #[props(default = String::new())] user_pubkey: String,
-    #[props(default = false)] is_authenticated: bool,
+    #[props(default = false)] can_write: bool,
     on_mutated: EventHandler<()>,
 ) -> Element {
     let mut show_edit = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut delete_error = use_signal(|| None::<String>);
     let mut is_deleting = use_signal(|| false);
-    let author_profile = PROFILE_CACHE.read().peek(&release.pubkey).cloned();
-    let author_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&release.pubkey));
+
     let title = release
         .title
         .clone()
         .unwrap_or_else(|| release.tag_name.clone());
-    let can_edit = is_authenticated
-        && (user_pubkey == release.pubkey
+    let can_edit = can_write
+        && (user_pubkey.eq_ignore_ascii_case(&release.pubkey)
             || repo
                 .as_ref()
-                .is_some_and(|r| permissions::is_owner(&user_pubkey, r)));
+                .is_some_and(|r| permissions::is_maintainer(&user_pubkey, r)));
+
     if *show_edit.read() {
         return rsx! {
-            EditReleaseForm {
-                release: release.clone(),
+            ReleaseEditorForm {
                 naddr: naddr.clone(),
+                existing: Some(release.clone()),
                 on_cancel: move |_| show_edit.set(false),
                 on_saved: move |_| {
                     show_edit.set(false);
@@ -231,43 +240,43 @@ fn ReleaseCard(
             }
         };
     }
+
     let release_event_id = release.event_id.clone();
+
     rsx! {
-        div { class: "bg-card border border-border rounded-lg p-4",
+        div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-5 space-y-4",
             div { class: "flex items-start justify-between gap-3",
-                div { class: "flex-1 min-w-0",
-                    div { class: "flex items-center gap-2 mb-2",
-                        span { class: "px-2 py-0.5 text-xs font-mono rounded bg-green-500/10 text-green-500 border border-green-500/20",
+                div { class: "flex-1 min-w-0 space-y-2",
+                    div { class: "flex items-center gap-2 flex-wrap",
+                        span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-mono font-semibold rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20",
+                            icons::TagIcon { class: "w-3 h-3".to_string() }
                             "{release.tag_name}"
                         }
-                        h3 { class: "text-lg font-semibold truncate", "{title}" }
+                        h3 { class: "text-lg font-semibold text-foreground truncate", "{title}" }
                         if release.prerelease {
-                            span { class: "px-2 py-0.5 text-xs rounded bg-yellow-500/10 text-yellow-500 border border-yellow-500/20",
+                            span { class: "px-2 py-0.5 text-xs rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20",
                                 "Pre-release"
                             }
                         }
                     }
-                    if !release.description.is_empty() {
-                        p { class: "text-sm text-muted-foreground mb-3 line-clamp-3 whitespace-pre-wrap",
-                            "{release.description}"
-                        }
-                    }
-                    div { class: "flex items-center gap-2 text-xs text-muted-foreground",
-                        span { "{author_name}" }
-                        span { "released " {format_relative_time_or(release.created_at, "Unknown")} }
+                    CodeAuthorRow {
+                        pubkey: release.pubkey.clone(),
+                        timestamp: Some(release.created_at),
+                        show_wot_cue: true,
+                        prefix: Some("Released by".to_string()),
                     }
                 }
                 if can_edit {
                     div { class: "flex items-center gap-1 shrink-0",
                         button {
                             r#type: "button",
-                            class: "px-2 py-1 text-xs text-muted-foreground hover:text-foreground transition rounded hover:bg-accent",
+                            class: "px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground transition rounded-lg hover:bg-accent cursor-pointer",
                             onclick: move |_| show_edit.set(true),
                             "Edit"
                         }
                         button {
                             r#type: "button",
-                            class: "px-2 py-1 text-xs text-muted-foreground hover:text-destructive transition rounded hover:bg-destructive/10",
+                            class: "px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-destructive transition rounded-lg hover:bg-destructive/10 cursor-pointer",
                             onclick: move |_| {
                                 delete_error.set(None);
                                 show_delete_confirm.set(true);
@@ -277,312 +286,218 @@ fn ReleaseCard(
                     }
                 }
             }
-            if *show_delete_confirm.read() {
-                div { class: "mt-3 p-3 bg-destructive/10 border border-destructive/20 rounded-lg",
-                    p { class: "text-sm text-destructive mb-2", "Are you sure you want to delete this release?" }
-                    if let Some(err) = delete_error.read().as_ref() {
-                        p { class: "text-sm text-destructive mb-2", "{err}" }
+
+            if !release.description.trim().is_empty() {
+                div { class: "pt-1",
+                    CodeMarkdownBody { content: release.description.clone() }
+                }
+            }
+
+            if let Some(ref err) = *delete_error.read() {
+                p { class: "text-xs text-destructive", "{err}" }
+            }
+
+            // Structured NIP-82 assets + plain URL assets
+            if !release.structured_assets.is_empty() || !release.assets.is_empty() {
+                div { class: "pt-3 border-t border-border/60 space-y-2",
+                    p { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                        "Release Assets"
                     }
-                    div { class: "flex gap-2",
-                        button {
-                            r#type: "button",
-                            class: "px-3 py-1.5 text-xs bg-destructive text-destructive-foreground rounded-lg disabled:opacity-50",
-                            disabled: *is_deleting.read(),
-                            onclick: {
-                                let event_id_hex = release_event_id.clone();
-                                move |_| {
-                                    if *is_deleting.peek() { return; }
-                                    is_deleting.set(true);
-                                    delete_error.set(None);
-                                    let eid = event_id_hex.clone();
-                                    spawn(async move {
-                                        match EventId::from_hex(&eid) {
-                                            Ok(event_id) => {
-                                                match delete_release(event_id).await {
-                                                    Ok(_) => {
-                                                        show_delete_confirm.set(false);
-                                                        on_mutated.call(());
-                                                    }
-                                                    Err(e) => {
-                                                        delete_error.set(Some(e));
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                delete_error.set(Some(format!("Invalid event ID: {}", e)));
+                    div { class: "space-y-1.5",
+                        for asset in release.structured_assets.iter() {
+                            if is_valid_http_url(&asset.url) {
+                                a {
+                                    key: "{asset.event_id}",
+                                    href: "{asset.url}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "flex items-center justify-between gap-3 p-2.5 rounded-xl bg-muted/50 hover:bg-accent/70 border border-border/50 transition text-xs",
+                                    div { class: "flex items-center gap-2 min-w-0",
+                                        icons::DownloadIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                                        span { class: "font-medium text-foreground truncate",
+                                            {asset.filename.as_deref().unwrap_or(asset.url.as_str())}
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-2 text-muted-foreground font-mono shrink-0",
+                                        if let Some(sz) = asset.size {
+                                            span { "{format_bytes(sz)}" }
+                                        }
+                                        if let Some(ref hash) = asset.sha256 {
+                                            span {
+                                                title: "SHA-256: {hash}",
+                                                class: "hidden sm:inline px-1.5 py-0.5 rounded bg-muted text-[11px]",
+                                                "sha256:{hash.chars().take(10).collect::<String>()}…"
                                             }
                                         }
-                                        is_deleting.set(false);
-                                    });
+                                    }
                                 }
-                            },
-                            if *is_deleting.read() { "Deleting..." } else { "Delete" }
+                            }
                         }
-                        button {
-                            r#type: "button",
-                            class: "px-3 py-1.5 text-xs border border-border rounded-lg hover:bg-accent transition",
-                            onclick: move |_| {
-                                delete_error.set(None);
-                                show_delete_confirm.set(false);
-                            },
-                            "Cancel"
+                        for (i, asset_url) in release.assets.iter().enumerate() {
+                            if is_valid_http_url(asset_url)
+                                && !release.structured_assets.iter().any(|sa| &sa.url == asset_url)
+                            {
+                                a {
+                                    key: "url-{i}",
+                                    href: "{asset_url}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "flex items-center gap-2 p-2.5 rounded-xl bg-muted/40 hover:bg-accent/70 border border-border/40 transition text-xs text-primary",
+                                    icons::DownloadIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                    span { class: "truncate", "{asset_url}" }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if !release.assets.is_empty() {
-                div { class: "mt-3 pt-3 border-t border-border",
-                    p { class: "text-xs font-medium text-muted-foreground mb-2", "Assets" }
-                    div { class: "space-y-1",
-                        for (i, asset) in release.assets.iter().enumerate() {
-                            if is_valid_http_url(asset) {
-                            a {
-                                key: "{i}",
-                                href: "{asset}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "flex items-center gap-2 text-sm text-primary hover:underline",
-                                svg {
-                                    "aria-hidden": "true",
-                                    class: "w-3.5 h-3.5 shrink-0",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                    polyline { points: "7 10 12 15 17 10" }
-                                    line { x1: "12", y1: "15", x2: "12", y2: "3" }
+
+            if *show_delete_confirm.read() {
+                ConfirmModal {
+                    title: format!("Delete release {}?", release.tag_name),
+                    message: "This publishes a NIP-09 deletion request for this release event on Nostr relays.".to_string(),
+                    confirm_text: Some(if *is_deleting.read() { "Deleting…".to_string() } else { "Delete Release".to_string() }),
+                    cancel_text: Some("Cancel".to_string()),
+                    on_cancel: move |_| show_delete_confirm.set(false),
+                    on_confirm: {
+                        let event_id_hex = release_event_id.clone();
+                        move |_| {
+                            if *is_deleting.peek() {
+                                return;
+                            }
+                            is_deleting.set(true);
+                            delete_error.set(None);
+                            let eid = event_id_hex.clone();
+                            spawn(async move {
+                                match EventId::from_hex(&eid) {
+                                    Ok(event_id) => match delete_release(event_id).await {
+                                        Ok(_) => {
+                                            show_delete_confirm.set(false);
+                                            on_mutated.call(());
+                                        }
+                                        Err(e) => delete_error.set(Some(e)),
+                                    },
+                                    Err(e) => delete_error.set(Some(format!("Invalid event ID: {e}"))),
                                 }
-                                "{asset}"
-                            }
-                            }
+                                is_deleting.set(false);
+                            });
                         }
-                    }
+                    },
                 }
             }
         }
     }
 }
+
+/// Shared Create / Edit NIP-82 Release form with Blossom binary upload (auto SHA-256 + MIME + size).
 #[component]
-fn EditReleaseForm(
-    release: Release,
+fn ReleaseEditorForm(
     naddr: String,
+    existing: Option<Release>,
     on_cancel: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
-    let tag_name = release.tag_name.clone();
-    let mut title = use_signal(|| release.title.clone().unwrap_or_default());
-    let mut description = use_signal(|| release.description.clone());
-    let mut asset_urls = use_signal(|| {
-        let mut urls = release.assets.clone();
-        if urls.is_empty() {
-            urls.push(String::new());
-        }
-        urls
+    let is_edit = existing.is_some();
+    let mut tag_name = use_signal(|| existing.as_ref().map(|r| r.tag_name.clone()).unwrap_or_default());
+    let mut title = use_signal(|| {
+        existing
+            .as_ref()
+            .and_then(|r| r.title.clone())
+            .unwrap_or_default()
     });
-    let mut prerelease = use_signal(|| release.prerelease);
+    let mut description = use_signal(|| {
+        existing
+            .as_ref()
+            .map(|r| r.description.clone())
+            .unwrap_or_default()
+    });
+    let mut assets = use_signal(|| {
+        let mut initial = Vec::<ReleaseAssetInput>::new();
+        if let Some(ref rel) = existing {
+            for sa in &rel.structured_assets {
+                initial.push(ReleaseAssetInput {
+                    url: sa.url.clone(),
+                    sha256: sa.sha256.clone(),
+                    mime: sa.mime.clone(),
+                    size: sa.size,
+                    filename: sa.filename.clone(),
+                });
+            }
+            for u in &rel.assets {
+                if !initial.iter().any(|a| &a.url == u) {
+                    initial.push(ReleaseAssetInput {
+                        url: u.clone(),
+                        sha256: None,
+                        mime: None,
+                        size: None,
+                        filename: u.rsplit('/').next().map(str::to_string),
+                    });
+                }
+            }
+        }
+        initial
+    });
+    let mut manual_asset_url = use_signal(String::new);
+    let mut prerelease = use_signal(|| existing.as_ref().is_some_and(|r| r.prerelease));
+    let uploading_asset = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
-    let handle_submit = {
-        let naddr = naddr.clone();
-        let tag_name_for_submit = tag_name.clone();
-        move |_| {
-            if *is_publishing.peek() {
-                return;
-            }
-            let tag = tag_name_for_submit.clone();
-            let title_val = title.read().clone();
-            let desc = description.read().clone();
-            let assets = asset_urls.read().clone();
-            let is_pre = *prerelease.read();
-            let naddr = naddr.clone();
-            if tag.trim().is_empty() {
-                error_message.set(Some("Tag name is required".to_string()));
-                return;
-            }
-            if desc.trim().is_empty() {
-                error_message.set(Some("Description is required".to_string()));
-                return;
-            }
-            let non_empty_assets: Vec<String> = assets
-                .iter()
-                .filter(|a| !a.trim().is_empty())
-                .cloned()
-                .collect();
-            for url in &non_empty_assets {
-                if !is_valid_http_url(url) {
-                    error_message.set(Some(format!("Invalid asset URL: {}", url)));
-                    return;
-                }
-            }
-            is_publishing.set(true);
-            error_message.set(None);
-            spawn(async move {
-                let coord = match decode_naddr(&naddr) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        error_message.set(Some(format!("Invalid naddr: {}", e)));
-                        is_publishing.set(false);
-                        return;
-                    }
-                };
-                let title_opt = if title_val.is_empty() {
-                    None
+    let picker = use_file_picker();
+
+    let content_hash = use_memo(move || {
+        let tn = tag_name.read();
+        let t = title.read();
+        let d = description.read();
+        let a = assets
+            .read()
+            .iter()
+            .map(|x| x.url.as_str())
+            .collect::<Vec<_>>()
+            .join("\0");
+        let p = if *prerelease.read() { "1" } else { "0" };
+        calculate_multi_hash(&[&tn, &t, &d, &a, p])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
+    let handle_picked_asset = move |res: crate::hooks::use_file_picker::FilePicked| {
+        let mut uploading_asset = uploading_asset;
+        let mut error_message = error_message;
+        let mut assets = assets;
+        match res {
+            Ok(picked) => {
+                let filename = picked.name.clone();
+                let mime = if picked.mime_type.is_empty() {
+                    "application/octet-stream".to_string()
                 } else {
-                    Some(title_val.as_str())
+                    picked.mime_type.clone()
                 };
-                let asset_refs: Vec<&str> = non_empty_assets.iter().map(|a| a.as_str()).collect();
-                match publish_release(&coord, &tag, title_opt, &desc, &asset_refs, is_pre).await {
-                    Ok(_) => {
-                        on_saved.call(());
-                    }
-                    Err(e) => {
-                        error_message.set(Some(e));
-                    }
-                }
-                is_publishing.set(false);
-            });
-        }
-    };
-    rsx! {
-        div { class: "bg-card border border-primary/30 rounded-lg p-4 space-y-4",
-            h3 { class: "text-lg font-semibold", "Edit Release" }
-            if let Some(error) = error_message.read().as_ref() {
-                div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                    "{error}"
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Tag Name "
-                    span { class: "text-destructive", "*" }
-                }
-                input {
-                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm opacity-60 cursor-not-allowed",
-                    r#type: "text",
-                    placeholder: "v1.0.0",
-                    value: "{tag_name}",
-                    readonly: true,
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Title "
-                    span { class: "text-muted-foreground font-normal", "(optional)" }
-                }
-                input {
-                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm",
-                    r#type: "text",
-                    placeholder: "Release title",
-                    value: "{title}",
-                    oninput: move |e| title.set(e.value()),
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Description "
-                    span { class: "text-destructive", "*" }
-                }
-                textarea {
-                    class: "w-full h-32 px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm resize-y",
-                    placeholder: "Describe what's in this release...",
-                    value: "{description}",
-                    oninput: move |e| description.set(e.value()),
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Asset URLs "
-                    span { class: "text-muted-foreground font-normal", "(optional)" }
-                }
-                div { class: "space-y-2",
-                    for (i , _) in asset_urls.read().iter().enumerate() {
-                        div { key: "{i}", class: "flex gap-2",
-                            input {
-                                class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm",
-                                r#type: "url",
-                                placeholder: "https://example.com/asset.tar.gz",
-                                value: "{asset_urls.read()[i]}",
-                                oninput: move |e| {
-                                    let mut urls = asset_urls.read().clone();
-                                    urls[i] = e.value();
-                                    asset_urls.set(urls);
-                                },
-                            }
-                            button {
-                                class: "px-2 py-2 text-muted-foreground hover:text-destructive transition rounded hover:bg-destructive/10",
-                                r#type: "button",
-                                aria_label: "Remove asset URL",
-                                onclick: move |_| {
-                                    let mut urls = asset_urls.read().clone();
-                                    urls.remove(i);
-                                    if urls.is_empty() {
-                                        urls.push(String::new());
-                                    }
-                                    asset_urls.set(urls);
-                                },
-                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
-                            }
+                let size = picked.bytes.len() as u64;
+                let sha256 = hex::encode(Sha256::digest(&picked.bytes));
+                let data = picked.bytes;
+                uploading_asset.set(true);
+                error_message.set(None);
+                spawn(async move {
+                    match blossom_store::upload_file(data, mime.clone(), None).await {
+                        Ok(url) => {
+                            assets.write().push(ReleaseAssetInput {
+                                url,
+                                sha256: Some(sha256),
+                                mime: Some(mime),
+                                size: Some(size),
+                                filename: Some(filename),
+                            });
+                        }
+                        Err(e) => {
+                            error_message.set(Some(format!("Blossom upload failed: {e}")));
                         }
                     }
-                    button {
-                        r#type: "button",
-                        class: "text-sm text-primary hover:underline",
-                        onclick: move |_| {
-                            let mut urls = asset_urls.read().clone();
-                            urls.push(String::new());
-                            asset_urls.set(urls);
-                        },
-                        "+ Add asset URL"
-                    }
-                }
+                    uploading_asset.set(false);
+                });
             }
-            div { class: "flex items-center gap-2",
-                input {
-                    class: "rounded border-border",
-                    r#type: "checkbox",
-                    id: "edit-prerelease-{tag_name}",
-                    checked: *prerelease.read(),
-                    onchange: move |e| prerelease.set(e.checked()),
-                }
-                label { class: "text-sm", r#for: "edit-prerelease-{tag_name}", "This is a pre-release" }
-            }
-            div { class: "flex gap-2",
-                button {
-                    r#type: "button",
-                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                    disabled: *is_publishing.read(),
-                    onclick: handle_submit,
-                    if *is_publishing.read() {
-                        "Saving..."
-                    } else {
-                        "Save Changes"
-                    }
-                }
-                button {
-                    r#type: "button",
-                    class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                    onclick: move |_| on_cancel.call(()),
-                    "Cancel"
-                }
-            }
+            Err(e) => error_message.set(Some(e)),
         }
-    }
-}
-#[component]
-fn NewReleaseForm(naddr: String, on_published: EventHandler<()>) -> Element {
-    let mut tag_name = use_signal(String::new);
-    let mut title = use_signal(String::new);
-    let mut description = use_signal(String::new);
-    let mut asset_urls = use_signal(|| vec![String::new()]);
-    let mut prerelease = use_signal(|| false);
-    let mut is_publishing = use_signal(|| false);
-    let mut error_message = use_signal(|| None::<String>);
+    };
+
     let handle_submit = {
         let naddr = naddr.clone();
         move |_| {
@@ -590,204 +505,299 @@ fn NewReleaseForm(naddr: String, on_published: EventHandler<()>) -> Element {
                 return;
             }
             let tag = tag_name.read().trim().to_string();
-            let title_val = title.read().clone();
+            let title_val = title.read().trim().to_string();
             let desc = description.read().clone();
-            let assets = asset_urls.read().clone();
-            let is_pre = *prerelease.read();
-            let naddr = naddr.clone();
-            if tag.is_empty() {
-                error_message.set(Some("Tag name is required".to_string()));
-                return;
+            let mut asset_list = assets.read().clone();
+            let manual = manual_asset_url.read().trim().to_string();
+            if !manual.is_empty() {
+                if !is_valid_http_url(&manual) {
+                    error_message.set(Some(format!("Invalid asset URL: {manual}")));
+                    return;
+                }
+                asset_list.push(ReleaseAssetInput {
+                    url: manual.clone(),
+                    sha256: None,
+                    mime: None,
+                    size: None,
+                    filename: manual.rsplit('/').next().map(str::to_string),
+                });
             }
-            if desc.trim().is_empty() {
-                error_message.set(Some("Description is required".to_string()));
-                return;
-            }
-            let non_empty_assets: Vec<String> = assets
-                .iter()
-                .filter(|a| !a.trim().is_empty())
-                .cloned()
-                .collect();
-            for url in &non_empty_assets {
-                if !is_valid_http_url(url) {
-                    error_message.set(Some(format!("Invalid asset URL: {}", url)));
+            for item in &asset_list {
+                if !is_valid_http_url(&item.url) {
+                    error_message.set(Some(format!("Invalid asset URL: {}", item.url)));
                     return;
                 }
             }
+            if tag.is_empty() {
+                error_message.set(Some("Version / tag name is required".to_string()));
+                return;
+            }
+            if desc.trim().is_empty() {
+                error_message.set(Some("Release notes are required".to_string()));
+                return;
+            }
+            let is_pre = *prerelease.read();
+            let naddr = naddr.clone();
             is_publishing.set(true);
             error_message.set(None);
             spawn(async move {
                 let coord = match decode_naddr(&naddr) {
                     Ok(c) => c,
                     Err(e) => {
-                        error_message.set(Some(format!("Invalid naddr: {}", e)));
+                        error_message.set(Some(format!("Invalid naddr: {e}")));
                         is_publishing.set(false);
                         return;
                     }
                 };
-                let title_opt = if title_val.is_empty() {
-                    None
-                } else {
-                    Some(title_val.as_str())
-                };
-                let asset_refs: Vec<&str> = non_empty_assets.iter().map(|a| a.as_str()).collect();
-                match publish_release(&coord, &tag, title_opt, &desc, &asset_refs, is_pre).await {
+                let title_opt = (!title_val.is_empty()).then_some(title_val.as_str());
+                match publish_release_with_assets(
+                    &coord,
+                    &tag,
+                    title_opt,
+                    &desc,
+                    &asset_list,
+                    is_pre,
+                )
+                .await
+                {
                     Ok(_) => {
-                        tag_name.set(String::new());
-                        title.set(String::new());
-                        description.set(String::new());
-                        asset_urls.set(vec![String::new()]);
-                        prerelease.set(false);
-                        on_published.call(());
+                        unsaved.mark_saved(*content_hash.peek());
+                        on_saved.call(());
                     }
-                    Err(e) => {
-                        error_message.set(Some(e));
-                    }
+                    Err(e) => error_message.set(Some(e)),
                 }
                 is_publishing.set(false);
             });
         }
     };
+
     rsx! {
-        div { class: "bg-card border border-border rounded-lg p-4 space-y-4",
-            h3 { class: "text-lg font-semibold", "Create New Release" }
-            if let Some(error) = error_message.read().as_ref() {
-                div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
+        div { class: "rounded-2xl bg-card border border-primary/30 shadow-xs p-5 space-y-4",
+            div { class: "flex items-center justify-between gap-2",
+                h3 { class: "text-base font-semibold",
+                    if is_edit { "Edit Release (NIP-82)" } else { "Publish New Release (NIP-82)" }
+                }
+                span { class: "text-[11px] font-mono text-muted-foreground", "Kind 30063 + 3063" }
+            }
+
+            if let Some(ref error) = *error_message.read() {
+                div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive text-xs",
                     "{error}"
                 }
             }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Tag Name "
-                    span { class: "text-destructive", "*" }
+
+            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                div {
+                    label { class: "block text-xs font-medium mb-1.5",
+                        "Version / Tag Name "
+                        span { class: "text-destructive", "*" }
+                    }
+                    input {
+                        class: if is_edit {
+                            "w-full px-3 py-2 bg-muted border border-border rounded-xl text-sm font-mono opacity-70 cursor-not-allowed"
+                        } else {
+                            "w-full px-3 py-2 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50"
+                        },
+                        r#type: "text",
+                        placeholder: "v1.0.0",
+                        value: "{tag_name}",
+                        readonly: is_edit,
+                        oninput: move |e| tag_name.set(e.value()),
+                    }
                 }
-                input {
-                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm",
-                    r#type: "text",
-                    placeholder: "v1.0.0",
-                    value: "{tag_name}",
-                    oninput: move |e| tag_name.set(e.value()),
+                div {
+                    label { class: "block text-xs font-medium mb-1.5", "Title (optional)" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                        r#type: "text",
+                        placeholder: "Release headline",
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
+                    }
                 }
             }
+
             div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Title "
-                    span { class: "text-muted-foreground font-normal", "(optional)" }
-                }
-                input {
-                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm",
-                    r#type: "text",
-                    placeholder: "Release title",
-                    value: "{title}",
-                    oninput: move |e| title.set(e.value()),
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Description "
+                label { class: "block text-xs font-medium mb-1.5",
+                    "Release Notes (Markdown) "
                     span { class: "text-destructive", "*" }
                 }
                 textarea {
-                    class: "w-full h-32 px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm resize-y",
-                    placeholder: "Describe what's in this release...",
+                    class: "w-full h-32 px-3 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                    placeholder: "## What's Changed\n- Feature A\n- Bugfix B",
                     value: "{description}",
                     oninput: move |e| description.set(e.value()),
                 }
             }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Asset URLs "
-                    span { class: "text-muted-foreground font-normal", "(optional)" }
+
+            // Release assets (Blossom upload + manual URL)
+            div { class: "space-y-2.5",
+                div { class: "flex items-center justify-between gap-2 flex-wrap",
+                    label { class: "text-xs font-medium", "Release Assets (optional)" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition disabled:opacity-50 cursor-pointer",
+                        disabled: *uploading_asset.read(),
+                        onclick: move |_| {
+                            picker.pick(RELEASE_ASSET_SPEC, handle_picked_asset);
+                        },
+                        if *uploading_asset.read() {
+                            icons::SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                            "Uploading to Blossom…"
+                        } else {
+                            icons::UploadIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Upload Binary to Blossom"
+                        }
+                    }
+                    input {
+                        id: "{picker.input_id()}",
+                        class: "hidden",
+                        r#type: "file",
+                        accept: "*/*",
+                        onchange: move |_| {
+                            picker.take_input(RELEASE_ASSET_SPEC, handle_picked_asset);
+                            picker.clear();
+                        },
+                    }
                 }
-                div { class: "space-y-2",
-                    for (i , _) in asset_urls.read().iter().enumerate() {
-                        div { key: "{i}", class: "flex gap-2",
-                            input {
-                                class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg text-foreground placeholder:text-muted-foreground text-sm",
-                                r#type: "url",
-                                placeholder: "https://example.com/asset.tar.gz",
-                                value: "{asset_urls.read()[i]}",
-                                oninput: move |e| {
-                                    let mut urls = asset_urls.read().clone();
-                                    urls[i] = e.value();
-                                    asset_urls.set(urls);
-                                },
-                            }
-                            button {
-                                class: "px-2 py-2 text-muted-foreground hover:text-destructive transition rounded hover:bg-destructive/10",
-                                r#type: "button",
-                                aria_label: "Remove asset URL",
-                                onclick: move |_| {
-                                    let mut urls = asset_urls.read().clone();
-                                    urls.remove(i);
-                                    if urls.is_empty() {
-                                        urls.push(String::new());
+
+                if !assets.read().is_empty() {
+                    div { class: "space-y-1.5",
+                        for (idx, asset) in assets.read().iter().enumerate() {
+                            div {
+                                key: "{asset.url}-{idx}",
+                                class: "flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-muted/60 text-xs",
+                                div { class: "min-w-0 flex-1",
+                                    p { class: "font-medium truncate",
+                                        {asset.filename.as_deref().unwrap_or(asset.url.as_str())}
                                     }
-                                    asset_urls.set(urls);
-                                },
-                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
+                                    p { class: "text-muted-foreground font-mono text-[11px] truncate",
+                                        "{asset.url}"
+                                        if let Some(ref h) = asset.sha256 {
+                                            " · sha256:{h.chars().take(10).collect::<String>()}…"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-1 text-muted-foreground hover:text-destructive rounded cursor-pointer",
+                                    aria_label: "Remove asset",
+                                    onclick: move |_| {
+                                        assets.write().remove(idx);
+                                    },
+                                    icons::CloseIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
                             }
                         }
                     }
+                }
+
+                div { class: "flex gap-2",
+                    input {
+                        class: "flex-1 px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                        r#type: "url",
+                        placeholder: "Or paste asset URL (https://...)",
+                        value: "{manual_asset_url}",
+                        oninput: move |e| manual_asset_url.set(e.value()),
+                    }
                     button {
                         r#type: "button",
-                        class: "text-sm text-primary hover:underline",
+                        class: "px-3 py-2 text-xs font-medium rounded-xl border border-border hover:bg-accent transition disabled:opacity-50 cursor-pointer",
+                        disabled: manual_asset_url.read().trim().is_empty(),
                         onclick: move |_| {
-                            let mut urls = asset_urls.read().clone();
-                            urls.push(String::new());
-                            asset_urls.set(urls);
+                            let url = manual_asset_url.read().trim().to_string();
+                            if !is_valid_http_url(&url) {
+                                error_message.set(Some(format!("Invalid asset URL: {url}")));
+                                return;
+                            }
+                            error_message.set(None);
+                            assets.write().push(ReleaseAssetInput {
+                                filename: url.rsplit('/').next().map(str::to_string),
+                                url,
+                                sha256: None,
+                                mime: None,
+                                size: None,
+                            });
+                            manual_asset_url.set(String::new());
                         },
-                        "+ Add asset URL"
+                        "Add URL"
                     }
                 }
             }
-            div { class: "flex items-center gap-2",
+
+            label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
                 input {
-                    class: "rounded border-border",
+                    class: "rounded border-border accent-primary",
                     r#type: "checkbox",
-                    id: "prerelease",
                     checked: *prerelease.read(),
                     onchange: move |e| prerelease.set(e.checked()),
                 }
-                label { class: "text-sm", r#for: "prerelease", "This is a pre-release" }
+                "Mark as pre-release"
             }
-            button {
-                r#type: "button",
-                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                disabled: *is_publishing.read(),
-                onclick: handle_submit,
-                if *is_publishing.read() {
-                    "Publishing..."
-                } else {
-                    "Publish Release"
+
+            div { class: "flex items-center gap-2 pt-1",
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 text-xs font-semibold bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
+                    disabled: *is_publishing.read() || *uploading_asset.read(),
+                    onclick: handle_submit,
+                    if *is_publishing.read() {
+                        "Publishing…"
+                    } else if is_edit {
+                        "Save Changes"
+                    } else {
+                        "Publish Release"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 text-xs font-medium border border-border rounded-xl hover:bg-accent transition cursor-pointer",
+                    onclick: move |_| on_cancel.call(()),
+                    "Cancel"
                 }
             }
         }
     }
 }
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[component]
 fn EmptyReleases() -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                crate::components::icons::LayersIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+        div { class: "nb-orb-surface rounded-2xl border border-border/60 text-center py-12 space-y-3",
+            div { class: "w-14 h-14 mx-auto rounded-full bg-muted flex items-center justify-center",
+                icons::TagIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
             }
-            h3 { class: "font-semibold text-lg mb-2", "No Releases" }
-            p { class: "text-muted-foreground text-sm", "This repository has no releases yet." }
+            h3 { class: "font-semibold text-base", "No Releases Yet" }
+            p { class: "text-muted-foreground text-sm", "Publish a NIP-82 software release with changelog notes and Blossom binary assets." }
         }
     }
 }
+
 #[component]
 fn LoadingSkeleton() -> Element {
     rsx! {
         div { class: "space-y-4 animate-pulse",
-            for i in 0..2 {
-                div { key: "{i}", class: "p-4 border border-border rounded-lg",
-                    div { class: "flex items-center gap-2 mb-3",
-                        div { class: "h-5 bg-muted rounded w-16" }
-                        div { class: "h-5 bg-muted rounded w-1/3" }
+            for i in 0..3 {
+                div {
+                    key: "{i}",
+                    class: "rounded-2xl bg-card border border-border/60 p-5 space-y-3",
+                    div { class: "flex items-center gap-2",
+                        div { class: "h-5 bg-muted rounded-full w-16" }
+                        div { class: "h-5 bg-muted rounded w-48" }
                     }
-                    div { class: "h-3 bg-muted rounded w-2/3 mb-2" }
+                    div { class: "h-4 bg-muted rounded w-3/4" }
                     div { class: "h-3 bg-muted rounded w-1/3" }
                 }
             }

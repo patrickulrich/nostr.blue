@@ -10,8 +10,7 @@
 //! still flows through plain URL strings.
 
 use std::collections::HashMap;
-
-use dioxus::prelude::*;
+use std::sync::{LazyLock, Mutex};
 
 use crate::utils::parsing::content_parser::extract_content_urls;
 
@@ -27,49 +26,35 @@ pub struct ImetaAttachment {
     pub mime_type: Option<String>,
     /// SHA-256 of the media bytes (`x` field).
     pub sha256: Option<String>,
+    /// SHA-256 of the original pre-transform file (`ox` field).
+    pub original_sha256: Option<String>,
     /// Size in bytes.
     pub size: Option<u64>,
     /// Pixel (width, height) (`dim` field, `"WxH"`).
     pub dim: Option<(u32, u32)>,
+    /// Media duration in seconds (`duration` field, NIP-71).
+    pub duration: Option<f64>,
+    /// Cover / poster thumbnail URL (`image` field, NIP-71).
+    pub image: Option<String>,
     pub blurhash: Option<String>,
+    /// Compact base64 ThumbHash placeholder (`thumbhash` field).
+    pub thumbhash: Option<String>,
     pub alt: Option<String>,
     /// Server-provided BUD-08 `nip94` descriptor fields (authoritative;
     /// keys not covered above — e.g. `magnet`, `i` — are passed through).
     pub nip94: Vec<(String, String)>,
 }
 
-impl From<crate::stores::media::blossom_store::UploadedMediaMeta> for ImetaAttachment {
-    fn from(meta: crate::stores::media::blossom_store::UploadedMediaMeta) -> Self {
-        Self {
-            url: meta.url,
-            mime_type: Some(meta.mime_type),
-            sha256: Some(meta.sha256),
-            size: Some(meta.size),
-            dim: meta.dim,
-            blurhash: None,
-            alt: None,
-            nip94: meta
-                .nip94
-                .into_iter()
-                .filter_map(|kv| match kv.as_slice() {
-                    [k, v, ..] => Some((k.clone(), v.clone())),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-}
-
 /// Pending attachments keyed by URL.
-static IMETA_ATTACHMENTS: GlobalSignal<HashMap<String, ImetaAttachment>> =
-    Signal::global(HashMap::new);
+static IMETA_ATTACHMENTS: LazyLock<Mutex<HashMap<String, ImetaAttachment>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Register (or replace) the metadata for one attachment URL.
 pub fn register_attachment(attachment: ImetaAttachment) {
     if attachment.url.is_empty() {
         return;
     }
-    let mut map = IMETA_ATTACHMENTS.write();
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() >= MAX_ENTRIES && !map.contains_key(&attachment.url) {
         // Drop the oldest entry (HashMap order is unspecified but stable
         // enough for a cache; the cap only guards unbounded growth).
@@ -80,18 +65,122 @@ pub fn register_attachment(attachment: ImetaAttachment) {
     map.insert(attachment.url.clone(), attachment);
 }
 
-/// Drop all pending attachments.
-///
-/// NOT used by composer resets: the registry is process-global and shared
-/// by every coexisting composer (note/reply/edit/topic/community), so a
-/// blanket clear from one composer would wipe another's pending
-/// attachments — composers use [`clear_attachments_except`] instead.
-/// Kept as a hard reset helper (logout, panic recovery); no production
-/// caller remains, hence the allow.
-#[allow(dead_code)]
-pub fn clear_attachments() {
-    IMETA_ATTACHMENTS.write().clear();
+/// Update (or record) the NIP-92 `alt` description for an attached media URL.
+pub fn set_alt_text(url: &str, alt: Option<String>) {
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let cleaned = alt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(url) {
+        entry.alt = cleaned;
+    } else if cleaned.is_some() {
+        if map.len() >= MAX_ENTRIES
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            url.to_string(),
+            ImetaAttachment {
+                url: url.to_string(),
+                alt: cleaned,
+                ..Default::default()
+            },
+        );
+    }
 }
+
+/// Read the currently registered `alt` description for `url`, if any.
+pub fn get_alt_text(url: &str) -> Option<String> {
+    IMETA_ATTACHMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(url.trim())
+        .and_then(|entry| entry.alt.clone())
+}
+
+/// Peek a cloned copy of the registered [`ImetaAttachment`] for `url`, if any.
+pub fn peek_attachment(url: &str) -> Option<ImetaAttachment> {
+    IMETA_ATTACHMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(url.trim())
+        .cloned()
+}
+
+/// Merge client-extracted video metadata (`dim`, `duration`, `image`, `blurhash`,
+/// `thumbhash`) into the pending `imeta` attachment for `url`, creating an entry
+/// if none exists yet. Preserves existing upload fields (`sha256`, `size`, `m`,
+/// `nip94`) and only updates fields passed as `Some(...)`.
+pub fn update_video_metadata(
+    url: &str,
+    dim: Option<(u32, u32)>,
+    duration: Option<f64>,
+    image: Option<String>,
+    blurhash: Option<String>,
+    thumbhash: Option<String>,
+) {
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let clean_image = image
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_duration = duration.filter(|d| d.is_finite() && *d > 0.0);
+    let clean_bh = blurhash
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_th = thumbhash
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(url) && map.len() >= MAX_ENTRIES
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
+    }
+    let entry = map
+        .entry(url.to_string())
+        .or_insert_with(|| ImetaAttachment {
+            url: url.to_string(),
+            ..Default::default()
+        });
+    if let Some(d) = dim {
+        entry.dim = Some(d);
+    }
+    if let Some(dur) = clean_duration {
+        entry.duration = Some(dur);
+    }
+    if let Some(img) = clean_image {
+        entry.image = Some(img);
+    }
+    if let Some(bh) = clean_bh {
+        entry.blurhash = Some(bh);
+    }
+    if let Some(th) = clean_th {
+        entry.thumbhash = Some(th);
+    }
+}
+
+fn format_imeta_duration(secs: f64) -> Option<String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let rounded = (secs * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-6 {
+        Some(format!("{}", rounded as u64))
+    } else {
+        let s = format!("{rounded:.2}");
+        Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    }
+}
+
 
 /// Remove the pending attachments that belong to `content`, keeping every
 /// other entry.
@@ -105,7 +194,8 @@ pub fn clear_attachments() {
 pub fn clear_attachments_except(content: &str) {
     let tokens = extract_content_urls(content);
     IMETA_ATTACHMENTS
-        .write()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .retain(|url, _| !tokens.iter().any(|token| token == url));
 }
 
@@ -131,6 +221,7 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
     };
     push("m", attachment.mime_type.clone());
     push("x", attachment.sha256.clone());
+    push("ox", attachment.original_sha256.clone());
     push(
         "size",
         attachment.size.map(|s| s.to_string()),
@@ -141,7 +232,13 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
             .dim
             .map(|(w, h)| format!("{w}x{h}")),
     );
+    push(
+        "duration",
+        attachment.duration.and_then(format_imeta_duration),
+    );
+    push("image", attachment.image.clone());
     push("blurhash", attachment.blurhash.clone());
+    push("thumbhash", attachment.thumbhash.clone());
     push("alt", attachment.alt.clone());
     // Any server-provided field we did not cover (magnet, i, fallback…).
     for (key, value) in &attachment.nip94 {
@@ -165,7 +262,8 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
 /// the registry once the event is safely enqueued.
 pub fn peek_imeta_fields_for(url: &str) -> Option<Vec<String>> {
     IMETA_ATTACHMENTS
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(url)
         .and_then(build_imeta_tag)
 }
@@ -179,25 +277,22 @@ pub fn peek_imeta_fields_for(url: &str) -> Option<Vec<String>> {
 /// registered for a later publish.
 pub fn take_imeta_tags_for(content: &str) -> Vec<Vec<String>> {
     let tokens = extract_content_urls(content);
-    let map = IMETA_ATTACHMENTS.read();
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
     let used: Vec<String> = map
         .keys()
         .filter(|url| tokens.iter().any(|token| token == url.as_str()))
         .cloned()
         .collect();
-    drop(map);
     if used.is_empty() {
         return Vec::new();
     }
     let mut tags = Vec::with_capacity(used.len());
-    let mut map = IMETA_ATTACHMENTS.write();
     for url in used {
-        if let Some(attachment) = map.remove(&url) {
-            if let Some(mut tag) = build_imeta_tag(&attachment) {
+        if let Some(attachment) = map.remove(&url)
+            && let Some(mut tag) = build_imeta_tag(&attachment) {
                 tag.insert(0, "imeta".to_string());
                 tags.push(tag);
             }
-        }
     }
     tags
 }
@@ -219,9 +314,13 @@ mod tests {
             url: url.to_string(),
             mime_type: Some("image/png".to_string()),
             sha256: Some("ab".repeat(32)),
+            original_sha256: None,
             size: Some(1234),
             dim: Some((800, 600)),
+            duration: None,
+            image: None,
             blurhash: None,
+            thumbhash: None,
             alt: Some("A scenic photo overlooking the coast".to_string()),
             nip94: Vec::new(),
         }
@@ -274,12 +373,10 @@ mod tests {
         );
     }
 
-    // --- Registry (GlobalSignal) tests --------------------------------
+    // --- Registry tests ------------------------------------------------
     //
-    // The registry is process-global: GlobalSignal access needs a Dioxus
-    // runtime on the thread (same pattern as `stores/deflock_store.rs`),
-    // and the registry tests serialize on a mutex so parallel test threads
-    // don't wipe each other's fixtures.
+    // The registry is process-global; serialize mutating tests on a mutex so
+    // parallel test threads don't wipe each other's fixtures.
 
     /// Serializes registry-mutating tests (the harness runs tests on
     /// parallel threads; `IMETA_ATTACHMENTS` is shared per-process).
@@ -287,8 +384,6 @@ mod tests {
 
     #[test]
     fn take_imeta_tags_for_consumes_exact_token_matches() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let url = "https://imeta-take.example/a.png";
@@ -305,8 +400,6 @@ mod tests {
 
     #[test]
     fn take_imeta_tags_for_rejects_substring_matches() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let url = "https://imeta-substring.example/a.png";
@@ -331,8 +424,6 @@ mod tests {
 
     #[test]
     fn clear_attachments_except_spares_other_composers_entries() {
-        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
         let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // Two coexisting composers: this one references `mine`, another
@@ -344,7 +435,7 @@ mod tests {
 
         clear_attachments_except(&format!("posting {mine}"));
 
-        let map = IMETA_ATTACHMENTS.read();
+        let map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             !map.contains_key(mine),
             "entry referenced by the cleared content is removed"
@@ -353,5 +444,62 @@ mod tests {
             map.contains_key(other),
             "entry belonging to another composer's content must survive"
         );
+    }
+
+    #[test]
+    fn set_and_get_alt_text_updates_existing_or_creates_entry() {
+        let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let existing = "https://imeta-alt.example/existing.png";
+        register_attachment(test_attachment(existing));
+        set_alt_text(existing, Some("  Sunset over mountain ridge  ".to_string()));
+        assert_eq!(
+            get_alt_text(existing).as_deref(),
+            Some("Sunset over mountain ridge")
+        );
+
+        // Clearing alt sets it to None without dropping the rest of the entry.
+        set_alt_text(existing, Some("   ".to_string()));
+        assert_eq!(get_alt_text(existing), None);
+        let tags = take_imeta_tags_for(existing);
+        assert_eq!(tags.len(), 1);
+        assert!(!tags[0].iter().any(|f| f.starts_with("alt ")));
+
+        // Setting alt on an unregistered URL creates an imeta entry with alt.
+        let pasted = "https://imeta-alt.example/pasted.jpg";
+        set_alt_text(pasted, Some("Pasted chart".to_string()));
+        assert_eq!(get_alt_text(pasted).as_deref(), Some("Pasted chart"));
+        let pasted_tags = take_imeta_tags_for(pasted);
+        assert_eq!(pasted_tags.len(), 1);
+        assert!(pasted_tags[0].contains(&"alt Pasted chart".to_string()));
+    }
+
+    #[test]
+    fn update_video_metadata_merges_fields_into_imeta() {
+        let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let url = "https://imeta-video.example/clip.mp4";
+        register_attachment(ImetaAttachment {
+            url: url.to_string(),
+            mime_type: Some("video/mp4".to_string()),
+            sha256: Some("cd".repeat(32)),
+            size: Some(987654),
+            ..Default::default()
+        });
+        update_video_metadata(
+            url,
+            Some((1080, 1920)),
+            Some(14.5),
+            Some("https://imeta-video.example/poster.jpg".to_string()),
+            Some("LEHV6nWB2yk8".to_string()),
+            Some("1QcSHQRnh493".to_string()),
+        );
+        let fields = peek_imeta_fields_for(url).expect("imeta fields");
+        assert!(fields.contains(&"m video/mp4".to_string()));
+        assert!(fields.contains(&"dim 1080x1920".to_string()));
+        assert!(fields.contains(&"duration 14.5".to_string()));
+        assert!(fields.contains(&"image https://imeta-video.example/poster.jpg".to_string()));
+        assert!(fields.contains(&"blurhash LEHV6nWB2yk8".to_string()));
+        assert!(fields.contains(&"thumbhash 1QcSHQRnh493".to_string()));
+        clear_attachments_except(url);
     }
 }

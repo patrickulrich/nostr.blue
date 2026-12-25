@@ -1,23 +1,60 @@
+use super::catalog::SettingsCategory;
+use super::shell::SettingsShell;
+use crate::components::icons::{AlertTriangleIcon, EyeOffIcon, TagIcon, TrashIcon};
+use crate::components::{
+    SettingsCountBadge, SettingsNavRow, SettingsSectionCard, SettingsTone,
+};
 use crate::hooks::{use_nostr_resource, NostrResourceState};
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
+use nostr_sdk::prelude::{EventId, Filter};
+use std::collections::HashMap;
+
+#[derive(Clone, PartialEq)]
+struct MutedPostsData {
+    ids: Vec<String>,
+    snippets: HashMap<String, String>,
+}
 
 #[component]
 pub fn SettingsMuted() -> Element {
-    let muted_posts = use_nostr_resource(move || {
-        async move {
-            nostr_client::get_muted_posts()
-                .await
-                .map_err(|e| format!("Failed to load muted posts: {}", e))
+    let muted_posts = use_nostr_resource(move || async move {
+        let ids = nostr_client::get_muted_posts()
+            .await
+            .map_err(|e| format!("Failed to load muted posts: {}", e))?;
+        let mut snippets = HashMap::new();
+        let parsed_ids: Vec<EventId> = ids
+            .iter()
+            .filter_map(|id| EventId::from_hex(id).ok())
+            .collect();
+        if !parsed_ids.is_empty()
+            && let Ok(events) = nostr_client::query_db(
+                Filter::new().ids(parsed_ids).limit(200),
+            )
+            .await
+        {
+            for ev in events {
+                let text: String = ev
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    snippets.insert(ev.id.to_hex(), text);
+                }
+            }
         }
+        Ok(MutedPostsData { ids, snippets })
     });
     let mut muted_list = use_signal(Vec::<String>::new);
+    let mut post_snippets = use_signal(HashMap::<String, String>::new);
     {
         let state = muted_posts.state();
         use_effect(move || {
             if let NostrResourceState::Loaded(data) = &*state.read() {
-                muted_list.set(data.clone());
+                muted_list.set(data.ids.clone());
+                post_snippets.set(data.snippets.clone());
             }
         });
     }
@@ -37,12 +74,11 @@ pub fn SettingsMuted() -> Element {
             }
         });
     };
-    let muted_words = use_nostr_resource(move || {
-        async move {
-            nostr_client::get_muted_words()
-                .await
-                .map_err(|e| format!("Failed to load muted words: {}", e))
-        }
+
+    let muted_words = use_nostr_resource(move || async move {
+        nostr_client::get_muted_words()
+            .await
+            .map_err(|e| format!("Failed to load muted words: {}", e))
     });
     let mut words_list = use_signal(Vec::<String>::new);
     {
@@ -92,177 +128,181 @@ pub fn SettingsMuted() -> Element {
             }
         });
     };
+
+    let words_count = words_list.read().len();
+    let posts_count = muted_list.read().len();
+
     rsx! {
-        div { class: "max-w-2xl mx-auto px-4 py-6",
-            div { class: "mb-6",
-                Link {
-                    to: Route::Settings {},
-                    class: "text-sm text-primary hover:underline mb-4 inline-block",
-                    "\u{2190} Back to Settings"
-                }
-                h1 { class: "text-2xl font-bold", "Muted Content" }
-                p { class: "text-muted-foreground mt-2", "Manage muted posts, blocked users, and filtered words" }
-            }
-            // Muted Posts Section
-            div { class: "bg-background border border-border rounded-lg shadow-xs mb-6",
-                div { class: "px-4 py-3 border-b border-border",
-                    h2 { class: "text-lg font-semibold", "Muted Posts" }
-                }
-                match &*muted_posts.state().read() {
+        SettingsShell {
+            active_category: SettingsCategory::TrustSafety,
+            page_title: "Muted Content".to_string(),
+            page_subtitle: Some("Hidden words, muted threads, and subscribed mute sets".to_string()),
+            back_to: Some(Route::SettingsSafety {}),
+
+            // 1. Muted Words
+            SettingsSectionCard {
+                title: "Hidden Words & Phrases".to_string(),
+                description: Some("Notes and notifications containing these case-insensitive words are hidden automatically across feeds and OS alerts.".to_string()),
+                protocol_tag: Some("NIP-51 · Kind 10000".to_string()),
+                icon: Some(rsx! { TagIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Amber,
+                header_action: (words_count > 0).then(|| rsx! {
+                    SettingsCountBadge { count: words_count }
+                }),
+
+                match &*muted_words.state().read() {
                     NostrResourceState::Initializing | NostrResourceState::Loading => rsx! {
-                        div { class: "p-8 text-center",
-                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto mb-4" }
-                            p { class: "text-muted-foreground", "Loading muted posts..." }
+                        div { class: "py-8 text-center space-y-2.5",
+                            div { class: "animate-spin rounded-full h-6 w-6 border-2 border-blue-500 border-t-transparent mx-auto" }
+                            p { class: "text-xs text-muted-foreground", "Loading muted words..." }
                         }
                     },
                     NostrResourceState::AuthRequired => rsx! {
-                        div { class: "p-8 text-center",
-                            p { class: "text-muted-foreground", "Sign in required" }
+                        div { class: "py-8 text-center",
+                            p { class: "text-sm text-muted-foreground", "Sign in to manage muted words." }
                         }
                     },
                     NostrResourceState::Error(e) => rsx! {
-                        div { class: "p-8",
-                            div { class: "bg-red-500/10 border border-red-500/20 rounded-lg p-4 text-red-600",
-                                "{e}"
-                            }
-                        }
-                    },
-                    NostrResourceState::Loaded(_) if muted_list.read().is_empty() => rsx! {
-                        div { class: "p-8 text-center",
-                            h3 { class: "text-lg font-semibold mb-2", "No muted posts" }
-                            p { class: "text-muted-foreground",
-                                "Posts you mute or report will appear here"
-                            }
+                        div { class: "p-3.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{e}" }
                         }
                     },
                     NostrResourceState::Loaded(_) => rsx! {
-                        div { class: "divide-y divide-border",
-                            for event_id in muted_list.read().iter() {
-                                div {
-                                    key: "{event_id}",
-                                    class: "p-4 flex items-center justify-between hover:bg-accent/50 transition",
-                                    div { class: "flex-1 min-w-0",
-                                        Link {
-                                            to: Route::AddressViewer {
-                                                address: crate::utils::nips::nip19_urls::note_route_id(event_id, None),
-                                            },
-                                            class: "font-mono text-sm text-muted-foreground hover:text-foreground hover:underline truncate block",
-                                            if event_id.len() > 40 {
-                                                "{&event_id[..16]}...{&event_id[event_id.len()-16..]}"
-                                            } else {
-                                                "{event_id}"
+                        div { class: "flex gap-2",
+                            input {
+                                r#type: "text",
+                                class: "flex-1 px-3 py-2 rounded-xl bg-background border border-border text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                                placeholder: "Add a word or phrase to hide...",
+                                value: "{new_word}",
+                                oninput: move |e: Event<FormData>| new_word.set(e.value()),
+                                onkeydown: move |e: KeyboardEvent| {
+                                    if e.key() == Key::Enter {
+                                        e.prevent_default();
+                                        handle_add_word();
+                                    }
+                                },
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition whitespace-nowrap cursor-pointer",
+                                onclick: move |_| handle_add_word(),
+                                "Add"
+                            }
+                        }
+
+                        if words_list.read().is_empty() {
+                            div { class: "py-6 text-center text-xs text-muted-foreground",
+                                "No hidden words yet. Add words or phrases above to filter them from feeds and notifications."
+                            }
+                        } else {
+                            div { class: "flex flex-wrap gap-2 pt-1",
+                                for word in words_list.read().iter() {
+                                    {
+                                        let w_rm = word.clone();
+                                        rsx! {
+                                            div {
+                                                key: "{word}",
+                                                class: "inline-flex items-center gap-1.5 pl-3 pr-2 py-1.5 rounded-full bg-muted/60 border border-border/70 text-xs font-medium text-foreground",
+                                                span { "{word}" }
+                                                button {
+                                                    r#type: "button",
+                                                    title: "Remove muted word",
+                                                    class: "p-0.5 rounded-full text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| handle_remove_word(w_rm.clone()),
+                                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                     }
-                                    button {
-                                        class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition",
-                                        onclick: {
-                                            let eid = event_id.clone();
-                                            move |_| handle_unmute(eid.clone())
-                                        },
-                                        "Unmute"
-                                    }
                                 }
-                            }
-                        }
-                        div { class: "p-4 bg-accent/30 text-sm text-muted-foreground text-center border-t border-border",
-                            {
-                                let count = muted_list.read().len();
-                                let word = if count == 1 { "post" } else { "posts" };
-                                format!("{} muted {}", count, word)
                             }
                         }
                     },
                 }
             }
-            // Muted Words Section
-            div { class: "bg-background border border-border rounded-lg shadow-xs",
-                div { class: "px-4 py-3 border-b border-border",
-                    h2 { class: "text-lg font-semibold", "Muted Words" }
-                    p { class: "text-sm text-muted-foreground mt-1",
-                        "Posts containing these words will be hidden from your feed"
-                    }
-                }
-                match &*muted_words.state().read() {
+
+            // 2. Muted Posts / Threads
+            SettingsSectionCard {
+                title: "Muted Posts & Threads".to_string(),
+                description: Some("Muted notes and replies to those threads are hidden from your feeds and notifications.".to_string()),
+                icon: Some(rsx! { EyeOffIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Neutral,
+                header_action: (posts_count > 0).then(|| rsx! {
+                    SettingsCountBadge { count: posts_count }
+                }),
+
+                match &*muted_posts.state().read() {
                     NostrResourceState::Initializing | NostrResourceState::Loading => rsx! {
-                        div { class: "p-8 text-center",
-                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto mb-4" }
-                            p { class: "text-muted-foreground", "Loading muted words..." }
+                        div { class: "py-8 text-center space-y-2.5",
+                            div { class: "animate-spin rounded-full h-6 w-6 border-2 border-blue-500 border-t-transparent mx-auto" }
+                            p { class: "text-xs text-muted-foreground", "Loading muted posts..." }
                         }
                     },
                     NostrResourceState::AuthRequired => rsx! {
-                        div { class: "p-8 text-center",
-                            p { class: "text-muted-foreground", "Sign in required" }
+                        div { class: "py-8 text-center",
+                            p { class: "text-sm text-muted-foreground", "Sign in to manage muted posts." }
                         }
                     },
                     NostrResourceState::Error(e) => rsx! {
-                        div { class: "p-8",
-                            div { class: "bg-red-500/10 border border-red-500/20 rounded-lg p-4 text-red-600",
-                                "{e}"
-                            }
+                        div { class: "p-3.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{e}" }
+                        }
+                    },
+                    NostrResourceState::Loaded(_) if muted_list.read().is_empty() => rsx! {
+                        div { class: "py-6 text-center text-xs text-muted-foreground",
+                            "No muted posts. Posts you mute or report from the note menu will appear here."
                         }
                     },
                     NostrResourceState::Loaded(_) => rsx! {
-                        // Add word input
-                        div { class: "p-4 border-b border-border",
-                            div { class: "flex gap-2",
-                                input {
-                                    r#type: "text",
-                                    class: "flex-1 px-3 py-2 bg-muted border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "Add a word or phrase to mute...",
-                                    value: "{new_word}",
-                                    oninput: move |e: Event<FormData>| {
-                                        new_word.set(e.value());
-                                    },
-                                    onkeydown: move |e: KeyboardEvent| {
-                                        if e.key() == Key::Enter {
-                                            e.prevent_default();
-                                            handle_add_word();
-                                        }
-                                    },
-                                }
-                                button {
-                                    class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition whitespace-nowrap",
-                                    onclick: move |_| handle_add_word(),
-                                    "Add"
-                                }
-                            }
-                        }
-                        if words_list.read().is_empty() {
-                            div { class: "p-8 text-center",
-                                h3 { class: "text-lg font-semibold mb-2", "No muted words" }
-                                p { class: "text-muted-foreground",
-                                    "Add words to filter from your feed"
-                                }
-                            }
-                        } else {
-                            div { class: "divide-y divide-border",
-                                for word in words_list.read().iter() {
-                                    div {
-                                        key: "{word}",
-                                        class: "p-4 flex items-center justify-between hover:bg-accent/50 transition",
-                                        span { class: "text-sm font-medium", "{word}" }
-                                        button {
-                                            class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition",
-                                            onclick: {
-                                                let w = word.clone();
-                                                move |_| handle_remove_word(w.clone())
-                                            },
-                                            "Remove"
+                        div { class: "divide-y divide-border/60 rounded-xl border border-border/60 overflow-hidden",
+                            for event_id in muted_list.read().iter() {
+                                {
+                                    let snippet = post_snippets.read().get(event_id).cloned();
+                                    let note_bech32 = crate::utils::nips::nip19_urls::note_route_id(event_id, None);
+                                    let short_note = nostrblue_protocol::format::truncate_mid(&note_bech32, 14, 8, "...");
+                                    let eid_btn = event_id.clone();
+                                    rsx! {
+                                        div {
+                                            key: "{event_id}",
+                                            class: "p-3.5 flex items-center justify-between gap-3 bg-background hover:bg-accent/40 transition",
+                                            Link {
+                                                to: Route::AddressViewer {
+                                                    address: note_bech32,
+                                                },
+                                                class: "min-w-0 flex-1 group space-y-0.5",
+                                                if let Some(ref text) = snippet {
+                                                    p { class: "text-sm text-foreground group-hover:underline line-clamp-1",
+                                                        "{text}"
+                                                    }
+                                                }
+                                                div { class: "font-mono text-xs text-muted-foreground truncate",
+                                                    "{short_note}"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition shrink-0 cursor-pointer",
+                                                onclick: move |_| handle_unmute(eid_btn.clone()),
+                                                "Unmute"
+                                            }
                                         }
                                     }
                                 }
                             }
-                            div { class: "p-4 bg-accent/30 text-sm text-muted-foreground text-center border-t border-border",
-                                {
-                                    let count = words_list.read().len();
-                                    let word_label = if count == 1 { "word" } else { "words" };
-                                    format!("{} muted {}", count, word_label)
-                                }
-                            }
                         }
                     },
                 }
+            }
+
+            // 3. Subscribed Community Mute Sets bridge
+            SettingsNavRow {
+                to: Route::Lists {},
+                title: "Subscribed Community Mute Sets".to_string(),
+                subtitle: Some("Browse and manage shared NIP-51 word mute packs (kinds 30029 / 10026) in Lists".to_string()),
+                icon: Some(rsx! { TagIcon { class: "w-4 h-4".to_string() } }),
+                tone: SettingsTone::Neutral,
             }
         }
     }

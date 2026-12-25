@@ -9,7 +9,9 @@ use super::logic::{
     build_api_messages, delete_conversation_state, derive_conversation_title,
     resolve_selected_model, seeded_conversation_with_timestamp,
 };
-use crate::services::ai_chat::{ChatMessageContent, ChatMessagePart, ChatModel, ChatModelKind};
+use crate::services::ai_chat::{
+    ChatMessageContent, ChatMessagePart, ChatModel, ChatModelKind, ModelPricingUnit,
+};
 use crate::stores::ai_chat_store::{
     PersistedChatImage, PersistedChatMessage, PersistedChatRole, PersistedChatState,
     PersistedConversation, PersistedToolCall,
@@ -22,6 +24,7 @@ fn state_with_messages(messages: Vec<PersistedChatMessage>) -> PersistedChatStat
             id: "conversation-1".to_string(),
             title: "New Chat".to_string(),
             messages,
+            context: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         }],
@@ -34,6 +37,7 @@ fn history_snapshot_key_is_deterministic() {
         id: "1".to_string(),
         role: PersistedChatRole::User,
         content: "hello".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![],
     }];
@@ -53,10 +57,12 @@ fn history_snapshot_key_changes_when_message_content_changes() {
         id: "1".to_string(),
         role: PersistedChatRole::Assistant,
         content: "before".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![PersistedToolCall {
             id: "tool-1".to_string(),
             name: "set_theme".to_string(),
+            arguments: r#"{"theme":"dark"}"#.to_string(),
             result: "{\"success\":true}".to_string(),
         }],
     }];
@@ -77,6 +83,7 @@ fn history_snapshot_key_changes_when_tool_calls_change() {
         id: "1".to_string(),
         role: PersistedChatRole::Assistant,
         content: "hello".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![],
     }];
@@ -84,6 +91,7 @@ fn history_snapshot_key_changes_when_tool_calls_change() {
     with_tool_call[0].tool_calls.push(PersistedToolCall {
         id: "tool-1".to_string(),
         name: "set_theme".to_string(),
+        arguments: "{}".to_string(),
         result: "{\"success\":true}".to_string(),
     });
     let messages_state = state_with_messages(messages);
@@ -101,10 +109,12 @@ fn history_snapshot_key_changes_when_account_key_changes() {
         id: "1".to_string(),
         role: PersistedChatRole::Assistant,
         content: "hello".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![PersistedToolCall {
             id: "tool-1".to_string(),
             name: "set_theme".to_string(),
+            arguments: r#"{"theme":"dark"}"#.to_string(),
             result: "{\"success\":true}".to_string(),
         }],
     }];
@@ -122,6 +132,7 @@ fn history_snapshot_key_changes_when_initial_loaded_messages_change() {
         id: "1".to_string(),
         role: PersistedChatRole::User,
         content: "hello".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![],
     }];
@@ -130,6 +141,7 @@ fn history_snapshot_key_changes_when_initial_loaded_messages_change() {
         id: "2".to_string(),
         role: PersistedChatRole::Assistant,
         content: "welcome".to_string(),
+        reasoning: None,
         images: vec![],
         tool_calls: vec![],
     });
@@ -169,6 +181,7 @@ fn derive_conversation_title_uses_image_fallback_for_image_only_first_message() 
             id: "1".to_string(),
             role: PersistedChatRole::User,
             content: String::new(),
+            reasoning: None,
             images: vec![PersistedChatImage {
                 url: "https://cdn.example.com/image.png".to_string(),
                 alt: String::new(),
@@ -190,9 +203,11 @@ fn delete_conversation_state_returns_empty_state_when_last_conversation_is_remov
             id: "message-1".to_string(),
             role: PersistedChatRole::User,
             content: "hello".to_string(),
+            reasoning: None,
             images: vec![],
             tool_calls: vec![],
         }],
+        context: None,
         created_at_ms: 1,
         updated_at_ms: 1,
     };
@@ -211,6 +226,7 @@ fn delete_conversation_state_selects_most_recent_remaining_conversation() {
         id: "conversation-1".to_string(),
         title: "Older".to_string(),
         messages: vec![],
+        context: None,
         created_at_ms: 1,
         updated_at_ms: 5,
     };
@@ -221,9 +237,11 @@ fn delete_conversation_state_selects_most_recent_remaining_conversation() {
             id: "message-1".to_string(),
             role: PersistedChatRole::Assistant,
             content: "welcome".to_string(),
+            reasoning: None,
             images: vec![],
             tool_calls: vec![],
         }],
+        context: None,
         created_at_ms: 2,
         updated_at_ms: 10,
     };
@@ -246,7 +264,12 @@ fn resolve_selected_model_prefers_current_when_valid() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
         ChatModel {
             id: "model-b".to_string(),
@@ -254,7 +277,12 @@ fn resolve_selected_model_prefers_current_when_valid() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
     ];
 
@@ -273,7 +301,12 @@ fn resolve_selected_model_falls_back_to_saved_model() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
         ChatModel {
             id: "model-b".to_string(),
@@ -281,7 +314,12 @@ fn resolve_selected_model_falls_back_to_saved_model() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
     ];
 
@@ -300,7 +338,12 @@ fn resolve_selected_model_defaults_to_first_available_model() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
         ChatModel {
             id: "model-b".to_string(),
@@ -308,7 +351,12 @@ fn resolve_selected_model_defaults_to_first_available_model() {
             description: String::new(),
             kind: ChatModelKind::Chat,
             supports_image_input: true,
+            supports_reasoning: false,
+            context_length: None,
             total_cost: None,
+            prompt_cost_per_million: None,
+            completion_cost_per_million: None,
+            pricing_unit: ModelPricingUnit::Unknown,
         },
     ];
 
@@ -331,7 +379,12 @@ fn suggests_image_model_without_blocking_conditions() {
         description: String::new(),
         kind: ChatModelKind::Chat,
         supports_image_input: false,
+        supports_reasoning: false,
+        context_length: None,
         total_cost: None,
+        prompt_cost_per_million: None,
+        completion_cost_per_million: None,
+        pricing_unit: ModelPricingUnit::Unknown,
     };
 
     assert!(should_suggest_image_model(
@@ -354,6 +407,7 @@ fn build_api_messages_keeps_assistant_images_as_parts() {
         id: "1".to_string(),
         role: DisplayRole::Assistant,
         content: "See attached".to_string(),
+        reasoning: None,
         images: vec![ChatImage {
             url: "https://cdn.example.com/image.png".to_string(),
             alt: String::new(),
@@ -382,4 +436,48 @@ fn build_api_messages_keeps_assistant_images_as_parts() {
         }
         other => panic!("expected multipart assistant message, got {other:?}"),
     }
+}
+
+#[test]
+fn multi_round_tool_loop_bounds_tool_attachment_at_max_rounds() {
+    use super::logic::{should_attach_tools_for_round, MAX_TOOL_ROUNDS};
+    assert_eq!(MAX_TOOL_ROUNDS, 5);
+    for round in 0..MAX_TOOL_ROUNDS {
+        assert!(should_attach_tools_for_round(round));
+    }
+    assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS));
+    assert!(!should_attach_tools_for_round(MAX_TOOL_ROUNDS + 1));
+}
+
+#[test]
+fn build_api_messages_preserves_tool_call_type_and_arguments() {
+    use super::types::ExecutedToolCall;
+    let api_messages = build_api_messages(&[DisplayMessage {
+        id: "1".to_string(),
+        role: DisplayRole::Assistant,
+        content: String::new(),
+        reasoning: None,
+        images: vec![],
+        tool_calls: vec![
+            ExecutedToolCall {
+                id: "call_1".to_string(),
+                name: "get_profile".to_string(),
+                arguments: r#"{"pubkey":"abc"}"#.to_string(),
+                result: "{}".to_string(),
+            },
+            ExecutedToolCall {
+                id: "call_2".to_string(),
+                name: "ping".to_string(),
+                arguments: String::new(),
+                result: "pong".to_string(),
+            },
+        ],
+    }]);
+
+    let calls = api_messages[1].tool_calls.as_ref().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].call_type, "function");
+    assert_eq!(calls[0].function.arguments, r#"{"pubkey":"abc"}"#);
+    assert_eq!(calls[1].call_type, "function");
+    assert_eq!(calls[1].function.arguments, "{}");
 }

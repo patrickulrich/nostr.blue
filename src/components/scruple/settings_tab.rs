@@ -1,0 +1,945 @@
+//! Settings View (Federated Mints + Proof-of-Reserves + Soft Cap, Nostr Tips + Key Rotation +
+//! B12 Stranded Recovery, Network / Electrum Live WS, Backup & Full 24-Word Restore Wizard).
+
+use dioxus::prelude::*;
+use nostrblue_protocol::scruple_tips::format_grains_exact;
+use nostrblue_scruple::DEFAULT_FEDERATION_URL;
+use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
+
+use super::{
+    federation_display_name, format_scruple_unit, parse_scruple_input_to_grains, truncate_mid,
+    ScruplePrefillAction,
+};
+use crate::components::copy_button::CopyButton;
+use crate::components::icons::{
+    AlertTriangleIcon, CheckCircleIcon, KeyIcon, LayersIcon, PlusIcon, RefreshIcon, ShieldIcon,
+    SparklesIcon, TrashIcon,
+};
+use crate::stores::onboarding;
+use crate::stores::scruple::{
+    self, ElectrumTransportMode, PendingTipStatus, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt,
+    SCRUPLE_WALLET,
+};
+
+#[component]
+pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Element {
+    let store = SCRUPLE_WALLET.resolve();
+    let unit = store.prefs().read().display_unit;
+    let in_xsl = unit == ScrupleDisplayUnit::Xsl;
+    let feds = store.federations().read().clone();
+    let prefs = store.prefs().read().clone();
+    let my_cfg = store.my_tip_config().read().clone();
+    let tip_pk = store.tip_sqisign_pk().read().clone();
+    let pending_tips = store.pending_tips().read().clone();
+    let unsent_tips = store.unsent_tips().read().clone();
+    let transport_mode = *store.electrum_transport_mode().read();
+    let chain_height = *store.l1_chain_height().read();
+    let net_dsproofs = *store.l1_network_dsproof_count().read();
+
+    // Join mint state
+    let mut join_url = use_signal(String::new);
+    let mut join_proxy = use_signal(String::new);
+    let mut join_busy = use_signal(|| false);
+    let mut mint_feedback = use_signal(|| Option::<Result<String, String>>::None);
+
+    // Mint actions / modals
+    let mut mint_busy_fed = use_signal(|| Option::<String>::None);
+    let mut leave_confirm_fed = use_signal(|| Option::<(String, String)>::None);
+    let mut reserves_modal_open = use_signal(|| false);
+    let mut reserves_title = use_signal(String::new);
+    let mut reserves_json = use_signal(String::new);
+    let mut cap_edit_fed = use_signal(|| Option::<String>::None);
+    let mut cap_input = use_signal(String::new);
+    let mut proxy_edit_fed = use_signal(|| Option::<String>::None);
+    let mut proxy_input = use_signal(String::new);
+
+    // Tips state — syncs cleanly with async NIP-78 hydration without clobbering active typing
+    let mut relays_input = use_signal(|| prefs.tip_relays.join(", "));
+    let mut last_synced_relays = use_signal(|| prefs.tip_relays.join(", "));
+    let mut tips_publishing = use_signal(|| false);
+    let mut tips_feedback = use_signal(|| Option::<Result<String, String>>::None);
+    let mut rotate_confirm_open = use_signal(|| false);
+    let mut rotating_key = use_signal(|| false);
+    let mut copied_unsent_token = use_signal(|| Option::<String>::None);
+
+    // Electrum state
+    let mut electrum_input = use_signal(|| prefs.electrum_url.clone());
+    let mut last_synced_electrum = use_signal(|| prefs.electrum_url.clone());
+    let mut electrum_busy = use_signal(|| false);
+    let mut electrum_msg = use_signal(|| Option::<Result<String, String>>::None);
+
+    // Full 24-Word Restore Wizard Modal
+    let mut restore_modal_open = use_signal(|| false);
+    let mut restore_extra_mints = use_signal(String::new);
+    let mut restore_busy = use_signal(|| false);
+    let mut restore_error = use_signal(|| Option::<String>::None);
+
+    // Sync NIP-78 loaded preferences into inputs if user hasn't edited them away from last sync.
+    {
+        let current_relays_str = prefs.tip_relays.join(", ");
+        let current_electrum_str = prefs.electrum_url.clone();
+        use_effect(use_reactive!(|(current_relays_str, current_electrum_str)| {
+            if *relays_input.peek() == *last_synced_relays.peek()
+                && current_relays_str != *last_synced_relays.peek()
+            {
+                relays_input.set(current_relays_str.clone());
+                last_synced_relays.set(current_relays_str);
+            }
+            if *electrum_input.peek() == *last_synced_electrum.peek()
+                && current_electrum_str != *last_synced_electrum.peek()
+            {
+                electrum_input.set(current_electrum_str.clone());
+                last_synced_electrum.set(current_electrum_str);
+            }
+        }));
+    }
+
+    // Consume `JoinMintUrl` prefill from Scan QR.
+    use_effect(move || {
+        let action = prefill.read().clone();
+        if let Some(ScruplePrefillAction::JoinMintUrl(url)) = action {
+            join_url.set(url);
+            prefill.set(None);
+        }
+    });
+
+    let (tip_badge_text, tip_badge_cls) = if my_cfg.is_some() {
+        (
+            "Published",
+            "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+        )
+    } else if prefs.tips_enabled {
+        (
+            "Not Published Yet",
+            "bg-amber-500/12 text-amber-700 dark:text-amber-300",
+        )
+    } else {
+        ("Disabled", "bg-muted text-muted-foreground")
+    };
+
+    let transport_label = match transport_mode {
+        ElectrumTransportMode::LiveWebSocket => "Live WebSocket",
+        ElectrumTransportMode::LiveWebSocketTor => "Live WebSocket (Tor/SOCKS5)",
+        ElectrumTransportMode::HttpPolling => "HTTP Polling",
+        ElectrumTransportMode::ProxiedHttpPolling => "Proxied HTTP Polling",
+        ElectrumTransportMode::Offline => "Offline",
+    };
+
+    rsx! {
+        div { class: "space-y-5",
+            // ══════════════════════════════════════════════════════════════
+            // 1. Federated Mints (SIP-0002)
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
+                div { class: "flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        LayersIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground",
+                            "Federated Mints ({feds.len()})"
+                        }
+                    }
+                    span { class: "text-[11px] text-muted-foreground", "Mainnet · SIP-0002" }
+                }
+
+                // Join new federation bar
+                div { class: "grid grid-cols-1 sm:grid-cols-[1fr_200px_auto] gap-2",
+                    input {
+                        r#type: "text",
+                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                        placeholder: "{DEFAULT_FEDERATION_URL}",
+                        value: "{join_url.read()}",
+                        oninput: move |evt| join_url.set(evt.value()),
+                    }
+                    input {
+                        r#type: "text",
+                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                        placeholder: "Optional Web CORS proxy",
+                        value: "{join_proxy.read()}",
+                        oninput: move |evt| join_proxy.set(evt.value()),
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *join_busy.read() || join_url.read().trim().is_empty(),
+                        class: "inline-flex items-center justify-center gap-1 px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            let url = join_url.peek().trim().to_string();
+                            let proxy = join_proxy.peek().trim().to_string();
+                            join_busy.set(true);
+                            mint_feedback.set(None);
+                            spawn(async move {
+                                let proxy_opt = (!proxy.is_empty()).then_some(proxy.as_str());
+                                match scruple::join_federation(&url, proxy_opt).await {
+                                    Ok(fid) => {
+                                        mint_feedback.set(Some(Ok(format!(
+                                            "Joined federation {}!",
+                                            truncate_mid(&fid, 10, 6)
+                                        ))));
+                                        join_url.set(String::new());
+                                        join_proxy.set(String::new());
+                                    }
+                                    Err(e) => mint_feedback.set(Some(Err(e))),
+                                }
+                                join_busy.set(false);
+                            });
+                        },
+                        PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                        if *join_busy.read() { "Joining…" } else { "Join Mint" }
+                    }
+                }
+
+                if let Some(ref fb) = *mint_feedback.read() {
+                    match fb {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
+                }
+
+                if feds.is_empty() {
+                    p { class: "py-4 text-center text-xs text-muted-foreground",
+                        "No federations joined. Paste a mainnet gateway URL above (e.g. {DEFAULT_FEDERATION_URL})."
+                    }
+                } else {
+                    div { class: "space-y-3",
+                        for fed in feds.iter() {
+                            {
+                                let fid = fed.federation_id.clone();
+                                let fid_res = fid.clone();
+                                let fid_con = fid.clone();
+                                let fid_mig = fid.clone();
+                                let fid_scan = fid.clone();
+                                let fid_cap = fid.clone();
+                                let fid_proxy = fid.clone();
+                                let fid_leave = fid.clone();
+                                let name = federation_display_name(fed);
+                                let name_res = name.clone();
+                                let name_leave = name.clone();
+                                let is_busy = mint_busy_fed.read().as_deref() == Some(fid.as_str());
+                                let can_leave = fed.unspent_grains == 0
+                                    && fed.pending_send_grains == 0
+                                    && fed.pending_melt_grains == 0;
+                                let cap_editing = cap_edit_fed.read().as_deref() == Some(fid.as_str());
+                                let proxy_editing = proxy_edit_fed.read().as_deref() == Some(fid.as_str());
+                                let cur_proxy = fed.cors_proxy_url.clone().unwrap_or_default();
+                                rsx! {
+                                    div {
+                                        key: "{fid}",
+                                        class: "rounded-xl border border-border bg-muted/20 p-4 space-y-3 text-xs",
+                                        div { class: "flex flex-wrap items-start justify-between gap-2",
+                                            div { class: "space-y-0.5 min-w-0",
+                                                div { class: "flex items-center gap-2 flex-wrap",
+                                                    span { class: "font-semibold text-sm text-foreground", "{name}" }
+                                                    span { class: "px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 text-[10px] font-medium tabular-nums",
+                                                        "{fed.custody_threshold}-of-{fed.custody_guardians_total} BFT"
+                                                    }
+                                                    span { class: "text-[11px] font-mono text-muted-foreground tabular-nums",
+                                                        "{fed.unspent_note_count} note(s)"
+                                                    }
+                                                }
+                                                p { class: "text-[11px] font-mono text-muted-foreground truncate",
+                                                    "{truncate_mid(&fid, 12, 8)} · cap {format_scruple_unit(fed.soft_balance_cap_grains, unit)} · swap fee {format_grains_exact(fed.swap_fee_grains)}"
+                                                }
+                                            }
+                                            span { class: "font-mono font-bold text-sm text-foreground tabular-nums",
+                                                "{format_scruple_unit(fed.unspent_grains, unit)}"
+                                            }
+                                        }
+
+                                        div { class: "flex flex-wrap items-center gap-1.5",
+                                            button {
+                                                r#type: "button",
+                                                disabled: is_busy,
+                                                class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let f = fid_res.clone();
+                                                    let nm = name_res.clone();
+                                                    mint_busy_fed.set(Some(f.clone()));
+                                                    spawn(async move {
+                                                        match scruple::get_federation_reserves(&f).await {
+                                                            Ok(val) => {
+                                                                reserves_title.set(format!("Proof of Reserves · {nm}"));
+                                                                reserves_json.set(
+                                                                    serde_json::to_string_pretty(&val)
+                                                                        .unwrap_or_else(|_| val.to_string()),
+                                                                );
+                                                                reserves_modal_open.set(true);
+                                                            }
+                                                            Err(e) => mint_feedback.set(Some(Err(e))),
+                                                        }
+                                                        mint_busy_fed.set(None);
+                                                    });
+                                                },
+                                                "Reserves Audit"
+                                            }
+                                            if fed.unspent_note_count > 1 {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: is_busy,
+                                                    class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let f = fid_con.clone();
+                                                        mint_busy_fed.set(Some(f.clone()));
+                                                        mint_feedback.set(None);
+                                                        spawn(async move {
+                                                            match scruple::consolidate_ecash_notes(Some(&f)).await {
+                                                                Ok(swaps) => mint_feedback.set(Some(Ok(format!(
+                                                                    "Consolidated notes in {swaps} swap(s)."
+                                                                )))),
+                                                                Err(e) => mint_feedback.set(Some(Err(e))),
+                                                            }
+                                                            mint_busy_fed.set(None);
+                                                        });
+                                                    },
+                                                    "Consolidate"
+                                                }
+                                            }
+                                            if fed.retired_tree_note_count > 0 {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: is_busy,
+                                                    class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let f = fid_mig.clone();
+                                                        mint_busy_fed.set(Some(f.clone()));
+                                                        mint_feedback.set(None);
+                                                        spawn(async move {
+                                                            match scruple::migrate_retired_ecash_notes(&f).await {
+                                                                Ok(n) => mint_feedback.set(Some(Ok(format!(
+                                                                    "Upgraded {n} retired note(s) to active tree."
+                                                                )))),
+                                                                Err(e) => mint_feedback.set(Some(Err(e))),
+                                                            }
+                                                            mint_busy_fed.set(None);
+                                                        });
+                                                    },
+                                                    "Upgrade {fed.retired_tree_note_count} Retired"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: is_busy,
+                                                class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let f = fid_scan.clone();
+                                                    mint_busy_fed.set(Some(f.clone()));
+                                                    mint_feedback.set(None);
+                                                    spawn(async move {
+                                                        match scruple::restore_ecash_federation(Some(&f)).await {
+                                                            Ok(sum) => mint_feedback.set(Some(Ok(format!(
+                                                                "Seed scan complete: {} note(s) restored ({}).",
+                                                                sum.unspent_notes_restored,
+                                                                format_scruple_unit(sum.restored_balance_grains, unit)
+                                                            )))),
+                                                            Err(e) => mint_feedback.set(Some(Err(e))),
+                                                        }
+                                                        mint_busy_fed.set(None);
+                                                    });
+                                                },
+                                                "Rescan Seed"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                onclick: move |_| {
+                                                    cap_edit_fed.set(Some(fid_cap.clone()));
+                                                    cap_input.set(String::new());
+                                                },
+                                                "Soft Cap"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                onclick: move |_| {
+                                                    proxy_edit_fed.set(Some(fid_proxy.clone()));
+                                                    proxy_input.set(cur_proxy.clone());
+                                                },
+                                                "CORS Proxy"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: !can_leave || is_busy,
+                                                title: if can_leave { "Remove this mint" } else { "Withdraw balance to 0 before leaving" },
+                                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium text-destructive hover:bg-destructive/10 disabled:opacity-40 cursor-pointer",
+                                                onclick: move |_| {
+                                                    leave_confirm_fed.set(Some((fid_leave.clone(), name_leave.clone())));
+                                                },
+                                                TrashIcon { class: "w-3 h-3".to_string() }
+                                                "Leave"
+                                            }
+                                        }
+
+                                        if cap_editing {
+                                            {
+                                                let f = fid.clone();
+                                                rsx! {
+                                                    div { class: "flex items-center gap-2 pt-1",
+                                                        input {
+                                                            r#type: "text",
+                                                            class: "flex-1 px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-xs",
+                                                            placeholder: if in_xsl { "New soft cap in XSL (e.g. 100)" } else { "New soft cap in grains" },
+                                                            value: "{cap_input.read()}",
+                                                            oninput: move |evt| cap_input.set(evt.value()),
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let f = f.clone();
+                                                                match parse_scruple_input_to_grains(&cap_input.peek(), in_xsl) {
+                                                                    Ok(g) => {
+                                                                        cap_edit_fed.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::set_soft_balance_cap(&f, g).await {
+                                                                                Ok(()) => mint_feedback.set(Some(Ok("Updated soft balance limit.".to_string()))),
+                                                                                Err(e) => mint_feedback.set(Some(Err(e))),
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                    Err(e) => mint_feedback.set(Some(Err(e))),
+                                                                }
+                                                            },
+                                                            "Save"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-2 py-1.5 text-[11px] text-muted-foreground hover:bg-accent rounded-lg cursor-pointer",
+                                                            onclick: move |_| cap_edit_fed.set(None),
+                                                            "Cancel"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if proxy_editing {
+                                            {
+                                                let f = fid.clone();
+                                                rsx! {
+                                                    div { class: "flex items-center gap-2 pt-1",
+                                                        input {
+                                                            r#type: "text",
+                                                            class: "flex-1 px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-xs",
+                                                            placeholder: "https://your-cors-proxy.example (empty to clear)",
+                                                            value: "{proxy_input.read()}",
+                                                            oninput: move |evt| proxy_input.set(evt.value()),
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let f = f.clone();
+                                                                let p = proxy_input.peek().trim().to_string();
+                                                                proxy_edit_fed.set(None);
+                                                                spawn(async move {
+                                                                    let opt = (!p.is_empty()).then_some(p);
+                                                                    match scruple::set_federation_cors_proxy(&f, opt).await {
+                                                                        Ok(()) => mint_feedback.set(Some(Ok("Updated CORS proxy.".to_string()))),
+                                                                        Err(e) => mint_feedback.set(Some(Err(e))),
+                                                                    }
+                                                                });
+                                                            },
+                                                            "Save"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-2 py-1.5 text-[11px] text-muted-foreground hover:bg-accent rounded-lg cursor-pointer",
+                                                            onclick: move |_| proxy_edit_fed.set(None),
+                                                            "Cancel"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════════════
+            // 2. Nostr Scruple Tips (kind:10022 / kind:9322) + B12 Recovery
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        SparklesIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground",
+                            "Nostr Scruple Tips"
+                        }
+                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium {tip_badge_cls}",
+                            if my_cfg.is_some() {
+                                CheckCircleIcon { class: "w-3 h-3".to_string() }
+                            }
+                            "{tip_badge_text}"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *rotating_key.read(),
+                        class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                        onclick: move |_| rotate_confirm_open.set(true),
+                        "Rotate Tip Key"
+                    }
+                }
+
+                if let Some(ref pk) = tip_pk {
+                    div { class: "rounded-xl border border-border/80 bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2 text-xs",
+                        div { class: "min-w-0",
+                            span { class: "text-[11px] text-muted-foreground block",
+                                "Active SQIsign Receiving Lock Key (83 bytes)"
+                            }
+                            span { class: "font-mono text-foreground", "{truncate_mid(pk, 16, 12)}" }
+                        }
+                        CopyButton {
+                            value: pk.clone(),
+                            label: Some("Copy Key".to_string()),
+                            icon: true,
+                        }
+                    }
+                }
+
+                div { class: "space-y-2.5",
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground",
+                            "Optional Custom Tip Relays (leave blank to use your NIP-65 read relays)"
+                        }
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                            placeholder: "wss://relay.damus.io, wss://nos.lol",
+                            value: "{relays_input.read()}",
+                            oninput: move |evt| relays_input.set(evt.value()),
+                        }
+                    }
+                    div { class: "flex flex-wrap items-center justify-between gap-3",
+                        label { class: "flex items-center gap-2 text-xs text-foreground cursor-pointer",
+                            input {
+                                r#type: "checkbox",
+                                checked: prefs.tips_auto_claim,
+                                onchange: move |evt| {
+                                    let next = evt.checked();
+                                    scruple::update_scruple_prefs(move |p| p.tips_auto_claim = next);
+                                },
+                            }
+                            span { "Auto-claim incoming tips into Spending" }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *tips_publishing.read() || feds.is_empty(),
+                            class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                            onclick: move |_| {
+                                let raw = relays_input.peek().clone();
+                                let list: Vec<String> = raw
+                                    .split([',', '\n'])
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                tips_publishing.set(true);
+                                tips_feedback.set(None);
+                                spawn(async move {
+                                    match scruple::publish_my_tip_config(Some(list)).await {
+                                        Ok(_) => tips_feedback.set(Some(Ok(
+                                            "Published kind:10022 Tip Config to relays & indexers!".to_string(),
+                                        ))),
+                                        Err(e) => tips_feedback.set(Some(Err(e))),
+                                    }
+                                    tips_publishing.set(false);
+                                });
+                            },
+                            if *tips_publishing.read() {
+                                "Publishing…"
+                            } else if my_cfg.is_some() {
+                                "Update kind:10022"
+                            } else {
+                                "Publish kind:10022"
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref fb) = *tips_feedback.read() {
+                    match fb {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
+                }
+
+                // B12 Stranded Unsent Tips Recovery List
+                if !unsent_tips.is_empty() {
+                    div { class: "pt-3 border-t border-border/60 space-y-2",
+                        div { class: "flex items-center gap-2 text-xs font-semibold text-amber-700 dark:text-amber-300",
+                            AlertTriangleIcon { class: "w-4 h-4".to_string() }
+                            span { "Stranded Unsent Tips ({unsent_tips.len()})" }
+                        }
+                        for ut in unsent_tips.iter() {
+                            {
+                                let uid_retry = ut.id.clone();
+                                let uid_copy = ut.id.clone();
+                                let uid_reclaim = ut.id.clone();
+                                let uid_dismiss = ut.id.clone();
+                                rsx! {
+                                    div {
+                                        key: "{ut.id}",
+                                        class: "rounded-xl border border-amber-500/35 bg-amber-500/[0.06] p-3 space-y-2 text-xs",
+                                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                                            div { class: "space-y-0.5",
+                                                p { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{format_scruple_unit(ut.amount_grains, unit)} → {truncate_mid(&ut.recipient_pubkey, 10, 6)}"
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground", "{ut.last_error}" }
+                                            }
+                                            div { class: "flex flex-wrap items-center gap-1.5",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let id = uid_retry.clone();
+                                                        tips_feedback.set(None);
+                                                        spawn(async move {
+                                                            match scruple::retry_publish_unsent_tip(&id).await {
+                                                                Ok(()) => tips_feedback.set(Some(Ok("Published stranded tip to Nostr!".to_string()))),
+                                                                Err(e) => tips_feedback.set(Some(Err(e))),
+                                                            }
+                                                        });
+                                                    },
+                                                    "Retry Publish"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                    onclick: move |_| {
+                                                        if let Ok(tok) = scruple::get_unsent_tip_token(&uid_copy) {
+                                                            copied_unsent_token.set(Some(tok));
+                                                        }
+                                                    },
+                                                    "Show Token"
+                                                }
+                                                if ut.locktime > 0 {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let id = uid_reclaim.clone();
+                                                            spawn(async move {
+                                                                match scruple::reclaim_unsent_tip_refund(&id).await {
+                                                                    Ok(amt) => tips_feedback.set(Some(Ok(format!(
+                                                                        "Reclaimed {} refund!",
+                                                                        format_scruple_unit(amt, unit)
+                                                                    )))),
+                                                                    Err(e) => tips_feedback.set(Some(Err(e))),
+                                                                }
+                                                            });
+                                                        },
+                                                        "Reclaim Refund"
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2 py-1 rounded-lg text-[11px] text-muted-foreground hover:text-destructive cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let _ = scruple::dismiss_unsent_tip(&uid_dismiss);
+                                                    },
+                                                    "Dismiss"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref raw_tok) = *copied_unsent_token.read() {
+                            div { class: "p-2.5 rounded-xl bg-muted/40 border border-border space-y-2 text-[11px]",
+                                p { class: "font-mono break-all select-all max-h-20 overflow-y-auto", "{raw_tok}" }
+                                CopyButton {
+                                    value: raw_tok.clone(),
+                                    label: Some("Copy Stranded Token".to_string()),
+                                    icon: true,
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Manual Incoming Tips Inbox (when any failed or pending)
+                if !pending_tips.is_empty() {
+                    div { class: "pt-3 border-t border-border/60 space-y-2",
+                        h3 { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
+                            "Recent Incoming Tips ({pending_tips.len()})"
+                        }
+                        div { class: "divide-y divide-border/60",
+                            for tip in pending_tips.iter().take(10) {
+                                {
+                                    let tok = tip.raw_token.clone();
+                                    let can_claim = matches!(
+                                        tip.status,
+                                        PendingTipStatus::Pending | PendingTipStatus::Failed(_)
+                                    );
+                                    rsx! {
+                                        div {
+                                            key: "{tip.event_id}",
+                                            class: "py-2 flex items-center justify-between gap-2 text-xs",
+                                            div { class: "min-w-0",
+                                                span { class: "font-mono font-semibold text-teal-600 dark:text-teal-400 tabular-nums",
+                                                    "+{format_scruple_unit(tip.amount_grains, unit)}"
+                                                }
+                                                if !tip.comment.trim().is_empty() {
+                                                    span { class: "text-muted-foreground ml-2 truncate", "{tip.comment}" }
+                                                }
+                                            }
+                                            if can_claim {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let t = tok.clone();
+                                                        spawn(async move {
+                                                            match scruple::receive_ecash_token(&t).await {
+                                                                Ok(n) => tips_feedback.set(Some(Ok(format!(
+                                                                    "Claimed {} tip!",
+                                                                    format_scruple_unit(n.amount, unit)
+                                                                )))),
+                                                                Err(e) => tips_feedback.set(Some(Err(e))),
+                                                            }
+                                                        });
+                                                    },
+                                                    "Claim"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════════════
+            // 3. Network & Electrum Endpoint
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        ShieldIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground", "Network & Electrum" }
+                    }
+                    span { class: "px-2.5 py-0.5 rounded-full bg-muted text-muted-foreground text-[11px] font-medium tabular-nums",
+                        "{transport_label} · Block #{chain_height} · {net_dsproofs} network DSProof(s)"
+                    }
+                }
+                div { class: "flex flex-col sm:flex-row gap-2",
+                    input {
+                        r#type: "text",
+                        class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                        value: "{electrum_input.read()}",
+                        oninput: move |evt| electrum_input.set(evt.value()),
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *electrum_busy.read(),
+                        class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            let url = electrum_input.peek().trim().to_string();
+                            electrum_busy.set(true);
+                            electrum_msg.set(None);
+                            spawn(async move {
+                                match scruple::set_electrum_url(&url).await {
+                                    Ok(()) => electrum_msg.set(Some(Ok("Updated Electrum endpoint & reconnected!".to_string()))),
+                                    Err(e) => electrum_msg.set(Some(Err(e))),
+                                }
+                                electrum_busy.set(false);
+                            });
+                        },
+                        if *electrum_busy.read() { "Connecting…" } else { "Save & Reconnect" }
+                    }
+                }
+                if let Some(ref msg) = *electrum_msg.read() {
+                    match msg {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════════════
+            // 4. Backup & Full 24-Word Wallet Restore
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
+                div { class: "flex items-center gap-2",
+                    KeyIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                    h2 { class: "text-sm font-semibold text-foreground", "Backup & Seed Restore" }
+                }
+                p { class: "text-xs text-muted-foreground leading-relaxed",
+                    "Both your Spending eCash notes and Saving L1 coins are derived deterministically from your 24-word Funding Key. Back it up offline, or run a full restore across all discovered mints, L1 Electrum, and Nostr tips."
+                }
+                div { class: "flex flex-wrap items-center gap-2",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer",
+                        onclick: move |_| {
+                            *onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+                        },
+                        KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                        "View 24-Word Funding Key"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold cursor-pointer",
+                        onclick: move |_| {
+                            restore_error.set(None);
+                            restore_modal_open.set(true);
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Restore Wallet from Seed"
+                    }
+                }
+            }
+
+            // ── Proof-of-Reserves Modal ──
+            Modal {
+                open: reserves_modal_open,
+                title: Some(reserves_title.read().clone()),
+                size: ModalSize::Lg,
+                on_close: move |_| reserves_modal_open.set(false),
+                ModalBody {
+                    pre { class: "p-3 rounded-xl bg-muted/40 border border-border font-mono text-[11px] overflow-x-auto max-h-96 whitespace-pre-wrap",
+                        "{reserves_json.read()}"
+                    }
+                }
+            }
+
+            // ── Full 24-Word Restore Wizard Modal ──
+            Modal {
+                open: restore_modal_open,
+                title: Some("Full 24-Word Scruple Restore".to_string()),
+                size: ModalSize::Md,
+                dismissible: !*restore_busy.read(),
+                on_close: move |_| {
+                    if !*restore_busy.peek() {
+                        restore_modal_open.set(false);
+                    }
+                },
+                ModalBody {
+                    div { class: "space-y-3 text-xs",
+                        p { class: "text-muted-foreground leading-relaxed",
+                            "Scans your kind:10022 mints, the default mainnet mint ({DEFAULT_FEDERATION_URL}), any custom mint URLs below (padded privacy restore with gap 200), L1 Electrum UTXOs, and unclaimed Nostr tips."
+                        }
+                        div { class: "space-y-1",
+                            label { class: "font-medium text-foreground block",
+                                "Extra Custom Mint URLs (optional, one per line)"
+                            }
+                            textarea {
+                                class: "w-full min-h-[76px] p-2.5 rounded-xl border border-border bg-background font-mono text-xs text-foreground",
+                                placeholder: "https://mint.example.org",
+                                value: "{restore_extra_mints.read()}",
+                                oninput: move |evt| restore_extra_mints.set(evt.value()),
+                            }
+                        }
+                        if let Some(ref err) = *restore_error.read() {
+                            p { class: "text-destructive break-words", "{err}" }
+                        }
+                    }
+                }
+                ModalFooter {
+                    button {
+                        r#type: "button",
+                        disabled: *restore_busy.read(),
+                        class: "px-3.5 py-2 rounded-xl border border-border text-xs font-medium cursor-pointer",
+                        onclick: move |_| restore_modal_open.set(false),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *restore_busy.read(),
+                        class: "px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            let extra: Vec<String> = restore_extra_mints
+                                .peek()
+                                .lines()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            restore_busy.set(true);
+                            restore_error.set(None);
+                            spawn(async move {
+                                match scruple::full_wallet_restore(extra).await {
+                                    Ok(_) => {
+                                        restore_modal_open.set(false);
+                                        restore_extra_mints.set(String::new());
+                                    }
+                                    Err(e) => restore_error.set(Some(e)),
+                                }
+                                restore_busy.set(false);
+                            });
+                        },
+                        if *restore_busy.read() { "Restoring Wallet…" } else { "Run Full Restore" }
+                    }
+                }
+            }
+
+            if let Some((ref fid, ref name)) = leave_confirm_fed.read().clone() {
+                {
+                    let f_confirm = fid.clone();
+                    rsx! {
+                        ConfirmModal {
+                            title: format!("Leave {name}?"),
+                            message: "This federation has a 0 balance and can be re-joined at any time using its gateway URL.".to_string(),
+                            confirm_text: Some("Leave Mint".to_string()),
+                            cancel_text: Some("Cancel".to_string()),
+                            destructive: true,
+                            on_confirm: move |_| {
+                                let f = f_confirm.clone();
+                                leave_confirm_fed.set(None);
+                                spawn(async move {
+                                    match scruple::remove_federation(&f).await {
+                                        Ok(()) => mint_feedback.set(Some(Ok("Removed federation.".to_string()))),
+                                        Err(e) => mint_feedback.set(Some(Err(e))),
+                                    }
+                                });
+                            },
+                            on_cancel: move |_| leave_confirm_fed.set(None),
+                        }
+                    }
+                }
+            }
+
+            if *rotate_confirm_open.read() {
+                ConfirmModal {
+                    title: "Rotate SQIsign Tip Receiving Key?".to_string(),
+                    message: "A fresh deterministic SQIsign key will be published as your active kind:10022 key. All previous keys remain preserved in pubkey_prev so in-flight tips remain claimable.".to_string(),
+                    confirm_text: Some("Rotate Key".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    destructive: false,
+                    busy: *rotating_key.read(),
+                    on_confirm: move |_| {
+                        rotating_key.set(true);
+                        spawn(async move {
+                            match scruple::rotate_tip_lock_key().await {
+                                Ok(_) => tips_feedback.set(Some(Ok(
+                                    "Rotated SQIsign tip key & preserved previous keys!".to_string(),
+                                ))),
+                                Err(e) => tips_feedback.set(Some(Err(e))),
+                            }
+                            rotating_key.set(false);
+                            rotate_confirm_open.set(false);
+                        });
+                    },
+                    on_cancel: move |_| rotate_confirm_open.set(false),
+                }
+            }
+        }
+    }
+}

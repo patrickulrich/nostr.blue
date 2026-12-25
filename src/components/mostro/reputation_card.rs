@@ -6,6 +6,7 @@
 //! Mounted on the trade detail page (counterparty reputation) and on the
 //! take screen (before committing to a trade).
 
+use crate::components::icons::StarFilledIcon;
 use dioxus::prelude::*;
 
 /// Props for the reputation card.
@@ -22,31 +23,24 @@ pub struct ReputationCardProps {
 /// reputation data" message.
 #[component]
 pub fn ReputationCard(props: ReputationCardProps) -> Element {
-    // Subscribe to the ratings signal so we re-render when the rating
-    // arrives. Use `peek` (immutable, doesn't touch LRU order) since
-    // we're reading, not promoting the entry.
-    let rating = crate::stores::mostro::ratings::RATINGS
-        .read()
-        .peek(&props.pubkey_hex)
-        .cloned();
+    let rating = crate::stores::mostro::ratings::get_rating_tracked(&props.pubkey_hex);
 
     if let Some(r) = rating {
-        let stars = crate::stores::mostro::ratings::format_stars(r.total_rating);
         let rating_display = format!("{:.1}", r.total_rating);
         let reviews = r.total_reviews;
         rsx! {
-            div { class: "flex items-center gap-2 p-2 bg-accent/30 rounded-lg",
-                span { class: "text-yellow-500 text-sm", "{stars}" }
-                span { class: "text-sm font-medium", "{rating_display}" }
-                span { class: "text-xs text-muted-foreground",
+            div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-accent/40 border border-border/70 rounded-xl",
+                StarFilledIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
+                span { class: "text-xs font-semibold tabular-nums text-foreground", "{rating_display}" }
+                span { class: "text-xs text-muted-foreground tabular-nums",
                     "({reviews} {reviews_count_word(reviews)})"
                 }
             }
         }
     } else {
         rsx! {
-            div { class: "flex items-center gap-2 p-2 bg-muted/30 rounded-lg",
-                span { class: "text-xs text-muted-foreground", "No reputation data" }
+            div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/40 border border-border/60 rounded-xl",
+                span { class: "text-xs text-muted-foreground", "No reputation data yet" }
             }
         }
     }

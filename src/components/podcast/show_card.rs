@@ -122,7 +122,7 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
     let image_url = show
         .image
         .clone()
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/shapes/svg?seed={}", show.id));
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url(&show.id.to_string()));
     let has_v4v = show.value.is_some();
     rsx! {
         Link {
@@ -170,7 +170,7 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
                     div {
                         class: "flex items-center text-amber-500",
                         title: "Supports Value4Value",
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                     }
                 }
                 if props.show_episode_count {
@@ -178,35 +178,6 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
                         div { class: "text-xs text-muted-foreground", "{count} episodes" }
                     }
                 }
-            }
-        }
-    }
-}
-/// Skeleton loader for podcast show card
-#[component]
-pub fn PodcastShowCardSkeleton() -> Element {
-    rsx! {
-        div { class: "flex items-center gap-3 p-3 rounded-lg animate-pulse",
-            div { class: "w-16 h-16 bg-muted rounded-lg shrink-0" }
-            div { class: "flex-1 min-w-0 space-y-2",
-                div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-1/2" }
-                div { class: "flex gap-1",
-                    div { class: "h-4 bg-muted rounded w-12" }
-                    div { class: "h-4 bg-muted rounded w-16" }
-                }
-            }
-            div { class: "w-20 h-4 bg-muted rounded shrink-0" }
-        }
-    }
-}
-/// Grid layout for podcast show cards
-#[component]
-pub fn PodcastShowGrid(shows: Vec<PodcastShow>) -> Element {
-    rsx! {
-        div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2",
-            for show in shows {
-                PodcastShowCard { key: "{show.id}", show: show.clone() }
             }
         }
     }

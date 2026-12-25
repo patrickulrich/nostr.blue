@@ -5,7 +5,6 @@
 //! - Split payments to multiple recipients
 //! - Support for both node pubkeys and Lightning Addresses
 use crate::components::icons;
-use crate::utils::audio::v4v_payment::{self, BoostContext, PaymentOutcome};
 use crate::utils::podcast::{ValueBlock, ValueRecipient};
 use dioxus::prelude::*;
 #[derive(Props, Clone, PartialEq)]
@@ -29,10 +28,7 @@ pub fn V4VInfo(props: V4VInfoProps) -> Element {
         div { class: "space-y-3",
             div { class: "flex items-center gap-2",
                 div { class: "flex items-center gap-1.5 px-2 py-1 rounded-full bg-amber-500/10 text-amber-600 text-xs font-medium",
-                    span {
-                        class: "w-3.5 h-3.5",
-                        dangerous_inner_html: icons::ZAP,
-                    }
+                    icons::ZapIcon { class: "w-3.5 h-3.5".to_string() }
                     "Value 4 Value"
                 }
                 if suggested > 0.0 {
@@ -120,17 +116,19 @@ fn RecipientRow(props: RecipientRowProps) -> Element {
             addr.clone()
         }
     });
-    let type_icon = if recipient.recipient_type == "lnaddress" {
-        icons::AT_SIGN
-    } else {
-        icons::ZAP
-    };
+    let is_lnaddress = recipient.recipient_type == "lnaddress";
     let is_fee = recipient.fee.unwrap_or(false);
+    let icon_class = if is_fee {
+        "w-4 h-4 text-muted-foreground"
+    } else {
+        "w-4 h-4 text-amber-500"
+    };
     rsx! {
         div { class: "flex items-center gap-2 p-2 rounded-lg bg-muted/50",
-            span {
-                class: if is_fee { "w-4 h-4 text-muted-foreground" } else { "w-4 h-4 text-amber-500" },
-                dangerous_inner_html: type_icon,
+            if is_lnaddress {
+                icons::AtSignIcon { class: icon_class.to_string() }
+            } else {
+                icons::ZapIcon { class: icon_class.to_string() }
             }
             div { class: "flex-1 min-w-0",
                 span { class: if is_fee { "text-sm text-muted-foreground truncate block" } else { "text-sm font-medium truncate block" },
@@ -153,241 +151,4 @@ fn RecipientRow(props: RecipientRowProps) -> Element {
             }
         }
     }
-}
-#[derive(Props, Clone, PartialEq)]
-pub struct V4VBoostButtonProps {
-    /// The V4V value block
-    pub value_block: ValueBlock,
-    /// Preset boost amounts
-    #[props(default = vec![100, 500, 1000, 5000])]
-    pub presets: Vec<u64>,
-    /// Callback after successful boost
-    #[props(default)]
-    pub on_boost: Option<EventHandler<u64>>,
-}
-/// Boost button with quick amounts for V4V payments
-#[component]
-pub fn V4VBoostButton(props: V4VBoostButtonProps) -> Element {
-    let mut show_menu = use_signal(|| false);
-    let mut is_sending = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    if props.value_block.recipients.is_empty() {
-        return rsx! {};
-    }
-    let value_block = props.value_block.clone();
-    rsx! {
-        div { class: "relative",
-            button {
-                class: "flex items-center gap-2 px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-600 text-white font-medium transition disabled:opacity-50",
-                disabled: *is_sending.read(),
-                onclick: move |_| {
-                    let current = *show_menu.read();
-                    show_menu.set(!current);
-                },
-                if *is_sending.read() {
-                    span {
-                        class: "w-4 h-4 animate-spin",
-                        dangerous_inner_html: icons::LOADER,
-                    }
-                } else {
-                    span { class: "w-4 h-4", dangerous_inner_html: icons::ZAP }
-                }
-                "Boost"
-            }
-            if *show_menu.read() {
-                div {
-                    class: "absolute bottom-full left-0 mb-2 p-2 rounded-lg bg-popover border border-border shadow-lg min-w-[200px] z-50",
-                    onclick: move |e| e.stop_propagation(),
-                    div { class: "grid grid-cols-2 gap-2 mb-2",
-                        for amount in props.presets.iter() {
-                            {
-                                let amt = *amount;
-                                let vb = value_block.clone();
-                                let on_boost = props.on_boost;
-                                rsx! {
-                                    button {
-                                        key: "{amt}",
-                                        class: "px-3 py-2 rounded-lg bg-muted hover:bg-muted/80 text-sm font-medium transition",
-                                        onclick: move |_| {
-                                            let vb = vb.clone();
-                                            let on_boost = on_boost;
-                                            show_menu.set(false);
-                                            is_sending.set(true);
-                                            spawn(async move {
-                                                error.set(None);
-                                                match send_v4v_payment(&vb, amt).await {
-                                                    Ok(PaymentOutcome::FullSuccess) => {
-                                                        if let Some(handler) = on_boost {
-                                                            handler.call(amt);
-                                                        }
-                                                        log::info!("Boost sent: {} sats", amt);
-                                                    }
-                                                    Ok(PaymentOutcome::NoAttempts) => {
-                                                        error.set(Some("No payment attempts: all computed amounts were zero".to_string()));
-                                                    }
-                                                    Ok(PaymentOutcome::PartialSuccess {
-                                                        success_count,
-                                                        attempted_count,
-                                                        failed_recipients,
-                                                    }) => {
-                                                        error.set(Some(format!(
-                                                            "Sent {}/{} payments. Failed: {}",
-                                                            success_count,
-                                                            attempted_count,
-                                                            failed_recipients.join(", ")
-                                                        )));
-                                                    }
-                                                    Err(e) => {
-                                                        error.set(Some(e));
-                                                    }
-                                                }
-                                                is_sending.set(false);
-                                            });
-                                        },
-                                        "{amt} sats"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "pt-2 border-t border-border",
-                        CustomBoostInput {
-                            value_block: value_block.clone(),
-                            on_send: move |amt| {
-                                show_menu.set(false);
-                                if let Some(handler) = &props.on_boost {
-                                    handler.call(amt);
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            if let Some(ref err) = *error.read() {
-                div { class: "absolute top-full left-0 mt-2 p-2 rounded-lg bg-destructive/10 text-destructive text-xs max-w-[200px]",
-                    "{err}"
-                }
-            }
-        }
-    }
-}
-#[derive(Props, Clone, PartialEq)]
-struct CustomBoostInputProps {
-    value_block: ValueBlock,
-    on_send: EventHandler<u64>,
-}
-#[component]
-fn CustomBoostInput(props: CustomBoostInputProps) -> Element {
-    let mut amount = use_signal(String::new);
-    let mut is_sending = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let handle_send = {
-        let vb = props.value_block.clone();
-        let on_send = props.on_send;
-        move |_| {
-            if let Ok(amt) = amount.read().parse::<u64>() {
-                if amt > 0 {
-                    let vb = vb.clone();
-                    let on_send = on_send;
-                    error.set(None);
-                    is_sending.set(true);
-                    spawn(async move {
-                        match send_v4v_payment(&vb, amt).await {
-                            Ok(PaymentOutcome::FullSuccess) => {
-                                on_send.call(amt);
-                            }
-                            Ok(PaymentOutcome::NoAttempts) => {
-                                error.set(Some(
-                                    "No payment attempts: all computed amounts were zero"
-                                        .to_string(),
-                                ));
-                            }
-                            Ok(PaymentOutcome::PartialSuccess {
-                                success_count,
-                                attempted_count,
-                                failed_recipients,
-                            }) => {
-                                error.set(Some(format!(
-                                    "Sent {}/{} payments. Failed: {}",
-                                    success_count,
-                                    attempted_count,
-                                    failed_recipients.join(", ")
-                                )));
-                            }
-                            Err(e) => {
-                                error.set(Some(e));
-                            }
-                        }
-                        is_sending.set(false);
-                    });
-                }
-            }
-        }
-    };
-    rsx! {
-        div { class: "flex gap-2 relative",
-            input {
-                r#type: "number",
-                placeholder: "Custom sats",
-                class: "flex-1 px-3 py-2 rounded-lg bg-muted text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                value: "{amount}",
-                oninput: move |e| amount.set(e.value()),
-            }
-            button {
-                class: "px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium disabled:opacity-50",
-                disabled: *is_sending.read() || amount.read().parse::<u64>().unwrap_or(0) == 0,
-                onclick: handle_send,
-                if *is_sending.read() {
-                    span {
-                        class: "w-4 h-4 animate-spin",
-                        dangerous_inner_html: icons::LOADER,
-                    }
-                } else {
-                    "Send"
-                }
-            }
-            if let Some(ref err) = *error.read() {
-                div { class: "absolute top-full left-0 mt-2 p-2 rounded-lg bg-destructive/10 text-destructive text-xs max-w-[200px]",
-                    "{err}"
-                }
-            }
-        }
-    }
-}
-#[derive(Props, Clone, PartialEq)]
-pub struct V4VBadgeProps {
-    /// Has V4V configuration
-    #[props(default = true)]
-    pub enabled: bool,
-}
-/// Small V4V indicator badge
-#[component]
-pub fn V4VBadge(props: V4VBadgeProps) -> Element {
-    if !props.enabled {
-        return rsx! {};
-    }
-    rsx! {
-        div {
-            class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-amber-500/10 text-amber-600",
-            title: "Supports Value 4 Value payments",
-            span { class: "w-3 h-3", dangerous_inner_html: icons::ZAP }
-            "V4V"
-        }
-    }
-}
-
-async fn send_v4v_payment(
-    value_block: &ValueBlock,
-    total_sats: u64,
-) -> Result<PaymentOutcome, String> {
-    let ctx = BoostContext {
-        podcast_name: None,
-        episode_name: None,
-        feed_guid: None,
-        episode_guid: None,
-        feed_url: None,
-        sender_name: None,
-        message: None,
-    };
-    v4v_payment::execute_v4v_boost(value_block, total_sats, &ctx).await
 }

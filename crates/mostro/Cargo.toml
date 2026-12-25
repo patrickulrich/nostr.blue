@@ -1,0 +1,34 @@
+[package]
+name = "nostrblue-mostro"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Headless Mostro P2P protocol v2 chat crypto, encrypted attachments, source-tag parser, and helpers for nostr.blue"
+license = "MIT"
+
+[dependencies]
+base64 = { workspace = true }
+bech32 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+lightning-invoice = { workspace = true }
+log = { workspace = true }
+mostro-core = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "os-rng"] }
+nostrblue-protocol = { path = "../protocol" }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+unicode-normalization = "0.1"
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+bitcoin = "0.32"
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }

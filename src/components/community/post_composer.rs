@@ -1,15 +1,101 @@
-//! Community Post Composer Component
-//! Modal for creating new posts or replies in a community
-use crate::components::{ConfirmModal, MentionAutocomplete, RichContent};
-use crate::stores::community_store::{post_to_community, reply_to_post, Community, CommunityPost};
+//! Community Post & Reply Composer Components (NIP-72 / NIP-22)
+//!
+//! Built on `use_composer_editor`, `ComposerBody`, `ComposerMediaTray`, and
+//! `NostrPublishOptionsBar`, with optional post titles, Blossom media + NIP-92
+//! `imeta` tags, NIP-36 content warnings, zap splits, and live NIP-9B rule
+//! validation warnings.
+
+use crate::components::composer::{
+    ComposerMediaItem, ComposerMediaTray, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar,
+};
+use crate::components::icons::{AlertTriangleIcon, CameraIcon, CloseIcon, SettingsIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{ComposerBody, ConfirmModal, Modal};
+use crate::hooks::{
+    calculate_multi_hash, use_composer_editor, use_unsaved_changes, ComposerConfig,
+};
+use crate::stores::auth_store;
+use crate::stores::community_store::{
+    post_to_community_with_tags, reply_to_post_with_tags, validate_draft_against_rules,
+    Community, CommunityPost, COMMUNITY_RULES_CACHE, KIND_COMMUNITY_POST,
+};
+use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::nostr_client::HAS_SIGNER;
-use crate::utils::validation::is_valid_http_url;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use nostr::key::PublicKey;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// Post composer modal for communities
+use nostr_sdk::prelude::{PublicKey, Tag};
+
+fn assemble_content_and_tags(
+    raw_content: &str,
+    title: &str,
+    media_items: &[ComposerMediaItem],
+    options: &NostrOptionsState,
+    is_sensitive_editor: bool,
+    sensitive_reason_editor: &str,
+    is_protected_editor: bool,
+) -> (String, Vec<Tag>) {
+    let mut body = raw_content.trim().to_string();
+    let mut extra_tags: Vec<Tag> = Vec::new();
+
+    if !title.trim().is_empty() {
+        extra_tags.push(Tag::custom("title", vec![title.trim().to_string()]));
+    }
+
+    // Append media tray URLs that aren't already pasted in body
+    for item in media_items {
+        let u = item.url.trim();
+        if !u.is_empty() && !body.contains(u) {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(u);
+        }
+    }
+
+    // Consume NIP-92 imeta tags from inline Blossom uploads
+    let mut emitted_imeta_urls = std::collections::HashSet::new();
+    for raw_tag in crate::stores::media::imeta::take_imeta_tags_for(&body) {
+        for field in &raw_tag {
+            if let Some(u) = field.strip_prefix("url ") {
+                emitted_imeta_urls.insert(u.to_string());
+            }
+        }
+        if raw_tag.len() >= 2 {
+            extra_tags.push(Tag::custom("imeta", raw_tag[1..].to_vec()));
+        }
+    }
+
+    // Emit imeta tags for media-tray items (carrying NIP-92 alt text)
+    for item in media_items {
+        let u = item.url.trim();
+        if u.is_empty() || emitted_imeta_urls.contains(u) {
+            continue;
+        }
+        let mut fields = vec![format!("url {u}")];
+        if !item.alt.trim().is_empty() {
+            fields.push(format!("alt {}", item.alt.trim()));
+        }
+        extra_tags.push(Tag::custom("imeta", fields));
+    }
+
+    // Publish options (content warning, protected, zap splits, zapraiser)
+    let mut merged_opts = options.clone();
+    if is_sensitive_editor && !merged_opts.is_sensitive {
+        merged_opts.is_sensitive = true;
+        if merged_opts.sensitive_reason.is_empty() {
+            merged_opts.sensitive_reason = sensitive_reason_editor.to_string();
+        }
+    }
+    if is_protected_editor {
+        merged_opts.is_protected = true;
+    }
+    extra_tags.extend(merged_opts.to_publish_options().to_nostr_tags());
+
+    (body, extra_tags)
+}
+
+/// Modal composer for creating top-level posts or replies inside a NIP-72 community.
 #[component]
 pub fn CommunityPostComposer(
     community: Community,
@@ -18,222 +104,277 @@ pub fn CommunityPostComposer(
     #[props(default)] on_success: Option<EventHandler<String>>,
 ) -> Element {
     let open = use_signal(|| true);
-    let mut content = use_signal(String::new);
-    let mut posting = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let mut show_discard_confirm = use_signal(|| false);
-    let has_signer = *HAS_SIGNER.read();
     let is_reply = reply_to.is_some();
+    let draft_ctx = format!(
+        "community:{}:{}",
+        community.a_tag,
+        reply_to
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .unwrap_or("new")
+    );
+    let mut editor = use_composer_editor(ComposerConfig {
+        draft_context: Some(draft_ctx),
+        initial_content: String::new(),
+        initial_mentions: Vec::new(),
+    });
+    let mut title = use_signal(String::new);
+    let mut media_items = use_signal(Vec::<ComposerMediaItem>::new);
+    let mut show_media_tray = use_signal(|| false);
+    let mut show_options = use_signal(|| false);
+    let nostr_options = use_signal(NostrOptionsState::default);
+    let mut error = use_signal(|| Option::<String>::None);
+    let mut show_discard_confirm = use_signal(|| false);
+
+    let content_hash = use_memo(move || {
+        let body = editor.content.read();
+        let t = title.read();
+        let m_len = media_items.read().len().to_string();
+        calculate_multi_hash(&[&body, &t, &m_len])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+    let has_signer = *HAS_SIGNER.read();
+    let current_pk = auth_store::get_pubkey().unwrap_or_default();
+
+    // Optional NIP-9B structured rule validation warnings
+    let rule_warnings: Vec<String> = COMMUNITY_RULES_CACHE
+        .resolve()
+        .get_tracked(&community.a_tag)
+        .map(|rules| {
+            let body_bytes = editor.content.read().len();
+            validate_draft_against_rules(&rules, &current_pk, KIND_COMMUNITY_POST, body_bytes)
+        })
+        .unwrap_or_default();
+
+    let thread_participants: Vec<PublicKey> = reply_to
+        .as_ref()
+        .and_then(|r| PublicKey::from_hex(&r.pubkey).ok())
+        .into_iter()
+        .collect();
+
     let community_for_post = community.clone();
     let reply_to_for_post = reply_to.clone();
-    let on_success_for_post = on_success;
-    let on_close_for_post = on_close;
-    let handle_submit = move |_| {
-        let content_text = content.read().trim().to_string();
-        if content_text.is_empty() {
-            error.set(Some("Post content cannot be empty".to_string()));
+    let handle_submit = move |_: ()| {
+        if *editor.is_publishing.peek() {
             return;
         }
-        let community = community_for_post.clone();
-        let reply_to = reply_to_for_post.clone();
-        let on_success = on_success_for_post;
-        let on_close = on_close_for_post;
-        posting.set(true);
+        let wire_content = editor.materialized_content();
+        let title_val = title.read().clone();
+        let items_snap = media_items.read().clone();
+        let opts_snap = nostr_options.read().clone();
+        let is_sens = *editor.is_sensitive.read();
+        let sens_reason = editor.sensitive_reason.read().clone();
+        let is_prot = *editor.is_protected.read();
+
+        let (final_content, extra_tags) = assemble_content_and_tags(
+            &wire_content,
+            if is_reply { "" } else { &title_val },
+            &items_snap,
+            &opts_snap,
+            is_sens,
+            &sens_reason,
+            is_prot,
+        );
+        if final_content.trim().is_empty() {
+            error.set(Some("Post content cannot be empty.".to_string()));
+            return;
+        }
+
+        let comm = community_for_post.clone();
+        let parent = reply_to_for_post.clone();
+        editor.is_publishing.set(true);
         error.set(None);
+
         spawn(async move {
-            let result = if let Some(parent) = reply_to {
-                reply_to_post(&community, &parent, &content_text).await
+            let res = if let Some(ref parent_post) = parent {
+                reply_to_post_with_tags(&comm, parent_post, &final_content, extra_tags).await
             } else {
-                post_to_community(&community, &content_text).await
+                post_to_community_with_tags(&comm, &final_content, extra_tags).await
             };
-            match result {
+            match res {
                 Ok(event_id) => {
-                    log::info!("Community post published: {}", event_id);
-                    posting.set(false);
-                    content.set(String::new());
-                    if let Some(handler) = on_success {
-                        handler.call(event_id);
+                    unsaved.mark_saved(*content_hash.read());
+                    editor.clear();
+                    editor.clear_draft();
+                    title.set(String::new());
+                    media_items.set(Vec::new());
+                    editor.is_publishing.set(false);
+                    if let Some(ref cb) = on_success {
+                        cb.call(event_id);
                     }
                     on_close.call(());
                 }
                 Err(e) => {
-                    log::error!("Failed to publish post: {}", e);
                     error.set(Some(e));
-                    posting.set(false);
+                    editor.is_publishing.set(false);
                 }
             }
         });
     };
-    let on_close_backdrop = on_close;
-    let mut request_close = move |handler: EventHandler<()>| {
-        if *posting.read() {
-            return;
-        }
-        if !content.read().trim().is_empty() {
+
+    let request_close = use_callback(move |_: ()| {
+        if *unsaved.is_dirty.peek() {
             show_discard_confirm.set(true);
         } else {
-            handler.call(());
+            on_close.call(());
         }
-    };
-    let on_close_for_backdrop = on_close_backdrop;
-    let on_close_for_button = on_close;
-    let on_close_for_cancel = on_close;
+    });
+
+    let comm_name = community.display_name().to_string();
+
     rsx! {
         Modal {
-            open: open,
+            open,
+            on_close: move |_| request_close.call(()),
             size: ModalSize::Lg,
-            class: "bg-background p-6 max-h-[90vh] overflow-y-auto".to_string(),
-            on_close: Some(EventHandler::new(move |_| request_close(on_close_for_backdrop))),
-            div { class: "flex items-center justify-between mb-4",
-                DialogTitle { class: "text-lg font-bold",
-                    if is_reply {
-                        "Reply to Post"
-                    } else {
-                        "New Post"
-                    }
-                }
-                button {
-                    class: "p-2 hover:bg-accent rounded-full transition",
-                    disabled: *posting.read(),
-                    aria_label: "Close composer",
-                    title: "Close composer",
-                    onclick: move |_| request_close(on_close_for_button),
-                    crate::components::icons::CloseIcon { class: "w-5 h-5".to_string() }
-                }
-            }
-            div { class: "flex items-center gap-2 mb-4 p-2 bg-accent/50 rounded-lg",
-                if let Some(ref image) = community.image {
-                    if is_valid_http_url(image) {
-                        img {
-                            class: "w-8 h-8 rounded-full object-cover",
-                            src: "{image}",
-                            alt: "Community",
-                            referrerpolicy: "no-referrer",
+            div { class: "flex flex-col max-h-[88dvh]",
+                // Modal Header
+                div { class: "flex items-center justify-between px-5 py-3.5 border-b border-border shrink-0",
+                    div { class: "min-w-0",
+                        DialogTitle { class: "text-base font-bold truncate",
+                            if is_reply { "Reply in {comm_name}" } else { "New Post in {comm_name}" }
                         }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white text-sm",
-                            crate::components::icons::UsersIcon { class: "w-4 h-4".to_string() }
+                        p { class: "text-xs text-muted-foreground font-mono truncate",
+                            "n/{community.d_tag}"
                         }
                     }
-                } else {
-                    div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white text-sm",
-                        crate::components::icons::UsersIcon { class: "w-4 h-4".to_string() }
+                    button {
+                        r#type: "button",
+                        aria_label: "Close composer",
+                        class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                        onclick: move |_| request_close.call(()),
+                        CloseIcon { class: "w-4 h-4".to_string() }
                     }
                 }
-                div {
-                    p { class: "font-medium text-sm",
-                        "{community.name.as_ref().unwrap_or(&community.d_tag)}"
-                    }
-                    p { class: "text-xs text-muted-foreground",
-                        if is_reply {
-                            "Replying to post"
-                        } else {
-                            "Posting to community"
-                        }
-                    }
-                }
-            }
-            if let Some(ref parent) = reply_to {
-                div { class: "mb-4 p-3 border-l-2 border-blue-500 bg-accent/30 rounded-r",
-                    p { class: "text-sm text-muted-foreground mb-1", "Replying to:" }
-                    div { class: "text-sm line-clamp-2",
-                        RichContent {
-                            content: parent.content.clone(),
-                            tags: parent.event.tags.iter().cloned().collect(),
-                        }
-                    }
-                }
-            }
-            if let Some(ref err) = *error.read() {
-                div { class: "mb-4 p-3 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg text-sm",
-                    "{err}"
-                }
-            }
-            if !has_signer {
-                div { class: "mb-4 p-3 bg-yellow-100 dark:bg-yellow-900 text-yellow-800 dark:text-yellow-200 rounded-lg text-sm",
-                    "You need to sign in to post to this community."
-                }
-            }
-            {
-                let mut thread_participants = Vec::new();
-                if let Some(ref parent) = reply_to {
-                    if let Ok(pk) = PublicKey::parse(&parent.pubkey) {
-                        thread_participants.push(pk);
-                    }
-                }
-                rsx! {
-                    MentionAutocomplete {
-                        content,
-                        on_input: move |new_value: String| {
-                            content.set(new_value);
-                        },
-                        placeholder: if is_reply {
-                            "Write your reply...".to_string()
-                        } else {
-                            "What's on your mind?".to_string()
-                        },
-                        rows: 5,
-                        class: "w-full p-3 border border-border rounded-lg bg-background min-h-[150px] focus:outline-hidden focus:ring-2 focus:ring-blue-500 resize-none".to_string(),
-                        disabled: !has_signer || *posting.read(),
-                        thread_participants,
-                    }
-                }
-            }
-            div { class: "mt-2 text-xs text-muted-foreground text-right",
-                "{content.read().chars().count()} characters"
-            }
-            div { class: "mt-4 flex justify-end gap-2",
-                button {
-                    class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                    disabled: *posting.read(),
-                    onclick: move |_| request_close(on_close_for_cancel),
-                    "Cancel"
-                }
-                button {
-                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                    disabled: !has_signer || *posting.read() || content.read().trim().is_empty(),
-                    onclick: handle_submit,
-                    if *posting.read() {
-                        span { class: "flex items-center gap-2",
-                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                            "Posting..."
-                        }
-                    } else if is_reply {
-                        span { class: "flex items-center gap-2",
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "9 17 4 12 9 7" }
-                                path { d: "M20 18v-2a4 4 0 0 0-4-4H4" }
+
+                // Scrollable body (.scrollbar-styled per design system §3)
+                div { class: "flex-1 min-h-0 overflow-y-auto scrollbar-styled px-5 py-4 space-y-4",
+                    if let Some(ref parent) = reply_to {
+                        div { class: "p-3 rounded-xl bg-muted/50 border border-border/70 text-xs space-y-1",
+                            div { class: "font-medium text-muted-foreground",
+                                "Replying to {format_npub_short(&parent.pubkey)}"
                             }
-                            "Reply"
+                            p { class: "line-clamp-3 text-foreground/90 whitespace-pre-wrap",
+                                "{parent.content}"
+                            }
+                        }
+                    }
+
+                    if !rule_warnings.is_empty() {
+                        div { class: "p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 space-y-1",
+                            div { class: "font-semibold flex items-center gap-1.5",
+                                AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                "Community Rule Notice (NIP-9B)"
+                            }
+                            for w in rule_warnings.iter() {
+                                p { "{w}" }
+                            }
+                        }
+                    }
+
+                    if let Some(ref err) = *error.read() {
+                        div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/30 text-sm text-destructive",
+                            "{err}"
+                        }
+                    }
+
+                    if !has_signer {
+                        div { class: "p-4 rounded-xl bg-muted/50 border border-border text-sm text-muted-foreground text-center",
+                            "Sign in with a Nostr signer to post in this community."
                         }
                     } else {
-                        span { class: "flex items-center gap-2",
-                            crate::components::icons::SendIcon { class: "w-4 h-4".to_string() }
-                            "Post"
+                        if !is_reply {
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-sm font-semibold focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                placeholder: "Post title (optional)",
+                                value: "{title}",
+                                disabled: *editor.is_publishing.read(),
+                                oninput: move |e| title.set(e.value()),
+                            }
+                        }
+
+                        ComposerBody {
+                            editor,
+                            placeholder: if is_reply {
+                                "Write your reply…".to_string()
+                            } else {
+                                "Share a discussion, question, or link with the community…".to_string()
+                            },
+                            textarea_rows: 5,
+                            publish_label: if is_reply { "Reply".to_string() } else { "Post".to_string() },
+                            on_publish: handle_submit,
+                            on_cancel: Some(EventHandler::new(move |_| request_close.call(()))),
+                            thread_participants: (!thread_participants.is_empty()).then_some(thread_participants),
+                        }
+
+                        div { class: "flex items-center gap-2 flex-wrap pt-1",
+                            button {
+                                r#type: "button",
+                                class: if *show_media_tray.read() || !media_items.read().is_empty() {
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary/12 text-primary text-xs font-medium cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                                },
+                                onclick: move |_| {
+                                    let cur = *show_media_tray.peek();
+                                    show_media_tray.set(!cur);
+                                },
+                                CameraIcon { class: "w-3.5 h-3.5".to_string() }
+                                if media_items.read().is_empty() {
+                                    "Attach Media"
+                                } else {
+                                    "Media ({media_items.read().len()})"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: if *show_options.read() {
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary/12 text-primary text-xs font-medium cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                                },
+                                onclick: move |_| {
+                                    let cur = *show_options.peek();
+                                    show_options.set(!cur);
+                                },
+                                SettingsIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Publish Options"
+                            }
+                        }
+
+                        if *show_media_tray.read() {
+                            ComposerMediaTray {
+                                items: media_items,
+                                accept: "image/*,video/*",
+                                button_label: "Upload Image/Video to Blossom".to_string(),
+                                disabled: *editor.is_publishing.read(),
+                            }
+                        }
+
+                        if *show_options.read() {
+                            NostrPublishOptionsBar {
+                                state: nostr_options,
+                                caps: NostrOptionsCaps::MEDIA,
+                                event_kind: KIND_COMMUNITY_POST,
+                            }
                         }
                     }
                 }
             }
         }
+
         if *show_discard_confirm.read() {
             ConfirmModal {
                 title: "Discard draft?".to_string(),
-                message: "You have unsaved content. Discard it and close this composer?".to_string(),
+                message: "You have unsaved changes. Discard them and close?".to_string(),
                 confirm_text: Some("Discard".to_string()),
                 cancel_text: Some("Keep editing".to_string()),
                 on_confirm: move |_| {
                     show_discard_confirm.set(false);
+                    unsaved.mark_saved(*content_hash.read());
+                    editor.clear();
+                    editor.clear_draft();
                     on_close.call(());
                 },
                 on_cancel: move |_| show_discard_confirm.set(false),
@@ -241,98 +382,222 @@ pub fn CommunityPostComposer(
         }
     }
 }
-/// Inline composer (non-modal) for community posts
+
+/// Compact inline composer card embedded inside `CommunityViewer` & `CommunityPostDetail`.
 #[component]
 pub fn CommunityPostComposerInline(
     community: Community,
+    #[props(default)] reply_to: Option<CommunityPost>,
     #[props(default)] on_success: Option<EventHandler<String>>,
 ) -> Element {
-    let mut content = use_signal(String::new);
-    let mut posting = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
     let has_signer = *HAS_SIGNER.read();
-    let community_for_post = community.clone();
-    let on_success_for_post = on_success;
-    let textarea_id = use_signal(|| {
-        crate::hooks::use_composer_editor::new_textarea_id("community-inline")
+    let is_reply = reply_to.is_some();
+    let mut expanded = use_signal(move || is_reply);
+    let mut title = use_signal(String::new);
+    let mut media_items = use_signal(Vec::<ComposerMediaItem>::new);
+    let mut show_media_tray = use_signal(|| false);
+    let mut show_options = use_signal(|| false);
+    let nostr_options = use_signal(NostrOptionsState::default);
+    let mut error = use_signal(|| Option::<String>::None);
+
+    let draft_ctx = format!(
+        "community-inline:{}:{}",
+        community.a_tag,
+        reply_to
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .unwrap_or("root")
+    );
+    let mut editor = use_composer_editor(ComposerConfig {
+        draft_context: Some(draft_ctx),
+        initial_content: String::new(),
+        initial_mentions: Vec::new(),
     });
-    let handle_submit = move |_| {
-        let content_text = content.read().trim().to_string();
-        if content_text.is_empty() {
-            error.set(Some("Post content cannot be empty".to_string()));
+
+    if !has_signer {
+        return rsx! {};
+    }
+
+    let current_pk = auth_store::get_pubkey().unwrap_or_default();
+    let rule_warnings: Vec<String> = COMMUNITY_RULES_CACHE
+        .resolve()
+        .get_tracked(&community.a_tag)
+        .map(|rules| {
+            validate_draft_against_rules(
+                &rules,
+                &current_pk,
+                KIND_COMMUNITY_POST,
+                editor.content.read().len(),
+            )
+        })
+        .unwrap_or_default();
+
+    let community_for_post = community.clone();
+    let reply_to_for_post = reply_to.clone();
+    let handle_submit = move |_: ()| {
+        if *editor.is_publishing.peek() {
             return;
         }
-        let community = community_for_post.clone();
-        let on_success = on_success_for_post;
-        let clear_id = (*textarea_id.read()).clone();
-        posting.set(true);
+        let wire_content = editor.materialized_content();
+        let title_val = title.read().clone();
+        let items_snap = media_items.read().clone();
+        let opts_snap = nostr_options.read().clone();
+        let is_sens = *editor.is_sensitive.read();
+        let sens_reason = editor.sensitive_reason.read().clone();
+        let is_prot = *editor.is_protected.read();
+
+        let (final_content, extra_tags) = assemble_content_and_tags(
+            &wire_content,
+            if is_reply { "" } else { &title_val },
+            &items_snap,
+            &opts_snap,
+            is_sens,
+            &sens_reason,
+            is_prot,
+        );
+        if final_content.trim().is_empty() {
+            error.set(Some("Post content cannot be empty.".to_string()));
+            return;
+        }
+
+        let comm = community_for_post.clone();
+        let parent = reply_to_for_post.clone();
+        editor.is_publishing.set(true);
         error.set(None);
+
         spawn(async move {
-            match post_to_community(&community, &content_text).await {
+            let res = if let Some(ref parent_post) = parent {
+                reply_to_post_with_tags(&comm, parent_post, &final_content, extra_tags).await
+            } else {
+                post_to_community_with_tags(&comm, &final_content, extra_tags).await
+            };
+            match res {
                 Ok(event_id) => {
-                    log::info!("Community post published: {}", event_id);
-                    content.set(String::new());
-                    // Uncontrolled textarea: clear the DOM imperatively.
-                    crate::platform::editor_dom::write_value_and_caret(&clear_id, "", 0).await;
-                    if let Some(handler) = on_success {
-                        handler.call(event_id);
+                    editor.clear();
+                    editor.clear_draft();
+                    title.set(String::new());
+                    media_items.set(Vec::new());
+                    show_media_tray.set(false);
+                    show_options.set(false);
+                    if !is_reply {
+                        expanded.set(false);
+                    }
+                    editor.is_publishing.set(false);
+                    if let Some(ref cb) = on_success {
+                        cb.call(event_id);
                     }
                 }
                 Err(e) => {
-                    log::error!("Failed to publish post: {}", e);
                     error.set(Some(e));
+                    editor.is_publishing.set(false);
                 }
             }
-            posting.set(false);
         });
     };
-    if !has_signer {
+
+    if !*expanded.read() && !is_reply {
         return rsx! {
-            div { class: "p-4 border-b border-border bg-accent/30",
-                p { class: "text-sm text-muted-foreground text-center",
-                    "Sign in to post to this community"
+            button {
+                r#type: "button",
+                class: "w-full flex items-center gap-3 px-4 py-3 rounded-2xl border border-border bg-card hover:border-primary/40 text-left text-sm text-muted-foreground transition cursor-pointer",
+                onclick: move |_| expanded.set(true),
+                span { class: "flex-1", "Start a discussion in {community.display_name()}…" }
+                span { class: "px-3 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold shrink-0",
+                    "New Post"
                 }
             }
         };
     }
+
     rsx! {
-        div { class: "p-4 border-b border-border",
+        div { class: "rounded-2xl border border-border bg-card p-4 space-y-3",
+            if !rule_warnings.is_empty() {
+                div { class: "p-2.5 rounded-xl bg-amber-500/12 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 space-y-0.5",
+                    for w in rule_warnings.iter() {
+                        p { "{w}" }
+                    }
+                }
+            }
+
             if let Some(ref err) = *error.read() {
-                div { class: "mb-3 p-2 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded text-sm",
+                div { class: "p-2.5 rounded-xl bg-destructive/10 border border-destructive/25 text-xs text-destructive",
                     "{err}"
                 }
             }
-            div { class: "flex gap-3",
-                div { class: "flex-1",
-                    MentionAutocomplete {
-                        content,
-                        on_input: move |new_value: String| {
-                            content.set(new_value);
-                        },
-                        placeholder: "Share something with the community...".to_string(),
-                        rows: 3,
-                        class: "w-full p-3 border border-border rounded-lg bg-background min-h-[80px] focus:outline-hidden focus:ring-2 focus:ring-blue-500 resize-none".to_string(),
-                        disabled: *posting.read(),
-                        textarea_id: Some(textarea_id),
-                    }
+
+            if !is_reply {
+                input {
+                    r#type: "text",
+                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-sm font-semibold focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                    placeholder: "Title (optional)",
+                    value: "{title}",
+                    disabled: *editor.is_publishing.read(),
+                    oninput: move |e| title.set(e.value()),
                 }
             }
-            div { class: "mt-2 flex justify-end",
+
+            ComposerBody {
+                editor,
+                placeholder: if is_reply {
+                    "Add a reply…".to_string()
+                } else {
+                    "Write your post…".to_string()
+                },
+                textarea_rows: if is_reply { 3 } else { 4 },
+                publish_label: if is_reply { "Reply".to_string() } else { "Post".to_string() },
+                on_publish: handle_submit,
+                on_cancel: (!is_reply).then(|| EventHandler::new(move |_| expanded.set(false))),
+            }
+
+            div { class: "flex items-center gap-2 flex-wrap",
                 button {
-                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                    disabled: *posting.read() || content.read().trim().is_empty(),
-                    onclick: handle_submit,
-                    if *posting.read() {
-                        span { class: "flex items-center gap-2",
-                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                            "Posting..."
-                        }
+                    r#type: "button",
+                    class: if *show_media_tray.read() || !media_items.read().is_empty() {
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/12 text-primary text-xs font-medium cursor-pointer"
                     } else {
-                        span { class: "flex items-center gap-2",
-                            crate::components::icons::SendIcon { class: "w-4 h-4".to_string() }
-                            "Post"
-                        }
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                    },
+                    onclick: move |_| {
+                        let cur = *show_media_tray.peek();
+                        show_media_tray.set(!cur);
+                    },
+                    CameraIcon { class: "w-3.5 h-3.5".to_string() }
+                    if media_items.read().is_empty() {
+                        "Media"
+                    } else {
+                        "Media ({media_items.read().len()})"
                     }
+                }
+                button {
+                    r#type: "button",
+                    class: if *show_options.read() {
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/12 text-primary text-xs font-medium cursor-pointer"
+                    } else {
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                    },
+                    onclick: move |_| {
+                        let cur = *show_options.peek();
+                        show_options.set(!cur);
+                    },
+                    SettingsIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Options"
+                }
+            }
+
+            if *show_media_tray.read() {
+                ComposerMediaTray {
+                    items: media_items,
+                    accept: "image/*,video/*",
+                    button_label: "Upload Image/Video to Blossom".to_string(),
+                    disabled: *editor.is_publishing.read(),
+                }
+            }
+
+            if *show_options.read() {
+                NostrPublishOptionsBar {
+                    state: nostr_options,
+                    caps: NostrOptionsCaps::MEDIA,
+                    event_kind: KIND_COMMUNITY_POST,
                 }
             }
         }

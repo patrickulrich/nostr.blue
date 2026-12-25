@@ -4,8 +4,6 @@
 //! Supports both Nostr transport (NIP-17 gift wrap) and HTTP transport.
 //!
 //! Uses CDK's native PaymentRequest types for NUT-18 compliance.
-#![allow(dead_code)]
-
 use cdk::mint_url::MintUrl;
 use cdk::nuts::{
     CurrencyUnit, PaymentRequest, PaymentRequestPayload as CdkPaymentRequestPayload, Transport,
@@ -21,7 +19,7 @@ use crate::platform::http::http_client;
 /// This is NOT an error condition - it indicates a clean shutdown.
 pub const PAYMENT_CANCELLED_MSG: &str = "Payment request cancelled";
 use super::internal::create_ephemeral_wallet;
-use super::mint_mgmt::{get_mint_balance, get_mints};
+use super::mint_mgmt::{get_mint_spendable_balance, get_mints};
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
 };
@@ -85,6 +83,9 @@ pub async fn create_payment_request(
                 secret_key: keys.secret_key().clone(),
                 relays,
                 pubkey: keys.public_key(),
+                expected_amount: amount,
+                accepted_mints: mints.iter().map(|m| normalize_mint_url(m)).collect(),
+                unit: CurrencyUnit::Sat,
             };
             (vec![transport], Some(wait_info))
         } else {
@@ -112,7 +113,8 @@ pub async fn create_payment_request(
     let request_string = request.to_string();
     if let Some(ref info) = nostr_info {
         PENDING_PAYMENT_REQUESTS
-            .write()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(request_id, info.clone());
     }
     log::info!(
@@ -144,10 +146,16 @@ fn payment_transport_url_error(target: &str) -> Option<String> {
     const MAX_ECHO: usize = 100;
     let Some(parsed) = parse_http_url(target) else {
         return Some(format!(
-            "Payment transport URL is not allowed: must be an absolute http(s) URL: {}",
+            "Payment transport URL is not allowed: must be an absolute https URL: {}",
             safe_slice(target, MAX_ECHO)
         ));
     };
+    if parsed.scheme() != "https" {
+        return Some(format!(
+            "Payment transport URL is not allowed: cleartext http is not permitted for bearer ecash: {}",
+            safe_slice(target, MAX_ECHO)
+        ));
+    }
     if !is_public_host(&parsed) {
         return Some(format!(
             "Payment transport URL is not allowed: private/local addresses are not permitted: {}",
@@ -155,6 +163,57 @@ fn payment_transport_url_error(target: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// Validate an incoming NUT-18 payment payload against the active request's
+/// expectations (`id`, `unit`, `accepted_mints`, non-empty `proofs`, gross amount).
+fn validate_incoming_payment_payload(
+    payload: &CdkPaymentRequestPayload,
+    expected_request_id: &str,
+    expected_unit: &CurrencyUnit,
+    expected_amount: Option<u64>,
+    accepted_mints: &[String],
+) -> Result<u64, String> {
+    if payload.id.as_deref() != Some(expected_request_id) {
+        return Err(format!(
+            "Payment payload ID mismatch: expected {:?}, got {:?}",
+            Some(expected_request_id),
+            payload.id
+        ));
+    }
+    if &payload.unit != expected_unit {
+        return Err(format!(
+            "Payment payload unit mismatch: expected {}, got {}",
+            expected_unit, payload.unit
+        ));
+    }
+    if payload.proofs.is_empty() {
+        return Err("Payment payload contains no proofs".to_string());
+    }
+    let mint_str = payload.mint.to_string();
+    if !accepted_mints.is_empty()
+        && !accepted_mints.iter().any(|m| mint_matches(m, &mint_str))
+    {
+        return Err(format!(
+            "Payment payload mint {} is not in the accepted mints list",
+            mint_str
+        ));
+    }
+    let gross_amount: u64 = payload
+        .proofs
+        .iter()
+        .map(|p| u64::from(p.amount))
+        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
+        .ok_or_else(|| "Payment payload amount overflow".to_string())?;
+    if let Some(min_sats) = expected_amount
+        && gross_amount < min_sats
+    {
+        return Err(format!(
+            "Payment payload amount {} sats is below requested {} sats",
+            gross_amount, min_sats
+        ));
+    }
+    Ok(gross_amount)
 }
 /// Build the kind-14 rumor that carries the payment payload inside a gift wrap.
 ///
@@ -182,6 +241,19 @@ pub async fn pay_payment_request(
     use nostr::nips::nip19::FromBech32;
     log::info!("Paying payment request");
     let request = parse_payment_request(&request_string)?;
+    if let Some(ref unit) = request.unit
+        && *unit != CurrencyUnit::Sat
+    {
+        return Err(format!(
+            "Unsupported payment request unit '{}': only 'sat' is supported",
+            unit
+        ));
+    }
+    if request.nut10.is_some() {
+        return Err(
+            "Payment requests with NUT-10 spending conditions are not supported yet".to_string(),
+        );
+    }
     let amount: u64 = match (request.amount, custom_amount) {
         (Some(amt), _) => u64::from(amt),
         (None, Some(amt)) => amt,
@@ -192,6 +264,43 @@ pub async fn pay_payment_request(
     if amount == 0 {
         return Err("Amount must be greater than 0".to_string());
     }
+    // Validate transport selection and target BEFORE acquiring the mint lock or
+    // reserving/confirming proofs so invalid requests never strand `PendingSpent` proofs.
+    enum ValidatedTransport {
+        Nostr(Nip19Profile),
+        HttpPost(String),
+    }
+    let transport = request
+        .transports
+        .iter()
+        .find(|t| t._type == TransportType::Nostr)
+        .or_else(|| {
+            request
+                .transports
+                .iter()
+                .find(|t| t._type == TransportType::HttpPost)
+        })
+        .ok_or_else(|| {
+            "No transport available in payment request. Cannot deliver payment.".to_string()
+        })?;
+    let validated_transport = match transport._type {
+        TransportType::Nostr => {
+            let nprofile = Nip19Profile::from_bech32(&transport.target)
+                .map_err(|e| format!("Invalid nprofile: {}", e))?;
+            if nprofile.relays.is_empty() {
+                return Err(
+                    "Nostr payment transport nprofile has no relay URLs".to_string(),
+                );
+            }
+            ValidatedTransport::Nostr(nprofile)
+        }
+        TransportType::HttpPost => {
+            if let Some(reason) = payment_transport_url_error(&transport.target) {
+                return Err(reason);
+            }
+            ValidatedTransport::HttpPost(transport.target.clone())
+        }
+    };
     let our_mints = get_mints();
     let compatible_mint = if !request.mints.is_empty() {
         let accepted_strings: Vec<String> = request.mints.iter().map(|m| m.to_string()).collect();
@@ -204,10 +313,10 @@ pub async fn pay_payment_request(
     };
     let mint_url = compatible_mint
         .ok_or("No compatible mint found. You don't have tokens from any of the accepted mints.")?;
-    let balance = get_mint_balance(&mint_url);
+    let balance = get_mint_spendable_balance(&mint_url);
     if balance < amount {
         return Err(format!(
-            "Insufficient balance at {}. Have: {} sats, need: {} sats",
+            "Insufficient spendable balance at {}. Have: {} sats, need: {} sats",
             shorten_url(&mint_url, 30),
             balance,
             amount,
@@ -216,7 +325,7 @@ pub async fn pay_payment_request(
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     let (all_proofs, event_ids_to_delete) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -244,52 +353,37 @@ pub async fn pay_payment_request(
         )
         .await
         .map_err(|e| format!("Failed to prepare send: {}", e))?;
+    let operation_id = prepared.operation_id();
     let token = prepared
         .confirm(None)
         .await
         .map_err(|e| format!("Failed to confirm send: {}", e))?;
-    let keep_proofs = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
-    let keysets_info = super::keyset::wallet_keyset_infos(&wallet)
-        .await
-        .map_err(|e| format!("Failed to get keysets: {}", e))?;
-    let proofs = token
-        .proofs(&keysets_info)
-        .map_err(|e| format!("Failed to extract proofs from token: {}", e))?;
-    let mint_url_parsed =
-        MintUrl::from_str(&mint_url).map_err(|e| format!("Invalid mint URL: {}", e))?;
-    let payload = CdkPaymentRequestPayload {
-        id: request.payment_id.clone(),
-        memo: None,
-        mint: mint_url_parsed,
-        unit: CurrencyUnit::Sat,
-        proofs: proofs.clone(),
-    };
-    let transport = request
-        .transports
-        .iter()
-        .find(|t| t._type == TransportType::Nostr)
-        .or_else(|| {
-            request
-                .transports
-                .iter()
-                .find(|t| t._type == TransportType::HttpPost)
-        });
-    let token_proof_secrets: Vec<String> = proofs.iter().map(|p| p.secret.to_string()).collect();
-    let revert_pending_proofs = || async {
-        log::warn!("Transport failed, syncing proof states with mint");
-        let _ = super::recovery::sync_proofs_with_mints().await;
-        super::proofs::revert_proofs_to_spendable(&token_proof_secrets);
-    };
-    super::proofs::register_proofs_pending_at_mint(&token_proof_secrets);
-    if let Some(transport) = transport {
-        match transport._type {
-            TransportType::Nostr => {
+
+    // Every step after `confirm()` MUST route failures through `revoke_send` +
+    // NIP-60/WALLET_TOKENS reconciliation so proofs are never stranded in
+    // `PendingSpent` or diverged from `WALLET_TOKENS`.
+    let delivery_result: Result<Vec<String>, String> = async {
+        let keysets_info = super::keyset::wallet_keyset_infos(&wallet)
+            .await
+            .map_err(|e| format!("Failed to get keysets: {}", e))?;
+        let proofs = token
+            .proofs(&keysets_info)
+            .map_err(|e| format!("Failed to extract proofs from token: {}", e))?;
+        let mint_url_parsed =
+            MintUrl::from_str(&mint_url).map_err(|e| format!("Invalid mint URL: {}", e))?;
+        let payload = CdkPaymentRequestPayload {
+            id: request.payment_id.clone(),
+            memo: None,
+            mint: mint_url_parsed,
+            unit: CurrencyUnit::Sat,
+            proofs: proofs.clone(),
+        };
+        let token_proof_secrets: Vec<String> =
+            proofs.iter().map(|p| p.secret.to_string()).collect();
+        super::proofs::register_proofs_pending_at_mint(&token_proof_secrets);
+        match &validated_transport {
+            ValidatedTransport::Nostr(nprofile) => {
                 log::info!("Sending payment via Nostr transport");
-                let nprofile = Nip19Profile::from_bech32(&transport.target)
-                    .map_err(|e| format!("Invalid nprofile: {}", e))?;
                 let ephemeral_keys = nostr::key::Keys::generate();
                 let relay_urls: Vec<String> = nprofile
                     .relays
@@ -297,7 +391,7 @@ pub async fn pay_payment_request(
                     .map(|r| r.to_string())
                     .collect();
                 let client = crate::stores::nostr_client::ephemeral::ephemeral_client(
-                    ephemeral_keys.clone(),
+                    Some(ephemeral_keys.clone()),
                     &relay_urls,
                     nostr_sdk::relay::RelayCapabilities::WRITE,
                 )
@@ -305,9 +399,6 @@ pub async fn pay_payment_request(
                 .map_err(|e| format!("Failed to init payment transport: {}", e))?;
                 let payload_json = serde_json::to_string(&payload)
                     .map_err(|e| format!("Failed to serialize payload: {}", e))?;
-                // NIP-59: the rumor must be authored by the SENDER, which is
-                // the ephemeral key that signs the seal/gift wrap below — never
-                // the recipient.
                 let rumor = build_payment_rumor(payload_json, ephemeral_keys.public_key());
                 let gift_wrap = {
                     use nostr::event::FinalizeEventAsync;
@@ -316,9 +407,6 @@ pub async fn pay_payment_request(
                         .await
                         .map_err(|e| format!("Failed to send gift wrap: {}", e))?
                 };
-                // The documented exception to the publish queue: this is a
-                // throwaway client signing with a throwaway key, and the
-                // queue signs with the user's signer.
                 #[allow(
                     clippy::disallowed_methods,
                     reason = "ephemeral client with a throwaway key; the publish queue signs with the user's signer"
@@ -334,36 +422,20 @@ pub async fn pay_payment_request(
                     result.failed.len()
                 );
                 if result.success.is_empty() {
-                    revert_pending_proofs().await;
                     return Err("Failed to deliver payment to any relay".to_string());
                 }
             }
-            TransportType::HttpPost => {
-                log::info!("Sending payment via HTTP transport to {}", transport.target);
-                // `transport.target` comes from the payment request, i.e. from
-                // whoever handed us the request. Refuse to POST ecash to a
-                // private/local address (SSRF) before any request is made.
-                if let Some(reason) = payment_transport_url_error(&transport.target) {
-                    revert_pending_proofs().await;
-                    return Err(reason);
-                }
-                let client = match http_client() {
-                    Ok(client) => client,
-                    Err(e) => {
-                        revert_pending_proofs().await;
-                        return Err(format!("HTTP client init failed: {}", e));
-                    }
-                };
-                let response = client.post(&transport.target).json(&payload).send().await;
-                let response = match response {
-                    Ok(response) => response,
-                    Err(e) => {
-                        revert_pending_proofs().await;
-                        return Err(format!("HTTP request failed: {}", e));
-                    }
-                };
+            ValidatedTransport::HttpPost(target_url) => {
+                log::info!("Sending payment via HTTP transport to {}", target_url);
+                let client = http_client()
+                    .map_err(|e| format!("HTTP client init failed: {}", e))?;
+                let response = client
+                    .post(target_url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("HTTP request failed: {}", e))?;
                 if !response.status().is_success() {
-                    revert_pending_proofs().await;
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
                     return Err(format!(
@@ -374,37 +446,88 @@ pub async fn pay_payment_request(
                 log::info!("Payment sent via HTTP");
             }
         }
-    } else {
-        super::proofs::revert_proofs_to_spendable(&token_proof_secrets);
-        return Err(
-            "No transport available in payment request. Cannot deliver payment.".to_string(),
-        );
+        Ok(token_proof_secrets)
     }
-    super::proofs::move_proofs_to_spent(&token_proof_secrets);
-    let _token_proofs: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    super::events::wallet_signer().await?;
+    .await;
+
+    let delivery_err = match delivery_result {
+        Ok(token_proof_secrets) => {
+            super::proofs::move_proofs_to_spent(&token_proof_secrets);
+            None
+        }
+        Err(err) => {
+            log::warn!(
+                "Payment request delivery failed ({}); attempting wallet.revoke_send({})",
+                err,
+                operation_id
+            );
+            match wallet.revoke_send(operation_id).await {
+                Ok(reclaimed) => {
+                    log::info!(
+                        "Reclaimed {} sats via revoke_send after failed payment transport",
+                        u64::from(reclaimed)
+                    );
+                }
+                Err(revoke_err) => {
+                    log::warn!(
+                        "revoke_send({}) could not reclaim proofs ({}); reconciling remaining unspent proofs",
+                        operation_id,
+                        revoke_err
+                    );
+                }
+            }
+            Some(err)
+        }
+    };
+
+    // Reconcile `WALLET_TOKENS` and NIP-60 from `wallet.get_unspent_proofs()` on
+    // BOTH success and revoke/failure paths (`confirm()` created change proofs
+    // and `revoke_send()` swaps reclaimed proofs into brand-new unspent secrets).
+    let keep_proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
     let mut new_event_id: Option<String> = None;
+    let mut publish_succeeded = false;
     if !keep_proofs.is_empty() {
         let proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        new_event_id = Some(
-            super::events::publish_token_event(
-                &mint_url,
-                "sat",
-                &proof_data,
-                event_ids_to_delete.clone(),
-                None,
-            )
-            .await?,
-        );
-    } else if !event_ids_to_delete.is_empty() {
+        match super::events::publish_token_event(
+            &mint_url,
+            "sat",
+            &proof_data,
+            event_ids_to_delete.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(id) => {
+                new_event_id = Some(id);
+                publish_succeeded = true;
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to publish replacement NIP-60 token event after payment request: {}",
+                    e
+                );
+            }
+        }
+    }
+    // Only delete prior NIP-60 token events from relays when either no change
+    // proofs remain OR the replacement token event was published cleanly.
+    if !event_ids_to_delete.is_empty() && (keep_proofs.is_empty() || publish_succeeded) {
         let deleted: Vec<EventId> = event_ids_to_delete
             .iter()
             .filter_map(|id| EventId::parse(id).ok())
             .collect();
-        super::events::publish_deletion_request(&deleted, "").await?;
+        if let Err(e) = super::events::publish_deletion_request(&deleted, "").await {
+            log::warn!(
+                "Failed to publish deletion request for replaced payment-request tokens: {}",
+                e
+            );
+        }
     }
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
@@ -412,18 +535,23 @@ pub async fn pay_payment_request(
             let proof_data: Vec<ProofData> =
                 keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
             let event_id =
-                new_event_id.unwrap_or_else(|| format!("local-{}", chrono::Utc::now().timestamp()));
+                new_event_id.unwrap_or_else(|| format!("pending_{}", uuid::Uuid::new_v4()));
             tokens.push(TokenData {
                 event_id: event_id.clone(),
                 mint: mint_url,
                 unit: "sat".to_string(),
                 proofs: proof_data.clone(),
-                created_at: chrono::Utc::now().timestamp() as u64,
+                created_at: crate::platform::timestamp::now_secs(),
             });
             register_proofs_in_event_map(&event_id, &proof_data);
         }
     }
+    super::proofs::rebuild_proof_event_map();
     super::signals::update_wallet_balances();
+
+    if let Some(err) = delivery_err {
+        return Err(err);
+    }
     log::info!("Payment request paid: {} sats", amount);
     Ok(amount)
 }
@@ -437,13 +565,14 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     log::info!("Waiting for Nostr payment for request: {}", request_id);
     *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::WaitingForPayment);
     let wait_info = PENDING_PAYMENT_REQUESTS
-        .read()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&request_id)
         .cloned()
         .ok_or("No pending request found for this ID")?;
     let keys = nostr::key::Keys::new(wait_info.secret_key);
     let client = crate::stores::nostr_client::ephemeral::ephemeral_client(
-        keys.clone(),
+        None,
         &wait_info.relays,
         nostr_sdk::relay::RelayCapabilities::READ,
     )
@@ -462,7 +591,16 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     .map_err(|e| format!("Failed to subscribe: {e}"))?;
     // A request can be cancelled while no payment ever arrives, so the
     // check runs between events too, not only on each one.
-    let cancelled = || !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id);
+    let cancelled = || {
+        !PENDING_PAYMENT_REQUESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&request_id)
+    };
+    let expected_request_id = wait_info.request_id.clone();
+    let expected_unit = wait_info.unit.clone();
+    let expected_amount = wait_info.expected_amount;
+    let accepted_mints = wait_info.accepted_mints.clone();
     let (paid, end) = payment_watch
         .wait_polling(
             std::time::Duration::from_secs(timeout_secs),
@@ -470,29 +608,38 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
             cancelled,
             move |event: nostr::event::Event| {
                 let keys = keys.clone();
+                let expected_request_id = expected_request_id.clone();
+                let expected_unit = expected_unit.clone();
+                let accepted_mints = accepted_mints.clone();
                 async move {
-                    match nostr::nips::nip59::UnwrappedGift::from_gift_wrap_async(&keys, &event)
-                        .await
-                    {
+                    match crate::stores::signer::unwrap_gift_wrap_typed(&keys, &event, true).await {
                         Ok(unwrapped) => {
                             let rumor = unwrapped.rumor;
                             match serde_json::from_str::<CdkPaymentRequestPayload>(&rumor.content) {
                                 Ok(payload) => {
+                                    if let Err(reason) = validate_incoming_payment_payload(
+                                        &payload,
+                                        &expected_request_id,
+                                        &expected_unit,
+                                        expected_amount,
+                                        &accepted_mints,
+                                    ) {
+                                        log::warn!("Ignoring invalid payment payload: {}", reason);
+                                        return None;
+                                    }
                                     log::info!(
                                         "Received payment payload: {} proofs",
                                         payload.proofs.len()
                                     );
-                                    let amount: u64 = payload
-                                        .proofs
-                                        .iter()
-                                        .map(|p| u64::from(p.amount))
-                                        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-                                        .unwrap_or(u64::MAX);
-                                    let proof_data: Vec<ProofData> =
-                                        payload.proofs.iter().map(cdk_proof_to_proof_data).collect();
                                     let mint_str = payload.mint.to_string();
-                                    match receive_payment_proofs(&mint_str, proof_data).await {
-                                        Ok(_) => Some(amount),
+                                    match receive_payment_proofs(
+                                        &mint_str,
+                                        payload.proofs,
+                                        payload.memo,
+                                    )
+                                    .await
+                                    {
+                                        Ok(net_amount) => Some(net_amount),
                                         Err(e) => {
                                             log::error!("Failed to receive payment proofs: {}", e);
                                             None
@@ -517,19 +664,29 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     // The REQ is closed here whatever happened.
     payment_watch.close().await;
 
-    if !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id) {
+    if !PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&request_id)
+    {
         return Err(PAYMENT_CANCELLED_MSG.to_string());
     }
     match (paid, end) {
         (Some(amount), _) => {
             *PAYMENT_REQUEST_PROGRESS.write() =
                 Some(PaymentRequestProgress::Received { amount });
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Ok(amount)
         }
         (_, WatchEnd::TimedOut) => {
             *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Err("Timeout waiting for payment".to_string())
         }
         // The stream ended, or the request was removed while a late
@@ -538,68 +695,114 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
             *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Error {
                 message: "Connection closed".to_string(),
             });
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            PENDING_PAYMENT_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             Err("Connection closed while waiting for payment".to_string())
         }
     }
 }
-/// Receive proofs from a payment request payload
-async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Result<u64, String> {
+/// Receive proofs from a payment request payload via `wallet.receive_proofs`.
+///
+/// Passes `vec![]` to `create_ephemeral_wallet` so untrusted sender proofs are
+/// never pre-injected into `SHARED_LOCALSTORE` as `State::Unspent` before the
+/// mint validates and swaps them into fresh proofs.
+async fn receive_payment_proofs(
+    mint_url: &str,
+    cdk_proofs: Vec<cdk::nuts::Proof>,
+    memo: Option<String>,
+) -> Result<u64, String> {
     let mint_url = normalize_mint_url(mint_url);
-    log::info!("Receiving {} proofs from {}", proofs.len(), mint_url);
-    let cdk_proofs: Vec<cdk::nuts::Proof> = proofs
-        .iter()
-        .map(proof_data_to_cdk_proof)
-        .collect::<Result<Vec<_>, _>>()?;
-    let amount: u64 = cdk_proofs
-        .iter()
-        .map(|p| u64::from(p.amount))
-        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-        .ok_or("Amount overflow")?;
+    log::info!("Receiving {} proofs from {}", cdk_proofs.len(), mint_url);
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let wallet = create_ephemeral_wallet(&mint_url, cdk_proofs.clone()).await?;
-    let swapped = wallet
-        .swap(
+    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
+    let pre_receive_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
+    let p2pk_signing_keys = super::internal::collect_p2pk_signing_keys().await;
+    let receive_opts = cdk::wallet::ReceiveOptions {
+        p2pk_signing_keys,
+        ..Default::default()
+    };
+    let amount_received = wallet
+        .receive_proofs(cdk_proofs, receive_opts, memo, None)
+        .await
+        .map_err(|e| format!("Failed to receive payment proofs: {}", e))?;
+    let net_sats = u64::from(amount_received);
+    let all_unspent = wallet
+        .get_unspent_proofs()
+        .await
+        .map_err(|e| format!("Failed to read received proofs from localstore: {}", e))?;
+    let new_proofs: Vec<ProofData> = all_unspent
+        .iter()
+        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
+        .map(cdk_proof_to_proof_data)
+        .collect();
+    if !new_proofs.is_empty() {
+        let event_id = match super::events::publish_token_event(
+            &mint_url,
+            "sat",
+            &new_proofs,
+            vec![],
             None,
-            cdk::amount::SplitTarget::default(),
-            cdk_proofs.clone(),
-            None,
-            true,
-            false,
         )
         .await
-        .map_err(|e| format!("Failed to swap proofs: {}", e))?;
-    let final_proofs = swapped.ok_or("Swap validation failed - proofs rejected by mint")?;
-    let proof_data: Vec<ProofData> = final_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let new_event_id =
-        super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
-    {
-        let store = WALLET_TOKENS.read();
-        let mut data = store.data();
-        let mut tokens = data.write();
-        let event_id = new_event_id;
-        tokens.push(TokenData {
-            event_id: event_id.clone(),
-            mint: mint_url.to_string(),
-            unit: "sat".to_string(),
-            proofs: proof_data.clone(),
-            created_at: chrono::Utc::now().timestamp() as u64,
-        });
-        register_proofs_in_event_map(&event_id, &proof_data);
+        {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!(
+                    "Failed to publish NIP-60 event for received payment request ({} sats): {}. Storing pending placeholder for orphan sync.",
+                    net_sats,
+                    e
+                );
+                format!("pending_{}", uuid::Uuid::new_v4())
+            }
+        };
+        {
+            let store = WALLET_TOKENS.resolve();
+            let mut data = store.data();
+            let mut tokens = data.write();
+            tokens.push(TokenData {
+                event_id: event_id.clone(),
+                mint: mint_url.clone(),
+                unit: "sat".to_string(),
+                proofs: new_proofs.clone(),
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+            register_proofs_in_event_map(&event_id, &new_proofs);
+        }
+        if let Err(e) = super::lightning::create_history_event_with_type(
+            "in",
+            net_sats,
+            if super::events::is_published_nip60_event_id(&event_id) {
+                vec![event_id]
+            } else {
+                vec![]
+            },
+            vec![],
+            Some("payment_request_receive"),
+            None,
+        )
+        .await
+        {
+            log::warn!("Failed to create payment request receive history event: {}", e);
+        }
     }
     super::signals::update_wallet_balances();
-    log::info!("Received {} sats from payment request", amount);
-    Ok(amount)
+    log::info!("Received {} sats (net) from payment request", net_sats);
+    Ok(net_sats)
 }
 /// Cancel waiting for a payment request
 pub fn cancel_payment_request(request_id: &str) {
-    PENDING_PAYMENT_REQUESTS.write().remove(request_id);
+    PENDING_PAYMENT_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(request_id);
     *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
-}
-/// Alias for API compatibility
-pub fn cancel_payment_request_wait(request_id: &str) {
-    cancel_payment_request(request_id);
 }
 
 #[cfg(test)]
@@ -668,10 +871,9 @@ mod tests {
     }
 
     #[test]
-    fn http_payment_transport_allows_public_http_targets() {
+    fn http_payment_transport_allows_only_public_https_targets() {
         for target in [
             "https://pay.example.com/hook",
-            "http://pay.example.com/hook",
             "https://8.8.8.8/hook",
             // Just outside the private blocks.
             "https://172.15.0.1/cb",
@@ -684,5 +886,10 @@ mod tests {
                 "expected {target} to be allowed"
             );
         }
+        // Cleartext HTTP is rejected for bearer ecash even on public hosts.
+        assert!(
+            payment_transport_url_error("http://pay.example.com/hook").is_some(),
+            "cleartext http:// must be rejected"
+        );
     }
 }

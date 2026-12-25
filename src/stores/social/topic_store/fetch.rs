@@ -2,7 +2,9 @@ use super::*;
 use std::time::Duration;
 
 pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
-    if let Some(cached) = TOPIC_METADATA_CACHE.read().peek(topic).cloned() {
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(cached) = TOPIC_METADATA_CACHE.resolve().peek_entry(topic)
+    {
         return Some(cached);
     }
 
@@ -19,10 +21,12 @@ pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
         Ok(events) => {
             let nostr_events: Vec<NostrEvent> = events;
             let meta = parse_topic_metadata(&nostr_events, topic);
-            if let Some(ref m) = meta {
+            if let Some(ref m) = meta
+                && dioxus_core::Runtime::try_current().is_some()
+            {
                 TOPIC_METADATA_CACHE
-                    .write()
-                    .put(topic.to_string(), m.clone());
+                    .resolve()
+                    .insert_entry(topic.to_string(), m.clone());
             }
             meta
         }
@@ -34,7 +38,12 @@ pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
 }
 
 pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> {
-    if let Some(cached) = TOPIC_PINS_CACHE.read().peek(topic).cloned() {
+    if let Some(cached) = TOPIC_PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(topic)
+        .cloned()
+    {
         return cached;
     }
 
@@ -67,7 +76,8 @@ pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> 
                 })
                 .unwrap_or_default();
             TOPIC_PINS_CACHE
-                .write()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .put(topic.to_string(), pins.clone());
             pins
         }
@@ -104,7 +114,11 @@ pub async fn search_topic_posts(
         Ok(e) => e,
         Err(_) => {
             mode = SearchMode::Local;
-            let fallback_filter = recent_topic_posts_filter(500, None, None);
+            let fallback_filter = if let Some(t) = topic {
+                topic_posts_filter(t, 500, None)
+            } else {
+                recent_topic_posts_filter(500, None, None)
+            };
             crate::stores::nostr_client::fetch_topic_events(fallback_filter, Duration::from_secs(10))
                 .await
                 .unwrap_or_default()
@@ -115,6 +129,11 @@ pub async fn search_topic_posts(
         let query_lower = query.to_lowercase();
         let terms: Vec<&str> = query_lower.split_whitespace().collect();
         events.retain(|e| {
+            if let Some(t) = topic
+                && !extract_topic_name(e).is_some_and(|name| name.eq_ignore_ascii_case(t))
+            {
+                return false;
+            }
             let content_lower = e.content.to_lowercase();
             terms.iter().all(|t| content_lower.contains(t))
         });
@@ -128,31 +147,52 @@ pub async fn search_topic_posts(
     Ok((posts, mode))
 }
 
-/// Fetch posts for a specific topic
+/// Fetch posts for a specific topic (merges NIP-22 `kind 1111` and NIP-7D `kind 11` threads).
 pub async fn fetch_topic_posts(
     topic: &str,
     limit: usize,
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    *LOADING_TOPIC_POSTS.write() = true;
-    let filter = topic_posts_filter(topic, limit, until);
-    let result =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
-    *LOADING_TOPIC_POSTS.write() = false;
+    let filter_1111 = topic_posts_filter(topic, limit, until);
+    let mut filter_11 = Filter::new()
+        .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
+        .hashtag(topic.to_ascii_lowercase())
+        .limit(limit);
+    if let Some(ts) = until {
+        filter_11 = filter_11.until(Timestamp::from(ts));
+    }
+    let (res_1111, res_11) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_1111, Duration::from_secs(12)),
+        crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(8)),
+    )
+    .await;
 
-    match result {
-        Ok(events) => {
-            let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
-            posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            cache_topic_posts(&posts);
-            log::info!("Fetched {} posts for topic #{}", posts.len(), topic);
-            Ok(posts)
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(evs) = res_1111 {
+        for e in evs {
+            if seen.insert(e.id) {
+                events.push(e);
+            }
         }
-        Err(e) => {
-            log::error!("Failed to fetch topic posts: {}", e);
-            Err(e)
+    } else if let Err(err) = res_1111
+        && res_11.is_err()
+    {
+        return Err(err);
+    }
+    if let Ok(evs) = res_11 {
+        for e in evs {
+            if seen.insert(e.id) {
+                events.push(e);
+            }
         }
     }
+
+    let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
+    posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    cache_topic_posts(&posts);
+    log::info!("Fetched {} posts for topic #{}", posts.len(), topic);
+    Ok(posts)
 }
 
 /// Fetch recent posts across all topics (global feed)
@@ -160,12 +200,10 @@ pub async fn fetch_recent_posts(
     limit: usize,
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    *LOADING_TOPIC_POSTS.write() = true;
     let filter = recent_topic_posts_filter(limit, until, None);
 
     let result =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
-    *LOADING_TOPIC_POSTS.write() = false;
 
     match result {
         Ok(events) => {
@@ -191,8 +229,6 @@ pub async fn fetch_subscribed_feed(
         return Ok(Vec::new());
     }
 
-    *LOADING_TOPIC_POSTS.write() = true;
-
     let topic_hashtags: Vec<String> = topics.iter().map(|t| format!("#{}", t)).collect();
     let mut filter = Filter::new()
         .kind(Kind::Comment)
@@ -205,7 +241,6 @@ pub async fn fetch_subscribed_feed(
 
     let result =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
-    *LOADING_TOPIC_POSTS.write() = false;
 
     match result {
         Ok(events) => {
@@ -243,7 +278,7 @@ pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<S
             let mut cache = SUBSCRIBED_TOPICS.write();
             cache.clear();
             for topic in &topics {
-                cache.put(topic.clone(), true);
+                cache.insert(topic.clone());
             }
 
             log::info!("Fetched {} topic subscriptions", topics.len());
@@ -320,45 +355,61 @@ pub async fn fetch_post_by_id(event_id: &str) -> std::result::Result<Option<Topi
 
     let id = EventId::from_hex(event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
 
-    if let Some(client) = crate::stores::nostr_client::fetching::get_client() {
-        if let Ok(Some(event)) = client.database().event_by_id(&id).await {
-            if let Some(post) = parse_topic_post(&event) {
+    if let Some(client) = crate::stores::nostr_client::fetching::get_client()
+        && let Ok(Some(event)) = client.database().event_by_id(&id).await
+            && let Some(post) = parse_topic_post(&event) {
                 cache_topic_post(post.clone());
                 return Ok(Some(post));
             }
-        }
-    }
 
     let filter = Filter::new().id(id).limit(1);
     let events =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(10))
             .await?;
 
-    if let Some(event) = events.first() {
-        if let Some(post) = parse_topic_post(event) {
+    if let Some(event) = events.first()
+        && let Some(post) = parse_topic_post(event) {
             cache_topic_post(post.clone());
             return Ok(Some(post));
         }
-    }
     Ok(None)
 }
 
-/// Fetch replies to a specific post
+/// Fetch replies to a specific post (supports both NIP-22 `e` replies and NIP-7D `E` thread replies).
 pub async fn fetch_post_replies(
     post_id: &str,
     topic: &str,
     limit: usize,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    let filter = post_replies_filter(post_id, limit);
-    let events =
-        crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(10))
-            .await?;
+    let filter_e = post_replies_filter(post_id, limit);
+    let filter_big_e = Filter::new()
+        .kind(Kind::Comment)
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), post_id)
+        .limit(limit);
+    let (res_e, res_big_e) = futures::future::join(
+        crate::stores::nostr_client::fetch_topic_events(filter_e, Duration::from_secs(10)),
+        crate::stores::nostr_client::fetch_topic_events(filter_big_e, Duration::from_secs(8)),
+    )
+    .await;
+
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    for ev in res_e.unwrap_or_default().into_iter().chain(res_big_e.unwrap_or_default()) {
+        if seen.insert(ev.id) {
+            events.push(ev);
+        }
+    }
 
     let mut posts: Vec<TopicPost> = events
         .iter()
         .filter_map(parse_topic_post)
-        // Only include replies that belong to the same topic
-        .filter(|p| p.topic == topic)
+        .filter(|p| {
+            p.topic.eq_ignore_ascii_case(topic)
+                || p.event.tags.iter().any(|t| {
+                    t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap())
+                        && t.content() == Some(post_id)
+                })
+        })
         .collect();
     posts.sort_by_key(|a| a.created_at);
     cache_topic_posts(&posts);
@@ -397,10 +448,12 @@ pub async fn discover_topics(limit: usize) -> std::result::Result<Vec<TopicInfo>
     topics.sort_by_key(|b| std::cmp::Reverse(b.post_count));
     topics.truncate(limit);
 
-    // Cache discovered topics
-    let mut cache = DISCOVERED_TOPICS.write();
-    for info in &topics {
-        cache.put(info.name.clone(), info.clone());
+    // Cache discovered topics in O(1) GlobalEntityStore
+    if dioxus_core::Runtime::try_current().is_some() {
+        let store = DISCOVERED_TOPICS.resolve();
+        for info in &topics {
+            store.insert_entry(info.name.clone(), info.clone());
+        }
     }
 
     log::info!("Discovered {} topics", topics.len());
@@ -525,7 +578,7 @@ pub async fn discover_unsubscribed_topics(
     let subscribed: std::collections::HashSet<String> =
         get_subscribed_topic_names().into_iter().collect();
 
-    let since = Timestamp::now().as_secs().saturating_sub(7 * 86400);
+    let since = crate::platform::timestamp::now_secs().saturating_sub(7 * 86400);
     let filter = recent_topic_posts_filter(500, None, Some(since));
     let events =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15))

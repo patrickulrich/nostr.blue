@@ -60,13 +60,14 @@ pub fn is_refusal_message(message: &str) -> bool {
     m.starts_with("error:")
         || m.starts_with("auth-required")
         || m.starts_with("blocked:")
+        || m.starts_with("restricted:")
         || m.contains("too many subscriptions")
 }
 
 /// Structural refusals (R2 review): the relay genuinely will not serve
-/// us (paywall/auth gate, pubkey/IP block) — a single CLOSED is proof,
-/// so these stamp the skip-list immediately. Everything else (generic
-/// `error:*`, "too many subscriptions") is TRANSIENT and frequently
+/// us (paywall/auth gate, pubkey/IP block, restricted access) — a single
+/// CLOSED is proof, so these stamp the skip-list immediately. Everything else
+/// (generic `error:*`, "too many subscriptions") is TRANSIENT and frequently
 /// reflects client-side concurrency (this app itself runs realtime
 /// subs + per-relay pagination pages + count backfills against the
 /// same relays simultaneously) — those require
@@ -75,7 +76,9 @@ pub fn is_refusal_message(message: &str) -> bool {
 /// threshold-of-2 refusal rule).
 pub fn is_structural_refusal(message: &str) -> bool {
     let m = message.trim().to_lowercase();
-    m.starts_with("auth-required") || m.starts_with("blocked:")
+    m.starts_with("auth-required")
+        || m.starts_with("blocked:")
+        || m.starts_with("restricted:")
 }
 
 /// R9: is this the NIP-42 gate specifically (`auth-required: ...`)? The one
@@ -114,8 +117,13 @@ pub fn set_auth_available(available: bool) {
     AUTH_CAPABLE.store(available, Ordering::SeqCst);
 }
 
-fn auth_available() -> bool {
+/// Runtime-free read of whether a signer (NIP-42 authenticator) is attached.
+pub fn is_auth_available() -> bool {
     AUTH_CAPABLE.load(Ordering::SeqCst)
+}
+
+fn auth_available() -> bool {
+    is_auth_available()
 }
 
 /// Relays with a NIP-42 authentication in flight: relay → mark expiry (ms).
@@ -147,13 +155,14 @@ fn mark_auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) {
 
 /// R9: the authentication concluded (the relay `OK`'d the AUTH event).
 /// Called by the notification dispatcher on `RelayMessage::Ok` with
-/// `status: true` from that relay.
-pub fn clear_auth_in_flight(relay_url: &RelayUrl) {
-    in_flight_map().remove(relay_url);
+/// `status: true` from that relay. Returns `true` if an AUTH handshake was
+/// actually in flight for `relay_url`.
+pub fn clear_auth_in_flight(relay_url: &RelayUrl) -> bool {
+    in_flight_map().remove(relay_url).is_some()
 }
 
 /// R9: is an authentication for `relay_url` in flight (mark not expired)?
-#[allow(dead_code)] // diagnostics; wired from notification_dispatcher
+#[cfg(test)]
 pub fn is_auth_in_flight(relay_url: &RelayUrl) -> bool {
     auth_in_flight_at(relay_url, clock_now_ms())
 }
@@ -177,10 +186,152 @@ pub fn clear_refusals() {
 /// Session boundary hook (R9): forget the previous account's relay refusals
 /// and mirror the new signer state. `true` when a signer just attached
 /// (login), `false` when it detached (logout / read-only).
-#[allow(dead_code)] // wired from nostr_client::{set_signer, set_read_only}
 pub fn reset_for_session(has_signer: bool) {
     clear_refusals();
+    clear_rate_limits();
+    clear_learned_capabilities();
     set_auth_available(has_signer);
+}
+
+/// Learned per-relay refusal hints (e.g. max filter limit reported via
+/// machine-readable `CLOSED`/`OK` reasons). Bounded by TTL and cleared on
+/// session change so transient rejections never permanently ban a relay.
+#[derive(Clone, Debug, Default)]
+pub struct LearnedRelayHints {
+    pub max_filter_limit: Option<usize>,
+    pub expires_at_ms: u64,
+}
+
+static LEARNED_HINTS: LazyLock<Mutex<HashMap<RelayUrl, LearnedRelayHints>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn clear_learned_capabilities() {
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Record a learned relay limit or kind-rejection hint from a `CLOSED` or `OK`
+/// error message when a recognizable pattern appears.
+pub fn record_learned_hint_from_message(relay_url: &RelayUrl, message: &str) {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    let is_rate_limited =
+        lower.contains("rate-limited") || lower.contains("too fast") || lower.contains("rate limit");
+    let is_limit_too_high = lower.contains("limit too high") || lower.contains("max limit");
+    if is_limit_too_high {
+        let now_ms = clock_now_ms();
+        let mut map = LEARNED_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, h| h.expires_at_ms > now_ms);
+        let entry = map.entry(relay_url.clone()).or_default();
+        entry.max_filter_limit = Some(entry.max_filter_limit.map_or(200, |cur| cur.min(200)));
+        entry.expires_at_ms = now_ms.saturating_add(REFUSAL_TTL_MS);
+    }
+    if is_rate_limited {
+        record_rate_limit(relay_url, DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+    }
+}
+
+/// Return any learned max filter limit for `relay_url` if still within TTL.
+#[allow(dead_code)]
+pub fn learned_max_limit(relay_url: &RelayUrl) -> Option<usize> {
+    let now_ms = clock_now_ms();
+    LEARNED_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(relay_url)
+        .filter(|h| h.expires_at_ms > now_ms)
+        .and_then(|h| h.max_filter_limit)
+}
+
+/// Filter `relays` to omit currently refused or rate-limited relays whenever at
+/// least one healthy relay remains.
+///
+/// Fail-closed guarantee: if ALL candidate relays are currently rate-limited
+/// (and not structurally refused), returns the single relay with the shortest
+/// remaining rate-limit cooldown rather than an empty list so targeted callers
+/// never degrade to public relays or return blank screens.
+pub fn filter_available_relays(relays: Vec<RelayUrl>) -> Vec<RelayUrl> {
+    if relays.is_empty() {
+        return relays;
+    }
+    let available: Vec<RelayUrl> = relays
+        .iter()
+        .filter(|u| !is_recently_refused(u) && !is_rate_limited(u))
+        .cloned()
+        .collect();
+    if !available.is_empty() {
+        return available;
+    }
+    // Every candidate is either refused or rate-limited: prefer the
+    // non-refused relay with the shortest remaining rate-limit cooldown.
+    if let Some(best) = relays
+        .into_iter()
+        .filter(|u| !is_recently_refused(u))
+        .min_by_key(rate_limit_remaining_ms)
+    {
+        return vec![best];
+    }
+    Vec::new()
+}
+
+/// Default cooldown (ms) when a relay answers `rate-limited:`.
+pub const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 15_000;
+
+/// Per-relay rate-limit cooldown gate (`relay_url -> unblock_at_ms`).
+/// Runtime-free so both the notification dispatcher and the publish queue can
+/// update and consult it without touching Dioxus signals.
+static RATE_LIMIT_UNTIL: LazyLock<Mutex<HashMap<RelayUrl, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rate_limit_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, u64>> {
+    RATE_LIMIT_UNTIL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record a rate-limit cooldown for `relay_url`.
+pub fn record_rate_limit(relay_url: &RelayUrl, cooldown_ms: u64) {
+    let now_ms = clock_now_ms();
+    let until = now_ms.saturating_add(cooldown_ms.max(1_000));
+    let mut map = rate_limit_map();
+    map.retain(|_, exp| *exp > now_ms);
+    map.entry(relay_url.clone())
+        .and_modify(|exp| {
+            if until > *exp {
+                *exp = until;
+            }
+        })
+        .or_insert(until);
+}
+
+/// Remaining cooldown in milliseconds (0 if not rate-limited).
+pub fn rate_limit_remaining_ms(relay_url: &RelayUrl) -> u64 {
+    let now_ms = clock_now_ms();
+    rate_limit_map()
+        .get(relay_url)
+        .map(|exp| exp.saturating_sub(now_ms))
+        .unwrap_or(0)
+}
+
+/// Whether `relay_url` is currently inside a rate-limit cooldown window.
+pub fn is_rate_limited(relay_url: &RelayUrl) -> bool {
+    rate_limit_remaining_ms(relay_url) > 0
+}
+
+/// Clear a single relay's refusal entry (e.g. immediately after NIP-42 AUTH
+/// succeeds on that relay so pending/re-issued subscriptions aren't skipped).
+pub fn clear_relay_refusal(relay_url: &RelayUrl) {
+    REFUSALS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(relay_url);
+}
+
+/// Clear all per-relay rate-limit cooldowns.
+pub fn clear_rate_limits() {
+    rate_limit_map().clear();
 }
 
 /// How many transient-refusal hits within the TTL before the relay is
@@ -189,7 +340,6 @@ const TRANSIENT_REFUSAL_STRIKES: u8 = 2;
 
 struct RefusalEntry {
     stamp_ms: u64,
-    #[allow(dead_code)] // kept for future diagnostics; equality via stamp
     reason: String,
     /// Hits within this entry's lifetime (resets when the entry prunes).
     strikes: u8,
@@ -597,6 +747,30 @@ mod tests {
         mark_auth_in_flight_at(&b, 499_995);
         mark_refused_at(&b, "auth-required: x", 500_000);
         assert!(!is_recently_refused(&b));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rate_limit_gate_tracks_cooldown_and_clears_on_session_reset() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        clear_rate_limits();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let relay = url("wss://rate-limited.example.com");
+        assert!(!is_rate_limited(&relay));
+        assert_eq!(rate_limit_remaining_ms(&relay), 0);
+
+        record_rate_limit(&relay, 10_000);
+        assert!(is_rate_limited(&relay));
+        assert_eq!(rate_limit_remaining_ms(&relay), 10_000);
+
+        TEST_CLOCK.store(510_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!is_rate_limited(&relay));
+
+        record_rate_limit(&relay, 10_000);
+        assert!(is_rate_limited(&relay));
+        reset_for_session(false);
+        assert!(!is_rate_limited(&relay));
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 

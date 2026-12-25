@@ -12,30 +12,22 @@
 //! effect (write → effect → refetch → write …). `peek` opts out of
 //! subscription, the pattern the Dioxus docs prescribe for exactly this.
 
-use crate::utils::radio::RadioStation;
-use dioxus::prelude::*;
+use crate::utils::radio::{
+    FeaturedStationList, RadioBrowseCursor, RadioStation, ResolvedStationChart,
+};
 use std::collections::{HashMap, HashSet};
 
-/// Millisecond clock. Gated on target arch (not the `web` feature) so host
-/// unit tests with the default feature set don't hit wasm-bindgen panics —
-/// same pattern as `nostr_client::fetching::now_ms`.
-#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
+/// Millisecond clock delegated to the cross-platform timestamp wrapper.
 fn now_millis() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::now() as u64
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
+    crate::platform::timestamp::now_millis()
 }
 
 /// How long a cached list is served without any network refresh.
 const FRESH_TTL_MS: u64 = 2 * 60 * 1000;
+/// How long featured collections and total count stay fresh (10 min).
+const DISCOVERY_FRESH_TTL_MS: u64 = 10 * 60 * 1000;
+/// How long observer ranking charts stay fresh (5 min).
+const CHARTS_FRESH_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// A completed /radio list page.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +42,11 @@ pub struct CachedRadioList {
     /// and logout (which clears the whole cache via `reset` alongside
     /// `radio_favorites::reset`) are covered.
     pub favorites_snapshot: Option<HashSet<String>>,
+    /// Saved per-source pagination cursor so switching tabs preserves infinite
+    /// scroll progress instead of restarting from page 1.
+    pub cursor: Option<RadioBrowseCursor>,
+    /// Whether more pages were available when this cached list was stored.
+    pub has_more: bool,
 }
 
 impl CachedRadioList {
@@ -78,8 +75,9 @@ impl CachedRadioList {
 }
 
 /// Cached pages by list key (`genre:{g}` / `search:{q}` / `favorites`).
-pub static RADIO_LIST_CACHE: GlobalSignal<HashMap<String, CachedRadioList>> =
-    Signal::global(HashMap::new);
+pub static RADIO_LIST_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, CachedRadioList>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Cache key for a genre page ("all" included).
 pub fn genre_key(genre: &str) -> String {
@@ -96,27 +94,50 @@ pub const FAVORITES_KEY: &str = "favorites";
 
 /// Non-subscribing cache read (see the module doc for why not `.read()`).
 pub fn peek(key: &str) -> Option<CachedRadioList> {
-    RADIO_LIST_CACHE.peek().get(key).cloned()
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
 }
 
-/// Store a completed page.
+/// Store a completed page (without pagination cursor — e.g. favorites/search).
 pub fn store(key: &str, stations: Vec<RadioStation>, favorites_snapshot: Option<HashSet<String>>) {
-    RADIO_LIST_CACHE.write().insert(
-        key.to_string(),
-        CachedRadioList {
-            stations,
-            fetched_at_ms: now_millis(),
-            favorites_snapshot,
-        },
-    );
+    store_with_cursor(key, stations, favorites_snapshot, None, false);
 }
 
-/// Extend an existing entry with a pagination page (deduped by coordinate).
-/// Entries that don't exist (e.g. the list was painted DB-first and the
-/// network page hasn't landed yet) are left alone — the next completed
-/// fetch stores the full page.
-pub fn append_page(key: &str, more: &[RadioStation]) {
-    let mut cache = RADIO_LIST_CACHE.write();
+/// Store a completed browse page together with its per-source pagination cursor.
+pub fn store_with_cursor(
+    key: &str,
+    stations: Vec<RadioStation>,
+    favorites_snapshot: Option<HashSet<String>>,
+    cursor: Option<RadioBrowseCursor>,
+    has_more: bool,
+) {
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.to_string(),
+            CachedRadioList {
+                stations,
+                fetched_at_ms: now_millis(),
+                favorites_snapshot,
+                cursor,
+                has_more,
+            },
+        );
+}
+
+/// Extend an existing entry with a pagination page (deduped by coordinate) and
+/// advance its cached cursor/EOF state.
+pub fn append_page_with_cursor(
+    key: &str,
+    more: &[RadioStation],
+    cursor: RadioBrowseCursor,
+    has_more: bool,
+) {
+    let mut cache = RADIO_LIST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = cache.get_mut(key) else {
         return;
     };
@@ -129,12 +150,88 @@ pub fn append_page(key: &str, more: &[RadioStation]) {
             entry.stations.push(station.clone());
         }
     }
+    entry.cursor = Some(cursor);
+    entry.has_more = has_more;
+}
+
+/// Session cache for Phase 3 radio discovery (featured lists, signal charts,
+/// and NIP-45 station count). Cleared by [`clear_all`] on logout/account switch.
+#[derive(Clone, Debug, Default)]
+struct RadioDiscoveryCache {
+    featured_lists: Option<(u64, Vec<FeaturedStationList>)>,
+    ranking_charts: Option<(u64, Vec<ResolvedStationChart>)>,
+    total_station_count: Option<(u64, usize)>,
+}
+
+static RADIO_DISCOVERY_CACHE: std::sync::LazyLock<std::sync::Mutex<RadioDiscoveryCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RadioDiscoveryCache::default()));
+
+/// Peek cached curated featured lists: `(lists, is_fresh)`.
+pub fn peek_featured_lists() -> Option<(Vec<FeaturedStationList>, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .featured_lists
+        .as_ref()
+        .map(|(ts, lists)| (lists.clone(), now.saturating_sub(*ts) < DISCOVERY_FRESH_TTL_MS))
+}
+
+/// Store curated featured lists in session cache.
+pub fn store_featured_lists(lists: Vec<FeaturedStationList>) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .featured_lists = Some((now_millis(), lists));
+}
+
+/// Peek cached observer ranking charts: `(charts, is_fresh)`.
+pub fn peek_ranking_charts() -> Option<(Vec<ResolvedStationChart>, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranking_charts
+        .as_ref()
+        .map(|(ts, charts)| (charts.clone(), now.saturating_sub(*ts) < CHARTS_FRESH_TTL_MS))
+}
+
+/// Store observer ranking charts in session cache.
+pub fn store_ranking_charts(charts: Vec<ResolvedStationChart>) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ranking_charts = Some((now_millis(), charts));
+}
+
+/// Peek cached NIP-45 total station count: `(count, is_fresh)`.
+pub fn peek_total_station_count() -> Option<(usize, bool)> {
+    let now = now_millis();
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total_station_count
+        .map(|(ts, count)| (count, now.saturating_sub(ts) < DISCOVERY_FRESH_TTL_MS))
+}
+
+/// Store NIP-45 total station count in session cache.
+pub fn store_total_station_count(count: usize) {
+    RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total_station_count = Some((now_millis(), count));
 }
 
 /// Clear everything (logout/user switch — called from
-/// `radio_favorites::reset`).
+/// `radio_favorites::reset`, and after station publish/delete).
 pub fn clear_all() {
-    RADIO_LIST_CACHE.write().clear();
+    RADIO_LIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *RADIO_DISCOVERY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = RadioDiscoveryCache::default();
 }
 
 #[cfg(test)]
@@ -146,6 +243,8 @@ mod tests {
             stations: Vec::new(),
             fetched_at_ms,
             favorites_snapshot,
+            cursor: None,
+            has_more: false,
         }
     }
 

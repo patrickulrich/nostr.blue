@@ -4,53 +4,26 @@
 /// Result of publishing an event, including relay success/failure tracking
 /// Enables debugging which relays accepted/rejected events
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct PublishResult {
-    #[allow(dead_code)]
     pub event_id: String,
-    #[allow(dead_code)]
-    pub queue_id: Option<String>,
     pub queued: bool,
     pub successful_relays: Vec<String>,
     pub failed_relays: Vec<(String, String)>,
     pub event: Option<nostr::event::Event>,
 }
-#[allow(dead_code)]
 impl PublishResult {
-    pub fn from_output(output: nostr_sdk::client::Output<nostr::event::EventId>) -> Self {
-        let successful: Vec<String> = output
-            .success
-            .keys()
-            .map(|url| url.to_string())
-            .collect();
-        let failed: Vec<(String, String)> = output
-            .failed
-            .iter()
-            .map(|(url, reason)| (url.to_string(), reason.clone()))
-            .collect();
-        Self {
-            event_id: output.id().to_hex(),
-            queue_id: None,
-            queued: false,
-            successful_relays: successful,
-            failed_relays: failed,
-            event: None,
-        }
-    }
-    pub fn queued(queue_id: String, event_id: String) -> Self {
+    pub fn queued(_queue_id: String, event_id: String) -> Self {
         Self {
             event_id,
-            queue_id: Some(queue_id),
             queued: true,
             successful_relays: vec![],
             failed_relays: vec![],
             event: None,
         }
     }
-    pub fn queued_with_event(queue_id: String, event: nostr::event::Event) -> Self {
+    pub fn queued_with_event(_queue_id: String, event: nostr::event::Event) -> Self {
         Self {
             event_id: event.id.to_hex(),
-            queue_id: Some(queue_id),
             queued: true,
             successful_relays: vec![],
             failed_relays: vec![],
@@ -70,19 +43,6 @@ impl PublishResult {
         !self.queued && !self.failed_relays.is_empty()
     }
 
-    pub fn ignoring_duplicate_event_failures(mut self) -> Self {
-        let mut duplicate_relays = Vec::new();
-        self.failed_relays.retain(|(relay, error)| {
-            if relay_error_is_duplicate_event(error) {
-                duplicate_relays.push(relay.clone());
-                false
-            } else {
-                true
-            }
-        });
-        self.successful_relays.extend(duplicate_relays);
-        self
-    }
     /// Get success rate as percentage (0.0 - 100.0)
     pub fn success_rate(&self) -> f32 {
         let total = self.total_attempted();
@@ -94,22 +54,6 @@ impl PublishResult {
     }
 }
 
-#[allow(dead_code)]
-fn relay_error_is_duplicate_event(error: &str) -> bool {
-    let error = error.trim().to_lowercase();
-    [
-        "duplicate event",
-        "event already exists",
-        "event already seen",
-        "duplicate:",
-        "duplicate event:",
-        "duplicate event ",
-        "event already exists:",
-        "event already seen:",
-    ]
-    .iter()
-    .any(|pattern| error.starts_with(pattern))
-}
 /// Convert raw string tags to nostr::event::Tag with NIP-10 marker support
 /// Follows nostr-sdk pattern: handles flexible field detection for backward compat
 pub fn convert_raw_tags(tags: Vec<Vec<String>>) -> Vec<nostr::event::Tag> {

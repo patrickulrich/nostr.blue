@@ -1,37 +1,28 @@
 //! Code Search Page
 //!
-//! Search repositories, issues, PRs, and code snippets.
-//! Supports advanced query syntax:
-//! - `is:open` / `is:closed` - filter by status
-//! - `label:bug` - filter by label
-//! - `type:issue` / `type:pr` / `type:repo` / `type:snippet` - filter by entity type
-//! - `author:npub...` - filter by author
-//!
-//! Plain text words are used as the search query.
+//! Search repositories, issues, PRs, and code snippets inside `CodeHubShell`
+//! with structured query syntax (`is:`, `label:`, `type:`, `author:`),
+//! `WotTogglePill`, and mute/block filtering.
+use crate::components::code::{CodeHubShell, CodeHubTab};
 use crate::components::{icons, CodeIssueRow, CodePullRow, CodeRepoCard, CodeSnippetCard};
+use crate::hooks::{use_mute_block_cache, use_stale_guard};
 use crate::routes::Route;
 use crate::services::git_hosting::{
     search_issues, search_prs, search_repositories, search_snippets,
 };
 use crate::stores::nostr_client;
+use crate::stores::social::wot_store;
+use crate::utils::format::format_npub_short;
 use crate::utils::nip34::{DisplaySnippet, Issue, IssueStatus, PullRequest, Repository};
-use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
-use crate::hooks::use_stale_guard::use_stale_guard;
 
-/// Parsed search query with structured filters
 #[derive(Clone, Debug, Default)]
 struct ParsedQuery {
-    /// Plain text search terms
     text: String,
-    /// Status filter (open/closed)
     status: Option<IssueStatus>,
-    /// Label filters
     labels: Vec<String>,
-    /// Type filter (issue/pr/repo/snippet)
     entity_type: Option<String>,
-    /// Author filter (pubkey)
     author: Option<String>,
 }
 
@@ -66,7 +57,6 @@ impl ParsedQuery {
                 }
             } else if let Some(value) = token.strip_prefix("author:") {
                 if !value.is_empty() {
-                    // Normalize npub bech32 to hex; fall back to raw string
                     let normalized = PublicKey::parse(value)
                         .map(|pk| pk.to_hex())
                         .unwrap_or_else(|_| value.to_string());
@@ -89,10 +79,10 @@ impl ParsedQuery {
     }
 
     fn matches_issue(&self, issue: &Issue) -> bool {
-        if let Some(ref status) = self.status {
-            if issue.status != *status {
-                return false;
-            }
+        if let Some(ref status) = self.status
+            && issue.status != *status
+        {
+            return false;
         }
         if !self.labels.is_empty()
             && !self
@@ -102,19 +92,19 @@ impl ParsedQuery {
         {
             return false;
         }
-        if let Some(ref author) = self.author {
-            if issue.pubkey != *author {
-                return false;
-            }
+        if let Some(ref author) = self.author
+            && issue.pubkey != *author
+        {
+            return false;
         }
         true
     }
 
     fn matches_pr(&self, pr: &PullRequest) -> bool {
-        if let Some(ref status) = self.status {
-            if pr.status != *status {
-                return false;
-            }
+        if let Some(ref status) = self.status
+            && pr.status != *status
+        {
+            return false;
         }
         if !self.labels.is_empty()
             && !self
@@ -124,36 +114,32 @@ impl ParsedQuery {
         {
             return false;
         }
-        if let Some(ref author) = self.author {
-            if pr.pubkey != *author {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn matches_repo(&self, repo: &Repository) -> bool {
-        if let Some(ref author) = self.author {
-            if repo.pubkey != *author {
-                return false;
-            }
-        }
-        if !self.labels.is_empty()
-            && !self
-                .labels
-                .iter()
-                .all(|l| repo.topics.iter().any(|t| t.eq_ignore_ascii_case(l)))
+        if let Some(ref author) = self.author
+            && pr.pubkey != *author
         {
             return false;
         }
         true
     }
 
+    fn matches_repo(&self, repo: &Repository) -> bool {
+        if let Some(ref author) = self.author
+            && repo.pubkey != *author
+        {
+            return false;
+        }
+        self.labels.is_empty()
+            || self
+                .labels
+                .iter()
+                .all(|l| repo.topics.iter().any(|t| t.eq_ignore_ascii_case(l)))
+    }
+
     fn matches_snippet(&self, snippet: &DisplaySnippet) -> bool {
-        if let Some(ref author) = self.author {
-            if snippet.pubkey != *author {
-                return false;
-            }
+        if let Some(ref author) = self.author
+            && snippet.pubkey != *author
+        {
+            return false;
         }
         true
     }
@@ -174,12 +160,22 @@ impl ParsedQuery {
         self.entity_type.is_none() || self.entity_type.as_deref() == Some("pr")
     }
 }
-/// Code search page component
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchFilter {
+    All,
+    Repositories,
+    Snippets,
+    Issues,
+    PullRequests,
+}
+
 #[component]
 pub fn CodeSearch(q: String) -> Element {
     let query = q.clone();
     let mut search_input = use_signal(|| q.clone());
-    // Sync search_input when the route query parameter changes (e.g., navigating back)
+    let mut wot_only = use_signal(|| false);
+    let (_, cached_blocked_users, _) = use_mute_block_cache();
     let q_for_sync = q.clone();
     use_effect(use_reactive(&q_for_sync, move |q_val| {
         search_input.set(q_val);
@@ -194,11 +190,9 @@ pub fn CodeSearch(q: String) -> Element {
     let parsed_for_filter = parsed.clone();
     let query_for_effect = query.clone();
     let request_gen = use_stale_guard();
+
     use_effect(use_reactive(&query_for_effect, move |q| {
         let parsed = ParsedQuery::parse(&q);
-        // When the user specified only structured filters (e.g. `is:open label:bug`)
-        // with no free-text, pass None so the relay returns all events (no .search()
-        // filter). Client-side filters in `matches_issue`/`matches_pr` narrow results.
         let search_text: Option<String> = if parsed.text.is_empty() {
             None
         } else {
@@ -208,72 +202,54 @@ pub fn CodeSearch(q: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.bump();
-        if q.is_empty() {
+        let generation = request_gen.bump();
+        if q.trim().is_empty() {
             repos.set(Some(Ok(vec![])));
             snippets.set(Some(Ok(vec![])));
             issues.set(Some(Ok(vec![])));
             prs.set(Some(Ok(vec![])));
             return;
         }
+        repos.set(if parsed.show_repos() { None } else { Some(Ok(vec![])) });
+        snippets.set(if parsed.show_snippets() { None } else { Some(Ok(vec![])) });
+        issues.set(if parsed.show_issues() { None } else { Some(Ok(vec![])) });
+        prs.set(if parsed.show_prs() { None } else { Some(Ok(vec![])) });
         spawn(async move {
-            // Only fetch entity types that will be displayed (based on type: filter)
-            let repos_fut = if parsed.show_repos() {
-                Some(search_repositories(search_text.as_deref(), 20))
-            } else {
-                None
-            };
-            let snippets_fut = if parsed.show_snippets() {
-                Some(search_snippets(search_text.as_deref(), 20))
-            } else {
-                None
-            };
-            let issues_fut = if parsed.show_issues() {
-                Some(search_issues(search_text.as_deref(), 20))
-            } else {
-                None
-            };
-            let prs_fut = if parsed.show_prs() {
-                Some(search_prs(search_text.as_deref(), 20))
-            } else {
-                None
-            };
-
-            // Use OptionFuture for conditional parallel execution
             let (repos_res, snippets_res, issues_res, prs_res) = futures::join!(
                 async {
-                    match repos_fut {
-                        Some(f) => Some(f.await),
-                        None => None,
+                    if parsed.show_repos() {
+                        Some(search_repositories(search_text.as_deref(), 25).await)
+                    } else {
+                        None
                     }
                 },
                 async {
-                    match snippets_fut {
-                        Some(f) => Some(f.await),
-                        None => None,
+                    if parsed.show_snippets() {
+                        Some(search_snippets(search_text.as_deref(), 25).await)
+                    } else {
+                        None
                     }
                 },
                 async {
-                    match issues_fut {
-                        Some(f) => Some(f.await),
-                        None => None,
+                    if parsed.show_issues() {
+                        Some(search_issues(search_text.as_deref(), 25).await)
+                    } else {
+                        None
                     }
                 },
                 async {
-                    match prs_fut {
-                        Some(f) => Some(f.await),
-                        None => None,
+                    if parsed.show_prs() {
+                        Some(search_prs(search_text.as_deref(), 25).await)
+                    } else {
+                        None
                     }
                 }
             );
-            if request_gen.current() != gen {
+            if request_gen.current() != generation {
                 return;
             }
-            // Apply client-side filters and set results
             repos.set(Some(repos_res.unwrap_or(Ok(vec![])).map(|list| {
-                list.into_iter()
-                    .filter(|r| parsed.matches_repo(r))
-                    .collect()
+                list.into_iter().filter(|r| parsed.matches_repo(r)).collect()
             })));
             snippets.set(Some(snippets_res.unwrap_or(Ok(vec![])).map(|list| {
                 list.into_iter()
@@ -290,124 +266,125 @@ pub fn CodeSearch(q: String) -> Element {
             })));
         });
     }));
-    let handle_search = move |_| {
-        let new_query = search_input.read().clone();
-        if !new_query.is_empty() {
-            nav.push(Route::CodeSearch { q: new_query });
+
+    let wot_active = *wot_only.read();
+    let blocked = cached_blocked_users.read().clone();
+    let allow_author = |pk: &str| -> bool {
+        if let Some(ref set) = blocked
+            && set.contains(pk)
+        {
+            return false;
         }
+        !(wot_active && wot_store::is_wot_active() && !wot_store::is_known_or_trusted(pk))
     };
-    let handle_key_press = move |e: KeyboardEvent| {
-        if e.key() == Key::Enter {
-            let new_query = search_input.read().clone();
-            if !new_query.is_empty() {
-                nav.push(Route::CodeSearch { q: new_query });
-            }
-        }
-    };
-    let repo_count = repos
+
+    let visible_repos: Vec<Repository> = repos
         .read()
         .as_ref()
         .and_then(|r| r.as_ref().ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let snippet_count = snippets
+        .map(|v| v.iter().filter(|r| allow_author(&r.pubkey)).cloned().collect())
+        .unwrap_or_default();
+    let visible_snippets: Vec<DisplaySnippet> = snippets
         .read()
         .as_ref()
         .and_then(|r| r.as_ref().ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let issue_count = issues
+        .map(|v| v.iter().filter(|s| allow_author(&s.pubkey)).cloned().collect())
+        .unwrap_or_default();
+    let visible_issues: Vec<Issue> = issues
         .read()
         .as_ref()
         .and_then(|r| r.as_ref().ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let pr_count = prs
+        .map(|v| v.iter().filter(|i| allow_author(&i.pubkey)).cloned().collect())
+        .unwrap_or_default();
+    let visible_prs: Vec<PullRequest> = prs
         .read()
         .as_ref()
         .and_then(|r| r.as_ref().ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
+        .map(|v| v.iter().filter(|p| allow_author(&p.pubkey)).cloned().collect())
+        .unwrap_or_default();
+
+    let repo_count = visible_repos.len();
+    let snippet_count = visible_snippets.len();
+    let issue_count = visible_issues.len();
+    let pr_count = visible_prs.len();
     let total_count = repo_count + snippet_count + issue_count + pr_count;
+    let raw_total = repos.read().as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.len()).unwrap_or(0)
+        + snippets.read().as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.len()).unwrap_or(0)
+        + issues.read().as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.len()).unwrap_or(0)
+        + prs.read().as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.len()).unwrap_or(0);
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::MagnifierAltIcon { class: "w-5 h-5".to_string() }
-                        "Search"
-                    }
-                }
-            }
-            div { class: "p-4 space-y-6",
-                div { class: "flex gap-2",
+        CodeHubShell {
+            active_tab: CodeHubTab::Search,
+            wot_only: Some(wot_active),
+            on_toggle_wot: Some(EventHandler::new(move |_| {
+                wot_only.with_mut(|v| *v = !*v);
+            })),
+            initial_search: q.clone(),
+            div { class: "space-y-5",
+                form {
+                    class: "flex gap-2",
+                    onsubmit: move |e| {
+                        e.prevent_default();
+                        let new_query = search_input.read().trim().to_string();
+                        if !new_query.is_empty() {
+                            nav.push(Route::CodeSearch { q: new_query });
+                        }
+                    },
                     div { class: "flex-1 relative",
                         input {
-                            class: "w-full pl-10 pr-4 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "text",
+                            class: "w-full pl-10 pr-4 py-2.5 bg-card border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            r#type: "search",
                             placeholder: "Search... (try is:open label:bug type:issue)",
                             value: "{search_input}",
                             oninput: move |e| search_input.set(e.value()),
-                            onkeypress: handle_key_press,
                         }
-                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            crate::components::icons::MagnifierAltIcon { class: "w-4 h-4".to_string() }
+                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
+                            icons::MagnifierAltIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                     button {
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:opacity-90 transition",
-                        onclick: handle_search,
+                        r#type: "submit",
+                        class: "px-4 py-2.5 bg-primary text-primary-foreground rounded-xl text-sm font-medium hover:bg-primary/90 transition cursor-pointer",
                         "Search"
                     }
                 }
-                if !query.is_empty() {
-                    div { class: "text-sm text-muted-foreground",
-                        "{total_count} results for \"{query}\""
-                    }
-                    // Show active search filters
-                    if parsed_for_filter.has_filters() {
-                        div { class: "flex flex-wrap gap-1.5",
-                            if let Some(ref status) = parsed_for_filter.status {
-                                {
-                                    let status_label = match status {
-                                        IssueStatus::Open => "open",
-                                        IssueStatus::Closed => "closed",
-                                        IssueStatus::Applied => "merged",
-                                        IssueStatus::Draft => "draft",
-                                    };
-                                    rsx! {
-                                        span { class: "px-2 py-0.5 rounded-full text-xs bg-blue-500/10 text-blue-500 border border-blue-500/20",
-                                            "is:{status_label}"
-                                        }
+
+                if !query.trim().is_empty() {
+                    div { class: "flex items-center justify-between flex-wrap gap-2",
+                        p { class: "text-xs font-medium text-muted-foreground",
+                            "{total_count} result(s) for \"{query}\""
+                        }
+                        if parsed_for_filter.has_filters() {
+                            div { class: "flex flex-wrap gap-1.5",
+                                if let Some(ref status) = parsed_for_filter.status {
+                                    span { class: "px-2 py-0.5 rounded-full text-xs bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
+                                        "is:{status.label().to_lowercase()}"
                                     }
                                 }
-                            }
-                            for label in parsed_for_filter.labels.iter() {
-                                span {
-                                    key: "{label}",
-                                    class: "px-2 py-0.5 rounded-full text-xs bg-purple-500/10 text-purple-500 border border-purple-500/20",
-                                    "label:{label}"
+                                for label in parsed_for_filter.labels.iter() {
+                                    span {
+                                        key: "{label}",
+                                        class: "px-2 py-0.5 rounded-full text-xs bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20",
+                                        "label:{label}"
+                                    }
                                 }
-                            }
-                            if let Some(ref entity_type) = parsed_for_filter.entity_type {
-                                span { class: "px-2 py-0.5 rounded-full text-xs bg-green-500/10 text-green-500 border border-green-500/20",
-                                    "type:{entity_type}"
+                                if let Some(ref entity_type) = parsed_for_filter.entity_type {
+                                    span { class: "px-2 py-0.5 rounded-full text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20",
+                                        "type:{entity_type}"
+                                    }
                                 }
-                            }
-                            if let Some(ref author) = parsed_for_filter.author {
-                                span { class: "px-2 py-0.5 rounded-full text-xs bg-orange-500/10 text-orange-500 border border-orange-500/20",
-                                    "author:{truncate_pubkey(author)}"
+                                if let Some(ref author) = parsed_for_filter.author {
+                                    span { class: "px-2 py-0.5 rounded-full text-xs bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20",
+                                        "author:{format_npub_short(author)}"
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                div { class: "flex gap-2 overflow-x-auto pb-2",
+
+                div { class: "flex gap-1.5 overflow-x-auto scrollbar-hide pb-1",
                     FilterChip {
                         label: "All",
                         count: total_count,
@@ -439,104 +416,115 @@ pub fn CodeSearch(q: String) -> Element {
                         onclick: move |_| active_filter.set(SearchFilter::PullRequests),
                     }
                 }
-                if query.is_empty() {
+
+                if query.trim().is_empty() {
                     EmptySearch {}
                 } else {
-                    div { class: "space-y-6",
-                        if *active_filter.read() == SearchFilter::All
-                            || *active_filter.read() == SearchFilter::Repositories
-                        {
-                            if repo_count > 0 {
-                                ResultSection { title: "Repositories",
-                                    match &*repos.read() {
-                                        Some(Ok(list)) => rsx! {
-                                            div { class: "grid gap-4",
-                                                for repo in list.iter() {
-                                                    CodeRepoCard { key: "{repo.event_id}", repo: repo.clone() }
+                    {
+                        let filter = *active_filter.read();
+                        let show_repos_sec = (filter == SearchFilter::All
+                            || filter == SearchFilter::Repositories)
+                            && parsed_for_filter.show_repos();
+                        let show_snippets_sec = (filter == SearchFilter::All
+                            || filter == SearchFilter::Snippets)
+                            && parsed_for_filter.show_snippets();
+                        let show_issues_sec = (filter == SearchFilter::All
+                            || filter == SearchFilter::Issues)
+                            && parsed_for_filter.show_issues();
+                        let show_prs_sec = (filter == SearchFilter::All
+                            || filter == SearchFilter::PullRequests)
+                            && parsed_for_filter.show_prs();
+                        let any_loading = (show_repos_sec && repos.read().is_none())
+                            || (show_snippets_sec && snippets.read().is_none())
+                            || (show_issues_sec && issues.read().is_none())
+                            || (show_prs_sec && prs.read().is_none());
+                        let visible_count = match filter {
+                            SearchFilter::All => total_count,
+                            SearchFilter::Repositories => repo_count,
+                            SearchFilter::Snippets => snippet_count,
+                            SearchFilter::Issues => issue_count,
+                            SearchFilter::PullRequests => pr_count,
+                        };
+                        rsx! {
+                            div { class: "space-y-6",
+                                if show_repos_sec && (repo_count > 0 || repos.read().is_none() || matches!(&*repos.read(), Some(Err(_)))) {
+                                    ResultSection { title: "Repositories",
+                                        match &*repos.read() {
+                                            Some(Ok(_)) => rsx! {
+                                                div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                                                    for repo in visible_repos.iter() {
+                                                        CodeRepoCard { key: "{repo.event_id}", repo: repo.clone(), show_wot_cue: true }
+                                                    }
                                                 }
+                                            },
+                                            Some(Err(e)) => rsx! { p { class: "text-sm text-destructive", "{e}" } },
+                                            None => rsx! { LoadingItems {} },
+                                        }
+                                    }
+                                }
+                                if show_snippets_sec && (snippet_count > 0 || snippets.read().is_none() || matches!(&*snippets.read(), Some(Err(_)))) {
+                                    ResultSection { title: "Code Snippets",
+                                        match &*snippets.read() {
+                                            Some(Ok(_)) => rsx! {
+                                                div { class: "space-y-3",
+                                                    for snippet in visible_snippets.iter() {
+                                                        CodeSnippetCard { key: "{snippet.event_id}", snippet: snippet.clone(), show_wot_cue: true }
+                                                    }
+                                                }
+                                            },
+                                            Some(Err(e)) => rsx! { p { class: "text-sm text-destructive", "{e}" } },
+                                            None => rsx! { LoadingItems {} },
+                                        }
+                                    }
+                                }
+                                if show_issues_sec && (issue_count > 0 || issues.read().is_none() || matches!(&*issues.read(), Some(Err(_)))) {
+                                    ResultSection { title: "Issues",
+                                        match &*issues.read() {
+                                            Some(Ok(_)) => rsx! {
+                                                div { class: "rounded-2xl bg-card border border-border/60 shadow-xs overflow-hidden divide-y divide-border/60",
+                                                    for issue in visible_issues.iter() {
+                                                        CodeIssueRow { key: "{issue.event_id}", issue: issue.clone() }
+                                                    }
+                                                }
+                                            },
+                                            Some(Err(e)) => rsx! { p { class: "text-sm text-destructive", "{e}" } },
+                                            None => rsx! { LoadingItems {} },
+                                        }
+                                    }
+                                }
+                                if show_prs_sec && (pr_count > 0 || prs.read().is_none() || matches!(&*prs.read(), Some(Err(_)))) {
+                                    ResultSection { title: "Pull Requests",
+                                        match &*prs.read() {
+                                            Some(Ok(_)) => rsx! {
+                                                div { class: "rounded-2xl bg-card border border-border/60 shadow-xs overflow-hidden divide-y divide-border/60",
+                                                    for pr in visible_prs.iter() {
+                                                        CodePullRow { key: "{pr.event_id}", pr: pr.clone() }
+                                                    }
+                                                }
+                                            },
+                                            Some(Err(e)) => rsx! { p { class: "text-sm text-destructive", "{e}" } },
+                                            None => rsx! { LoadingItems {} },
+                                        }
+                                    }
+                                }
+                                if visible_count == 0 && !any_loading {
+                                    div { class: "nb-orb-surface rounded-2xl border border-border/60 p-8 text-center space-y-3",
+                                        icons::SearchCircleIcon { class: "w-9 h-9 text-muted-foreground mx-auto".to_string() }
+                                        h3 { class: "font-semibold text-base", "No Results Found" }
+                                        p { class: "text-sm text-muted-foreground",
+                                            "No matches for \"{query}\"."
+                                        }
+                                        if wot_active && raw_total > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                onclick: move |_| wot_only.set(false),
+                                                "Show all ({raw_total} outside WoT)"
                                             }
-                                        },
-                                        Some(Err(e)) => rsx! {
-                                            p { class: "text-sm text-destructive", "{e}" }
-                                        },
-                                        None => rsx! {
-                                            LoadingItems {}
-                                        },
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if *active_filter.read() == SearchFilter::All
-                            || *active_filter.read() == SearchFilter::Snippets
-                        {
-                            if snippet_count > 0 {
-                                ResultSection { title: "Code Snippets",
-                                    match &*snippets.read() {
-                                        Some(Ok(list)) => rsx! {
-                                            div { class: "grid gap-4",
-                                                for snippet in list.iter() {
-                                                    CodeSnippetCard { key: "{snippet.event_id}", snippet: snippet.clone() }
-                                                }
-                                            }
-                                        },
-                                        Some(Err(e)) => rsx! {
-                                            p { class: "text-sm text-destructive", "{e}" }
-                                        },
-                                        None => rsx! {
-                                            LoadingItems {}
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                        if *active_filter.read() == SearchFilter::All
-                            || *active_filter.read() == SearchFilter::Issues
-                        {
-                            if issue_count > 0 {
-                                ResultSection { title: "Issues",
-                                    match &*issues.read() {
-                                        Some(Ok(list)) => rsx! {
-                                            div { class: "border border-border rounded-lg divide-y divide-border",
-                                                for issue in list.iter() {
-                                                    CodeIssueRow { key: "{issue.event_id}", issue: issue.clone() }
-                                                }
-                                            }
-                                        },
-                                        Some(Err(e)) => rsx! {
-                                            p { class: "text-sm text-destructive", "{e}" }
-                                        },
-                                        None => rsx! {
-                                            LoadingItems {}
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                        if *active_filter.read() == SearchFilter::All
-                            || *active_filter.read() == SearchFilter::PullRequests
-                        {
-                            if pr_count > 0 {
-                                ResultSection { title: "Pull Requests",
-                                    match &*prs.read() {
-                                        Some(Ok(list)) => rsx! {
-                                            div { class: "border border-border rounded-lg divide-y divide-border",
-                                                for pr in list.iter() {
-                                                    CodePullRow { key: "{pr.event_id}", pr: pr.clone() }
-                                                }
-                                            }
-                                        },
-                                        Some(Err(e)) => rsx! {
-                                            p { class: "text-sm text-destructive", "{e}" }
-                                        },
-                                        None => rsx! {
-                                            LoadingItems {}
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                        if total_count == 0 && repos.read().is_some() {
-                            NoResults { query: query.clone() }
                         }
                     }
                 }
@@ -544,14 +532,7 @@ pub fn CodeSearch(q: String) -> Element {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq)]
-enum SearchFilter {
-    All,
-    Repositories,
-    Snippets,
-    Issues,
-    PullRequests,
-}
+
 #[component]
 fn FilterChip(
     label: &'static str,
@@ -560,81 +541,49 @@ fn FilterChip(
     onclick: EventHandler<MouseEvent>,
 ) -> Element {
     let class = if active {
-        "px-3 py-1.5 text-sm rounded-full bg-primary text-primary-foreground flex items-center gap-2"
+        "px-3 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
     } else {
-        "px-3 py-1.5 text-sm rounded-full bg-muted text-muted-foreground hover:bg-accent transition flex items-center gap-2"
+        "px-3 py-1.5 text-xs font-medium rounded-full bg-muted text-muted-foreground hover:bg-accent transition inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
     };
     rsx! {
-        button { class: "{class}", onclick: move |e| onclick.call(e),
+        button { r#type: "button", class: "{class}", onclick: move |e| onclick.call(e),
             "{label}"
-            span { class: if active { "px-1.5 py-0.5 text-xs rounded-full bg-primary-foreground/20" } else { "px-1.5 py-0.5 text-xs rounded-full bg-background" },
+            span { class: if active { "px-1.5 py-0.5 text-[10px] rounded-full bg-primary-foreground/20 tabular-nums" } else { "px-1.5 py-0.5 text-[10px] rounded-full bg-background tabular-nums" },
                 "{count}"
             }
         }
     }
 }
+
 #[component]
 fn ResultSection(title: &'static str, children: Element) -> Element {
     rsx! {
         div { class: "space-y-3",
-            h2 { class: "font-semibold text-lg", "{title}" }
+            h2 { class: "font-semibold text-base text-foreground", "{title}" }
             {children}
         }
     }
 }
+
 #[component]
 fn EmptySearch() -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                crate::components::icons::MagnifierAltIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
-            }
-            h3 { class: "font-semibold text-lg mb-2", "Search Code" }
-            p { class: "text-muted-foreground text-sm",
-                "Find repositories, code snippets, issues, and pull requests"
+        div { class: "nb-orb-surface rounded-2xl border border-border/60 p-10 text-center space-y-2",
+            icons::MagnifierAltIcon { class: "w-9 h-9 text-muted-foreground mx-auto".to_string() }
+            h3 { class: "font-semibold text-base", "Search Code" }
+            p { class: "text-sm text-muted-foreground",
+                "Try queries like `rust`, `is:open label:bug`, `type:snippet`, or `author:npub1...`"
             }
         }
     }
 }
-#[component]
-fn NoResults(query: String) -> Element {
-    rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    "aria-hidden": "true",
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "8",
-                        y1: "12",
-                        x2: "16",
-                        y2: "12",
-                    }
-                }
-            }
-            h3 { class: "font-semibold text-lg mb-2", "No Results Found" }
-            p { class: "text-muted-foreground text-sm",
-                "No matches for \"{query}\". Try a different search term."
-            }
-        }
-    }
-}
+
 #[component]
 fn LoadingItems() -> Element {
     rsx! {
         div { class: "space-y-3 animate-pulse",
             for i in 0..3 {
-                div { key: "{i}", class: "p-4 border border-border rounded-lg",
+                div { key: "{i}", class: "p-4 rounded-2xl bg-card border border-border/60",
                     div { class: "h-4 bg-muted rounded w-2/3 mb-2" }
                     div { class: "h-3 bg-muted rounded w-1/2" }
                 }

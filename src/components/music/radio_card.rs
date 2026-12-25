@@ -1,35 +1,39 @@
 use crate::components::icons;
 use crate::routes::Route;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack, MUSIC_PLAYER};
-use crate::utils::radio::{get_ranked_stream_urls, RadioStation};
+use crate::utils::radio::{select_best_stream, RadioStation};
 use dioxus::prelude::*;
+use std::sync::Arc;
+
 #[derive(Props, Clone, PartialEq)]
 pub struct RadioCardProps {
     pub station: RadioStation,
     /// Show compact layout (for grids)
     #[props(default = false)]
     pub compact: bool,
+    /// Optional station list for Next/Prev surfing in the global player
+    #[props(default)]
+    pub queue: Option<Arc<Vec<RadioStation>>>,
+    /// Optional chart rank badge (`#1`, `#2`, ...)
+    #[props(default)]
+    pub rank: Option<u32>,
+    /// Optional live observed track label (from `StationRankingEntry`)
+    #[props(default)]
+    pub live_track_label: Option<String>,
 }
-/// Heart toggle button (WaveFunc favorites, kind 30078). Primes the
-/// favorites load once per mount — `load()` is idempotent (Loaded fast-path
-/// + lock coalescing), so a grid of cards collapses to a single fetch and
-/// a login-time failure gets retried by whichever card mounts first. The
-/// primary load runs detached from `run_post_login_init`.
+
+/// Heart toggle button (Kind 30078 radio favorites).
 #[component]
 fn FavoriteHeart(station: RadioStation) -> Element {
     let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let is_fav = crate::stores::audio::radio_favorites::is_favorite(&station.coordinate);
-    use_effect(move || {
-        spawn(async move {
-            let _ = crate::stores::audio::radio_favorites::load().await;
-        });
-    });
     rsx! {
         button {
+            r#type: "button",
             class: if is_fav {
-                "p-2 bg-black/50 hover:bg-black/70 rounded-full transition text-red-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                "p-2 bg-black/55 hover:bg-black/75 rounded-full transition text-red-500 disabled:opacity-50 disabled:cursor-not-allowed"
             } else {
-                "p-2 bg-black/50 hover:bg-black/70 rounded-full transition text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                "p-2 bg-black/55 hover:bg-black/75 rounded-full transition text-white disabled:opacity-50 disabled:cursor-not-allowed"
             },
             disabled: !has_signer,
             title: if has_signer { "Toggle favorite" } else { "Sign in to favorite stations" },
@@ -51,6 +55,7 @@ fn FavoriteHeart(station: RadioStation) -> Element {
         }
     }
 }
+
 /// Radio station card component for displaying an internet radio station
 #[component]
 pub fn RadioCard(props: RadioCardProps) -> Element {
@@ -66,35 +71,36 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
             false
         }
     });
+    let queue_for_play = props.queue.clone();
     let handle_play = {
         let station = station.clone();
         let station_id_clone = station_id.clone();
-        move |_| {
+        move |e: Event<MouseData>| {
+            e.stop_propagation();
             let player_state = MUSIC_PLAYER.read();
-            if let Some(ref current) = player_state.current_track {
-                if current.id == station_id_clone && player_state.is_playing {
-                    drop(player_state);
-                    music_player::toggle_play();
-                    return;
-                }
-            }
-            drop(player_state);
-            let ranked_streams = get_ranked_stream_urls(&station.streams);
-            if ranked_streams.is_empty() {
-                log::warn!("Station has no available streams: {}", station.name);
+            if let Some(ref current) = player_state.current_track
+                && current.id == station_id_clone
+                && player_state.is_playing
+            {
+                drop(player_state);
+                music_player::toggle_play();
                 return;
             }
-            music_player::set_available_streams(ranked_streams);
-            let music_track: MusicTrack = station.clone().into();
-            music_player::play_track(music_track, None, None);
+            drop(player_state);
+            if let Some(ref q) = queue_for_play {
+                music_player::play_radio_station_in_queue(&station, q.as_slice(), None);
+            } else {
+                music_player::play_radio_station(&station, None);
+            }
         }
     };
     let thumbnail_url = station
         .thumbnail
         .clone()
-        .unwrap_or_else(|| "https://api.dicebear.com/7.x/shapes/svg?seed=radio".to_string());
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url(&station.coordinate));
     let primary_genre = station.genres.first().cloned();
-    let stream_info = station.streams.first().map(|s| {
+    let stream_info = select_best_stream(&station.streams).map(|s| {
         let format = s.format.display_name();
         if let Some(bitrate) = s.bitrate() {
             format!("{} {}kbps", format, bitrate)
@@ -105,47 +111,62 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
     let naddr = crate::utils::audio::radio::station_share_naddr(&station, &station.coordinate);
     if props.compact {
         rsx! {
-            div { class: "group relative bg-card rounded-lg overflow-hidden border border-border hover:border-primary/50 transition",
-                div { class: "relative aspect-square",
+            div { class: "group relative bg-card rounded-xl overflow-hidden border border-border hover:border-blue-500/45 transition shadow-xs",
+                div { class: "relative aspect-square bg-muted",
                     img {
                         src: "{thumbnail_url}",
                         alt: "{station.name}",
                         class: "w-full h-full object-cover",
                         loading: "lazy",
+                        referrerpolicy: "no-referrer",
                     }
                     if *is_playing.read() {
-                        div { class: "absolute top-2 left-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-red-500/90 text-white",
+                        div { class: "absolute top-2 left-2 z-20 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-red-500/95 text-white shadow-xs",
                             span { class: "w-1.5 h-1.5 rounded-full bg-white animate-pulse" }
                             "LIVE"
                         }
+                    } else if let Some(rank_num) = props.rank {
+                        div { class: "absolute top-2 left-2 z-20 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums bg-black/70 text-white backdrop-blur-xs",
+                            "#{rank_num}"
+                        }
                     }
                     button {
-                        class: "absolute inset-0 z-10 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition",
+                        r#type: "button",
+                        class: "absolute inset-0 z-10 flex items-center justify-center bg-black/35 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-100 transition",
+                        title: if *is_playing.read() { "Pause station" } else { "Play station" },
                         onclick: handle_play.clone(),
-                        div {
-                            class: "w-12 h-12 rounded-full bg-primary flex items-center justify-center text-primary-foreground",
-                            dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                        div { class: "w-11 h-11 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 flex items-center justify-center text-white shadow-lg",
+                            if *is_playing.read() {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                     }
                     div { class: "absolute top-2 right-2 z-20",
                         FavoriteHeart { station: station.clone() }
                     }
                 }
-                div { class: "p-3",
+                div { class: "p-3 relative z-10 pointer-events-none",
                     h3 { class: "font-medium text-sm truncate",
                         if *is_playing.read() {
-                            span { class: "text-primary", "{station.name}" }
+                            span { class: "text-blue-600 dark:text-blue-400", "{station.name}" }
                         } else {
                             "{station.name}"
+                        }
+                    }
+                    if let Some(ref live_track) = props.live_track_label
+                        && !live_track.trim().is_empty()
+                    {
+                        div { class: "flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 truncate mt-0.5",
+                            icons::MusicIcon { class: "w-3 h-3 shrink-0" }
+                            span { class: "truncate", "{live_track}" }
                         }
                     }
                     div { class: "flex items-center gap-2 mt-1 flex-wrap",
                         if let Some(location) = station.display_location() {
                             span { class: "inline-flex items-center gap-0.5 text-[10px] text-muted-foreground",
-                                span {
-                                    class: "w-3 h-3 opacity-60",
-                                    dangerous_inner_html: icons::MAP_PIN,
-                                }
+                                icons::MapPinIcon { class: "w-3 h-3 opacity-60" }
                                 "{location}"
                             }
                         }
@@ -169,24 +190,30 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
         }
     } else {
         rsx! {
-            div { class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group",
+            div { class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-xl transition group",
                 div { class: "relative shrink-0",
                     img {
                         src: "{thumbnail_url}",
                         alt: "{station.name}",
-                        class: "w-14 h-14 rounded object-cover",
+                        class: "w-14 h-14 rounded-lg object-cover",
                         loading: "lazy",
+                        referrerpolicy: "no-referrer",
                     }
                     if *is_playing.read() {
-                        div { class: "absolute -top-1 -right-1 inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[8px] font-bold uppercase bg-red-500 text-white",
+                        div { class: "absolute -top-1 -right-1 inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full text-[8px] font-bold uppercase bg-red-500 text-white",
                             span { class: "w-1 h-1 rounded-full bg-white animate-pulse" }
                             "LIVE"
                         }
                     }
                     button {
-                        class: "absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition rounded",
+                        r#type: "button",
+                        class: "absolute inset-0 flex items-center justify-center bg-black/40 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-100 transition rounded-lg text-white",
                         onclick: handle_play.clone(),
-                        dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                        if *is_playing.read() {
+                            icons::PauseIcon { class: "w-5 h-5" }
+                        } else {
+                            icons::PlayIcon { class: "w-5 h-5" }
+                        }
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -198,7 +225,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                         onclick: move |e: Event<MouseData>| e.stop_propagation(),
                         div { class: "font-medium text-sm truncate hover:underline",
                             if *is_playing.read() {
-                                span { class: "text-primary", "{station.name}" }
+                                span { class: "text-blue-600 dark:text-blue-400", "{station.name}" }
                             } else {
                                 "{station.name}"
                             }
@@ -219,46 +246,35 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                         div { class: "text-xs text-muted-foreground", "{info}" }
                     }
                 }
-                div { class: "flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition",
+                div { class: "flex items-center gap-1 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 pointer-coarse:opacity-100 transition",
                     FavoriteHeart { station: station.clone() }
                     button {
-                        class: "p-2 hover:bg-muted rounded-full transition",
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-full transition text-amber-500",
                         title: "Zap this station",
                         onclick: {
                             let zap_station = station.clone();
                             move |e: Event<MouseData>| {
                                 e.stop_propagation();
-                                let music_track: MusicTrack = zap_station.clone().into();
-                                music_player::show_zap_dialog_for_track(Some(music_track));
+                                let track: MusicTrack = zap_station.clone().into();
+                                music_player::show_zap_dialog_for_track(Some(track));
                             }
                         },
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-4 h-4" }
                     }
                 }
             }
         }
     }
 }
-/// Skeleton loader for radio card (compact grid layout)
+
+/// Skeleton loader for radio station card
 #[component]
 pub fn RadioCardSkeleton() -> Element {
     rsx! {
-        div { class: "bg-card rounded-lg overflow-hidden border border-border animate-pulse",
+        div { class: "bg-card rounded-xl overflow-hidden border border-border animate-pulse",
             div { class: "aspect-square bg-muted" }
             div { class: "p-3 space-y-2",
-                div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-1/2" }
-            }
-        }
-    }
-}
-/// Skeleton loader for radio card (list layout)
-#[component]
-pub fn RadioCardListSkeleton() -> Element {
-    rsx! {
-        div { class: "flex items-center gap-3 p-3 rounded-lg animate-pulse",
-            div { class: "w-14 h-14 bg-muted rounded shrink-0" }
-            div { class: "flex-1 min-w-0 space-y-2",
                 div { class: "h-4 bg-muted rounded w-3/4" }
                 div { class: "h-3 bg-muted rounded w-1/2" }
             }

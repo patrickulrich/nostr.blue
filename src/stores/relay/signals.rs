@@ -10,13 +10,10 @@ pub use nostr_sdk::relay::RelayStatus;
 pub enum RelaySource {
     Default,
     UserNip65,
-    #[allow(dead_code)]
-    UserNip17,
     Manual,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct RelayInfo {
     pub url: String,
     pub status: RelayStatus,
@@ -58,8 +55,8 @@ pub struct RelayPoolStore {
     pub data: Vec<RelayInfo>,
 }
 
-pub static RELAY_POOL: GlobalSignal<Store<RelayPoolStore>> =
-    Signal::global(|| Store::new(RelayPoolStore::default()));
+pub static RELAY_POOL: dioxus_stores::GlobalStore<RelayPoolStore> =
+    Global::new(RelayPoolStore::default);
 
 pub static RELAY_CONNECTED: GlobalSignal<bool> = Signal::global(|| false);
 

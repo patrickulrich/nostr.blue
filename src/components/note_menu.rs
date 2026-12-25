@@ -3,23 +3,33 @@ use crate::hooks::{use_follow_action, FollowMenuItem};
 use crate::components::board::item_selector::PinToBoardModal;
 use crate::components::edit_post::EditPostView;
 use crate::components::icons::MoreHorizontalIcon;
+#[cfg(feature = "ai_chat")]
+use crate::components::icons::SparklesIcon;
 use crate::components::{AddToListModal, ConfirmModal, ReportModal};
+#[cfg(feature = "ai_chat")]
 use crate::routes::Route;
-use crate::stores::ai_chat_seed_store::{queue_ai_chat_seed, AiChatSeedPayload};
+#[cfg(feature = "ai_chat")]
+use crate::stores::ai_chat_seed_store::{
+    open_quick_ai, AiContextKind, AiContextPayload, AiQuickPrompt,
+};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use crate::stores::pinned_notes;
-use crate::stores::{ai_chat_store, auth_store, nostr_client, relay};
+use crate::stores::{auth_store, nostr_client, relay};
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+#[cfg(feature = "ai_chat")]
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
+use std::sync::Arc;
 use std::time::Duration;
 use crate::components::{ShareModal, ShareTarget};
 
+#[cfg(feature = "ai_chat")]
 const NOTE_AI_CONTENT_CHAR_LIMIT: usize = 2_000;
 
+#[cfg(feature = "ai_chat")]
 fn format_note_context_for_ai(event: &nostr::event::Event) -> String {
     let author = event
         .pubkey
@@ -45,34 +55,167 @@ fn format_note_context_for_ai(event: &nostr::event::Event) -> String {
     )
 }
 
+#[cfg(feature = "ai_chat")]
+fn build_note_ai_payload(event: &nostr::event::Event) -> AiContextPayload {
+    let author_hex = event.pubkey.to_hex();
+    let cached_profile = crate::stores::profiles::get_cached_profile(&author_hex);
+    let author_name = cached_profile
+        .as_ref()
+        .and_then(|p| {
+            p.display_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p.name.as_deref().filter(|s| !s.trim().is_empty()))
+        })
+        .map(String::from)
+        .unwrap_or_else(|| crate::utils::format::format_npub_short(&author_hex));
+    let human_time = crate::utils::time::to_human_datetime(event.created_at);
+    let short_npub = crate::utils::format::format_npub_short(&author_hex);
+
+    let trimmed = event.content.trim();
+    let excerpt = if trimmed.is_empty() {
+        "(No text content)".to_string()
+    } else if trimmed.chars().count() > 280 {
+        let s: String = trimmed.chars().take(280).collect();
+        format!("{s}…")
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut system_context = format_note_context_for_ai(event);
+    let reply_refs: Vec<String> = event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let slice = tag.as_slice();
+            if slice.len() >= 2 && (slice[0] == "e" || slice[0] == "q") {
+                Some(format!("{}:{}", slice[0], slice[1]))
+            } else {
+                None
+            }
+        })
+        .take(5)
+        .collect();
+    if !reply_refs.is_empty() {
+        system_context.push_str("\n\nReferenced thread/quote tags: ");
+        system_context.push_str(&reply_refs.join(", "));
+    }
+
+    let note_id = event
+        .id
+        .to_bech32()
+        .unwrap_or_else(|_| event.id.to_hex());
+
+    AiContextPayload {
+        kind: AiContextKind::Note,
+        title: format!("Note by {author_name}"),
+        subtitle: Some(format!("{short_npub} · {human_time}")),
+        excerpt,
+        system_context,
+        source_route: Some(Route::Note {
+            note_id,
+            from_voice: None,
+        }),
+        suggested_prompts: vec![
+            AiQuickPrompt::new(
+                "Explain",
+                "Explain this Nostr note and any references or terminology clearly.",
+            ),
+            AiQuickPrompt::new(
+                "Summarize",
+                "Summarize the key point and context of this note concisely.",
+            ),
+            AiQuickPrompt::new(
+                "Fact-check",
+                "Check the factual claims made in this note and note any caveats.",
+            ),
+            AiQuickPrompt::new(
+                "Draft reply",
+                "Draft two thoughtful, concise reply options to this note.",
+            ),
+        ],
+        auto_prompt: None,
+    }
+}
+
+/// Mounted lazily ONLY when [`NoteMenu`] is opened so closed cards never run
+/// `use_follow_action` effects or subscribe to contact-list updates.
+#[component]
+fn LazyFollowMenuItem(author_pubkey: String, is_open: Signal<bool>) -> Element {
+    let follow = use_follow_action(author_pubkey);
+    rsx! {
+        FollowMenuItem { follow, who: "user", is_open }
+    }
+}
+
+/// Single active modal state for [`NoteMenu`], replacing 10 mutually exclusive
+/// boolean signals + idle `inspect_records` signal per mounted card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NoteMenuModal {
+    #[default]
+    None,
+    Report,
+    Share,
+    AddToList,
+    PinToBoard,
+    Edit,
+    ProposeEdit,
+    Attest,
+    RequestAttestation,
+    InspectProofs,
+    DeleteConfirm,
+}
+
+/// Mounted lazily ONLY when `NoteMenuModal::InspectProofs` is open so closed
+/// cards never allocate `inspect_records` state.
+#[component]
+fn LazyInspectProofsModal(event: Arc<nostr::event::Event>, on_close: EventHandler<()>) -> Element {
+    let mut inspect_records =
+        use_signal(Vec::<crate::stores::social::attestation_store::AttestationRecord>::new);
+    let assertion_ref = nostrblue_protocol::attestations::assertion_ref_for_event(event.as_ref());
+    let assertion_kind = event.kind.as_u16();
+    let aref_for_fetch = assertion_ref.clone();
+    use_effect(move || {
+        let aref = aref_for_fetch.clone();
+        spawn(async move {
+            if let Ok(recs) =
+                crate::stores::social::attestation_store::fetch_attestations_for_ref(&aref).await
+            {
+                inspect_records.set(recs);
+            }
+        });
+    });
+    rsx! {
+        crate::components::attestations::AttestationDetailModal {
+            assertion_ref,
+            assertion_kind,
+            records: inspect_records.read().clone(),
+            on_close,
+        }
+    }
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct NoteMenuProps {
     /// Public key of the note author
     pub author_pubkey: String,
     /// Event ID of the note
     pub event_id: String,
-    /// Full signed event for manual rebroadcasting
-    pub event: nostr::event::Event,
+    /// Full signed event for manual rebroadcasting (Arc-shared to avoid cloning per render)
+    #[props(into)]
+    pub event: Arc<nostr::event::Event>,
 }
 #[component]
 pub fn NoteMenu(props: NoteMenuProps) -> Element {
-    let navigator = navigator();
     let mut is_open = use_signal(|| false);
-    let mut show_report_modal = use_signal(|| false);
-    let mut show_share_modal = use_signal(|| false);
-    let mut show_add_to_list_modal = use_signal(|| false);
-    let mut show_pin_to_board_modal = use_signal(|| false);
-    let mut is_pinned = use_signal(|| false);
+    let mut active_modal = use_signal(NoteMenuModal::default);
     let mut is_updating_pin = use_signal(|| false);
     let mut is_broadcasting = use_signal(|| false);
-    let mut show_ai_chat_confirm = use_signal(|| false);
-    let mut pending_ai_chat_seed = use_signal(|| None::<AiChatSeedPayload>);
-    let mut show_edit_modal = use_signal(|| false);
-    let mut show_propose_modal = use_signal(|| false);
-    let mut show_delete_confirm = use_signal(|| false);
     let mut is_deleting = use_signal(|| false);
     let toast = consume_toast();
-    let event = props.event.clone();
+    let author_pubkey = props.author_pubkey.clone();
+    let event_id = props.event_id.clone();
+    let event = Arc::clone(&props.event);
     let parsed_author = PublicKey::parse(&props.author_pubkey).ok();
     let parsed_event_id = crate::utils::nips::nip19::parse_event_id(&props.event_id)
         .map(|parsed| parsed.event_id);
@@ -96,9 +239,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
             }
         };
     }
-    let author_pubkey = props.author_pubkey.clone();
-    let event_id = props.event_id.clone();
-    let follow = use_follow_action(author_pubkey.clone());
     let author_pubkey_block = author_pubkey.clone();
     let author_pubkey_modal = author_pubkey.clone();
     let author_pubkey_modal_list = author_pubkey.clone();
@@ -108,25 +248,23 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_id_modal_report = event_id.clone();
     let event_id_modal_list = event_id.clone();
     let event_id_copy = event_id.clone();
-    let event_content_copy = event.content.clone();
-    let event_share = event.clone();
+    let event_content_copy = Arc::clone(&event);
+    let event_share = Arc::clone(&event);
     // BUD-09: hashes extracted once, used by the report modal below.
-    let event_for_report = event.clone();
-    let event_nevent_copy = event.clone();
+    let event_for_report = Arc::clone(&event);
+    let event_nevent_copy = Arc::clone(&event);
     let event_id_pin = event_id.clone();
-    let event_id_pin_check = event_id.clone();
     let event_id_pin_board = event_id.clone();
-    let event_broadcast = event.clone();
-    let event_edit = event.clone();
+    let event_broadcast = Arc::clone(&event);
+    let event_edit = Arc::clone(&event);
+    let event_attest = Arc::clone(&event);
+    let event_request_attest = Arc::clone(&event);
+    let event_kind_delete = event.kind.as_u16();
     let event_id_delete = event_id.clone();
     let is_own_note = auth_store::get_pubkey()
         .and_then(|pubkey| PublicKey::parse(&pubkey).ok())
         .map(|pubkey| pubkey == event.pubkey)
         .unwrap_or(false);
-    use_effect(use_reactive(&event_id_pin_check, move |eid| {
-        let pinned = pinned_notes::is_pinned(&eid);
-        is_pinned.set(pinned);
-    }));
     rsx! {
         div { class: "relative",
             ActionMenuTrigger {
@@ -134,31 +272,97 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                 is_open,
             }
             if *is_open.read() {
+                {
+                    let currently_pinned = pinned_notes::is_pinned_tracked(&event_id_pin);
+                    rsx! {
                 ActionMenuPanel {
                     label: "Note actions".to_string(),
                     is_open,
-                    FollowMenuItem { follow, who: "user", is_open }
-                    button {
-                        class: crate::components::action_menu::MENU_ITEM_CLASS,
-                        "role": "menuitem",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            log::info!("Add to list: {}", event_id_list);
-                            show_add_to_list_modal.set(true);
-                            is_open.set(false);
-                        },
-                        span { class: "text-sm", "Add to list" }
-                    }
+                    LazyFollowMenuItem { author_pubkey: author_pubkey.clone(), is_open }
                     if *HAS_SIGNER.read() {
                         button {
                             class: crate::components::action_menu::MENU_ITEM_CLASS,
                             "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                show_pin_to_board_modal.set(true);
+                                log::info!("Add to list: {}", event_id_list);
+                                active_modal.set(NoteMenuModal::AddToList);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Add to list" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                active_modal.set(NoteMenuModal::PinToBoard);
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Pin to Board" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                is_open.set(false);
+                                active_modal.set(NoteMenuModal::InspectProofs);
+                            },
+                            span { class: "text-sm", "Inspect Proofs…" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                active_modal.set(NoteMenuModal::Attest);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Attest…" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                active_modal.set(NoteMenuModal::RequestAttestation);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Request Attestation…" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: {
+                                let eid = event_attest.id.to_hex();
+                                let kind_u16 = event_attest.kind.as_u16();
+                                let toast_api = toast;
+                                move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    is_open.set(false);
+                                    let eid = eid.clone();
+                                    spawn(async move {
+                                        match crate::stores::social::ots_store::stamp_event_with_ots(&eid, Some(kind_u16)).await {
+                                            Ok(_) => toast_api.success(
+                                                "Timestamp submitted".to_string(),
+                                                ToastOptions::new()
+                                                    .description("NIP-03 OpenTimestamps proof published")
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            ),
+                                            Err(err) => toast_api.error(
+                                                "OTS stamp failed".to_string(),
+                                                ToastOptions::new()
+                                                    .description(err)
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            ),
+                                        }
+                                    });
+                                }
+                            },
+                            span { class: "text-sm", "Timestamp with OTS" }
                         }
                     }
                     button {
@@ -172,44 +376,48 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 return;
                             }
                             let eid = event_id_pin.clone();
-                            let currently_pinned = *is_pinned.read();
                             let toast_api = toast;
                             is_updating_pin.set(true);
                             is_open.set(false);
-                            spawn(async move {
-                                let result = if currently_pinned {
-                                    pinned_notes::unpin_event(eid.clone()).await
-                                } else {
-                                    pinned_notes::pin_event(eid.clone()).await
-                                };
-                                match result {
-                                    Ok(_) => {
-                                        is_pinned.set(!currently_pinned);
-                                        log::info!(
-                                            "{} note: {}", if currently_pinned { "Unpinned" } else { "Pinned"
-                                            }, eid
-                                        );
-                                    }
-                                    Err(e) => {
-                                        let action = if currently_pinned { "unpin" } else { "pin" };
-                                        log::error!("Failed to {} note: {}", action, e);
-                                        toast_api
-                                            .error(
-                                                format!("Failed to {} note", action),
-                                                ToastOptions::new()
-                                                    .duration(Duration::from_secs(3))
-                                                    .permanent(false),
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "note_menu_toggle_pin",
+                                async move {
+                                    let result = if currently_pinned {
+                                        pinned_notes::unpin_event(eid.clone()).await
+                                    } else {
+                                        pinned_notes::pin_event(eid.clone()).await
+                                    };
+                                    match result {
+                                        Ok(_) => {
+                                            log::info!(
+                                                "{} note: {}",
+                                                if currently_pinned { "Unpinned" } else { "Pinned" },
+                                                eid
                                             );
+                                        }
+                                        Err(e) => {
+                                            let action = if currently_pinned { "unpin" } else { "pin" };
+                                            log::error!("Failed to {} note: {}", action, e);
+                                            toast_api
+                                                .error(
+                                                    format!("Failed to {} note", action),
+                                                    ToastOptions::new()
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                        }
                                     }
-                                }
-                                is_updating_pin.set(false);
-                            });
+                                    if let Ok(mut s) = is_updating_pin.try_write() {
+                                        *s = false;
+                                    }
+                                },
+                            );
                         },
                         span { class: "text-sm",
                             {
                                 if *is_updating_pin.read() {
-                                    if *is_pinned.read() { "Unpinning..." } else { "Pinning..." }
-                                } else if *is_pinned.read() {
+                                    if currently_pinned { "Unpinning..." } else { "Pinning..." }
+                                } else if currently_pinned {
                                     "Unpin note"
                                 } else {
                                     "Pin to profile"
@@ -281,7 +489,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
-                            let content = event_content_copy.clone();
+                            let content = event_content_copy.content.clone();
                             let toast_api = toast;
                             spawn(async move {
                                 match copy_to_clipboard(&content).await {
@@ -315,55 +523,45 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
-                            show_share_modal.set(true);
+                            active_modal.set(NoteMenuModal::Share);
                             is_open.set(false);
                         },
                         span { class: "text-sm", "Share..." }
                     }
-                    button {
-                        class: crate::components::action_menu::MENU_ITEM_CLASS,
-                        "role": "menuitem",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            is_open.set(false);
-                            let payload = AiChatSeedPayload {
-                                source: "note".to_string(),
-                                title_hint: Some("Note discussion".to_string()),
-                                message: format_note_context_for_ai(&event),
-                            };
-                            let event_for_prefetch = event.clone();
-                            let nav = navigator;
-                            spawn(async move {
-                                let author_hex = event_for_prefetch.pubkey.to_hex();
-                                let event_id = event_for_prefetch.id;
-                                spawn(async move {
-                                    let _ = crate::stores::profiles::fetch_profile(author_hex).await;
-                                    let _ = crate::services::aggregation::fetch_interaction_counts_batch(
-                                        vec![event_id],
-                                        std::time::Duration::from_secs(5),
-                                    )
-                                    .await;
-                                });
-                                let account_key = ai_chat_store::current_account_key();
-                                match ai_chat_store::load_chat_state(&account_key).await {
-                                    Ok(state) if ai_chat_store::has_saved_conversation_context(&state) => {
-                                        pending_ai_chat_seed.set(Some(payload));
-                                        show_ai_chat_confirm.set(true);
-                                    }
-                                    Ok(_) => {
-                                        queue_ai_chat_seed(payload);
-                                        nav.push(Route::AIChat {});
-                                    }
-                                    Err(err) => {
-                                        log::warn!("Failed to load AI chat state before note seed: {err}");
-                                        queue_ai_chat_seed(payload);
-                                        nav.push(Route::AIChat {});
-                                    }
+                    {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let event = Arc::clone(&event);
+                            rsx! {
+                                button {
+                                    class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                    "role": "menuitem",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        is_open.set(false);
+                                        let payload = build_note_ai_payload(&event);
+                                        open_quick_ai(payload);
+                                        let author_hex = event.pubkey.to_hex();
+                                        let event_id = event.id;
+                                        spawn(async move {
+                                            let _ = crate::stores::profiles::fetch_profile(author_hex).await;
+                                            let _ = crate::services::aggregation::fetch_interaction_counts_batch(
+                                                vec![event_id],
+                                                std::time::Duration::from_secs(5),
+                                            )
+                                            .await;
+                                        });
+                                    },
+                                    SparklesIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
+                                    span { class: "text-sm", "Ask AI" }
                                 }
-                            });
-                        },
-                         span { class: "text-sm", "AI Chat" }
-                     }
+                            }
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            rsx! {}
+                        }
+                    }
                      if is_own_note {
                         button {
                             class: crate::components::action_menu::MENU_ITEM_CLASS,
@@ -391,40 +589,45 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     );
                                     return;
                                 }
-                                let event = event_broadcast.clone();
+                                let event = (*event_broadcast).clone();
                                 is_broadcasting.set(true);
                                 is_open.set(false);
-                                spawn(async move {
-                                    match nostr_client::broadcast_presigned_event(event, relay_urls).await {
-                                        Ok(result) => {
-                                            if result.is_success() {
-                                                toast_api.success(
-                                                    "Broadcast queued".to_string(),
-                                                    ToastOptions::new()
-                                                        .duration(Duration::from_secs(3))
-                                                        .permanent(false),
-                                                );
-                                            } else {
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "note_menu_broadcast",
+                                    async move {
+                                        match nostr_client::broadcast_presigned_event(event, relay_urls).await {
+                                            Ok(result) => {
+                                                if result.is_success() {
+                                                    toast_api.success(
+                                                        "Broadcast queued".to_string(),
+                                                        ToastOptions::new()
+                                                            .duration(Duration::from_secs(3))
+                                                            .permanent(false),
+                                                    );
+                                                } else {
+                                                    toast_api.error(
+                                                        "Broadcast failed".to_string(),
+                                                        ToastOptions::new()
+                                                            .duration(Duration::from_secs(3))
+                                                            .permanent(false),
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
                                                 toast_api.error(
                                                     "Broadcast failed".to_string(),
                                                     ToastOptions::new()
+                                                        .description(e)
                                                         .duration(Duration::from_secs(3))
                                                         .permanent(false),
                                                 );
                                             }
                                         }
-                                        Err(e) => {
-                                            toast_api.error(
-                                                "Broadcast failed".to_string(),
-                                                ToastOptions::new()
-                                                    .description(e)
-                                                    .duration(Duration::from_secs(3))
-                                                    .permanent(false),
-                                            );
+                                        if let Ok(mut s) = is_broadcasting.try_write() {
+                                            *s = false;
                                         }
-                                    }
-                                    is_broadcasting.set(false);
-                                });
+                                    },
+                                );
                             },
                             span { class: "text-sm",
                                 if *is_broadcasting.read() {
@@ -435,239 +638,300 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             }
                         }
                     }
-                    div { class: "h-px bg-border my-1" }
-                    if is_own_note && event.kind == Kind::TextNote {
-                        button {
-                            class: crate::components::action_menu::MENU_ITEM_CLASS,
-                            "role": "menuitem",
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                show_edit_modal.set(true);
-                                is_open.set(false);
-                            },
-                            span { class: "text-sm", "Edit Post" }
-                        }
-                        button {
-                            class: crate::components::action_menu::MENU_ITEM_CLASS,
-                            "role": "menuitem",
-                            disabled: *is_deleting.read(),
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                show_delete_confirm.set(true);
-                                is_open.set(false);
-                            },
-                            span { class: "text-sm",
-                                if *is_deleting.read() { "Deleting..." } else { "Delete Note" }
+                    if *HAS_SIGNER.read() {
+                        div { class: "h-px bg-border my-1" }
+                        if is_own_note && event.kind == Kind::TextNote {
+                            button {
+                                class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                "role": "menuitem",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    active_modal.set(NoteMenuModal::Edit);
+                                    is_open.set(false);
+                                },
+                                span { class: "text-sm", "Edit Post" }
                             }
                         }
-                    }
-                    if !is_own_note && event.kind == Kind::TextNote {
+                        if is_own_note && matches!(event.kind, Kind::TextNote | Kind::Comment) {
+                            button {
+                                class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                "role": "menuitem",
+                                disabled: *is_deleting.read(),
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    active_modal.set(NoteMenuModal::DeleteConfirm);
+                                    is_open.set(false);
+                                },
+                                span { class: "text-sm",
+                                    if *is_deleting.read() { "Deleting..." } else { "Delete Note" }
+                                }
+                            }
+                        }
+                        if !is_own_note && event.kind == Kind::TextNote {
+                            button {
+                                class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                "role": "menuitem",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    active_modal.set(NoteMenuModal::ProposeEdit);
+                                    is_open.set(false);
+                                },
+                                span { class: "text-sm", "Propose an Edit" }
+                            }
+                        }
                         button {
-                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-muted-foreground",
                             "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                show_propose_modal.set(true);
+                                log::info!("Mute post: {}", event_id_mute);
+                                is_open.set(false);
+                                let event_id = event_id_mute.clone();
+                                let toast_api = toast;
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "note_menu_mute_post",
+                                    async move {
+                                        match nostr_client::mute_post(event_id).await {
+                                            Ok(_) => {
+                                                log::info!("Post muted successfully");
+                                                toast_api.success(
+                                                    "Post muted".to_string(),
+                                                    ToastOptions::new()
+                                                        .duration(Duration::from_secs(2))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::error!("Failed to mute post: {}", e);
+                                                toast_api.error(
+                                                    "Failed to mute post".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(e)
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                            span { class: "text-sm", "Mute post" }
+                        }
+                        button {
+                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-muted-foreground",
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                log::info!("Block user: {}", author_pubkey_block);
+                                is_open.set(false);
+                                let pubkey = author_pubkey_block.clone();
+                                let toast_api = toast;
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "note_menu_block_user",
+                                    async move {
+                                        match nostr_client::block_user(pubkey).await {
+                                            Ok(_) => {
+                                                log::info!("User blocked successfully");
+                                                toast_api.success(
+                                                    "User blocked".to_string(),
+                                                    ToastOptions::new()
+                                                        .duration(Duration::from_secs(2))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::error!("Failed to block user: {}", e);
+                                                toast_api.error(
+                                                    "Failed to block user".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(e)
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                            span { class: "text-sm", "Block user" }
+                        }
+                        button {
+                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-red-500 hover:text-red-600",
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                log::info!("Report post: {}", event_id_report);
+                                active_modal.set(NoteMenuModal::Report);
                                 is_open.set(false);
                             },
-                            span { class: "text-sm", "Propose an Edit" }
+                            span { class: "text-sm", "Report post" }
                         }
                     }
-                    button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-muted-foreground",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            log::info!("Mute post: {}", event_id_mute);
-                            is_open.set(false);
-                            let event_id = event_id_mute.clone();
-                            spawn(async move {
-                                match nostr_client::mute_post(event_id).await {
-                                    Ok(_) => log::info!("Post muted successfully"),
-                                    Err(e) => log::error!("Failed to mute post: {}", e),
-                                }
-                            });
-                        },
-                        span { class: "text-sm", "Mute post" }
-                    }
-                    button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-muted-foreground",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            log::info!("Block user: {}", author_pubkey_block);
-                            is_open.set(false);
-                            let pubkey = author_pubkey_block.clone();
-                            spawn(async move {
-                                match nostr_client::block_user(pubkey).await {
-                                    Ok(_) => log::info!("User blocked successfully"),
-                                    Err(e) => log::error!("Failed to block user: {}", e),
-                                }
-                            });
-                        },
-                        span { class: "text-sm", "Block user" }
-                    }
-                    button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-red-500 hover:text-red-600",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            log::info!("Report post: {}", event_id_report);
-                            show_report_modal.set(true);
-                            is_open.set(false);
-                        },
-                        span { class: "text-sm", "Report post" }
+                }
                     }
                 }
             }
         }
-        if *show_report_modal.read() {
-            ReportModal {
-                event_id: event_id_modal_report.clone(),
-                author_pubkey: author_pubkey_modal.clone(),
-                blob_hashes: crate::stores::media::blossom_uri::extract_blob_hashes(&event_for_report),
-                on_close: move |_| {
-                    show_report_modal.set(false);
-                },
-            }
-        }
-        if *show_share_modal.read() {
-            ShareModal {
-                target: ShareTarget::event(&event_share.clone(), None),
-                on_close: move |_| show_share_modal.set(false),
-            }
-        }
-        if *show_add_to_list_modal.read() {
-            AddToListModal {
-                event_id: event_id_modal_list.clone(),
-                author_pubkey: author_pubkey_modal_list.clone(),
-                on_close: move |_| show_add_to_list_modal.set(false),
-            }
-        }
-        if *show_pin_to_board_modal.read() {
-            PinToBoardModal {
-                reference: PinReference::Event {
-                    id: event_id_pin_board.clone(),
-                    relay_hint: None,
-                },
-                content_type: PinContentType::Note,
-                on_close: move |_| show_pin_to_board_modal.set(false),
-            }
-        }
-        if *show_ai_chat_confirm.read() {
-            ConfirmModal {
-                title: "Start a new AI chat?".to_string(),
-                message: "This opens AI Chat with this note as context and switches away from your current saved conversation.".to_string(),
-                confirm_text: Some("Start new chat".to_string()),
-                cancel_text: Some("Cancel".to_string()),
-                on_confirm: move |_| {
-                    if let Some(payload) = pending_ai_chat_seed.read().clone() {
-                        queue_ai_chat_seed(payload);
-                        navigator.push(Route::AIChat {});
-                    }
-                    pending_ai_chat_seed.set(None);
-                    show_ai_chat_confirm.set(false);
-                },
-                on_cancel: move |_| {
-                    pending_ai_chat_seed.set(None);
-                    show_ai_chat_confirm.set(false);
-                },
-            }
-        }
-        if *show_edit_modal.read() {
-            EditPostView {
-                original_event: event_edit.clone(),
-                on_close: move |_| show_edit_modal.set(false),
-                on_success: move |_| show_edit_modal.set(false),
-            }
-        }
-        if *show_propose_modal.read() {
-            EditPostView {
-                original_event: event_edit.clone(),
-                is_proposal: true,
-                on_close: move |_| show_propose_modal.set(false),
-                on_success: move |_| show_propose_modal.set(false),
-            }
-        }
-        if *show_delete_confirm.read() {
-            ConfirmModal {
-                title: "Delete Note?".to_string(),
-                message: "This will publish a deletion request to your relays. There is no guarantee that all relays will honor this request or that the note will be permanently removed.".to_string(),
-                confirm_text: Some("Delete".to_string()),
-                cancel_text: Some("Cancel".to_string()),
-                on_confirm: move |_| {
-                    show_delete_confirm.set(false);
-                    is_deleting.set(true);
-                    let event_id = event_id_delete.clone();
-                    let toast_api = toast;
-                    spawn(async move {
-                        use nostr::nips::nip09::EventDeletionRequest;
-                        use nostr::prelude::Tag;
-                        let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
-                            .map(|parsed| parsed.event_id)
-                        {
-                            Some(id) => id,
-                            None => {
-                                toast_api.error(
-                                    "Error".to_string(),
-                                    ToastOptions::new()
-                                        .description("Invalid event ID".to_string())
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
-                                is_deleting.set(false);
-                                return;
-                            }
-                        };
-                        let request = EventDeletionRequest::new().id(event_id_parsed);
-                        let builder = request.into_event_builder().tag(Tag::custom(
-                            "k",
-                            vec![Kind::TextNote.as_u16().to_string()],
-                        ));
-                        match crate::stores::publish_queue::signing::sign_event_builder(builder)
-                            .await
-                        {
-                            Ok(signed_event) => {
-                                let write_relays: Vec<String> =
-                                    crate::stores::relay::get_write_relays();
-                                crate::stores::publish_queue::enqueue(
-                                    signed_event,
-                                    crate::stores::publish_queue::types::QueueEventType::Other(
-                                        "delete".to_string(),
-                                    ),
-                                    Some(write_relays),
-                                    std::collections::HashMap::new(),
-                                )
-                                .await;
-                                toast_api.success(
-                                    "Deletion requested".to_string(),
-                                    ToastOptions::new()
-                                        .description(
-                                            "A deletion request has been sent to your relays",
+        match *active_modal.read() {
+            NoteMenuModal::None => rsx! {},
+            NoteMenuModal::Report => rsx! {
+                ReportModal {
+                    event_id: event_id_modal_report.clone(),
+                    author_pubkey: author_pubkey_modal.clone(),
+                    blob_hashes: crate::stores::media::blossom_uri::extract_blob_hashes(&event_for_report),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Share => rsx! {
+                ShareModal {
+                    target: ShareTarget::event(&event_share, None),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::AddToList => rsx! {
+                AddToListModal {
+                    event_id: event_id_modal_list.clone(),
+                    author_pubkey: author_pubkey_modal_list.clone(),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::PinToBoard => rsx! {
+                PinToBoardModal {
+                    reference: PinReference::Event {
+                        id: event_id_pin_board.clone(),
+                        relay_hint: None,
+                    },
+                    content_type: PinContentType::Note,
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Edit => rsx! {
+                EditPostView {
+                    original_event: (*event_edit).clone(),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::ProposeEdit => rsx! {
+                EditPostView {
+                    original_event: (*event_edit).clone(),
+                    is_proposal: true,
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                    on_success: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::DeleteConfirm => rsx! {
+                ConfirmModal {
+                    title: "Delete Note?".to_string(),
+                    message: "This will publish a deletion request to your relays. There is no guarantee that all relays will honor this request or that the note will be permanently removed.".to_string(),
+                    confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    on_confirm: move |_| {
+                        active_modal.set(NoteMenuModal::None);
+                        is_deleting.set(true);
+                        let event_id = event_id_delete.clone();
+                        let toast_api = toast;
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "note_menu_delete_note",
+                            async move {
+                                use nostr::nips::nip09::EventDeletionRequest;
+                                use nostr::prelude::Tag;
+                                let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
+                                    .map(|parsed| parsed.event_id)
+                                {
+                                    Some(id) => id,
+                                    None => {
+                                        toast_api.error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description("Invalid event ID".to_string())
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                        if let Ok(mut s) = is_deleting.try_write() {
+                                            *s = false;
+                                        }
+                                        return;
+                                    }
+                                };
+                                let request = EventDeletionRequest::new().id(event_id_parsed);
+                                let builder = request.into_event_builder().tag(Tag::custom(
+                                    "k",
+                                    vec![event_kind_delete.to_string()],
+                                ));
+                                match crate::stores::publish_queue::signing::sign_event_builder(builder)
+                                    .await
+                                {
+                                    Ok(signed_event) => {
+                                        // Immediately tombstone locally so the note hides across mounted feeds.
+                                        crate::stores::event_cache::ingest_event(&signed_event);
+                                        let write_relays: Vec<String> =
+                                            crate::stores::relay::get_write_relays();
+                                        crate::stores::publish_queue::enqueue(
+                                            signed_event,
+                                            crate::stores::publish_queue::types::QueueEventType::Other(
+                                                "delete".to_string(),
+                                            ),
+                                            Some(write_relays),
+                                            std::collections::HashMap::new(),
                                         )
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
-                            }
-                            Err(e) => {
-                                toast_api.error(
-                                    "Error".to_string(),
-                                    ToastOptions::new()
-                                        .description(format!("Failed to sign deletion: {e}"))
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
-                            }
-                        }
-                        is_deleting.set(false);
-                    });
-                },
-                on_cancel: move |_| {
-                    show_delete_confirm.set(false);
-                },
-            }
+                                        .await;
+                                        toast_api.success(
+                                            "Deletion requested".to_string(),
+                                            ToastOptions::new()
+                                                .description(
+                                                    "A deletion request has been sent to your relays",
+                                                )
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        toast_api.error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description(format!("Failed to sign deletion: {e}"))
+                                                .duration(Duration::from_secs(3))
+                                                .permanent(false),
+                                        );
+                                    }
+                                }
+                                if let Ok(mut s) = is_deleting.try_write() {
+                                    *s = false;
+                                }
+                            },
+                        );
+                    },
+                    on_cancel: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::Attest => rsx! {
+                crate::components::attestations::AttestModal {
+                    assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                        event_attest.as_ref(),
+                    ),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::RequestAttestation => rsx! {
+                crate::components::attestations::RequestAttestationModal {
+                    assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(
+                        event_request_attest.as_ref(),
+                    ),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
+            NoteMenuModal::InspectProofs => rsx! {
+                LazyInspectProofsModal {
+                    event: Arc::clone(&event_attest),
+                    on_close: move |_| active_modal.set(NoteMenuModal::None),
+                }
+            },
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ai_chat"))]
 mod tests {
     use super::{format_note_context_for_ai, NOTE_AI_CONTENT_CHAR_LIMIT};
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};

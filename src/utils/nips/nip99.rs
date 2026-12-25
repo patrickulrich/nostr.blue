@@ -10,6 +10,7 @@
 //!
 //! This module provides data structures and parsing functions for a full
 //! decentralized marketplace implementation on Nostr.
+#![cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -338,27 +339,124 @@ impl ProductPrice {
             frequency: Some(frequency.to_string()),
         }
     }
-    /// Display price with currency
+    /// Display price accurately in listing-native currency (exact sats, 8-decimal BTC,
+    /// zero-decimal & 2-decimal fiat).
     pub fn display(&self) -> String {
-        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            format!("{:.0} sats", self.amount)
-        } else {
-            format!("{:.2} {}", self.amount, self.currency)
+        let base = nostrblue_protocol::nip99_commerce::format_market_price(
+            self.amount,
+            &self.currency,
+        );
+        match &self.frequency {
+            Some(freq) if !freq.trim().is_empty() => format!("{base} / {}", freq.trim()),
+            _ => base,
         }
     }
-    /// Check if this is a subscription product
-    pub fn is_subscription(&self) -> bool {
-        self.frequency.is_some()
+    /// Compact price label for dense cards (e.g. `$29.00`, `45,000 sats`, `0.001 BTC`).
+    pub fn display_compact(&self) -> String {
+        let base = nostrblue_protocol::nip99_commerce::format_market_price_compact(
+            self.amount,
+            &self.currency,
+        );
+        match &self.frequency {
+            Some(freq) if !freq.trim().is_empty() => format!("{base}/{}", freq.trim()),
+            _ => base,
+        }
+    }
+    /// Check if this price is denominated in Scruple (`XSL` or `grains`).
+    pub fn is_scruple(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("xsl")
+            || self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+    }
+    /// Check if this price is denominated in Bitcoin Cash (`BCH` or `bch-sat`).
+    pub fn is_bch(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("bch")
+            || self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+    }
+    /// Check if this price is denominated in fiat (not BTC/sats, Scruple, or BCH).
+    pub fn is_fiat(&self) -> bool {
+        !self.is_scruple()
+            && !self.is_bch()
+            && !self.is_sats()
+            && !self.currency.eq_ignore_ascii_case("btc")
+    }
+    /// Get price in Bitcoin Cash satoshis (`1 BCH = 100,000,000 bch-sat`).
+    /// Returns `None` for non-BCH currencies (never silently converts BTC/XSL/fiat to BCH).
+    pub fn to_bch_sats(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+        {
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("bch") {
+            let sats = (self.amount * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(sats as u64);
+        }
+        None
+    }
+    /// Maximum safe integer minor-unit amount (21,000,000 BTC/XSL = 2.1e15 sats/grains).
+    /// Prevents large/malicious floats from silently saturating to `u64::MAX`.
+    const MAX_SAFE_MINOR_UNITS: u64 = 2_100_000_000_000_000;
+
+    /// Get price in Scruple grains (`1 XSL = 100,000,000 grains`).
+    /// Returns `None` for non-Scruple currencies (never silently converts BTC/fiat to XSL).
+    pub fn to_grains(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+        {
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("xsl") {
+            let grains = (self.amount * 100_000_000.0).round();
+            if grains < 0.0 || !grains.is_finite() || grains > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(grains as u64);
+        }
+        None
     }
     /// Get price in satoshis
-    /// Returns the amount directly if currency is sats/sat
-    /// Converts from fiat using exchange rate if available
-    /// Returns None if conversion is not possible (no exchange rate)
+    /// Returns the amount directly if currency is sats/sat or converts BTC directly.
+    /// Converts from fiat using exchange rate if available.
+    /// Returns None if currency is Scruple or BCH, conversion is not possible (no exchange rate), or amount is invalid.
     pub fn to_sats(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() || self.is_scruple() || self.is_bch() {
+            return None;
+        }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            return Some(self.amount as u64);
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("btc") {
+            let sats = (self.amount * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(sats as u64);
         }
         crate::services::btc_price::fiat_to_sats(self.amount, &self.currency)
+            .filter(|&s| s <= Self::MAX_SAFE_MINOR_UNITS)
     }
     /// Check if this price is in sats (no conversion needed)
     pub fn is_sats(&self) -> bool {
@@ -557,14 +655,94 @@ pub struct ShippingOption {
 impl ShippingOption {
     /// Display price with currency
     pub fn display_price(&self) -> String {
-        format!("{:.2} {}", self.base_price, self.currency)
+        if self.base_price <= 0.0 {
+            "Free".to_string()
+        } else {
+            nostrblue_protocol::nip99_commerce::format_market_price(
+                self.base_price,
+                &self.currency,
+            )
+        }
+    }
+    /// Check if this shipping rate is denominated in Scruple (`XSL` or `grains`).
+    pub fn is_scruple(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("xsl")
+            || self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+    }
+    /// Check if this shipping rate is denominated in Bitcoin Cash (`BCH` or `bch-sat`).
+    pub fn is_bch(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("bch")
+            || self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+    }
+    /// Convert shipping price to Bitcoin Cash satoshis.
+    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    pub fn to_bch_sats(&self) -> Option<u64> {
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+        {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("bch") {
+            let sats = (self.base_price * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+                return None;
+            }
+            return Some(sats as u64);
+        }
+        None
+    }
+    /// Convert shipping price to Scruple grains.
+    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    pub fn to_grains(&self) -> Option<u64> {
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.currency.eq_ignore_ascii_case("grain")
+            || self.currency.eq_ignore_ascii_case("grains")
+        {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("xsl") {
+            let grains = (self.base_price * 100_000_000.0).round();
+            if grains < 0.0 || !grains.is_finite() || grains > u64::MAX as f64 {
+                return None;
+            }
+            return Some(grains as u64);
+        }
+        None
     }
     /// Convert shipping price to satoshis
     /// Returns None if currency is not supported or conversion fails
     pub fn to_sats(&self) -> Option<u64> {
-        let currency_upper = self.currency.to_uppercase();
-        if currency_upper == "SATS" || currency_upper == "SAT" {
-            return Some(self.base_price as u64);
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.is_scruple() || self.is_bch() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("btc") {
+            let sats = (self.base_price * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+                return None;
+            }
+            return Some(sats as u64);
         }
         crate::services::btc_price::fiat_to_sats(self.base_price, &self.currency)
     }
@@ -649,6 +827,15 @@ pub struct CartItem {
     pub product: Product,
     pub quantity: u32,
     pub selected_shipping: Option<String>,
+    /// Optional Event Market roster coordinate (`30409:<org>:<d>`) when added from an Event Market.
+    #[serde(default)]
+    pub event_market_coord: Option<String>,
+    /// Optional NIP-52 occurrence coordinate (`31922/31923:<org>:<d>`) for Event Market pickup.
+    #[serde(default)]
+    pub event_occurrence_coord: Option<String>,
+    /// Optional fulfillment mode override (`"pickup"`, `"shipping"`, `"digital"`).
+    #[serde(default)]
+    pub fulfillment_mode: Option<String>,
 }
 impl CartItem {
     /// Calculate line total in original currency
@@ -656,6 +843,16 @@ impl CartItem {
         self.product.price.amount * self.quantity as f64
     }
 }
+/// One structured payment option attached to a Kind-16 Type-2 Payment Request
+/// via `["payment", medium, reference, detail?]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderPaymentOption {
+    pub medium: String,
+    pub reference: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// Shop Order
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShopOrder {
@@ -664,6 +861,15 @@ pub struct ShopOrder {
     pub merchant_pubkey: String,
     pub items: Vec<OrderItem>,
     pub amount_sats: u64,
+    /// Settlement currency minor unit (`None` / `"sat"` for Bitcoin, `"grains"` for Scruple, `"bch-sat"` for Bitcoin Cash).
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Order total in Scruple grains when `currency == Some("grains")`.
+    #[serde(default)]
+    pub amount_grains: Option<u64>,
+    /// Order total in Bitcoin Cash satoshis when `currency == Some("bch-sat")` (never reuses `amount_sats`).
+    #[serde(default)]
+    pub amount_bch_sats: Option<u64>,
     pub status: OrderStatus,
     pub shipping_status: Option<ShippingStatus>,
     pub shipping_option: Option<String>,
@@ -680,6 +886,144 @@ pub struct ShopOrder {
     pub note: Option<String>,
     pub download_url: Option<String>,
     pub license_key: Option<String>,
+    /// Payment rail/method used (e.g. "lightning", "cashu", "scruple_ecash", "scruple_onchain", "pay_later", "payto").
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    /// Payment proof (Lightning preimage, Cashu token, `scashA...` token, txid, etc.).
+    #[serde(default)]
+    pub payment_proof: Option<String>,
+    /// Pending payment request sent by merchant (Kind-16 Type-2 BOLT11 / Cashu / Scruple / PayTo).
+    #[serde(default)]
+    pub payment_request: Option<String>,
+    /// All structured payment options received in a Kind-16 Type-2 Payment Request.
+    #[serde(default)]
+    pub payment_options: Vec<OrderPaymentOption>,
+    /// Optional Event Market roster coordinate (`30409:<org>:<d>`).
+    #[serde(default)]
+    pub event_market_coord: Option<String>,
+    /// Optional NIP-52 occurrence coordinate (`31922/31923:<org>:<d>`).
+    #[serde(default)]
+    pub event_occurrence_coord: Option<String>,
+    /// Fulfillment mode (`"shipping"`, `"digital"`, `"pickup"`).
+    #[serde(default)]
+    pub fulfillment_mode: Option<String>,
+}
+
+impl ShopOrder {
+    /// Returns `true` when this order is denominated in Scruple (`grains` / `XSL`).
+    pub fn is_scruple(&self) -> bool {
+        self.amount_grains.is_some()
+            || self.currency.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("grains")
+                    || c.eq_ignore_ascii_case("grain")
+                    || c.eq_ignore_ascii_case("xsl")
+            })
+    }
+
+    /// Returns `true` when this order is denominated in Bitcoin Cash (`bch-sat` / `BCH`).
+    pub fn is_bch(&self) -> bool {
+        self.amount_bch_sats.is_some()
+            || self.currency.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("bch-sat")
+                    || c.eq_ignore_ascii_case("bch_sat")
+                    || c.eq_ignore_ascii_case("bch")
+            })
+    }
+
+    /// Format the order total in its native settlement asset.
+    pub fn display_total(&self) -> String {
+        if self.is_scruple() {
+            let grains = self.amount_grains.unwrap_or(0);
+            format!(
+                "℈ {}",
+                nostrblue_protocol::scruple_tips::format_scruple_auto(grains)
+            )
+        } else if self.is_bch() {
+            let bch_sats = self.amount_bch_sats.unwrap_or(0);
+            nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)
+        } else {
+            format!(
+                "⚡{} sats",
+                crate::utils::format::format_sats_with_separator(self.amount_sats)
+            )
+        }
+    }
+
+    /// Extract a canonical Bitcoin Cash CashAddr from `payment_options` or `payment_request`.
+    pub fn bch_onchain_option(&self) -> Option<String> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let r = opt.reference.trim();
+            if m == "bch" && r.eq_ignore_ascii_case("onchain") {
+                if let Some(ref addr) = opt.detail
+                    && let Ok(canon) = nostrblue_protocol::bch_tips::normalize_cashaddr(addr.trim())
+                {
+                    return Some(canon);
+                }
+            } else if matches!(m.as_str(), "bch" | "bch_onchain" | "bitcoincash")
+                && let Ok(canon) = nostrblue_protocol::bch_tips::normalize_cashaddr(r)
+            {
+                return Some(canon);
+            }
+        }
+        self.payment_request.as_deref().and_then(|req| {
+            let head = req.trim().split('?').next().unwrap_or(req.trim()).trim();
+            nostrblue_protocol::bch_tips::normalize_cashaddr(head).ok()
+        })
+    }
+
+    /// Extract a Scruple L1 address from `payment_options` or `payment_request`.
+    pub fn scruple_l1_option(&self) -> Option<String> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let r = opt.reference.trim();
+            if m == "scruple" && r.eq_ignore_ascii_case("onchain") {
+                if let Some(ref addr) = opt.detail
+                    && nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr.trim())
+                {
+                    return Some(addr.trim().to_string());
+                }
+            } else if (m == "scruple" || m == "scruple_onchain")
+                && nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(r)
+            {
+                return Some(r.to_string());
+            }
+        }
+        self.payment_request.as_deref().and_then(|req| {
+            let stripped = req
+                .trim()
+                .strip_prefix("scruple:")
+                .or_else(|| req.trim().strip_prefix("SCRUPLE:"))
+                .unwrap_or(req.trim());
+            let addr = stripped.split('?').next().unwrap_or(stripped).trim();
+            nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(addr)
+                .then(|| addr.to_string())
+        })
+    }
+
+    /// Extract a Scruple eCash `(federation_id_hex, sqisign_pubkey_hex)` option from `payment_options`.
+    pub fn scruple_ecash_option(&self) -> Option<(String, String)> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let candidate = if m == "scruple" && opt.reference.eq_ignore_ascii_case("ecash") {
+                opt.detail.as_deref()
+            } else if m == "scruple_ecash" {
+                Some(opt.reference.as_str())
+            } else {
+                None
+            };
+            if let Some(raw) = candidate
+                && let Some((fed_id, lock_pk)) = raw.trim().split_once(':')
+            {
+                let fed = fed_id.trim().to_ascii_lowercase();
+                let pk = lock_pk.trim().to_ascii_lowercase();
+                if !fed.is_empty() && !pk.is_empty() {
+                    return Some((fed, pk));
+                }
+            }
+        }
+        None
+    }
 }
 /// Parse a Kind 30402 event into a Product
 pub fn parse_product(event: &Event) -> Result<Product, String> {
@@ -706,7 +1050,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     let specs = parse_spec_tags(event);
     let categories = tag_values(event, "t");
     // Shipping option references (spec `shipping_option` coords), plus a lenient
-    // fallback to the flat `shipping` tag emitted by Shopstr/older clients (display-only).
+    // fallback to legacy flat `shipping` region tags (display-only).
     let mut shipping_options = tag_values(event, "shipping_option");
     for region in tag_values(event, "shipping") {
         if !shipping_options.contains(&region) {
@@ -1053,12 +1397,7 @@ fn parse_price_unit_tag(event: &Event, tag_name: &str) -> Option<(f64, String)> 
 }
 /// Parse rating tag with specific category: ["rating", score, category]
 fn parse_rating_tag(event: &Event, category: &str) -> Option<f64> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("rating"))
-        .find(|t| t.as_slice().get(2).map(|s| s.as_str()) == Some(category))
-        .and_then(|t| t.as_slice().get(1)?.parse::<f64>().ok())
+    nostrblue_protocol::places::normalized_rating(event, category)
 }
 /// Parse custom rating tags (not thumb, value, quality, delivery, communication)
 fn parse_custom_ratings(event: &Event) -> Vec<(String, f64)> {
@@ -1108,9 +1447,11 @@ mod tests {
     #[test]
     fn test_product_price_display() {
         let price = ProductPrice::new(100.0, "USD");
-        assert_eq!(price.display(), "100.00 USD");
+        assert_eq!(price.display(), "$100.00 USD");
         let sats_price = ProductPrice::new(10000.0, "sats");
-        assert_eq!(sats_price.display(), "10000 sats");
+        assert_eq!(sats_price.display(), "10,000 sats");
+        let btc_price = ProductPrice::new(0.001, "BTC");
+        assert_eq!(btc_price.display(), "0.001 BTC");
     }
     #[test]
     fn test_order_status_from_str() {
@@ -1246,7 +1587,7 @@ mod tests {
         assert_eq!(product.product_type, ProductType::Simple);
     }
 
-    /// B2 lenient: Shopstr/older flat `["shipping","Worldwide"]` tags are still read
+    /// B2 lenient: legacy flat `["shipping","Worldwide"]` tags are still read
     /// (display-only) alongside spec `shipping_option` coordinates.
     #[test]
     fn test_parse_lenient_flat_shipping() {

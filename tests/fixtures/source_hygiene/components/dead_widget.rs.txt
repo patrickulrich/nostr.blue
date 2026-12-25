@@ -1,0 +1,15 @@
+use dioxus::prelude::*;
+
+#[component]
+pub fn LiveWidget() -> Element {
+    rsx! { div {} }
+}
+
+#[component]
+pub fn DeadWidget() -> Element {
+    rsx! { div {} }
+}
+
+pub fn render_live_widget() -> Element {
+    rsx! { LiveWidget {} }
+}

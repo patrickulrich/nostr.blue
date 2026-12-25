@@ -8,9 +8,9 @@
 //! - Zap/reaction buttons (Nostr episodes)
 //! - Share functionality
 use crate::components::viewers::ViewerHeader;
-use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo};
+use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VInfo};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
-use crate::routes::Route;
+use crate::routes::{MapQuery, Route};
 use crate::services::podcast_rss::{self, format_duration};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music};
 use crate::utils::podcast::{self, PodcastMetadata};
@@ -19,6 +19,8 @@ use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::{ShareKind, ShareModal, ShareTarget};
+use crate::stores::{profiles, publish_queue};
+use nostr_sdk::prelude::{Event as NostrEvent, EventBuilder, EventId, SingleLetterTag, Tag};
 
 enum RssEpisodeDetailState {
     Initializing,
@@ -35,27 +37,26 @@ pub struct PodcastNostrEpisodeDetailProps {
 /// Detail page for a Nostr podcast episode
 #[component]
 pub fn PodcastEpisodeViewer(props: PodcastNostrEpisodeDetailProps) -> Element {
-    let naddr = props.naddr.clone();
     let mut episode_data = use_signal(|| None::<Result<(DisplayEpisode, PodcastMetadata), String>>);
     let mut loading = use_signal(|| true);
     let load_generation = use_stale_guard();
-    use_effect(move || {
-        let naddr = naddr.clone();
+    use_effect(use_reactive(&props.naddr, move |naddr| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
         let generation = load_generation.bump();
+        episode_data.set(None);
         loading.set(true);
         spawn(async move {
             let result = fetch_nostr_episode(&naddr).await;
-            if load_generation.current() != generation {
+            if load_generation.is_stale(generation) {
                 return;
             }
             episode_data.set(Some(result));
             loading.set(false);
         });
-    });
+    }));
     rsx! {
         div { class: "min-h-screen",
             EpisodeDetailHeader {}
@@ -90,13 +91,14 @@ pub struct PodcastRssEpisodeDetailProps {
 /// Detail page for an RSS podcast episode
 #[component]
 pub fn PodcastRssEpisodeDetail(props: PodcastRssEpisodeDetailProps) -> Element {
-    let podcast_id = props.podcast_id.clone();
-    let episode_id = props.episode_id.clone();
+    let mut params = use_reactive(
+        (&props.podcast_id, &props.episode_id),
+        |(podcast_id, episode_id)| (podcast_id, episode_id),
+    );
     let episode_data = use_resource(move || {
-        let podcast_id = podcast_id.clone();
-        let episode_id = episode_id.clone();
+        let (podcast_id, episode_id) = params();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = nostr_client::has_signer();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
         async move {
             if !client_initialized {
                 return RssEpisodeDetailState::Initializing;
@@ -178,27 +180,30 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
         .clone()
         .or(episode.podcast_image.clone())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                episode.id
-            )
+            nostrblue_protocol::identicon::shapes_data_url(&episode.id.to_string())
         });
     let duration_str = episode
         .duration
         .map(format_duration)
         .unwrap_or_else(|| "--:--".to_string());
     let track = episode.to_music_track();
+    let safe_bg = nostrblue_protocol::css_safe_url(&image_url);
     rsx! {
-        div {
-            div { class: "relative",
-                div { class: "absolute inset-0 h-64 bg-gradient-to-b from-primary/20 to-background" }
-                div { class: "relative p-6",
+        div { class: "pb-mobile-shell sm:pb-safe-player",
+            div { class: "nb-audio-ambient-halo border-b border-border/60 bg-card/50",
+                if let Some(bg_url) = safe_bg {
+                    div {
+                        class: "nb-audio-ambient-halo-bg",
+                        style: "background-image: url('{bg_url}');",
+                    }
+                }
+                div { class: "relative z-10 max-w-5xl mx-auto p-6",
                     div { class: "flex flex-col md:flex-row gap-6 items-start",
                         div { class: "w-full md:w-64 shrink-0",
                             img {
                                 src: "{image_url}",
                                 alt: "{episode.title}",
-                                class: "w-full aspect-square rounded-lg object-cover shadow-lg",
+                                class: "w-full aspect-square rounded-2xl object-cover shadow-lg border border-border/60",
                                 referrerpolicy: "no-referrer",
                             }
                         }
@@ -208,7 +213,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                     rsx! {
                                         Link {
                                             to: Route::PodcastRssFeedDetail { podcast_id: id.to_string() },
-                                            class: "text-sm text-muted-foreground mb-1 hover:text-primary transition",
+                                            class: "text-sm text-muted-foreground mb-1 hover:text-primary transition block",
                                             "{episode.podcast_title}"
                                         }
                                     }
@@ -218,7 +223,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                     }
                                 }
                             }
-                            h1 { class: "text-2xl md:text-3xl font-bold mb-2", "{episode.title}" }
+                            h1 { class: "text-2xl md:text-3xl font-bold nb-font-editorial mb-2", "{episode.title}" }
                             div { class: "flex items-center gap-4 text-sm text-muted-foreground mb-4 flex-wrap",
                                 if let Some(ref date) = episode.pub_date {
                                     span { "{date}" }
@@ -229,6 +234,19 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                 }
                                 if let Some(ep_num) = episode.episode_number {
                                     span { "Episode {ep_num}" }
+                                }
+                                if let Some(ref loc) = episode.location {
+                                    if !loc.trim().is_empty() {
+                                        Link {
+                                            to: Route::Maps {
+                                                query: MapQuery::search(loc.clone())
+                                                    .with_label(&episode.title),
+                                            },
+                                            class: "inline-flex items-center gap-1 text-primary hover:underline",
+                                            icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                                            "{loc}"
+                                        }
+                                    }
                                 }
                             }
                             if !episode.persons.is_empty() {
@@ -255,7 +273,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                 if episode.value.is_some() {
                                     span {
                                         class: "px-2 py-1 text-xs bg-amber-500/20 text-amber-400 rounded-full font-medium flex items-center gap-1",
-                                        dangerous_inner_html: icons::ZAP,
+                                        icons::ZapIcon { class: "w-5 h-5" }
                                         "V4V"
                                     }
                                 }
@@ -274,30 +292,26 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                         }
                                     },
                                     if is_playing {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PAUSE,
-                                        }
+                                        icons::PauseIcon { class: "w-5 h-5" }
                                         "Pause"
                                     } else {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PLAY,
-                                        }
+                                        icons::PlayIcon { class: "w-5 h-5" }
                                         "Play"
                                     }
                                 }
-                                if let Some(ref value_block) = episode.value {
+                                if episode.value.is_some() {
                                     {
                                         let boost_episode = episode.clone();
                                         rsx! {
-                                            V4VBoostButton {
-                                                value_block: value_block.clone(),
-                                                on_boost: move |amount| {
-                                                    log::info!("Boost of {} sats requested", amount);
+                                            button {
+                                                class: "px-5 py-3 bg-amber-500 text-white rounded-full font-medium hover:bg-amber-600 transition flex items-center gap-2",
+                                                title: "Send sats",
+                                                onclick: move |_| {
                                                     let track = boost_episode.to_music_track();
                                                     music_player::show_zap_dialog_for_track(Some(track));
                                                 },
+                                                icons::ZapIcon { class: "w-5 h-5" }
+                                                "Boost"
                                             }
                                         }
                                     }
@@ -306,7 +320,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                     class: "p-3 hover:bg-muted rounded-full transition",
                                     title: "Share",
                                     onclick: move |_| show_share_modal.set(true),
-                                    dangerous_inner_html: icons::SHARE,
+                                    icons::ShareIcon { class: "w-5 h-5" }
                                 }
                                 if !episode.is_live {
                                     crate::components::downloads::DownloadButton {
@@ -370,10 +384,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                     div { class: "px-6 py-3",
                         if episode.chapters_url.is_some() {
                             div { class: "flex items-center gap-2 text-xs text-muted-foreground mb-2",
-                                span {
-                                    class: "text-primary",
-                                    dangerous_inner_html: icons::MUSIC_NOTE,
-                                }
+                                icons::MusicIcon { class: "w-4 h-4 text-primary" }
                                 span { "See chapters below" }
                             }
                         }
@@ -385,6 +396,29 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                         episode_title: episode.title.clone(),
                                         podcast_title: episode.podcast_title.clone(),
                                         image_url: episode.image.clone(),
+                                        on_play: {
+                                            let ep_track = episode.to_music_track();
+                                            move |sb: crate::utils::podcast::Soundbite| {
+                                                let is_loaded = music_player::MUSIC_PLAYER
+                                                    .peek()
+                                                    .current_track
+                                                    .as_ref()
+                                                    .is_some_and(|t| t.id == ep_track.id);
+                                                if is_loaded {
+                                                    music_player::seek_to(sb.start_time);
+                                                    if !music_player::MUSIC_PLAYER.peek().is_playing {
+                                                        music_player::toggle_play();
+                                                    }
+                                                } else {
+                                                    music_player::play_track_at(
+                                                        ep_track.clone(),
+                                                        None,
+                                                        None,
+                                                        sb.start_time,
+                                                    );
+                                                }
+                                            }
+                                        },
                                     }
                                 }
                             }
@@ -404,7 +438,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                         span {
                             class: "text-muted-foreground transition-transform",
                             style: if *show_chapters.read() { "" } else { "transform: rotate(180deg)" },
-                            dangerous_inner_html: icons::CHEVRON_UP,
+                            icons::ChevronUpIcon { class: "w-4 h-4" }
                         }
                     }
                     if *show_chapters.read() {
@@ -436,6 +470,29 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                         PodcastSoundbites {
                             soundbites: episode.soundbites.clone(),
                             episode_title: Some(episode.title.clone()),
+                            on_play: {
+                                let ep_track = episode.to_music_track();
+                                move |sb: crate::utils::podcast::Soundbite| {
+                                    let is_loaded = music_player::MUSIC_PLAYER
+                                        .peek()
+                                        .current_track
+                                        .as_ref()
+                                        .is_some_and(|t| t.id == ep_track.id);
+                                    if is_loaded {
+                                        music_player::seek_to(sb.start_time);
+                                        if !music_player::MUSIC_PLAYER.peek().is_playing {
+                                            music_player::toggle_play();
+                                        }
+                                    } else {
+                                        music_player::play_track_at(
+                                            ep_track.clone(),
+                                            None,
+                                            None,
+                                            sb.start_time,
+                                        );
+                                    }
+                                }
+                            },
                         }
                     }
                 }
@@ -460,14 +517,373 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                 }
             }
             if let Some(ref description) = episode.description {
-                div { class: "px-6 py-6",
-                    h2 { class: "font-semibold text-lg mb-4", "Show Notes" }
-                    div { class: "prose prose-sm dark:prose-invert max-w-none text-muted-foreground",
-                        p { "{description}" }
+                {
+                    let sanitized_html = nostrblue_protocol::parsing::markdown::sanitize_html(description);
+                    let timestamps = extract_show_note_timestamps(description);
+                    let ep_track_for_ts = episode.to_music_track();
+                    rsx! {
+                        div { class: "max-w-5xl mx-auto px-6 py-6 space-y-4",
+                            h2 { class: "font-semibold text-lg nb-font-editorial", "Show Notes" }
+                            if !timestamps.is_empty() {
+                                div { class: "flex flex-wrap gap-1.5",
+                                    for (label, secs) in timestamps.iter().take(24) {
+                                        {
+                                            let seek_secs = *secs;
+                                            let t_clone = ep_track_for_ts.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "{label}-{seek_secs}",
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-full text-xs font-mono bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 border border-blue-500/20 transition",
+                                                    title: "Jump to {label}",
+                                                    onclick: move |_| {
+                                                        let loaded = music_player::MUSIC_PLAYER
+                                                            .peek()
+                                                            .current_track
+                                                            .as_ref()
+                                                            .is_some_and(|c| c.id == t_clone.id);
+                                                        if loaded {
+                                                            music_player::seek_to(seek_secs);
+                                                            if !music_player::MUSIC_PLAYER.peek().is_playing {
+                                                                music_player::toggle_play();
+                                                            }
+                                                        } else {
+                                                            music_player::play_track_at(t_clone.clone(), None, None, seek_secs);
+                                                        }
+                                                    },
+                                                    "{label}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div {
+                                class: "nb-article-prose prose prose-sm dark:prose-invert max-w-none text-muted-foreground",
+                                dangerous_inner_html: "{sanitized_html}",
+                            }
+                        }
                     }
                 }
             }
+            EpisodeDiscussion {
+                source: episode.source.clone(),
+                episode_title: episode.title.clone(),
+            }
             div { class: "h-24" }
+        }
+    }
+}
+
+/// NIP-73 / NIP-22 Episode Discussion section (shows episode comments and public
+/// NIP-73 Boostagram notes, live-updated via `use_relay_subscription_to`).
+#[component]
+fn EpisodeDiscussion(source: nostr_music::TrackSource, episode_title: String) -> Element {
+    let mut comments = use_signal(Vec::<NostrEvent>::new);
+    let mut loading = use_signal(|| true);
+    let mut draft = use_signal(String::new);
+    let mut is_sending = use_signal(|| false);
+    let mut send_error = use_signal(|| None::<String>);
+    let load_guard = use_stale_guard();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+
+    // Derive target descriptor: (is_external_nip73, primary_value, author_pubkey_opt)
+    let target = match &source {
+        nostr_music::TrackSource::RssPodcast { episode_guid, .. } if !episode_guid.trim().is_empty() => {
+            Some(("I", format!("podcast:item:guid:{}", episode_guid.trim()), None::<String>))
+        }
+        nostr_music::TrackSource::NostrPodcast {
+            pubkey,
+            addr: nostr_music::PodcastAddr::F4 { event_id },
+            ..
+        } => Some(("E", event_id.clone(), Some(pubkey.clone()))),
+        nostr_music::TrackSource::NostrPodcast {
+            pubkey,
+            addr: nostr_music::PodcastAddr::Legacy { coordinate, .. },
+            ..
+        } => Some(("A", coordinate.clone(), Some(pubkey.clone()))),
+        _ => None,
+    };
+
+    let target_for_fetch = target.clone();
+    use_effect(move || {
+        let client_init = *nostr_client::CLIENT_INITIALIZED.read();
+        if !client_init {
+            return;
+        }
+        let Some((tag_key, ref target_val, _)) = target_for_fetch else {
+            loading.set(false);
+            return;
+        };
+        let gen_id = load_guard.bump();
+        let target_val = target_val.clone();
+        loading.set(true);
+        spawn(async move {
+            let filters: Vec<Filter> = match tag_key {
+                "I" => vec![
+                    Filter::new()
+                        .kind(Kind::Custom(1111))
+                        .custom_tag(SingleLetterTag::from_char('I').unwrap(), target_val.clone())
+                        .limit(50),
+                    Filter::new()
+                        .kind(Kind::TextNote)
+                        .custom_tag(SingleLetterTag::from_char('i').unwrap(), target_val.clone())
+                        .limit(50),
+                ],
+                "E" => {
+                    let mut list = vec![
+                        Filter::new()
+                            .kind(Kind::Custom(1111))
+                            .custom_tag(SingleLetterTag::from_char('E').unwrap(), target_val.clone())
+                            .limit(50),
+                    ];
+                    if let Ok(eid) = EventId::from_hex(&target_val) {
+                        list.push(Filter::new().kind(Kind::TextNote).event(eid).limit(50));
+                    }
+                    list
+                }
+                "A" => vec![
+                    Filter::new()
+                        .kind(Kind::Custom(1111))
+                        .custom_tag(SingleLetterTag::from_char('A').unwrap(), target_val.clone())
+                        .limit(50),
+                ],
+                _ => Vec::new(),
+            };
+            if filters.is_empty() {
+                if !load_guard.is_stale(gen_id) {
+                    loading.set(false);
+                }
+                return;
+            }
+            if let Ok(events) = nostr_client::fetch(
+                nostr_client::FetchTarget::Auto(filters),
+                nostr_client::FetchProfile::Std,
+            )
+            .await
+            {
+                if load_guard.is_stale(gen_id) {
+                    return;
+                }
+                let mut list: Vec<NostrEvent> = events.into_iter().collect();
+                list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                let pubkeys: Vec<String> = list.iter().map(|e| e.pubkey.to_hex()).collect();
+                comments.set(list);
+                loading.set(false);
+                if !pubkeys.is_empty() {
+                    let _ = profiles::fetch_profiles_batch(pubkeys).await;
+                }
+            } else if !load_guard.is_stale(gen_id) {
+                loading.set(false);
+            }
+        });
+    });
+
+    // Live subscription for newly posted kind 1111 comments on this episode.
+    let live_filter = target.as_ref().and_then(|(tag_key, target_val, _)| {
+        let ch = tag_key.chars().next()?;
+        let tag = SingleLetterTag::from_char(ch).ok()?;
+        Some(
+            Filter::new()
+                .kind(Kind::Custom(1111))
+                .custom_tag(tag, target_val.clone())
+                .since(nostr::types::time::Timestamp::from(
+                    crate::platform::timestamp::now_secs(),
+                )),
+        )
+    });
+    crate::hooks::use_relay_subscription_to(live_filter, None, Vec::new(), move |ev| {
+        if ev.kind == Kind::Custom(1111) {
+            let mut list = comments.peek().clone();
+            if !list.iter().any(|c| c.id == ev.id) {
+                let pk = ev.pubkey.to_hex();
+                list.insert(0, ev.clone());
+                comments.set(list);
+                spawn(async move {
+                    let _ = profiles::fetch_profile(pk).await;
+                });
+            }
+        }
+    });
+
+    let Some((tag_key, target_val, target_pubkey)) = target else {
+        return rsx! {};
+    };
+
+    let comment_list = comments.read().clone();
+
+    rsx! {
+        div { class: "max-w-5xl mx-auto px-6 py-6 border-t border-border space-y-4",
+            div { class: "flex items-center justify-between",
+                h2 { class: "font-semibold text-lg nb-font-editorial flex items-center gap-2",
+                    icons::MessageCircleIcon { class: "w-5 h-5 text-primary" }
+                    "Discussion"
+                    if !comment_list.is_empty() {
+                        span { class: "text-xs font-normal text-muted-foreground",
+                            "({comment_list.len()})"
+                        }
+                    }
+                }
+            }
+
+            if has_signer {
+                form {
+                    class: "flex flex-col sm:flex-row gap-2",
+                    onsubmit: {
+                        let target_val = target_val.clone();
+                        let target_pubkey = target_pubkey.clone();
+                        let ep_title = episode_title.clone();
+                        move |evt: FormEvent| {
+                            evt.prevent_default();
+                            if *is_sending.peek() {
+                                return;
+                            }
+                            let text = draft.read().trim().to_string();
+                            if text.is_empty() {
+                                return;
+                            }
+                            let target_val = target_val.clone();
+                            let target_pubkey = target_pubkey.clone();
+                            let ep_title = ep_title.clone();
+                            is_sending.set(true);
+                            send_error.set(None);
+                            spawn(async move {
+                                let mut tags = match tag_key {
+                                    "I" => vec![
+                                        Tag::custom("I", vec![target_val.clone()]),
+                                        Tag::custom("K", vec!["podcast:item:guid".to_string()]),
+                                        Tag::custom("i", vec![target_val]),
+                                        Tag::custom("k", vec!["podcast:item:guid".to_string()]),
+                                    ],
+                                    "E" => {
+                                        let mut t = vec![
+                                            Tag::custom("E", vec![target_val.clone()]),
+                                            Tag::custom("K", vec![podcast::KIND_F4_EPISODE.to_string()]),
+                                            Tag::custom("e", vec![target_val]),
+                                            Tag::custom("k", vec![podcast::KIND_F4_EPISODE.to_string()]),
+                                        ];
+                                        if let Some(pk) = target_pubkey {
+                                            t.push(Tag::custom("P", vec![pk.clone()]));
+                                            t.push(Tag::custom("p", vec![pk]));
+                                        }
+                                        t
+                                    }
+                                    "A" => {
+                                        let mut t = vec![
+                                            Tag::custom("A", vec![target_val.clone()]),
+                                            Tag::custom("K", vec![podcast::KIND_PODCAST_EPISODE.to_string()]),
+                                            Tag::custom("a", vec![target_val]),
+                                            Tag::custom("k", vec![podcast::KIND_PODCAST_EPISODE.to_string()]),
+                                        ];
+                                        if let Some(pk) = target_pubkey {
+                                            t.push(Tag::custom("P", vec![pk.clone()]));
+                                            t.push(Tag::custom("p", vec![pk]));
+                                        }
+                                        t
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                tags.push(Tag::custom("alt", vec![format!("Comment on {ep_title}")]));
+                                let builder = EventBuilder::new(Kind::Custom(1111), text).tags(tags);
+                                match publish_queue::enqueue_builder(
+                                    builder,
+                                    publish_queue::types::QueueEventType::Note,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        draft.set(String::new());
+                                    }
+                                    Err(e) => {
+                                        send_error.set(Some(e));
+                                    }
+                                }
+                                is_sending.set(false);
+                            });
+                        }
+                    },
+                    input {
+                        r#type: "text",
+                        placeholder: "Share a thought about this episode…",
+                        class: "flex-1 px-3.5 py-2.5 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                        value: "{draft}",
+                        disabled: *is_sending.read(),
+                        oninput: move |e| draft.set(e.value()),
+                    }
+                    button {
+                        r#type: "submit",
+                        disabled: *is_sending.read() || draft.read().trim().is_empty(),
+                        class: "px-4 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition disabled:opacity-50 shrink-0",
+                        if *is_sending.read() { "Posting…" } else { "Post" }
+                    }
+                }
+                if let Some(err) = send_error.read().as_ref() {
+                    p { class: "text-xs text-destructive", "{err}" }
+                }
+            } else {
+                p { class: "text-xs text-muted-foreground",
+                    "Sign in with a Nostr signer to join the episode discussion or post a Boostagram."
+                }
+            }
+
+            if *loading.read() && comment_list.is_empty() {
+                div { class: "space-y-2.5 animate-pulse",
+                    for i in 0..2 {
+                        div { key: "ep-disc-skel-{i}", class: "h-14 rounded-xl bg-muted/60" }
+                    }
+                }
+            } else if comment_list.is_empty() {
+                p { class: "text-sm text-muted-foreground py-2",
+                    "No comments or boostagrams for this episode yet."
+                }
+            } else {
+                div { class: "space-y-3",
+                    for ev in comment_list.iter().take(40) {
+                        {
+                            let pk_hex = ev.pubkey.to_hex();
+                            let profile = profiles::get_cached_profile(&pk_hex);
+                            let author_name = profile
+                                .as_ref()
+                                .map(|p| p.get_display_name())
+                                .unwrap_or_else(|| crate::utils::truncate_pubkey(&pk_hex));
+                            let avatar = profile
+                                .as_ref()
+                                .and_then(|p| p.picture.clone())
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_else(|| {
+                                    nostrblue_protocol::identicon::shapes_data_url(&pk_hex)
+                                });
+                            let rel_time = crate::utils::format_relative_time_or(
+                                ev.created_at.as_secs(),
+                                "just now",
+                            );
+                            rsx! {
+                                div {
+                                    key: "{ev.id}",
+                                    class: "p-3.5 rounded-xl border border-border/70 bg-card/50 space-y-1.5",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        Link {
+                                            to: Route::Profile { pubkey: pk_hex.clone() },
+                                            class: "flex items-center gap-2 min-w-0 hover:underline",
+                                            img {
+                                                src: "{avatar}",
+                                                alt: "{author_name}",
+                                                class: "w-6 h-6 rounded-full object-cover shrink-0",
+                                                referrerpolicy: "no-referrer",
+                                            }
+                                            span { class: "text-xs font-medium truncate", "{author_name}" }
+                                        }
+                                        span { class: "text-[11px] text-muted-foreground shrink-0", "{rel_time}" }
+                                    }
+                                    p { class: "text-sm text-foreground/90 whitespace-pre-wrap break-words",
+                                        "{ev.content}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -560,7 +976,7 @@ async fn fetch_nostr_episode(addr: &str) -> Result<(DisplayEpisode, PodcastMetad
         .author(PublicKey::from_hex(&pubkey_hex).map_err(|e| e.to_string())?)
         .limit(5);
     let metadata_events =
-        nostr_client::fetch_events_aggregated(metadata_filter, Duration::from_secs(5)).await?;
+        nostr_client::fetch_events_db_merge(metadata_filter, Duration::from_secs(5)).await?;
     let metadata = metadata_events
         .iter()
         .find_map(|ev| podcast::parse_any_podcast_metadata(ev).ok());
@@ -597,11 +1013,26 @@ async fn fetch_rss_episode(podcast_id: &str, episode_id: &str) -> Result<Display
             feed_id,
             decoded_episode_id
         );
-        let feed = podcast_index::get_podcast_by_id(feed_id).await?;
-        let episodes = podcast_index::get_episodes_by_feed_id(feed_id, Some(100), None).await?;
+        if let Ok(ep_num_id) = decoded_episode_id.parse::<u64>()
+            && let Ok((feed, episode)) = futures::future::try_join(
+                podcast_index::get_podcast_by_id(feed_id),
+                podcast_index::get_episode_by_id(ep_num_id),
+            )
+            .await
+        {
+            return Ok(DisplayEpisode::from_podcast_index_episode(&episode, &feed));
+        }
+        let (feed, episodes) = futures::future::try_join(
+            podcast_index::get_podcast_by_id(feed_id),
+            podcast_index::get_episodes_by_feed_id(feed_id, Some(100), None),
+        )
+        .await?;
         let episode = episodes
             .iter()
-            .find(|ep| ep.id.to_string() == decoded_episode_id)
+            .find(|ep| {
+                ep.id.to_string() == decoded_episode_id
+                    || ep.guid.as_deref() == Some(decoded_episode_id.as_str())
+            })
             .ok_or_else(|| format!("Episode not found: {}", decoded_episode_id))?;
         return Ok(DisplayEpisode::from_podcast_index_episode(episode, &feed));
     }
@@ -621,4 +1052,79 @@ async fn fetch_rss_episode(podcast_id: &str, episode_id: &str) -> Result<Display
         .ok_or_else(|| "Episode not found".to_string())?;
     Ok(DisplayEpisode::from_rss_episode(episode, &podcast))
 }
+
+/// Extract clickable `HH:MM:SS` or `MM:SS` timestamps from podcast show notes
+/// (stripping HTML tags first so attribute numbers like `12:34` inside URLs are ignored).
+pub(crate) fn extract_show_note_timestamps(raw_html: &str) -> Vec<(String, f64)> {
+    // Strip HTML tags cleanly.
+    let mut plain = String::with_capacity(raw_html.len());
+    let mut in_tag = false;
+    for ch in raw_html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_secs = std::collections::HashSet::new();
+    for token in plain.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        if trimmed.contains("http") || !trimmed.contains(':') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let parsed = match parts.as_slice() {
+            [mm, ss] if mm.len() <= 2 && ss.len() == 2 => {
+                match (mm.parse::<u64>(), ss.parse::<u64>()) {
+                    (Ok(m), Ok(s)) if m < 60 && s < 60 => Some((format!("{m}:{s:02}"), m * 60 + s)),
+                    _ => None,
+                }
+            }
+            [hh, mm, ss] if hh.len() <= 2 && mm.len() == 2 && ss.len() == 2 => {
+                match (hh.parse::<u64>(), mm.parse::<u64>(), ss.parse::<u64>()) {
+                    (Ok(h), Ok(m), Ok(s)) if h < 24 && m < 60 && s < 60 => {
+                        Some((format!("{h}:{m:02}:{s:02}"), h * 3600 + m * 60 + s))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((label, secs)) = parsed
+            && seen_secs.insert(secs)
+        {
+            out.push((label, secs as f64));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::extract_show_note_timestamps;
+
+    #[test]
+    fn extracts_mm_ss_and_hh_mm_ss_from_html_show_notes() {
+        let html = "<p>00:00 Intro<br/>(04:15) Deep dive<br/>1:02:05 Closing &amp; 04:15 duplicate</p>";
+        let got = extract_show_note_timestamps(html);
+        assert_eq!(
+            got,
+            vec![
+                ("0:00".to_string(), 0.0),
+                ("4:15".to_string(), 255.0),
+                ("1:02:05".to_string(), 3725.0),
+            ]
+        );
+    }
+}
+
 

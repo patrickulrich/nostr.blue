@@ -1,39 +1,182 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/protocol",
+    "crates/marmot",
+    "crates/chess",
+    "crates/mostro",
+    "crates/platform",
+    "crates/services-api",
+    "crates/icons",
+    "crates/ui",
+    "crates/nests-audio",
+    "crates/weather",
+    "crates/scruple",
+    "crates/bch",
+]
+exclude = [
+    "vendor/*",
+    "crates/scruple-prover-wasm",
+]
+
+[workspace.dependencies]
+ammonia = "4.0"
+base64 = "0.22"
+bech32 = "0.12"
+bip39 = { version = "2.2", features = ["zeroize"] }
+bitcoin_hashes = { version = "1.1", default-features = false }
+blake3 = { version = "1.5", features = ["pure"] }
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false }
+dioxus = { version = "=0.7.10", default-features = false }
+dioxus-core = "=0.7.10"
+dioxus-stores = "=0.7.10"
+futures = { version = "0.3", default-features = false }
+geohash = "0.13"
+getrandom = "0.2"
+git2 = { version = "0.21", default-features = false, features = ["https"] }
+hex = "0.4"
+indexed_db_futures = "0.6"
+jotdown = "0.10.0"
+js-sys = "0.3"
+lightning-invoice = { version = "0.34.0", default-features = false }
+log = { version = "0.4", features = ["std"] }
+lru = "0.18"
+mostro-core = "0.18.0"
+nostr = { version = "0.45.5", default-features = false }
+nostr-blossom = "0.45.1"
+nostr-sdk = "0.45.4"
+rand = { version = "0.8", features = ["getrandom"] }
+regex = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rschess = { version = "2.0.5", features = ["pgn"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+secp256k1 = "0.30"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1", default-features = false }
+tracing = { version = "0.1", features = ["log"] }
+universal-time = { version = "0.3", features = ["std"] }
+url = "2.5"
+urlencoding = "2.1"
+uuid = { version = "1.0", features = ["v4"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+zeroize = "1.8"
+
 [package]
 name = "nostrblue"
 version = "0.8.24"
-edition = "2021"
+edition = "2024"
 rust-version = "1.95"
 authors = ["Patrick Ulrich"]
 description = "A decentralized social network client built on the Nostr protocol using Rust and Dioxus"
 license = "MIT"
 
+[[example]]
+name = "e2e_relay"
+path = "examples/e2e_relay.rs"
+required-features = ["native"]
+
 [features]
-default = ["web"]
-cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60"]
+default = ["web", "full"]
+# Play-Store-safe vertical bundle — omits `mostro` (P2P fiat<->BTC exchange),
+# `cashu` / `cashu_native` (custodial-mint ecash wallet), `direct_digital_payments`
+# (in-app digital AI credit top-ups), and `external_payment_uris` (OS crypto
+# wallet URI intents).
+playstore_verticals = [
+    "marketplace",
+    "code_hosting",
+    "scripture",
+    "ai_chat",
+    "chess",
+    "weather",
+    "places",
+    "podcasts",
+    "nests",
+]
+# Full feature bundle — enables every secondary vertical plus direct digital
+# payment flows (enabled in default web, desktop, and FOSS mobile APK builds).
+full = [
+    "playstore_verticals",
+    "mostro",
+    "direct_digital_payments",
+    "external_payment_uris",
+]
+mostro = ["dep:mostro-core", "dep:nostrblue-mostro"]
+code_hosting = ["dep:git2", "nostrblue-services-api/code_hosting"]
+marketplace = []
+scripture = []
+ai_chat = []
+chess = ["dep:rschess", "dep:nostrblue-chess", "nostrblue-protocol/chess"]
+weather = ["dep:nostrblue-weather"]
+places = ["nostrblue-services-api/places"]
+podcasts = []
+nests = ["dep:nostrblue-nests-audio"]
+# Capability flags separating Google Play Services and payment/billing surfaces
+# cleanly from store distribution profiles (`mobile` vs `playstore`).
+play_services = ["nostrblue-platform/play_services", "nostrblue-services-api/play_services"]
+android_auto = ["nostrblue-platform/android_auto"]
+direct_digital_payments = []
+external_payment_uris = ["nostrblue-platform/external_payment_uris"]
+# Opt-in E2E test harness override: allows pointing the web client at a local
+# ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
+# in default, desktop, mobile, playstore, or production deploy builds.
+e2e = []
+cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
-mobile_platform = []
-playstore = ["dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform"]
+scruple = ["dep:nostrblue-scruple"]
+scruple_native = ["scruple", "nostrblue-scruple/native-prover", "dep:tokio-tungstenite", "dep:tokio-socks"]
+bch = ["dep:nostrblue-bch"]
+bch_native = ["bch", "dep:tokio-tungstenite", "dep:tokio-socks"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform"]
+# Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
+# NWC-only payments (no Cashu, no Mostro, no in-app digital credit top-ups,
+# no external crypto URI intents).
+playstore = [
+    "playstore_verticals",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+    "play_services",
+    "android_auto",
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "nostrblue-weather?/playstore",
+]
 web = [
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+    "nostrblue-weather?/web",
     "dioxus/web",
-    "dioxus-motion/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
     "dep:web-sys", "dep:indexed_db_futures",
-    "dep:gloo-storage", "dep:gloo-timers", "dep:gloo-events", "dep:gloo-net",
     "dep:nostr-sqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs",
     "dep:nostr-gossip-sqlite",
     "dep:nostr-browser-signer",
-    "dep:universal-time",
+    "dep:nostr-memory",
     "dep:serde-wasm-bindgen", "dep:console_error_panic_hook",
-    "chrono/wasmbind", "uuid/js", "getrandom/js", "instant/wasm-bindgen",
-    "dep:getrandom_04",
+    "chrono/wasmbind", "uuid/js", "getrandom/js",
+    "external_payment_uris",
     "cashu",
+    "scruple",
+    "bch",
 ]
-desktop = ["dioxus/desktop", "dioxus-motion/desktop", "native", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native", "dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
-mobile = ["dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
+native_audio = ["nostrblue-nests-audio?/native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native", "bch_native"]
+# FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
+# (Cashu + Scruple + BCH + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native"]
 native = [
-    "dep:nostr-ndb", "dep:nostrdb", "dep:git2",
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+    "nostrblue-weather?/native",
+    "dep:nostr-ndb", "dep:nostrdb",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
-    "dep:dirs", "dep:env_logger", "dep:rusqlite",
+    "dep:env_logger", "dep:rusqlite",
     "tokio/rt-multi-thread", "tokio/fs", "getrandom/std",
     "dep:rustls",
 ]
@@ -42,7 +185,10 @@ native = [
 # cdk-redb 0.17 leaked `cdk-common/test` through a regular dependency (which
 # is how the wallet-database conformance harness used to resolve); 0.18 moved
 # it to cdk-redb's dev-deps, so enable it ourselves for test builds.
-cdk-common = { version = "=0.18.3", default-features = false, features = ["wallet", "test"] }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
+# CBOR codec for NUT-24 `creqA` test vectors (blossom_payment.rs unit tests).
+# Apache-2.0 (verified in registry LICENSE); already in the graph via cdk.
+ciborium = "0.2"
 
 # MockRelay/LocalRelay for integration tests (quorum-EOSE, ReqTarget routing,
 # send/ack paths). Unifies with the normal nostr-sdk dep for tests.
@@ -50,7 +196,8 @@ cdk-common = { version = "=0.18.3", default-features = false, features = ["walle
 # target, so this dev-dependency (and tests/sdk45_semantics.rs, which imports
 # nostr_sdk::local_relay::MockRelay) is native-only.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nostr-sdk = { version = "0.45.4", features = ["local-relay"] }
+nostr-sdk = { workspace = true, features = ["local-relay"] }
+nostr-memory = "0.45.2"
 
 # Browser test harness for the wasm IndexedDB WalletDatabase conformance suite
 # (`cargo test --target wasm32-unknown-unknown`; see .cargo/config.toml for the
@@ -59,53 +206,53 @@ nostr-sdk = { version = "0.45.4", features = ["local-relay"] }
 wasm-bindgen-test = "0.3"
 
 [dependencies]
-zeroize = "1.8"
+nostrblue-protocol = { path = "crates/protocol", default-features = false }
+nostrblue-marmot = { path = "crates/marmot" }
+nostrblue-chess = { path = "crates/chess", optional = true }
+nostrblue-mostro = { path = "crates/mostro", optional = true }
+nostrblue-platform = { path = "crates/platform", default-features = false }
+nostrblue-services-api = { path = "crates/services-api", default-features = false }
+nostrblue-icons = { path = "crates/icons" }
+nostrblue-ui = { path = "crates/ui" }
+nostrblue-nests-audio = { path = "crates/nests-audio", optional = true }
+nostrblue-weather = { path = "crates/weather", default-features = false, optional = true }
+nostrblue-scruple = { path = "crates/scruple", default-features = false, optional = true }
+nostrblue-bch = { path = "crates/bch", optional = true }
+# Real-time Scruple Electrum WebSocket push on native Desktop & FOSS Android (MIT, verified
+# in registry LICENSE; ring-only rustls matching #381). Excluded from WASM and playstore builds.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+tokio-socks = { version = "0.5", optional = true }
+zeroize = { workspace = true }
 
 # Chess engine
-rschess = { version = "2.0.5", features = ["pgn"] }
+rschess = { workspace = true, optional = true }
 
 # Dioxus web framework
 # NOTE: do NOT enable dioxus's "logger" feature here. `dioxus::launch` would
 # auto-install `dioxus-logger` as the global tracing subscriber (tracing-wasm
 # on web), which sets `dispatcher::has_been_set()` and permanently disables
-# tracing's log bridge — every nostr-sdk `tracing::` diagnostic would then
-# bypass the `log` facade (and `platform::logging`'s demotion table) and
+# tracing's built-in `log` bridge — every nostr-sdk `tracing::` diagnostic would
+# then bypass the `log` facade (and `platform::logging`'s demotion table) and
 # print unfiltered to the console. Verified against dioxus-0.7.10 launch.rs:299
 # and tracing-0.1.44 macros.rs `if_log_enabled!`.
-# (dioxus-primitives re-enables the feature transitively via its own default
-# features, which is why platform::logging also pre-installs a forwarding
-# subscriber before launch — see init_tracing_bridge.)
-dioxus = { version = "=0.7.10", default-features = false, features = ["router", "launch", "lib"] }
-# tracing → `log` facade forwarding (src/platform/logging.rs). The dioxus
-# "logger" feature is re-enabled transitively by dioxus-primitives' default
-# features; installing our own subscriber before `dioxus::launch` makes
-# dioxus-logger's auto-init a no-op and keeps SDK diagnostics flowing through
-# the filtered log facade. Both crates are MIT and already in the graph.
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-dioxus-stores = "=0.7.10"
-dioxus-motion = { version = "0.3.5", default-features = false, optional = true }
+# NOTE on version pin: `dioxus-cli` 0.7.12 (plus `dioxus-asset-resolver`
+# 0.7.12 in Cargo.lock) are the only crates published for v0.7.12; the
+# `dioxus` / `dioxus-core` / `dioxus-stores` library crates on crates.io max
+# out at 0.7.10. The benign "dx and dioxus versions are incompatible" banner
+# from `dx check` exits 0 and is expected until Dioxus publishes matching
+# library crates.
+dioxus = { workspace = true, features = ["router", "launch", "lib"] }
+dioxus-stores = { workspace = true }
 
 # Nostr protocol
-nostr = { version = "0.45.5", default-features = false, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 # 0.45: no nip* cargo features anymore (all-TLS features only); defaults = ring +
 # rustls-tls-webpki-roots, matching the repo-wide ring-only TLS policy (#381).
-nostr-sdk = "0.45.4"
+nostr-sdk = { workspace = true }
 
-# Mostro P2P exchange protocol (matches mostro-core 0.14.6 / mostrod 0.19.x)
-# 0.14.3+ migrated to nostr-sdk 0.45; 0.14.5 fixes the rumor-id-inside-giftwrap
-# serialization (chat interop), 0.14.6 adds CantDoReason::MaintenanceMode +
-# Unknown catch-all.
-mostro-core = { version = "0.14.6", default-features = true }
+# Mostro P2P exchange protocol (matches mostro-core 0.18.0 / mostrod 0.20.5)
+mostro-core = { workspace = true, optional = true }
 nostr-database = { version = "0.45.2", default-features = false }
-# Web event store: nostr-sqlite over sqlite-wasm (OPFS SAHPool -> relaxed-IDB
-# VFS fallback, registered at runtime; symbols for libsqlite3-sys are provided
-# by sqlite-wasm-rs at the final wasm link).
-nostr-sqlite = { version = "0.45.2", default-features = false, optional = true }
-# sqlite-wasm-rs compiles SQLite's C sources against a WASM shim — it cannot
-# build for native/host targets (host `cargo test` with the web feature).
-# Gate to wasm32 so host test builds skip it entirely.
-nostr-browser-signer = { version = "0.45.1", optional = true }
 # nostr/nostr-sdk 0.45 use universal-time for Instant/SystemTime. On
 # wasm32-unknown-unknown the crate dispatches through a global
 # `&'static dyn TimeProvider` that the *binary* crate must define via
@@ -113,18 +260,19 @@ nostr-browser-signer = { version = "0.45.1", optional = true }
 # pointer traps with "RuntimeError: null function" on the first
 # Instant::now()/SystemTime::now() — e.g. during boot's try_connect().
 # MIT licensed. Feature-unified with nostr's universal-time/std edge.
-universal-time = { version = "0.3", default-features = false, optional = true }
-nostr-blossom = "0.45.1"
-num-bigint = "0.4"
+universal-time = { workspace = true }
+nostr-blossom = { workspace = true }
 nostr-connect = "0.45.2"
 nostr-gossip-memory = "0.45.1"
-# In-memory NostrDatabase (SDK fallback for non-wasm/non-native builds, host tests)
-nostr-memory = "0.45.2"
 # Persistent gossip store (survives sessions). Bundled sqlite on native only;
 # wasm build links against sqlite-wasm-rs symbols like nostr-sqlite.
 nostr-gossip-sqlite = { version = "0.45.1", default-features = false, optional = true }
 nwc = "0.45.1"
 nostr-ndb = { version = "0.45.2", optional = true }
+# License provenance: MIT (relicensed 2024-05-28 in damus-io/nostrdb@c5b81946
+# and damus-io/nostrdb-rs@31ea02a2; Cargo.toml SPDX field is stale, tracked in
+# damus-io/nostrdb-rs#62). All compiled C deps are permissive (MIT/OpenLDAP/
+# Apache-2.0/ISC/CC0/BSD-MIT); LGPL ccan/htable is never compiled.
 nostrdb = { version = "0.9.0", optional = true }
 
 # Cashu ecash protocol (optional, gated by "cashu" feature)
@@ -133,58 +281,43 @@ nostrdb = { version = "0.9.0", optional = true }
 # Desktop therefore uses cdk-redb (pure Rust, no links conflict). Wallet state
 # recovery across the backend switch is provided by NIP-60 nostr events, the
 # designed source of truth for the cashu store.
-# FLOOR 0.18.3, pinned EXACTLY (`=`): do not float to a newer 0.18.x without
-# re-auditing — main (post-0.18.3) has already removed the shared wallet trait
-# and wallet/websocket.rs. 0.18.3 changes vs 0.17.7: WalletDatabase gains
-# `increment_derivation_counter` (IndexedDB schema v9), redb migrates 5->6 on
-# open (guarded by a one-time .v5.bak copy in internal.rs), and the wallet
-# getters are renamed (`get_active_keyset` -> `active_keyset`,
-# `get_mint_keysets` -> `keysets`). bitcoin 0.32.2 / lightning-invoice 0.34.0 /
-# rustls 0.23.27 stay put; cdk's reqwest moves 0.12 -> 0.13 (coexists with
-# ours on native builds — compile-time cost only). nostr-sdk stays 0.44.1
-# inside cdk and is NOT enabled (we use default-features = false, "wallet").
-cdk = { version = "=0.18.3", default-features = false, features = ["wallet"], optional = true }
-cdk-common = { version = "=0.18.3", default-features = false, features = ["wallet"], optional = true }
-cdk-redb = { version = "=0.18.3", optional = true }
+# FLOOR 0.18.8, pinned EXACTLY (`=`): do not float to a newer 0.18.x without
+# re-auditing — main (post-0.18.x) has already removed the shared wallet trait
+# and wallet/websocket.rs. 0.18.8 carries critical v0.18.x wallet fixes over
+# 0.18.3 (Android WS bundled TLS roots for NUT-17, melt-change unblinding with
+# blanks' keyset, keyset ID verification against mint keys, duplicate spending
+# condition tag rejection, BOLT12 amount validation).
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
+cdk-redb = { version = "=0.18.8", optional = true }
 
 # Image processing for Blossom uploads
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-sha2 = "0.10"
-chacha20poly1305 = "0.10"
-# scrypt KDF for passphrase-protected cloud backups. Already in the graph via
-# nostr's NIP-49 chain, so this only names it directly. MIT OR Apache-2.0;
-# no default features (no_std + alloc), so it needs no wasm32-specific flags.
-scrypt = "0.12"
+sha2 = { workspace = true }
 bitcoin = "0.32"
-bitcoin_hashes = "0.14"
-# SHA-256 hash type for Blossom blob addressing (BUD-01/10). 1.x is the
-# major nostr-blossom/nostr 0.45 use; the 0.14 pin above stays for bitcoin
-# 0.32 interop. Same crate, renamed to disambiguate. MIT.
-bitcoin_hashes_1 = { package = "bitcoin_hashes", version = "1.1", default-features = false }
-# Vendored NIP-57 private-zap crypto (dip03) — same versions nostr 0.45 uses
-secp256k1 = "0.30"
-aes = "0.8"
-cbc = "0.1"
-lightning-invoice = { version = "0.34.0", default-features = false }
-bip39 = "2.2"
+# SHA-256 hash type for Blossom blob addressing (BUD-01/10). 1.x matches
+# nostr-blossom/nostr 0.45. MIT.
+bitcoin_hashes = { workspace = true }
+secp256k1 = { workspace = true }
+lightning-invoice = { workspace = true }
+bip39 = { workspace = true }
 
 # Async runtime
-tokio = { version = "1", features = ["sync", "macros", "time"], default-features = false }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
 async-trait = "0.1"
-futures = { version = "0.3", default-features = false, features = ["async-await"] }
-tokio-stream = "0.1"
+futures = { workspace = true, features = ["async-await"] }
 
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 
 # Browser APIs and storage (web only)
-wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
-js-sys = { version = "0.3", optional = true }
-indexed_db_futures = { version = "0.5", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+indexed_db_futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
     "Window",
     "Document",
     "Element",
@@ -198,12 +331,25 @@ web-sys = { version = "0.3", optional = true, features = [
     "Performance",
     "Clipboard",
     "DomRect",
+    "DomRectReadOnly",
+    "ResizeObserver",
+    "ResizeObserverEntry",
+    "NodeList",
     "console",
     "Request",
     "RequestInit",
     "RequestMode",
+    "RequestRedirect",
     "Response",
     "Headers",
+    "AbortController",
+    "AbortSignal",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ErrorEvent",
+    "CloseEvent",
+    "WebSocket",
+    "BinaryType",
     # File upload features for Blossom integration
     "HtmlInputElement",
     "FileList",
@@ -251,108 +397,73 @@ web-sys = { version = "0.3", optional = true, features = [
     "BlobPropertyBag",
     # Object URL for efficient blob previews (avoids base64 memory overhead)
     "Url",
-    # AbortController for cancellable HTTP requests
-    "AbortController",
-    "AbortSignal",
-    "ReadableStream",
-    "ReadableStreamDefaultReader",
     "Location",
+    # Lazy Web Worker STARK prover for SIP-0002 Scruple eCash
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+    "MessageEvent",
 ] }
-gloo-storage = { version = "0.3", optional = true }
-gloo-timers = { version = "0.3", features = ["futures"], optional = true }
-gloo-events = { version = "0.2.0", optional = true }
-gloo-net = { version = "0.6", optional = true }
 
 # Logging
-log = { version = "0.4", features = ["std"] }
+log = { workspace = true }
 console_error_panic_hook = { version = "0.1", optional = true }
 env_logger = { version = "0.11", optional = true }
 
 # Utilities
-chrono = "0.4"
+chrono = { workspace = true, default-features = true }
 chrono-tz = "0.10"
-regex = "1.10"
-urlencoding = "2.1"
-uuid = { version = "1.0", features = ["v4"] }
-url = "2.5"
+regex = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+url = { workspace = true }
 # nostr.blue: refcount-shared upload bodies for the Blossom pipeline
 # (`upload_pipeline` holds ONE buffer across /media -> /upload -> 402
 # retry). Already compiled in the graph via reqwest; MIT.
 bytes = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-bech32 = "0.12"
-qrcode = "0.14"
-rqrr = "0.7"
-base64 = "0.22"
-# CBOR codec for NUT-24 `creqA` / `cashuB` payment payloads (BUD-07 X-Cashu).
-# Apache-2.0 (verified in registry LICENSE); already in the graph via cdk.
-ciborium = "0.2"
-hex = "0.4"
-lru = "0.16"
-instant = "0.1"
-rand = { version = "0.8", features = ["getrandom"] }
-getrandom = "0.2"
-# nostr 0.45 -> rand 0.10 pulls a second getrandom instance (0.4); on wasm it
-# needs the renamed `wasm_js` feature (our 0.2 pin uses the old `js` name).
-getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }
-once_cell = "1.19"
+reqwest = { workspace = true }
+bech32 = { workspace = true }
+qrcode = { version = "0.15", default-features = false }
+rqrr = "0.11"
+base64 = { workspace = true }
+hex = { workspace = true }
+lru = { workspace = true }
+rand = { workspace = true }
+getrandom = { workspace = true }
 thiserror = "2.0"
 emojis = "0.9"
 
 # Native-only utilities
-dirs = { version = "6.0.0", optional = true }
-rusqlite = { version = "0.38", features = ["bundled"], optional = true }
-git2 = { version = "0.19", optional = true }
-arboard = { version = "3.4", optional = true }
-rfd = { version = "0.15", optional = true }
-webbrowser = { version = "1.0", optional = true }
-
-# Desktop-only (Linux/macOS/Windows native notifications via libnotify/DBus).
-notify-rust = { version = "4", optional = true }
-
-# Android-only (NIP-55 signer via JNI)
-jni = { version = "0.21", optional = true }
-ndk-context = { version = "0.1", optional = true }
-
-# Desktop-only native audio for Nests
-moq-lite = { version = "0.16", optional = true }
-# Ring-only TLS provider: default features pull aws-lc-rs which, unified with
-# the ring features used everywhere else (reqwest, cdk, tokio-rustls), leaves
-# rustls with two CryptoProviders and panics at first TLS use (issue #381).
-web-transport-quinn = { version = "0.11", default-features = false, features = ["ring"], optional = true }
-cpal = { version = "0.15", optional = true }
-opus = { version = "0.3", optional = true }
+rusqlite = { workspace = true, optional = true }
 
 # Native-only: install the ring CryptoProvider explicitly at startup so a
 # future dependency can't silently reintroduce provider ambiguity (#381).
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 
-# Markdown rendering
-pulldown-cmark = "0.13"
-ammonia = "4.0"
-maplit = "1.0"
-dioxus-primitives = { git = "https://github.com/DioxusLabs/components", branch = "v0.7", version = "0.0.1", default-features = false }
+# HTML sanitization
+ammonia = { workspace = true }
 
-# RSS feed parsing and podcast support
-quick-xml = "0.39"
-strum = { version = "0.27.2", features = ["derive"] }
-geohash = "0.13"
+geohash = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+git2 = { workspace = true, optional = true }
+# In-memory NostrDatabase (SDK fallback for host non-native builds & tests)
+nostr-memory = { version = "0.45.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# sqlite-wasm-rs compiles SQLite's C sources against a WASM shim — it cannot
-# build for native/host targets (breaks host `cargo test` with the web
-# feature). Keep it (and the VFS layer) wasm-only.
+# Web event store + NIP-07 browser signer + sqlite-wasm-rs (WASM-only; cannot
+# compile or be used on native/host targets).
+nostr-sqlite = { version = "0.45.2", default-features = false, optional = true }
+nostr-browser-signer = { version = "0.45.1", optional = true }
 sqlite-wasm-rs = { version = "0.5", optional = true }
 sqlite-wasm-vfs = { version = "0.2", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-mpris-server = "0.9.0"
 
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+strip = "symbols"
 
 # Vendored crates (see vendor/*/Cargo.toml for the reason each is patched).
 [patch.crates-io]
@@ -362,10 +473,25 @@ nostr-blossom = { path = "vendor/nostr-blossom" }
 [profile.dev]
 opt-level = 0
 
+# Keep Winterfell FRI STARK proving fast in dev/test builds (~1-3s instead of minutes).
+[profile.dev.package.winterfell]
+opt-level = 3
+
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3
+
 [profile.wasm-dev]
 inherits = "dev"
 opt-level = 1
 debug = false
+
+[profile.wasm-release]
+inherits = "release"
+# LLVM 23's `llvm-objcopy --strip-all` (run by `dx` before `wasm-bindgen` when
+# `strip = "symbols"` is inherited from `[profile.release]`) strips all custom
+# sections including `__wasm_bindgen_unstable`. Leave pre-bindgen stripping off
+# for WASM; `wasm-bindgen` and `wasm-opt --strip-debug` handle final stripping.
+strip = "none"
 
 [profile.server-dev]
 inherits = "dev"

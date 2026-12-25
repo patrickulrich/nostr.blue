@@ -1,7 +1,7 @@
-use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::EventId;
 use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 
 /// Maximum number of event IDs to track in the dedup LRU.
 ///
@@ -13,13 +13,20 @@ use std::num::NonZeroUsize;
 /// repeated app restarts that re-fetch the 3-day window.
 const MAX_ENTRIES: usize = 5000;
 
-pub static SEEN_EVENTS: GlobalSignal<LruCache<EventId, ()>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap()));
+pub static SEEN_EVENTS: LazyLock<Mutex<LruCache<EventId, ()>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())));
 
 pub fn is_seen(id: &EventId) -> bool {
-    SEEN_EVENTS.read().peek(id).is_some()
+    SEEN_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(id)
+        .is_some()
 }
 
 pub fn mark_seen(id: EventId) {
-    SEEN_EVENTS.write().put(id, ());
+    SEEN_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(id, ());
 }

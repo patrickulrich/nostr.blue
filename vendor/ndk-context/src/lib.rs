@@ -24,10 +24,21 @@
 //!     )?
 //!     .l()?;
 //! ```
-#![allow(static_mut_refs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
-static mut ANDROID_CONTEXT: Option<AndroidContext> = None;
+/// Wrapper allowing `AndroidContext` raw JNI handles (`JavaVM*` and a
+/// process-lifetime global `jobject` reference) to be stored safely in `OnceLock`.
+#[derive(Clone, Copy, Debug)]
+struct SendSyncAndroidContext(AndroidContext);
+
+// SAFETY: `JavaVM*` is process-global and thread-safe per JNI specification;
+// `context_jobject` is a JNI GlobalRef held for the process lifetime.
+unsafe impl Send for SendSyncAndroidContext {}
+unsafe impl Sync for SendSyncAndroidContext {}
+
+static ANDROID_CONTEXT: OnceLock<SendSyncAndroidContext> = OnceLock::new();
 
 /// [`AndroidContext`] provides the pointers required to interface with the jni on Android
 /// platforms.
@@ -76,7 +87,10 @@ impl AndroidContext {
 
 /// Main entry point to this crate. Returns an [`AndroidContext`].
 pub fn android_context() -> AndroidContext {
-    unsafe { ANDROID_CONTEXT.expect("android context was not initialized") }
+    ANDROID_CONTEXT
+        .get()
+        .expect("android context was not initialized")
+        .0
 }
 
 /// Initializes the [`AndroidContext`]. [`AndroidContext`] is initialized by [__ndk-glue__](https://crates.io/crates/ndk-glue)
@@ -95,10 +109,10 @@ pub fn android_context() -> AndroidContext {
 /// pointer is identical for the process lifetime and the context pointer is
 /// a GlobalRef held for process lifetime by the windowing layer).
 pub unsafe fn initialize_android_context(java_vm: *mut c_void, context_jobject: *mut c_void) {
-    let _ = ANDROID_CONTEXT.replace(AndroidContext {
+    let _ = ANDROID_CONTEXT.set(SendSyncAndroidContext(AndroidContext {
         java_vm,
         context_jobject,
-    });
+    }));
 }
 
 /// Removes the [`AndroidContext`]. It is released by [__ndk-glue__](https://crates.io/crates/ndk-glue)

@@ -1,9 +1,9 @@
 use crate::stores::cashu::{self, TransferProgress, TRANSFER_PROGRESS};
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
 /// Select a valid mint from the list, optionally excluding one mint
 fn select_valid_mint(current: &str, mints: &[String], exclude: Option<&str>) -> Option<String> {
     if !current.is_empty() && mints.iter().any(|m| m == current) && (exclude != Some(current)) {
@@ -38,11 +38,9 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                 source_mint.set(new_source.clone());
             }
             if let Some(new_target) = select_valid_mint(&target, &current_mints, Some(&new_source))
-            {
-                if new_target != target {
+                && new_target != target {
                     target_mint.set(new_target);
                 }
-            }
         }
     });
     let source_balance = cashu::get_mint_balance(&source_mint.read().clone());
@@ -223,8 +221,8 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                 } else {
-                    div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4",
-                        p { class: "text-sm text-yellow-800 dark:text-yellow-200",
+                    div { class: "bg-amber-500/10 border border-amber-500/30 rounded-xl p-4",
+                        p { class: "text-sm text-amber-700 dark:text-amber-300",
                             "You need at least 2 mints to transfer between them. Add another mint first."
                         }
                     }
@@ -257,12 +255,12 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     if let Some(fee) = *fee_estimate.read() {
-                        div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3",
-                            p { class: "text-sm text-blue-800 dark:text-blue-200",
+                        div { class: "bg-blue-500/10 border border-blue-500/25 rounded-xl p-3",
+                            p { class: "text-sm text-blue-600 dark:text-blue-400 font-medium",
                                 "Estimated fee: {fee} sats"
                             }
                             if let Ok(amt) = amount.read().parse::<u64>() {
-                                p { class: "text-xs text-blue-600 dark:text-blue-400 mt-1",
+                                p { class: "text-xs text-muted-foreground mt-1",
                                     "Total cost: {amt + fee} sats"
                                 }
                             }
@@ -293,11 +291,11 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "⚠️" }
+                            AlertTriangleIcon { class: "w-5 h-5 text-destructive shrink-0 mt-0.5".to_string() }
                             div {
-                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                p { class: "text-sm text-destructive",
                                     "{msg}"
                                 }
                             }
@@ -305,14 +303,14 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(result) = transfer_result.read().as_ref() {
-                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                    div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4",
                         div { class: "flex items-start gap-3",
-                            div { class: "text-2xl", "✅" }
+                            CheckCircleIcon { class: "w-5 h-5 text-emerald-500 shrink-0 mt-0.5".to_string() }
                             div { class: "flex-1",
-                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                p { class: "text-sm font-semibold text-emerald-700 dark:text-emerald-300",
                                     "Transfer complete!"
                                 }
-                                div { class: "text-xs text-green-700 dark:text-green-300 mt-2 space-y-1",
+                                div { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-2 space-y-1",
                                     p { "Sent: {result.amount_sent} sats" }
                                     p { "Received: {result.amount_received} sats" }
                                     p { "Fees: {result.fees_paid} sats" }

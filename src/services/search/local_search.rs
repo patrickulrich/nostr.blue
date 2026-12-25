@@ -2,11 +2,12 @@
 //! (which accumulates every event the app has seen) followed by a custom
 //! tokenized client-side matcher.
 //!
-//! Since the SDK 0.45 upgrade, the wasm database (nostr-sqlite) CAN evaluate
-//! `Filter::search` locally via FTS5 — but we deliberately keep the bounded
-//! corpus + tokenized matcher: nostr-ndb (native) still silently drops the
-//! `search` field, FTS matches `content` only (not allowlisted tag values),
-//! and our matcher enforces the tag-allowlist hygiene rules below.
+//! Since the SDK 0.45 upgrade, both `nostr-sqlite` (wasm) and `nostr-ndb`
+//! (native) advertise `full_text_search: true` (`nostr-sqlite` evaluates
+//! `Filter::search` via `INSTR` over `content` + `title`/`description`/
+//! `subject`/`name`). We deliberately keep the bounded corpus + tokenized
+//! matcher so multi-term queries and allowlisted `t`/`summary` tag hygiene
+//! rules below behave identically across Web and native builds.
 //!
 //! Hygiene rules (mirrored from relay-side search behavior):
 //! - noisy kinds (reactions, repost references, zap receipts, contact lists,
@@ -42,6 +43,27 @@ const MATCHABLE_TAG_NAMES: &[&str] = &["title", "description", "subject", "name"
 /// How many recent events to pull from the local database per query.
 const LOCAL_CORPUS_LIMIT: usize = 400;
 
+fn recency_bonus(event: &Event) -> u32 {
+    let now_secs = crate::platform::timestamp::now_secs();
+    let age_days = now_secs.saturating_sub(event.created_at.as_secs()) / 86400;
+    if age_days < 1 {
+        6
+    } else if age_days < 7 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Baseline recency score for filter-only queries (hashtag-only or author-only)
+/// where `terms` is empty and DB filtering already matched the event.
+pub fn score_local_filter_match(event: &Event) -> Option<u32> {
+    if EXCLUDED_KINDS.contains(&event.kind.as_u16()) {
+        return None;
+    }
+    Some(1 + recency_bonus(event))
+}
+
 /// Tokenized match score for an event against lowercased `terms`.
 ///
 /// Every term must match (in `content` or an allowlisted tag value) or the
@@ -70,26 +92,19 @@ pub fn score_local_match(event: &Event, terms: &[String]) -> Option<u32> {
                 if !MATCHABLE_TAG_NAMES.contains(&tag.kind()) {
                     continue;
                 }
-                if let Some(value) = tag.content() {
-                    if value.to_lowercase().contains(term.as_str()) {
+                if let Some(value) = tag.content()
+                    && value.to_lowercase().contains(term.as_str()) {
                         score += 8;
                         matched = true;
                         break;
                     }
-                }
             }
         }
         if !matched {
             return None;
         }
     }
-    let now = Timestamp::now();
-    let age_days = now.as_secs().saturating_sub(event.created_at.as_secs()) / 86400;
-    if age_days < 1 {
-        score += 6;
-    } else if age_days < 7 {
-        score += 3;
-    }
+    score += recency_bonus(event);
     Some(score)
 }
 
@@ -118,13 +133,12 @@ pub async fn search_local_content(
     };
 
     let mut filter = Filter::new().kinds(kinds.to_vec()).limit(LOCAL_CORPUS_LIMIT);
-    // NOTE on NIP-50 push-down: since the 0.45 upgrade the wasm SDK database
-    // is nostr-sqlite, whose local FTS5 implementation DOES support the
-    // `search` field. We deliberately do NOT push text terms down, because
-    // (a) FTS matches `content` only, while our matcher also matches
-    // allowlisted tag values (title/summary/...), and (b) native (nostrdb)
-    // silently drops the field, so the platforms would diverge. The bounded
-    // corpus + tokenized matcher below keeps behavior identical everywhere.
+    // NOTE on NIP-50 push-down: both `nostr-sqlite` (wasm) and `nostr-ndb`
+    // (native) advertise `full_text_search: true` in 0.45, but `nostr-sqlite`
+    // checks `INSTR` over `content` + `title`/`description`/`subject`/`name`
+    // without multi-term tokenization or `t`/`summary` tag coverage. Keeping
+    // the bounded corpus + tokenized matcher below preserves identical hygiene
+    // and multi-term semantics on every platform.
     if !parsed.hashtags.is_empty() {
         filter = filter.hashtags(parsed.hashtags.iter().map(|s| s.as_str()));
     }
@@ -149,13 +163,19 @@ pub async fn search_local_content(
     let mut results: Vec<ContentSearchResult> = events
         .into_iter()
         .filter_map(|event| {
-            // Hashtag queries already matched via the #t filter; text terms
-            // still need tokenized matching.
-            let score = score_local_match(&event, &terms)?;
+            // Hashtag-only or author-only queries already matched via DB filter;
+            // allow baseline recency score when `terms` is empty.
+            let score = if terms.is_empty() {
+                score_local_filter_match(&event)?
+            } else {
+                score_local_match(&event, &terms)?
+            };
             let is_from_contact = contact_pubkeys.contains(&event.pubkey);
             Some(ContentSearchResult {
                 is_from_contact,
                 relevance: score + if is_from_contact { 10_000 } else { 0 },
+                server_rank: None,
+                source_is_wot: false,
                 event,
                 engagement: None,
             })

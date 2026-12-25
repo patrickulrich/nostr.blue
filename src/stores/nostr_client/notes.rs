@@ -11,7 +11,7 @@ use nostr_sdk::prelude::*;
 /// Extract quote tags from content containing nostr: URIs (NIP-18 compliance)
 /// Returns q tags for note1/nevent1/naddr1 references
 /// Deduplicates tags to avoid duplicate q tags for the same reference
-fn extract_quote_tags(content: &str) -> Vec<nostr::event::Tag> {
+pub(crate) fn extract_quote_tags(content: &str) -> Vec<nostr::event::Tag> {
     use nostr::nips::nip18::Nip18Tag;
     use nostr::nips::nip19::Nip19;
     use nostr::nips::nip01::Coordinate;
@@ -109,54 +109,27 @@ pub async fn publish_note_tracked(
     }
     let mut seen_pubkeys = std::collections::HashSet::new();
     mention_tags.retain(|tag| {
-        if tag.kind() == "p" {
-            if let Some(pk) = tag.content() {
+        if tag.kind() == "p"
+            && let Some(pk) = tag.content() {
                 return seen_pubkeys.insert(pk.to_string());
             }
-        }
         true
     });
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::TextNote, &content).tags(mention_tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign note: {}", e))?;
-    // Inbox-union routing: also deliver to the mentioned users' known read
-    // relays (from the outbox coverage map) so mentions actually reach them.
-    let mut mention_relay_urls: Vec<String> = Vec::new();
-    for pk in &mentioned_pubkeys {
-        if let Some(relays) =
-            crate::stores::relay::coverage::get_known_user_relays(&pk.to_hex())
-        {
-            for url in relays {
-                if !mention_relay_urls.contains(&url) {
-                    mention_relay_urls.push(url);
-                }
-            }
-        }
-    }
-    mention_relay_urls.truncate(20);
-    let target_relays = if mention_relay_urls.is_empty() {
-        None
-    } else {
-        Some(mention_relay_urls)
-    };
+    // Publish to the author's WRITE relays (`target_relays: None`);
+    // `publish_queue::processor::propagate_via_gossip` delivers to mentioned
+    // users' inbox relays after primary acceptance so offline mention relays
+    // never block or skip the author's own WRITE relays.
     let queue_id = crate::stores::publish_queue::enqueue(
         event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Note,
-        target_relays,
+        None,
         std::collections::HashMap::new(),
     ).await;
     let result = PublishResult::queued_with_event(queue_id, event);
     log::info!("Note queued: {}", result.event_id);
     Ok(result)
-}
-/// Publish a text note (kind 1 event)
-/// For relay feedback, use publish_note_tracked instead
-pub async fn publish_note(
-    content: String,
-    tags: Vec<Vec<String>>,
-) -> std::result::Result<String, String> {
-    publish_note_tracked(content, tags, None, false)
-        .await
-        .map(|result| result.event_id)
 }

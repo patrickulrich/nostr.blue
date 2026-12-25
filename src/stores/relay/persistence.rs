@@ -43,7 +43,6 @@ use super::nip65::{
     SEARCH_RELAYS, TRUSTED_RELAYS, USER_RELAY_METADATA,
 };
 use crate::platform::storage;
-use nostr::event::FinalizeEvent;
 
 // ---------------------------------------------------------------------------
 // Key helpers (per-pubkey namespacing)
@@ -61,25 +60,27 @@ fn list_key(pk: &PublicKey, list: &str) -> String {
 // Mirror persistence (call after every network refresh / settings change)
 // ---------------------------------------------------------------------------
 
+fn has_real_metadata_timestamp(meta: &RelayListMetadata) -> bool {
+    meta.updated_at > 0 || meta.dm_relays_updated_at > 0
+}
+
 /// Whether the localStorage metadata mirror should be overwritten with
 /// `incoming`, given the currently-mirrored list (if any).
 ///
-/// `updated_at == 0` is the defaults sentinel: the `init_user_relay_lists`
-/// failure fallback stores the DEFAULT relay set in `USER_RELAY_METADATA`
-/// with `updated_at: 0` (real network fetches always carry the event's
-/// `created_at`). A defaults snapshot must never durably overwrite a real
-/// mirrored list — the mirror wins the boot seed
-/// (`mirror_metadata.or(db_metadata)`), so one offline boot would otherwise
-/// replace the user's relay list with defaults across sessions.
+/// Both `updated_at == 0` AND `dm_relays_updated_at == 0` is the defaults
+/// sentinel: a failure fallback stores DEFAULT relays with zero timestamps
+/// (real network fetches carry the kind-10002 `updated_at` and/or kind-10050
+/// `dm_relays_updated_at`). A defaults snapshot must never durably overwrite
+/// a real mirrored list — including users who only published kind-10050.
 fn should_persist_metadata(
     incoming: &RelayListMetadata,
     existing: Option<&RelayListMetadata>,
 ) -> bool {
-    if incoming.updated_at > 0 {
+    if has_real_metadata_timestamp(incoming) {
         return true;
     }
     match existing {
-        Some(existing) => existing.updated_at == 0,
+        Some(existing) => !has_real_metadata_timestamp(existing),
         None => true,
     }
 }
@@ -101,8 +102,10 @@ pub fn persist_public_relay_lists() {
             let _ = storage::set(&metadata_key(&pubkey), metadata);
         }
     }
-    let search = SEARCH_RELAYS.peek().clone();
-    let _ = storage::set(&list_key(&pubkey, "search"), &search);
+    if super::nip65::is_search_relays_user_configured() {
+        let search = SEARCH_RELAYS.peek().clone();
+        let _ = storage::set(&list_key(&pubkey, "search"), &search);
+    }
     let blocked = BLOCKED_RELAYS.peek().clone();
     let _ = storage::set(&list_key(&pubkey, "blocked"), &blocked);
     let outbox = OUTBOX_RELAYS.peek().clone();
@@ -195,6 +198,10 @@ async fn collect_metadata_from_db(client: &Client, pubkey: &PublicKey) -> Option
         .as_ref()
         .map(|event| event.created_at.as_secs())
         .unwrap_or(0);
+    let dm_relays_updated_at = best_10050
+        .as_ref()
+        .map(|event| event.created_at.as_secs())
+        .unwrap_or(0);
     if relays.is_empty() && dm_relays.is_empty() {
         None
     } else {
@@ -202,6 +209,7 @@ async fn collect_metadata_from_db(client: &Client, pubkey: &PublicKey) -> Option
             relays,
             dm_relays,
             updated_at,
+            dm_relays_updated_at,
         })
     }
 }
@@ -350,8 +358,15 @@ pub async fn apply_seeded_relays_to_pool(client: Arc<Client>, seeded: &SeededRel
             continue;
         }
         if let Ok(url) = RelayUrl::parse(&rc.url) {
-            match client.add_relay(url).await {
-                Ok(added) => log::debug!("Seeded relay {} (new={})", rc.url, added),
+            let caps = super::nip65::capabilities_for_relay_config(rc);
+            match super::nip65::apply_relay_with_capabilities(&client, url, caps).await {
+                Ok(added) => log::debug!(
+                    "Seeded relay {} (new={}, read={}, write={})",
+                    rc.url,
+                    added,
+                    rc.read,
+                    rc.write
+                ),
                 Err(e) => log::debug!("Seeded relay {} skipped: {}", rc.url, e),
             }
         }
@@ -370,8 +385,8 @@ pub async fn apply_seeded_relays_to_pool(client: Arc<Client>, seeded: &SeededRel
             continue;
         }
         if let Ok(url) = RelayUrl::parse(dm_relay) {
-            match client.add_relay(url).await {
-                Ok(added) => log::debug!("Seeded DM relay {} (new={})", dm_relay, added),
+            match super::nip65::add_dm_relay_isolated(&client, url).await {
+                Ok(added) => log::debug!("Seeded DM relay {} (new={}, isolated=GOSSIP)", dm_relay, added),
                 Err(e) => log::debug!("Seeded DM relay {} skipped: {}", dm_relay, e),
             }
         }
@@ -392,7 +407,15 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         metadata_seeded = true;
     }
     if !seeded.search.is_empty() {
-        *SEARCH_RELAYS.write() = seeded.search.clone();
+        if super::nip65::is_legacy_default_search_relays(&seeded.search) {
+            // Upgrade uncustomized legacy defaults (which led with dead
+            // relay.nostr.band) without touching custom user lists.
+            *SEARCH_RELAYS.write() = super::nip65::default_search_relays();
+            super::nip65::set_search_relays_user_configured(false);
+        } else {
+            *SEARCH_RELAYS.write() = seeded.search.clone();
+            super::nip65::set_search_relays_user_configured(true);
+        }
     }
     if !seeded.blocked.is_empty() {
         *BLOCKED_RELAYS.write() = seeded.blocked.clone();
@@ -422,13 +445,16 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
         );
         *BROADCAST_RELAYS.write() = union;
     }
+    // Synchronize the admission policy's AUTH/blocked mirrors immediately so
+    // relays added right after seeding never face a stale logged-out mirror.
+    crate::services::admission_policy::refresh_relay_mirrors();
     metadata_seeded
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::event::IntoEventBuilder;
+    use nostr::event::{FinalizeEvent, IntoEventBuilder};
 
     #[test]
     fn test_extract_relay_tag_urls() {
@@ -514,6 +540,7 @@ mod tests {
             relays: vec![],
             dm_relays: vec![],
             updated_at,
+            dm_relays_updated_at: 0,
         }
     }
 
@@ -528,5 +555,16 @@ mod tests {
         assert!(should_persist_metadata(&defaults, None));
         assert!(should_persist_metadata(&defaults, Some(&defaults)));
         assert!(!should_persist_metadata(&defaults, Some(&real)));
+
+        // Kind-10050-only metadata (`updated_at == 0, dm_relays_updated_at > 0`)
+        // is real data and must neither be skipped nor overwritten by defaults.
+        let dm_only = RelayListMetadata {
+            relays: vec![],
+            dm_relays: vec!["wss://dm.example".to_string()],
+            updated_at: 0,
+            dm_relays_updated_at: 1_700_000_000,
+        };
+        assert!(should_persist_metadata(&dm_only, Some(&defaults)));
+        assert!(!should_persist_metadata(&defaults, Some(&dm_only)));
     }
 }

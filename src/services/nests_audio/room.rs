@@ -1,5 +1,6 @@
 use crate::services::nests_audio::reconnect::{self, NestConfig};
-use crate::services::nests_audio::ConnectionState;
+use crate::services::nests_audio::{AudioCapabilities, AudioDeviceInfo};
+use crate::stores::social::nest_room_store::NestRoomStateStoreExt;
 use dioxus::prelude::ReadableExt;
 
 /// Join a nest room's audio session.
@@ -17,6 +18,12 @@ pub async fn join_room(
     my_pubkey: &str,
     publish: bool,
 ) -> Result<(), String> {
+    if crate::platform::http::is_full_proxy_active() {
+        return Err(
+            "Nests live audio uses direct UDP/WebTransport which bypasses your SOCKS5/Tor proxy and would expose your IP address. Disable the proxy to join audio rooms."
+                .to_string(),
+        );
+    }
     let jwt = crate::services::nests_audio::authenticate_with_nest(auth_url, namespace, publish)
         .await?;
     crate::services::nests_audio::js_init(publisher_id).await?;
@@ -102,16 +109,6 @@ pub async fn leave_room(publisher_id: &str) -> Result<(), String> {
     result
 }
 
-#[allow(dead_code)]
-pub async fn get_connection_state(publisher_id: &str) -> ConnectionState {
-    crate::services::nests_audio::js_get_connection_state(publisher_id).await
-}
-
-#[allow(dead_code)]
-pub async fn get_participant_tracks(publisher_id: &str) -> Vec<String> {
-    crate::services::nests_audio::js_get_participant_tracks(publisher_id).await
-}
-
 /// Read the local mic peak level (0.0–1.0). Used by Phase 1.5's energy-gated
 /// speaking ring (100ms poll). On desktop, reads from the encoding thread's
 /// shared AtomicU32; on web, calls `moq-nest.js`'s `getMicLevel`.
@@ -126,9 +123,8 @@ pub async fn poll_announced_participants(publisher_id: &str) -> Vec<String> {
     crate::services::nests_audio::js_poll_announced_participants(publisher_id).await
 }
 
-/// Phase 3.2: Set per-speaker volume (0.0–1.0). Applies a GainNode value to
+/// Set per-speaker volume (0.0–2.0). Applies a GainNode/mixer multiplier to
 /// one speaker without affecting the rest ("local hush").
-#[allow(dead_code)]
 pub async fn set_local_hush(
     publisher_id: &str,
     participant_pubkey: &str,
@@ -137,9 +133,42 @@ pub async fn set_local_hush(
     crate::services::nests_audio::js_set_volume(publisher_id, participant_pubkey, volume).await
 }
 
-/// Phase 3.7: Batch-poll all subscribed participant audio levels for remote
+/// Set master playback volume (0.0–1.5) for all remote speakers.
+pub async fn set_master_volume(publisher_id: &str, volume: f32) -> Result<(), String> {
+    crate::services::nests_audio::js_set_master_volume(publisher_id, volume).await
+}
+
+/// Mute/unmute all incoming speaker audio locally (deafen).
+pub async fn set_deafened(publisher_id: &str, deafened: bool) -> Result<(), String> {
+    crate::services::nests_audio::js_set_deafened(publisher_id, deafened).await
+}
+
+/// Enumerate available microphone input devices.
+pub async fn list_input_devices() -> Vec<AudioDeviceInfo> {
+    crate::services::nests_audio::js_list_input_devices().await
+}
+
+/// Switch the active microphone input device (`None` = system default).
+pub async fn set_input_device(
+    publisher_id: &str,
+    device_id: Option<&str>,
+) -> Result<(), String> {
+    crate::services::nests_audio::js_set_input_device(publisher_id, device_id).await
+}
+
+/// Read all remote speakers' last decoded audio frame timestamps (epoch ms).
+pub async fn get_all_last_frame_ms(publisher_id: &str) -> std::collections::HashMap<String, f64> {
+    crate::services::nests_audio::js_get_all_last_frame_ms(publisher_id).await
+}
+
+/// Check WebCodecs / capture audio capabilities on the current runtime.
+pub async fn check_audio_capabilities() -> AudioCapabilities {
+    crate::services::nests_audio::js_check_audio_capabilities().await
+}
+
+/// Batch-poll all subscribed participant audio levels for remote
 /// speaking detection. Returns `{pubkey: peak_level}` map. Called every 100ms
-/// from the level poll task in `nest_viewer.rs`.
+/// from the level poll task.
 pub async fn get_all_participant_levels(
     publisher_id: &str,
 ) -> std::collections::HashMap<String, f32> {
@@ -155,6 +184,11 @@ pub async fn publish_presence(
 ) -> Result<(), String> {
     let signer = crate::stores::signer::get_signer()
         .ok_or_else(|| "No signer available".to_string())?;
+    let room_relays = crate::stores::social::nest_room_store::NEST_ROOM
+        .resolve()
+        .room_relays()
+        .peek()
+        .clone();
     publish_presence_with_signer(
         room_coordinate,
         muted,
@@ -162,13 +196,14 @@ pub async fn publish_presence(
         hand_raised,
         onstage,
         signer,
+        room_relays,
     )
     .await
 }
 
-/// [`publish_presence`] with the signer passed in as a value, so callers that
-/// snapshot their inputs up front (see [`publish_presence_goodbye`]) never
-/// have to read `CURRENT_SIGNER` from inside the spawned task.
+/// [`publish_presence`] with the signer and relays passed in as values, so callers
+/// that snapshot their inputs up front (see [`publish_presence_goodbye`]) never
+/// have to read GlobalSignals from inside a detached/root-scoped task.
 async fn publish_presence_with_signer(
     room_coordinate: &str,
     muted: bool,
@@ -176,6 +211,7 @@ async fn publish_presence_with_signer(
     hand_raised: bool,
     onstage: bool,
     signer: crate::stores::signer::SignerType,
+    room_relays: Vec<String>,
 ) -> Result<(), String> {
     let tags = crate::utils::nips::nip53::build_room_presence_tags(
         room_coordinate, hand_raised, muted, publishing, onstage,
@@ -184,11 +220,10 @@ async fn publish_presence_with_signer(
     let event =
         crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer)
             .await?;
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_to_relays_and_outbox(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("nest-presence".to_string()),
-        None,
-        std::collections::HashMap::new(),
+        &room_relays,
     )
     .await;
     Ok(())
@@ -197,33 +232,32 @@ async fn publish_presence_with_signer(
 /// Fire-and-forget final presence when truly leaving a room: a kind 10312
 /// with `publishing=0, onstage=0, hand=0`. Without it, other clients keep
 /// showing the departed speaker until the presence goes stale (up to the
-/// 6–10 min freshness windows). The same non-cancellable "leave"
-/// presence is fired on dispose.
+/// 6–10 min freshness windows).
 ///
 /// Every input is snapshotted HERE, synchronously, inside the Dioxus
 /// runtime: `NEST_ROOM` and `CURRENT_SIGNER` are GlobalSignals, and reading
 /// one outside a runtime panics. The task receives plain values only.
-///
-/// Spawned on the ROOT scope via `spawn_forever_catch_unwind`, so the publish
-/// survives component teardown (a scope-bound `spawn` would be cancelled on
-/// unmount) — and, unlike `spawn_detached`, it is polled by the Dioxus
-/// runtime, which the publish queue's own signal writes require.
-/// Skips when we weren't joined (e.g. viewer unmount after an earlier
-/// explicit leave) or have no signer.
-///
-/// NOT for the speaker-promotion path — `SpeakerPromotion::promote`
-/// disconnects only to immediately re-join with publish scope.
 pub fn publish_presence_goodbye(room_coordinate: &str) {
-    if !crate::stores::social::nest_room_store::NEST_ROOM.read().is_joined {
+    if !*crate::stores::social::nest_room_store::NEST_ROOM
+        .resolve()
+        .is_joined()
+        .peek()
+    {
         return;
     }
     let Some(signer) = crate::stores::signer::get_signer() else {
         return;
     };
+    let room_relays = crate::stores::social::nest_room_store::NEST_ROOM
+        .resolve()
+        .room_relays()
+        .peek()
+        .clone();
     let coord = room_coordinate.to_string();
     crate::platform::spawn::spawn_forever_catch_unwind("nest_presence_goodbye", async move {
         if let Err(e) =
-            publish_presence_with_signer(&coord, false, false, false, false, signer).await
+            publish_presence_with_signer(&coord, false, false, false, false, signer, room_relays)
+                .await
         {
             // EGG-04 rule 4: the goodbye is a non-publisher event — `muted`
             // is only meaningful for speakers with an open broadcast, so

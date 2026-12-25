@@ -1,13 +1,14 @@
+use crate::components::topic::TopicsHeader;
 use crate::components::TopicBadge;
 use crate::hooks::use_stale_guard;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
-use crate::stores::profiles::get_cached_profile;
+use crate::stores::profiles::get_cached_profile_tracked;
 use crate::stores::topic_store::{
     discover_unsubscribed_topics, subscribe_to_topic, DiscoverTopic,
 };
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[component]
 pub fn TopicDiscover() -> Element {
@@ -42,9 +43,11 @@ pub fn TopicDiscover() -> Element {
     });
 
     rsx! {
-        div {
-            class: "w-full max-w-6xl mx-auto px-4 py-4",
-            h1 { class: "text-2xl font-bold text-foreground mb-1", "Discover Topics" }
+        div { class: "min-h-screen",
+            TopicsHeader {}
+            div {
+                class: "w-full max-w-6xl mx-auto px-4 py-4",
+                h1 { class: "text-2xl font-bold text-foreground mb-1", "Discover Topics" }
             p { class: "text-sm text-muted-foreground mb-4", "Topics you haven't joined — sorted by activity in the last 7 days." }
 
             if *loading.read() {
@@ -69,6 +72,7 @@ pub fn TopicDiscover() -> Element {
                     }
                 }
             }
+            }
         }
     }
 }
@@ -87,7 +91,7 @@ fn DiscoverTopicCard(topic: DiscoverTopic) -> Element {
     let author_pk = topic.preview_author.clone();
 
     let author_name = author_pk.as_ref().and_then(|pk| {
-        get_cached_profile(pk)
+        get_cached_profile_tracked(pk)
             .and_then(|p| p.resolved_name())
     });
 

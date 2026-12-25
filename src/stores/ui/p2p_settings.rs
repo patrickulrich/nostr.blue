@@ -65,10 +65,36 @@ pub struct MostroSettings {
     /// Vibrate with notifications (mobile only).
     #[serde(default)]
     pub notify_vibration: bool,
+    /// Hide fiat amounts, payment methods, and order IDs in OS notification
+    /// previews (shows a generic "Mostro Trade Update" prompt instead while
+    /// keeping full detail inside the in-app Activity feed).
+    #[serde(default)]
+    pub hide_notification_previews: bool,
     /// Trade history expiration in days. 0 = never expire. Controls the
     /// cleanup loop's `MAX_AGE_SECS`.
     #[serde(default = "default_trade_history_days")]
     pub trade_history_expiration_days: u32,
+    /// Opt-in push server URL for waking peer devices on chat messages
+    /// (e.g. `https://push.mostro.network`). Disabled (`None`) by default
+    /// for privacy — no third-party HTTP pings are sent unless configured.
+    #[serde(default)]
+    pub push_server_url: Option<String>,
+    /// Custom Scruple Electrum JSON-RPC 2.0 endpoint URL (defaults to `https://electrum.scruple.money/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_electrum_url: Option<String>,
+    /// Custom Scruple block explorer base URL (defaults to `https://explorer.scruple.money`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_explorer_url: Option<String>,
+    /// Recommended confirmation count on Scruple L1 before releasing BTC (default: 2).
+    #[serde(default = "default_scruple_required_confs")]
+    pub scruple_required_confs: u32,
+    /// Optional default Scruple Bech32m receive address (`xsl1p...` / `xsl1z...`, stored encrypted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruple_default_address: Option<String>,
+}
+
+fn default_scruple_required_confs() -> u32 {
+    2
 }
 
 fn default_version() -> u32 {
@@ -94,7 +120,13 @@ impl Default for MostroSettings {
             notify_dispute_updates: true,
             notify_sound: false,
             notify_vibration: false,
+            hide_notification_previews: false,
             trade_history_expiration_days: DEFAULT_TRADE_HISTORY_DAYS,
+            push_server_url: None,
+            scruple_electrum_url: None,
+            scruple_explorer_url: None,
+            scruple_required_confs: default_scruple_required_confs(),
+            scruple_default_address: None,
         }
     }
 }
@@ -109,13 +141,12 @@ pub static MOSTRO_SETTINGS_STATE: GlobalSignal<Nip78LoadState> =
 /// Load from local cache synchronously. Call at app startup (alongside
 /// the other NIP-78 first-loaders) for instant availability.
 pub fn init_from_cache() {
-    if let Ok(json) = storage::get::<String>(P2P_SETTINGS_STORAGE_KEY) {
-        if let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json) {
+    if let Ok(json) = storage::get::<String>(P2P_SETTINGS_STORAGE_KEY)
+        && let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json) {
             *MOSTRO_SETTINGS.write() = parsed;
             *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
             return;
         }
-    }
     *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Pending;
 }
 
@@ -253,15 +284,6 @@ pub async fn publish() -> Result<(), String> {
     crate::stores::user_prefs::sidecar::publish_mostro_now().await
 }
 
-/// Update a single field and publish + cache.
-#[allow(dead_code)]
-pub async fn update_and_publish<F: FnOnce(&mut MostroSettings)>(f: F) -> Result<(), String> {
-    {
-        let mut settings = MOSTRO_SETTINGS.write();
-        f(&mut settings);
-    }
-    publish().await
-}
 
 fn write_cache(settings: &MostroSettings) {
     if let Ok(json) = serde_json::to_string(settings) {
@@ -288,6 +310,11 @@ pub fn trade_history_expiration_days() -> u32 {
     MOSTRO_SETTINGS.read().trade_history_expiration_days
 }
 
+/// Convenience: whether sensitive trade details should be masked in OS notification previews.
+pub fn hide_notification_previews() -> bool {
+    MOSTRO_SETTINGS.read().hide_notification_previews
+}
+
 /// Phase 7.4: determine whether a Mostro action should produce a local
 /// notification based on the user's per-category toggles. Used by Phase 9's
 /// notification mapper to gate notifications before they reach the platform
@@ -303,7 +330,6 @@ pub fn trade_history_expiration_days() -> u32 {
 ///   AdminSettled, CooperativeCancel*
 /// - `Chat`: SendDm, TradePubkey
 /// - `Rate`: Rate, RateReceived
-#[allow(dead_code)]
 pub fn should_notify(action: &mostro_core::prelude::Action) -> bool {
     use mostro_core::prelude::Action as A;
     let settings = MOSTRO_SETTINGS.read();
@@ -357,6 +383,46 @@ pub fn should_notify(action: &mostro_core::prelude::Action) -> bool {
     true
 }
 
+/// Active Scruple Electrum JSON-RPC URL (custom setting or default `https://electrum.scruple.money/`).
+pub fn effective_scruple_electrum_url() -> String {
+    MOSTRO_SETTINGS
+        .read()
+        .scruple_electrum_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(nostrblue_mostro::scruple::DEFAULT_SCRUPLE_ELECTRUM_URL)
+        .to_string()
+}
+
+/// Active Scruple block explorer base URL (custom setting or default `https://explorer.scruple.money`).
+pub fn effective_scruple_explorer_url() -> String {
+    MOSTRO_SETTINGS
+        .read()
+        .scruple_explorer_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(nostrblue_mostro::scruple::DEFAULT_SCRUPLE_EXPLORER_URL)
+        .to_string()
+}
+
+/// Recommended Scruple L1 confirmations before releasing BTC (clamped to `>= 1`).
+pub fn scruple_required_confs() -> u32 {
+    MOSTRO_SETTINGS.read().scruple_required_confs.max(1)
+}
+
+/// Optional default Scruple Bech32m receive address configured by the user.
+pub fn scruple_default_address() -> Option<String> {
+    MOSTRO_SETTINGS
+        .read()
+        .scruple_default_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,7 +448,13 @@ mod tests {
             notify_dispute_updates: true,
             notify_sound: true,
             notify_vibration: false,
+            hide_notification_previews: true,
             trade_history_expiration_days: 90,
+            push_server_url: Some("https://push.example.com".to_string()),
+            scruple_electrum_url: Some("https://electrum.scruple.money".to_string()),
+            scruple_explorer_url: Some("https://explorer.scruple.money".to_string()),
+            scruple_required_confs: 6,
+            scruple_default_address: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         let parsed: MostroSettings = serde_json::from_str(&json).unwrap();

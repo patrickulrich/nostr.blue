@@ -26,6 +26,7 @@
 //! two event families never interact.
 
 use cdk::mint_url::MintUrl;
+use dioxus::prelude::ReadableExt;
 use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
 use nostr::key::Keys;
 use nostr::nips::nip44;
@@ -70,7 +71,7 @@ pub fn derive_backup_keys(seed: &[u8; 64]) -> Result<Keys, String> {
     let mut combined = Vec::with_capacity(seed.len() + DOMAIN_SEPARATOR.len());
     combined.extend_from_slice(seed);
     combined.extend_from_slice(DOMAIN_SEPARATOR);
-    let private_key_bytes = bitcoin_hashes_1::sha256::Hash::hash(&combined).to_byte_array();
+    let private_key_bytes = bitcoin_hashes::sha256::Hash::hash(&combined).to_byte_array();
     let secret_key =
         nostr::key::SecretKey::from_slice(&private_key_bytes).map_err(|e| e.to_string())?;
     Ok(Keys::new(secret_key))
@@ -104,11 +105,20 @@ fn nut27_backup_keys(wallet_seed: &[u8; 64]) -> Result<Keys, String> {
     derive_backup_keys(&nut27_seed(wallet_seed)?)
 }
 
-/// The 24 BIP-39 words behind the NUT-27 backup keys, for the "reveal
-/// backup phrase" UI. Anyone with these words can read the mint-list
-/// backup on any NUT-27 client; losing them (and the nostr login) makes
-/// the backup unreadable elsewhere.
+/// Return the BIP-39 words behind the NUT-27 mint-list backup keys:
+/// - For unified v2 wallets: the user's 12-word Funds Recovery Phrase directly
+///   (standard NUT-27 derivation from `mnemonic.to_seed("")`).
+/// - For legacy v1 wallets: the 24-word BIP-39-mediated phrase derived from the
+///   legacy wallet seed.
 pub async fn backup_mnemonic_words() -> Result<Vec<String>, String> {
+    if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
+        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
+        && let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
+            return Ok(funds_mnemonic
+                .split_whitespace()
+                .map(str::to_string)
+                .collect());
+        }
     let wallet_seed = super::internal::derive_wallet_seed().await?;
     Ok(nut27_mnemonic(&wallet_seed)?
         .words()
@@ -158,10 +168,18 @@ pub async fn publish_mint_backup() -> Result<String, String> {
     if mints.is_empty() {
         return Err("No mints to back up".to_string());
     }
-    // BIP-39-mediated keys (see module docs): the mnemonic-derived seed,
-    // not the raw wallet seed, feeds the NUT-27 derivation.
+    // Unified v2 wallets use direct BIP-39 `funds_mnemonic.to_seed("")` per
+    // standard NUT-27 (eliminating the intermediate 24-word hop); legacy v1
+    // wallets retain BIP-39 mediation for backward compatibility.
     let wallet_seed = super::internal::derive_wallet_seed().await?;
-    let seed = nut27_seed(&wallet_seed)?;
+    let use_direct_v2 = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
+        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
+        && crate::stores::onboarding::load_funds_mnemonic().is_some();
+    let seed = if use_direct_v2 {
+        wallet_seed
+    } else {
+        nut27_seed(&wallet_seed)?
+    };
     let event = build_backup_event(&seed, mints)?;
     let event_id = event.id.to_hex();
     crate::stores::publish_queue::enqueue(
@@ -188,18 +206,42 @@ async fn fetch_backup_event(keys: &Keys) -> Result<Option<Event>, String> {
 /// Fetch and decrypt the latest NUT-27 mint backup for this wallet's seed.
 /// Returns `Ok(None)` when no backup event exists.
 ///
-/// Tries the current BIP-39-mediated keys first, then the legacy
-/// direct-wallet-seed keys, so backups published before the BIP-39
-/// mediation still resolve.
+/// Tries:
+/// 1. Direct v2 BIP-39 seed keys (when on unified Funds Phrase)
+/// 2. BIP-39-mediated keys for the current wallet seed
+/// 3. Legacy direct keys for the current wallet seed
+/// 4. Archived legacy Cashu seeds (both mediated and direct) so pre-conversion
+///    backups remain restorable forever.
 pub async fn restore_mint_backup() -> Result<Option<Vec<String>>, String> {
     let wallet_seed = super::internal::derive_wallet_seed().await?;
-    let primary = nut27_backup_keys(&wallet_seed)?;
-    let legacy = derive_backup_keys(&wallet_seed)
-        .ok()
-        .filter(|k| k.public_key() != primary.public_key());
-    for keys in [Some(primary), legacy].into_iter().flatten() {
-        // No event under these keys → try the other derivation; a decrypt
-        // failure likewise means "wrong keyset", not a hard error.
+    let mut candidate_keys: Vec<Keys> = Vec::new();
+    let mut push_unique = |k: Keys| {
+        if !candidate_keys.iter().any(|existing| existing.public_key() == k.public_key()) {
+            candidate_keys.push(k);
+        }
+    };
+    let is_v2 = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
+        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
+        && crate::stores::onboarding::load_funds_mnemonic().is_some();
+    if is_v2
+        && let Ok(k) = derive_backup_keys(&wallet_seed) {
+            push_unique(k);
+        }
+    if let Ok(k) = nut27_backup_keys(&wallet_seed) {
+        push_unique(k);
+    }
+    if let Ok(k) = derive_backup_keys(&wallet_seed) {
+        push_unique(k);
+    }
+    for legacy_seed in crate::stores::onboarding::load_legacy_cashu_seeds() {
+        if let Ok(k) = nut27_backup_keys(&legacy_seed) {
+            push_unique(k);
+        }
+        if let Ok(k) = derive_backup_keys(&legacy_seed) {
+            push_unique(k);
+        }
+    }
+    for keys in candidate_keys {
         let Some(event) = fetch_backup_event(&keys).await? else {
             continue;
         };

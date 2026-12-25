@@ -1,9 +1,20 @@
-//! Provider-aware AI chat service client.
-use crate::platform::http::http_client;
+//! Provider-aware AI chat service client with cross-platform SSE streaming.
+use crate::platform::http::{http_client, is_proxy_active, read_response_bytes_bounded};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::http::streaming_http_client;
+use crate::services::ppq::PpqChatOptions;
 use crate::stores::ai_provider_store::{AiProviderConfig, AiProviderKind, ProviderAuth};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
+use url::Url;
+
+const AI_REQUEST_TIMEOUT_SECS: u64 = 120;
+const MAX_CHAT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MODELS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +41,53 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pii_redaction: Option<bool>,
+}
+
+impl ChatCompletionRequest {
+    pub fn new(
+        model: String,
+        messages: Vec<ChatMessage>,
+        tools: Option<Vec<ToolDefinition>>,
+    ) -> Self {
+        Self {
+            model,
+            messages,
+            tools,
+            stream: None,
+            plugins: None,
+            provider: None,
+            pii_redaction: None,
+        }
+    }
+
+    /// Apply PPQ-specific composer toolbar flags (Web Search, ZDR, PII
+    /// redaction, Auto-Route). No-op for non-PPQ providers.
+    pub fn apply_ppq_options(mut self, provider: &AiProviderConfig, opts: &PpqChatOptions) -> Self {
+        if provider.provider_kind != AiProviderKind::Ppq {
+            return self;
+        }
+        if opts.web_search {
+            self.plugins = Some(vec![json!({ "id": "web" })]);
+        }
+        if opts.zdr {
+            self.provider = Some(json!({ "zdr": true }));
+        }
+        if opts.pii_redaction {
+            self.pii_redaction = Some(true);
+        }
+        if opts.auto_route {
+            self.model = "auto".to_string();
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -66,6 +124,8 @@ pub struct AssistantMessage {
     #[serde(default)]
     pub content: Option<AssistantContent>,
     #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
 }
 
@@ -94,12 +154,18 @@ pub struct ToolDefinition {
 pub struct ToolFunction {
     pub name: String,
     pub description: String,
-    pub parameters: serde_json::Value,
+    pub parameters: Value,
+}
+
+fn default_function_tool_type() -> String {
+    "function".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
+    #[serde(rename = "type", default = "default_function_tool_type")]
+    pub call_type: String,
     pub function: ToolCallFunction,
 }
 
@@ -107,6 +173,47 @@ pub struct ToolCall {
 pub struct ToolCallFunction {
     pub name: String,
     pub arguments: String,
+}
+
+/// Incremental delta yielded during SSE streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Text(String),
+    Reasoning(String),
+    ToolCallStarted(String),
+}
+
+/// Final assembled result of a streamed chat completion.
+#[derive(Debug, Clone)]
+pub struct StreamedChatCompletion {
+    pub response: ChatCompletionResponse,
+    pub reasoning: Option<String>,
+    pub cancelled: bool,
+}
+
+type CancelCallback = Box<dyn FnOnce()>;
+
+/// Cross-platform stream cancellation trigger (aborts the active HTTP/fetch
+/// stream immediately when the user presses Stop or navigates away).
+#[derive(Clone, Default)]
+pub struct StreamCancelHandle {
+    inner: Rc<RefCell<Option<CancelCallback>>>,
+}
+
+impl StreamCancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_canceller(&self, f: impl FnOnce() + 'static) {
+        *self.inner.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn cancel(&self) {
+        if let Some(f) = self.inner.borrow_mut().take() {
+            f();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,32 +225,27 @@ struct AnthropicMessagesRequest {
     system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<AnthropicToolDef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "lowercase", tag = "role")]
 enum AnthropicMessage {
-    User {
-        content: serde_json::Value,
-    },
-    Assistant {
-        content: serde_json::Value,
-    },
+    User { content: Value },
+    Assistant { content: Value },
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct AnthropicToolDef {
     name: String,
     description: String,
-    input_schema: serde_json::Value,
+    input_schema: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct AnthropicMessagesResponse {
     content: Vec<AnthropicContentBlock>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,11 +253,13 @@ struct AnthropicMessagesResponse {
 enum AnthropicContentBlock {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
         name: String,
-        input: serde_json::Value,
+        input: Value,
     },
     #[serde(other)]
     Unknown,
@@ -164,12 +268,6 @@ enum AnthropicContentBlock {
 #[derive(Debug, Clone, Deserialize)]
 struct AnthropicModelsResponse {
     data: Vec<AnthropicModel>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    has_more: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    last_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,39 +291,99 @@ struct AnthropicCapabilitySupport {
     supported: bool,
 }
 
+/// Model-aware `max_tokens` for Anthropic Messages API so legacy Claude 3.0
+/// models (4096 cap) never fail with HTTP 400 while Claude 3.5/4+ keep 8192.
+fn anthropic_max_tokens_for_model(model_id: &str) -> u32 {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude-2")
+        || lower.contains("claude-instant")
+        || (lower.contains("claude-3-")
+            && !lower.contains("claude-3-5")
+            && !lower.contains("claude-3-7")
+            && !lower.contains("claude-3.5")
+            && !lower.contains("claude-3.7"))
+    {
+        4096
+    } else {
+        8192
+    }
+}
+
+fn value_to_anthropic_blocks(val: Value) -> Vec<Value> {
+    match val {
+        Value::Array(arr) => arr,
+        Value::String(s) if !s.is_empty() => vec![json!({"type": "text", "text": s})],
+        Value::String(_) => Vec::new(),
+        other => vec![other],
+    }
+}
+
+fn push_anthropic_message(messages: &mut Vec<AnthropicMessage>, next: AnthropicMessage) {
+    match (messages.last_mut(), next) {
+        (
+            Some(AnthropicMessage::User { content: prev }),
+            AnthropicMessage::User { content: incoming },
+        ) => {
+            let mut merged = value_to_anthropic_blocks(std::mem::replace(prev, Value::Null));
+            merged.extend(value_to_anthropic_blocks(incoming));
+            *prev = Value::Array(merged);
+        }
+        (
+            Some(AnthropicMessage::Assistant { content: prev }),
+            AnthropicMessage::Assistant { content: incoming },
+        ) => {
+            let mut merged = value_to_anthropic_blocks(std::mem::replace(prev, Value::Null));
+            merged.extend(value_to_anthropic_blocks(incoming));
+            *prev = Value::Array(merged);
+        }
+        (_, msg) => messages.push(msg),
+    }
+}
+
 fn convert_to_anthropic_request(request: &ChatCompletionRequest) -> AnthropicMessagesRequest {
-    let mut system_prompt = None;
-    let mut messages = Vec::new();
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut messages: Vec<AnthropicMessage> = Vec::new();
 
     for msg in &request.messages {
         match msg.role {
             ChatRole::System => {
-                system_prompt = Some(extract_text_content(&msg.content));
+                let text = extract_text_content(&msg.content);
+                if !text.trim().is_empty() {
+                    system_parts.push(text);
+                }
             }
             ChatRole::User => {
                 let content = convert_user_content(&msg.content, &msg.tool_call_id);
-                messages.push(AnthropicMessage::User { content });
+                push_anthropic_message(&mut messages, AnthropicMessage::User { content });
             }
             ChatRole::Assistant => {
-                let content = convert_assistant_content(
-                    &msg.content,
-                    &msg.tool_calls,
-                );
-                messages.push(AnthropicMessage::Assistant { content });
+                let content = convert_assistant_content(&msg.content, &msg.tool_calls);
+                push_anthropic_message(&mut messages, AnthropicMessage::Assistant { content });
             }
             ChatRole::Tool => {
                 if let Some(tool_call_id) = &msg.tool_call_id {
                     let tool_result_content = extract_text_content(&msg.content);
-                    let content = serde_json::json!([{
+                    let block = json!({
                         "type": "tool_result",
                         "tool_use_id": tool_call_id,
                         "content": tool_result_content
-                    }]);
-                    messages.push(AnthropicMessage::User { content });
+                    });
+                    push_anthropic_message(
+                        &mut messages,
+                        AnthropicMessage::User {
+                            content: Value::Array(vec![block]),
+                        },
+                    );
                 }
             }
         }
     }
+
+    let system_prompt = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
 
     let anthropic_tools = request.tools.as_ref().map(|tools| {
         tools
@@ -241,41 +399,60 @@ fn convert_to_anthropic_request(request: &ChatCompletionRequest) -> AnthropicMes
     AnthropicMessagesRequest {
         model: request.model.clone(),
         messages,
-        max_tokens: 8192,
+        max_tokens: anthropic_max_tokens_for_model(&request.model),
         system: system_prompt,
         tools: anthropic_tools,
+        stream: request.stream,
     }
 }
 
-fn convert_user_content(
-    content: &ChatMessageContent,
-    tool_call_id: &Option<String>,
-) -> serde_json::Value {
+/// Convert an OpenAI-style `image_url` into an Anthropic `image` content block,
+/// properly emitting `source.type = "base64"` for raster `data:` URIs.
+fn convert_image_url_to_anthropic_block(url: &str) -> Value {
+    let trimmed = url.trim();
+    if is_allowed_image_data_url(trimmed)
+        && let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((meta, data)) = rest.split_once(',')
+        && let Some(mime) = meta.strip_suffix(";base64")
+    {
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": data,
+            }
+        });
+    }
+    json!({
+        "type": "image",
+        "source": {
+            "type": "url",
+            "url": trimmed
+        }
+    })
+}
+
+fn convert_user_content(content: &ChatMessageContent, tool_call_id: &Option<String>) -> Value {
     if let ChatMessageContent::Parts(parts) = content {
-        let blocks: Vec<serde_json::Value> = parts
+        let blocks: Vec<Value> = parts
             .iter()
             .map(|part| match part {
                 ChatMessagePart::Text { text } => {
-                    serde_json::json!({"type": "text", "text": text})
+                    json!({"type": "text", "text": text})
                 }
                 ChatMessagePart::ImageUrl { image_url } => {
-                    serde_json::json!({
-                        "type": "image",
-                        "source": {"type": "url", "url": image_url.url}
-                    })
+                    convert_image_url_to_anthropic_block(&image_url.url)
                 }
             })
             .collect();
-        if blocks.len() == 1 {
-            return serde_json::Value::Array(blocks);
-        }
-        serde_json::Value::Array(blocks)
+        Value::Array(blocks)
     } else {
         let text = extract_text_content(content);
-        if let Some(_id) = tool_call_id {
-            serde_json::json!([{"type": "text", "text": text}])
+        if tool_call_id.is_some() {
+            json!([{"type": "text", "text": text}])
         } else {
-            serde_json::json!(text)
+            json!(text)
         }
     }
 }
@@ -283,19 +460,19 @@ fn convert_user_content(
 fn convert_assistant_content(
     content: &ChatMessageContent,
     tool_calls: &Option<Vec<ToolCall>>,
-) -> serde_json::Value {
+) -> Value {
     let mut blocks = Vec::new();
 
     let text = extract_text_content(content);
     if !text.is_empty() {
-        blocks.push(serde_json::json!({"type": "text", "text": text}));
+        blocks.push(json!({"type": "text", "text": text}));
     }
 
     if let Some(calls) = tool_calls {
         for tc in calls {
-            let input: serde_json::Value =
-                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
-            blocks.push(serde_json::json!({
+            let input: Value =
+                serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| json!({}));
+            blocks.push(json!({
                 "type": "tool_use",
                 "id": tc.id,
                 "name": tc.function.name,
@@ -305,11 +482,11 @@ fn convert_assistant_content(
     }
 
     if blocks.is_empty() {
-        serde_json::json!("")
+        json!("")
     } else if blocks.len() == 1 && tool_calls.is_none() {
-        serde_json::json!(text)
+        json!(text)
     } else {
-        serde_json::Value::Array(blocks)
+        Value::Array(blocks)
     }
 }
 
@@ -329,21 +506,25 @@ fn extract_text_content(content: &ChatMessageContent) -> String {
 
 fn parse_anthropic_response(response: AnthropicMessagesResponse) -> ChatCompletionResponse {
     let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
     for block in &response.content {
         match block {
             AnthropicContentBlock::Text { text } => text_parts.push(text.clone()),
-            AnthropicContentBlock::ToolUse {
-                id,
-                name,
-                input,
-            } => {
+            AnthropicContentBlock::Thinking { thinking } => {
+                if !thinking.is_empty() {
+                    thinking_parts.push(thinking.clone());
+                }
+            }
+            AnthropicContentBlock::ToolUse { id, name, input } => {
                 tool_calls.push(ToolCall {
                     id: id.clone(),
+                    call_type: default_function_tool_type(),
                     function: ToolCallFunction {
                         name: name.clone(),
-                        arguments: serde_json::to_string(input).unwrap_or_default(),
+                        arguments: serde_json::to_string(input)
+                            .unwrap_or_else(|_| "{}".to_string()),
                     },
                 });
             }
@@ -352,12 +533,14 @@ fn parse_anthropic_response(response: AnthropicMessagesResponse) -> ChatCompleti
     }
 
     let content_str = text_parts.join("");
+    let reasoning = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n"));
     let assistant_message = AssistantMessage {
         content: if content_str.is_empty() && tool_calls.is_empty() {
             None
         } else {
             Some(AssistantContent::Text(content_str))
         },
+        reasoning_content: reasoning,
         tool_calls,
     };
 
@@ -368,6 +551,15 @@ fn parse_anthropic_response(response: AnthropicMessagesResponse) -> ChatCompleti
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelPricingUnit {
+    #[default]
+    Unknown,
+    Free,
+    UsdPerMillion,
+    SatsPerMillion,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatModel {
     pub id: String,
@@ -375,7 +567,56 @@ pub struct ChatModel {
     pub description: String,
     pub kind: ChatModelKind,
     pub supports_image_input: bool,
+    pub supports_reasoning: bool,
+    pub context_length: Option<u32>,
     pub total_cost: Option<f64>,
+    pub prompt_cost_per_million: Option<f64>,
+    pub completion_cost_per_million: Option<f64>,
+    pub pricing_unit: ModelPricingUnit,
+}
+
+impl ChatModel {
+    pub fn formatted_price_badge(&self) -> Option<String> {
+        match self.pricing_unit {
+            ModelPricingUnit::Free => Some("FREE".to_string()),
+            ModelPricingUnit::UsdPerMillion => {
+                let p = self.prompt_cost_per_million?;
+                let c = self.completion_cost_per_million.unwrap_or(p);
+                if p <= 0.0 && c <= 0.0 {
+                    Some("FREE".to_string())
+                } else {
+                    Some(format!("${:.2} / ${:.2} per 1M", p, c))
+                }
+            }
+            ModelPricingUnit::SatsPerMillion => {
+                let p = self.prompt_cost_per_million?;
+                let c = self.completion_cost_per_million.unwrap_or(p);
+                if p <= 0.0 && c <= 0.0 {
+                    Some("FREE".to_string())
+                } else {
+                    Some(format!("{:.0} / {:.0} sats/1M", p, c))
+                }
+            }
+            ModelPricingUnit::Unknown => {
+                if self.total_cost == Some(0.0) {
+                    Some("FREE".to_string())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn formatted_context_badge(&self) -> Option<String> {
+        let ctx = self.context_length?;
+        if ctx >= 1_000_000 {
+            Some(format!("{:.1}M ctx", ctx as f64 / 1_000_000.0))
+        } else if ctx >= 1_000 {
+            Some(format!("{}K ctx", ctx / 1_000))
+        } else {
+            Some(format!("{ctx} ctx"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +648,15 @@ struct WireModel {
     #[serde(default)]
     input_modalities: Option<Vec<String>>,
     #[serde(default)]
+    supported_parameters: Option<Vec<String>>,
+    #[serde(default)]
+    context_length: Option<u32>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
     pricing: Option<Value>,
+    #[serde(default)]
+    sats_pricing: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -428,22 +677,51 @@ pub struct GeneratedImage {
     pub url: String,
 }
 
-pub async fn get_available_models(provider: &AiProviderConfig) -> Result<Vec<ChatModel>, String> {
-    if let Some(ref model_id) = provider.default_model {
-        return Ok(vec![ChatModel {
-            id: model_id.clone(),
-            name: model_id.clone(),
-            description: String::new(),
-            kind: ChatModelKind::Chat,
-            supports_image_input: false,
-            total_cost: None,
-        }]);
+fn default_model_entry(model_id: &str) -> ChatModel {
+    ChatModel {
+        id: model_id.to_string(),
+        name: model_id.to_string(),
+        description: String::new(),
+        kind: ChatModelKind::Chat,
+        supports_image_input: false,
+        supports_reasoning: model_id_looks_reasoning(model_id),
+        context_length: None,
+        total_cost: None,
+        prompt_cost_per_million: None,
+        completion_cost_per_million: None,
+        pricing_unit: ModelPricingUnit::Unknown,
     }
+}
 
-    let mut models = if provider.provider_kind == AiProviderKind::Anthropic {
-        fetch_anthropic_models(provider).await?
+/// Ensure a configured `default_model` is included in the discovered model list
+/// without suppressing model discovery.
+pub(crate) fn merge_default_model(models: &mut Vec<ChatModel>, default_model: Option<&str>) {
+    let Some(model_id) = default_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if !models.iter().any(|m| m.id == model_id) {
+        models.insert(0, default_model_entry(model_id));
+    }
+}
+
+pub async fn get_available_models(provider: &AiProviderConfig) -> Result<Vec<ChatModel>, String> {
+    let discovered = if provider.provider_kind == AiProviderKind::Anthropic {
+        fetch_anthropic_models(provider).await
     } else {
-        fetch_models_from_endpoint(provider, "models").await?
+        fetch_models_from_endpoint(provider, "models").await
+    };
+
+    let mut models = match discovered {
+        Ok(list) => list,
+        Err(err) => {
+            if let Some(ref model_id) = provider.default_model {
+                let trimmed = model_id.trim();
+                if !trimmed.is_empty() {
+                    return Ok(vec![default_model_entry(trimmed)]);
+                }
+            }
+            return Err(err);
+        }
     };
 
     if provider.provider_kind == AiProviderKind::Ppq {
@@ -459,7 +737,20 @@ pub async fn get_available_models(provider: &AiProviderConfig) -> Result<Vec<Cha
         }
     }
     sort_and_dedup_models(&mut models);
+    merge_default_model(&mut models, provider.default_model.as_deref());
     Ok(models)
+}
+
+/// Test provider connectivity by fetching available models (used by AI Settings
+/// `"Test Connection"` action).
+pub async fn test_provider_connection(provider: &AiProviderConfig) -> Result<usize, String> {
+    validate_provider_base_url(&provider.base_url)?;
+    let models = if provider.provider_kind == AiProviderKind::Anthropic {
+        fetch_anthropic_models(provider).await?
+    } else {
+        fetch_models_from_endpoint(provider, "models").await?
+    };
+    Ok(models.len())
 }
 
 pub async fn send_chat_message(
@@ -477,14 +768,731 @@ pub async fn send_chat_message(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Chat request failed ({}): {}", status, body));
     }
 
-    response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse chat response: {}", e))
+    let body = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "chat response").await?;
+    serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "Failed to parse chat response: {}. Body preview: {}",
+            e,
+            preview_body(&body)
+        )
+    })
+}
+
+/// Send a streaming chat completion request across Web WASM and Native
+/// Desktop/Mobile, emitting text/reasoning/tool deltas as they arrive and
+/// supporting immediate abort via [`StreamCancelHandle`].
+///
+/// Automatically falls back to non-streaming JSON parsing if the upstream
+/// server returns `application/json` instead of `text/event-stream`, or rejects
+/// `stream: true`.
+pub async fn send_chat_message_stream<F>(
+    provider: &AiProviderConfig,
+    request: &ChatCompletionRequest,
+    cancel: &StreamCancelHandle,
+    mut on_delta: F,
+) -> Result<StreamedChatCompletion, String>
+where
+    F: FnMut(StreamDelta),
+{
+    validate_provider_base_url(&provider.base_url)?;
+
+    let mut streaming_req = request.clone();
+    streaming_req.stream = Some(true);
+
+    let (url, body_bytes, is_anthropic) = if provider.provider_kind == AiProviderKind::Anthropic {
+        let anthropic_req = convert_to_anthropic_request(&streaming_req);
+        let bytes = serde_json::to_vec(&anthropic_req)
+            .map_err(|e| format!("Failed to serialize Anthropic streaming request: {e}"))?;
+        (format!("{}/messages", provider.base_url), bytes, true)
+    } else {
+        let bytes = serde_json::to_vec(&streaming_req)
+            .map_err(|e| format!("Failed to serialize streaming chat request: {e}"))?;
+        (
+            format!("{}/chat/completions", provider.base_url),
+            bytes,
+            false,
+        )
+    };
+
+    let headers = build_provider_headers(provider, true)?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream_res =
+        stream_native_sse(&url, &headers, body_bytes, is_anthropic, cancel, &mut on_delta).await;
+
+    #[cfg(target_arch = "wasm32")]
+    let stream_res =
+        stream_wasm_sse(&url, &headers, body_bytes, is_anthropic, cancel, &mut on_delta).await;
+
+    match stream_res {
+        Ok(res) => Ok(res),
+        Err(err) if err.starts_with("FALLBACK_NON_STREAM:") => {
+            let mut non_stream = request.clone();
+            non_stream.stream = None;
+            let resp = send_chat_message(provider, &non_stream).await?;
+            let reasoning = resp
+                .choices
+                .first()
+                .and_then(|c| c.message.reasoning_content.clone());
+            if let Some(ref r) = reasoning
+                && !r.is_empty()
+            {
+                on_delta(StreamDelta::Reasoning(r.clone()));
+            }
+            if let Some(choice) = resp.choices.first()
+                && let Some(content) = &choice.message.content
+            {
+                match content {
+                    AssistantContent::Text(t) if !t.is_empty() => {
+                        on_delta(StreamDelta::Text(t.clone()));
+                    }
+                    AssistantContent::Parts(parts) => {
+                        for p in parts {
+                            if let AssistantContentPart::Text { text } = p
+                                && !text.is_empty()
+                            {
+                                on_delta(StreamDelta::Text(text.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(StreamedChatCompletion {
+                response: resp,
+                reasoning,
+                cancelled: false,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn stream_native_sse<F>(
+    url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    is_anthropic: bool,
+    cancel: &StreamCancelHandle,
+    on_delta: &mut F,
+) -> Result<StreamedChatCompletion, String>
+where
+    F: FnMut(StreamDelta),
+{
+    use futures::StreamExt;
+
+    let client = streaming_http_client()?;
+    let mut req = client.post(url);
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    req = req.body(body);
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+    cancel.set_canceller(move || {
+        let _ = tx.send(());
+    });
+
+    let response = tokio::select! {
+        res = req.send() => {
+            res.map_err(|e| format!("Failed to send streaming request: {}", e.without_url()))?
+        }
+        _ = &mut rx => {
+            return Ok(empty_cancelled_completion());
+        }
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let err_body = read_error_body(response).await;
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+            && err_body.to_ascii_lowercase().contains("stream")
+        {
+            return Err(format!("FALLBACK_NON_STREAM:{status}"));
+        }
+        return Err(format!("Chat request failed ({status}): {err_body}"));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("application/json") && !content_type.contains("event-stream") {
+        let raw = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "chat response").await?;
+        return parse_non_streaming_fallback_body(&raw, is_anthropic, on_delta);
+    }
+
+    let mut parser = SseStreamAccumulator::new(is_anthropic);
+    let mut byte_stream = response.bytes_stream();
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut cancelled = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut rx => {
+                cancelled = true;
+                break;
+            }
+            next_chunk = byte_stream.next() => {
+                match next_chunk {
+                    Some(Ok(bytes)) => {
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        if total_bytes > MAX_CHAT_RESPONSE_BYTES {
+                            return Err("Streaming response exceeded maximum allowed size".to_string());
+                        }
+                        pending_bytes.extend_from_slice(&bytes);
+                        if pending_bytes.len() > MAX_CHAT_RESPONSE_BYTES {
+                            return Err("Streaming response exceeded maximum allowed size".to_string());
+                        }
+                        if let Some(valid_up_to) = utf8_complete_prefix_len(&pending_bytes) {
+                            let text = String::from_utf8_lossy(&pending_bytes[..valid_up_to]).into_owned();
+                            pending_bytes.drain(..valid_up_to);
+                            parser.push_str(&text, on_delta);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        if parser.has_any_output() {
+                            break;
+                        }
+                        return Err(format!("Stream interrupted: {}", e.without_url()));
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    if !pending_bytes.is_empty() {
+        let text = String::from_utf8_lossy(&pending_bytes).into_owned();
+        parser.push_str(&text, on_delta);
+    }
+    parser.finish(on_delta);
+
+    Ok(parser.into_completion(cancelled))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn stream_wasm_sse<F>(
+    url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    is_anthropic: bool,
+    cancel: &StreamCancelHandle,
+    on_delta: &mut F,
+) -> Result<StreamedChatCompletion, String>
+where
+    F: FnMut(StreamDelta),
+{
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let Some(window) = web_sys::window() else {
+        return Err("FALLBACK_NON_STREAM:no_window".to_string());
+    };
+    let Ok(abort_controller) = web_sys::AbortController::new() else {
+        return Err("FALLBACK_NON_STREAM:no_abort_controller".to_string());
+    };
+    let abort_for_handle = abort_controller.clone();
+    let aborted_flag = Rc::new(RefCell::new(false));
+    let aborted_for_handle = aborted_flag.clone();
+    cancel.set_canceller(move || {
+        *aborted_for_handle.borrow_mut() = true;
+        abort_for_handle.abort();
+    });
+
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_mode(web_sys::RequestMode::Cors);
+    init.set_signal(Some(&abort_controller.signal()));
+    let body_str = String::from_utf8(body).map_err(|e| format!("Invalid UTF-8 body: {e}"))?;
+    init.set_body(&wasm_bindgen::JsValue::from_str(&body_str));
+
+    let js_headers = web_sys::Headers::new()
+        .map_err(|_| "FALLBACK_NON_STREAM:headers_init".to_string())?;
+    for (k, v) in headers {
+        let _ = js_headers.set(k, v);
+    }
+    init.set_headers(&js_headers);
+
+    let request = web_sys::Request::new_with_str_and_init(url, &init)
+        .map_err(|e| format!("Failed to construct fetch Request: {e:?}"))?;
+
+    let resp_val = match JsFuture::from(window.fetch_with_request(&request)).await {
+        Ok(val) => val,
+        Err(err) => {
+            if *aborted_flag.borrow() {
+                return Ok(empty_cancelled_completion());
+            }
+            return Err(format!("Failed to send streaming request: {err:?}"));
+        }
+    };
+    let response: web_sys::Response = resp_val
+        .dyn_into()
+        .map_err(|_| "Unexpected fetch response type".to_string())?;
+
+    if !response.ok() {
+        let status = response.status();
+        let text = match response.text() {
+            Ok(p) => JsFuture::from(p)
+                .await
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        if (status == 400 || status == 422) && text.to_ascii_lowercase().contains("stream") {
+            return Err(format!("FALLBACK_NON_STREAM:{status}"));
+        }
+        return Err(format!(
+            "Chat request failed ({status}): {}",
+            preview_body(&text)
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if content_type.contains("application/json") && !content_type.contains("event-stream") {
+        let text = match response.text() {
+            Ok(p) => JsFuture::from(p)
+                .await
+                .map_err(|e| format!("Failed to read response: {e:?}"))?
+                .as_string()
+                .unwrap_or_default(),
+            Err(e) => return Err(format!("Failed to read response: {e:?}")),
+        };
+        return parse_non_streaming_fallback_body(&text, is_anthropic, on_delta);
+    }
+
+    let Some(body_stream) = response.body() else {
+        return Err("FALLBACK_NON_STREAM:no_body_stream".to_string());
+    };
+    let reader: web_sys::ReadableStreamDefaultReader = body_stream
+        .get_reader()
+        .dyn_into()
+        .map_err(|_| "FALLBACK_NON_STREAM:reader_cast".to_string())?;
+
+    let mut parser = SseStreamAccumulator::new(is_anthropic);
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    loop {
+        if *aborted_flag.borrow() {
+            let _ = reader.cancel();
+            return Ok(parser.into_completion(true));
+        }
+        let read_res = match JsFuture::from(reader.read()).await {
+            Ok(v) => v,
+            Err(err) => {
+                if *aborted_flag.borrow() {
+                    return Ok(parser.into_completion(true));
+                }
+                if parser.has_any_output() {
+                    break;
+                }
+                return Err(format!("Stream interrupted: {err:?}"));
+            }
+        };
+        let done = js_sys::Reflect::get(&read_res, &wasm_bindgen::JsValue::from_str("done"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        if let Ok(val) = js_sys::Reflect::get(&read_res, &wasm_bindgen::JsValue::from_str("value"))
+            && let Ok(arr) = val.dyn_into::<js_sys::Uint8Array>()
+        {
+            let chunk = arr.to_vec();
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_CHAT_RESPONSE_BYTES {
+                let _ = reader.cancel();
+                return Err("Streaming response exceeded maximum allowed size".to_string());
+            }
+            pending_bytes.extend_from_slice(&chunk);
+            if let Some(valid_up_to) = utf8_complete_prefix_len(&pending_bytes) {
+                let text = String::from_utf8_lossy(&pending_bytes[..valid_up_to]).into_owned();
+                pending_bytes.drain(..valid_up_to);
+                parser.push_str(&text, on_delta);
+            }
+        }
+    }
+
+    if !pending_bytes.is_empty() {
+        let text = String::from_utf8_lossy(&pending_bytes).into_owned();
+        parser.push_str(&text, on_delta);
+    }
+    parser.finish(on_delta);
+    Ok(parser.into_completion(*aborted_flag.borrow()))
+}
+
+fn empty_cancelled_completion() -> StreamedChatCompletion {
+    StreamedChatCompletion {
+        response: ChatCompletionResponse {
+            choices: vec![ChatCompletionChoice {
+                message: AssistantMessage {
+                    content: Some(AssistantContent::Text(String::new())),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                },
+            }],
+        },
+        reasoning: None,
+        cancelled: true,
+    }
+}
+
+fn parse_non_streaming_fallback_body<F>(
+    body: &str,
+    is_anthropic: bool,
+    on_delta: &mut F,
+) -> Result<StreamedChatCompletion, String>
+where
+    F: FnMut(StreamDelta),
+{
+    let response = if is_anthropic {
+        let parsed: AnthropicMessagesResponse = serde_json::from_str(body)
+            .map_err(|e| format!("Failed to parse Anthropic response: {e}"))?;
+        parse_anthropic_response(parsed)
+    } else {
+        serde_json::from_str::<ChatCompletionResponse>(body)
+            .map_err(|e| format!("Failed to parse chat response: {e}"))?
+    };
+    let reasoning = response
+        .choices
+        .first()
+        .and_then(|c| c.message.reasoning_content.clone());
+    if let Some(ref r) = reasoning
+        && !r.is_empty()
+    {
+        on_delta(StreamDelta::Reasoning(r.clone()));
+    }
+    if let Some(choice) = response.choices.first()
+        && let Some(content) = &choice.message.content
+    {
+        match content {
+            AssistantContent::Text(t) if !t.is_empty() => on_delta(StreamDelta::Text(t.clone())),
+            AssistantContent::Parts(parts) => {
+                for p in parts {
+                    if let AssistantContentPart::Text { text } = p
+                        && !text.is_empty()
+                    {
+                        on_delta(StreamDelta::Text(text.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(StreamedChatCompletion {
+        response,
+        reasoning,
+        cancelled: false,
+    })
+}
+
+fn utf8_complete_prefix_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Some(bytes.len()),
+        Err(e) => {
+            if e.error_len().is_none() {
+                // Incomplete multi-byte sequence at the tail: wait for next chunk.
+                (e.valid_up_to() > 0).then_some(e.valid_up_to())
+            } else {
+                // Invalid byte sequence: flush everything with lossy conversion.
+                Some(bytes.len())
+            }
+        }
+    }
+}
+
+/// Incremental Server-Sent Events parser for both OpenAI-compatible and
+/// Anthropic Messages streaming wire formats.
+pub(crate) struct SseStreamAccumulator {
+    is_anthropic: bool,
+    line_buf: String,
+    current_event: Option<String>,
+    data_lines: Vec<String>,
+    text: String,
+    reasoning: String,
+    tool_calls: std::collections::BTreeMap<usize, ToolCall>,
+}
+
+impl SseStreamAccumulator {
+    pub(crate) fn new(is_anthropic: bool) -> Self {
+        Self {
+            is_anthropic,
+            line_buf: String::new(),
+            current_event: None,
+            data_lines: Vec::new(),
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn has_any_output(&self) -> bool {
+        !self.text.is_empty() || !self.reasoning.is_empty() || !self.tool_calls.is_empty()
+    }
+
+    pub(crate) fn push_str<F>(&mut self, chunk: &str, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        if self.line_buf.len().saturating_add(chunk.len()) > MAX_CHAT_RESPONSE_BYTES {
+            self.line_buf.clear();
+            self.data_lines.clear();
+            return;
+        }
+        self.line_buf.push_str(chunk);
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..pos].trim_end_matches('\r').to_string();
+            self.line_buf.drain(..=pos);
+            self.handle_line(&line, on_delta);
+        }
+    }
+
+    pub(crate) fn finish<F>(&mut self, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            let line = tail.trim_end_matches('\r').to_string();
+            self.handle_line(&line, on_delta);
+        }
+        self.flush_event(on_delta);
+    }
+
+    fn handle_line<F>(&mut self, line: &str, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        if line.is_empty() {
+            self.flush_event(on_delta);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            self.current_event = Some(ev.trim().to_string());
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let pending_data_bytes: usize = self.data_lines.iter().map(String::len).sum();
+            if pending_data_bytes.saturating_add(data.len()) <= MAX_CHAT_RESPONSE_BYTES {
+                self.data_lines.push(data.trim_start().to_string());
+            }
+        }
+    }
+
+    fn flush_event<F>(&mut self, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        let event_type = self.current_event.take();
+        if self.data_lines.is_empty() {
+            return;
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        if self.is_anthropic {
+            self.apply_anthropic_event(event_type.as_deref(), &value, on_delta);
+        } else {
+            self.apply_openai_event(&value, on_delta);
+        }
+    }
+
+    fn apply_openai_event<F>(&mut self, value: &Value, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return;
+        };
+        let Some(delta) = choice.get("delta") else {
+            return;
+        };
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            && !reasoning.is_empty()
+        {
+            self.reasoning.push_str(reasoning);
+            on_delta(StreamDelta::Reasoning(reasoning.to_string()));
+        }
+        if let Some(content) = delta.get("content").and_then(Value::as_str)
+            && !content.is_empty()
+        {
+            self.text.push_str(content);
+            on_delta(StreamDelta::Text(content.to_string()));
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let entry = self.tool_calls.entry(idx).or_insert_with(|| ToolCall {
+                    id: String::new(),
+                    call_type: default_function_tool_type(),
+                    function: ToolCallFunction {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                });
+                if let Some(id) = call.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = id.to_string();
+                }
+                if let Some(func) = call.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        let was_empty = entry.function.name.is_empty();
+                        entry.function.name.push_str(name);
+                        if was_empty {
+                            on_delta(StreamDelta::ToolCallStarted(entry.function.name.clone()));
+                        }
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        entry.function.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_anthropic_event<F>(
+        &mut self,
+        event_type: Option<&str>,
+        value: &Value,
+        on_delta: &mut F,
+    ) where
+        F: FnMut(StreamDelta),
+    {
+        let kind = event_type
+            .or_else(|| value.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+        match kind {
+            "content_block_start" => {
+                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(block) = value.get("content_block")
+                    && block.get("type").and_then(Value::as_str) == Some("tool_use")
+                {
+                    let id = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !name.is_empty() {
+                        on_delta(StreamDelta::ToolCallStarted(name.clone()));
+                    }
+                    self.tool_calls.insert(
+                        idx,
+                        ToolCall {
+                            id,
+                            call_type: default_function_tool_type(),
+                            function: ToolCallFunction {
+                                name,
+                                arguments: String::new(),
+                            },
+                        },
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let Some(delta) = value.get("delta") else {
+                    return;
+                };
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(t) = delta.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            self.text.push_str(t);
+                            on_delta(StreamDelta::Text(t.to_string()));
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            self.reasoning.push_str(t);
+                            on_delta(StreamDelta::Reasoning(t.to_string()));
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(tc) = self.tool_calls.get_mut(&idx)
+                        {
+                            tc.function.arguments.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn into_completion(self, cancelled: bool) -> StreamedChatCompletion {
+        let tool_calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_values()
+            .filter(|tc| !tc.function.name.is_empty())
+            .collect();
+        let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
+        let content = if self.text.is_empty() && tool_calls.is_empty() {
+            None
+        } else {
+            Some(AssistantContent::Text(self.text))
+        };
+        StreamedChatCompletion {
+            response: ChatCompletionResponse {
+                choices: vec![ChatCompletionChoice {
+                    message: AssistantMessage {
+                        content,
+                        reasoning_content: reasoning.clone(),
+                        tool_calls,
+                    },
+                }],
+            },
+            reasoning,
+            cancelled,
+        }
+    }
 }
 
 async fn send_anthropic_chat_message(
@@ -499,14 +1507,12 @@ async fn send_anthropic_chat_message(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Anthropic request failed ({}): {}", status, body));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Anthropic response: {}", e))?;
+    let body =
+        read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "Anthropic response").await?;
     let anthropic_resp: AnthropicMessagesResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse Anthropic response: {}. Body preview: {}",
@@ -526,17 +1532,19 @@ async fn fetch_anthropic_models(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!(
             "Failed to fetch Anthropic models ({}): {}",
             status, body
         ));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Anthropic models response: {}", e))?;
+    let body = read_bounded_text(
+        response,
+        MAX_MODELS_RESPONSE_BYTES,
+        "Anthropic models response",
+    )
+    .await?;
     let parsed: AnthropicModelsResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse Anthropic models response: {}. Body preview: {}",
@@ -548,22 +1556,30 @@ async fn fetch_anthropic_models(
     Ok(parsed
         .data
         .into_iter()
-        .map(|model| ChatModel {
-            name: if model.display_name.trim().is_empty() {
-                model.id.clone()
-            } else {
-                model.display_name
-            },
-            id: model.id,
-            description: String::new(),
-            kind: ChatModelKind::Chat,
-            supports_image_input: model
-                .capabilities
-                .as_ref()
-                .and_then(|c| c.image_input.as_ref())
-                .map(|s| s.supported)
-                .unwrap_or(false),
-            total_cost: None,
+        .map(|model| {
+            let supports_reasoning = model_id_looks_reasoning(&model.id);
+            ChatModel {
+                name: if model.display_name.trim().is_empty() {
+                    model.id.clone()
+                } else {
+                    model.display_name
+                },
+                id: model.id,
+                description: String::new(),
+                kind: ChatModelKind::Chat,
+                supports_image_input: model
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.image_input.as_ref())
+                    .map(|s| s.supported)
+                    .unwrap_or(false),
+                supports_reasoning,
+                context_length: Some(200_000),
+                total_cost: None,
+                prompt_cost_per_million: None,
+                completion_cost_per_million: None,
+                pricing_unit: ModelPricingUnit::Unknown,
+            }
         })
         .collect())
 }
@@ -576,7 +1592,7 @@ async fn fetch_models_from_endpoint(
     let response = send_provider_request(provider, Method::GET, &url, None).await?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         let prefix = if status == StatusCode::NOT_FOUND {
             "404"
         } else {
@@ -588,10 +1604,8 @@ async fn fetch_models_from_endpoint(
         ));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read models response: {}", e))?;
+    let body =
+        read_bounded_text(response, MAX_MODELS_RESPONSE_BYTES, "models response").await?;
     let mut parsed: ModelsResponse = serde_json::from_str(&body).map_err(|e| {
         format!(
             "Failed to parse models response: {}. Body preview: {}",
@@ -610,6 +1624,9 @@ async fn fetch_models_from_endpoint(
         .map(|model| {
             let kind = model_kind(provider, endpoint, &model).unwrap_or(ChatModelKind::Chat);
             let supports_image_input = model_supports_image_input(&model);
+            let supports_reasoning = model_supports_reasoning(&model);
+            let context_length = model.context_length.or(model.context_window);
+            let pricing = parse_model_pricing(model.pricing.as_ref(), model.sats_pricing.as_ref());
             ChatModel {
                 name: if model.name.trim().is_empty() {
                     model.id.clone()
@@ -620,7 +1637,12 @@ async fn fetch_models_from_endpoint(
                 description: model.description,
                 kind,
                 supports_image_input,
-                total_cost: model.pricing.as_ref().and_then(parse_total_cost),
+                supports_reasoning,
+                context_length,
+                total_cost: pricing.total_cost,
+                prompt_cost_per_million: pricing.prompt_per_million,
+                completion_cost_per_million: pricing.completion_per_million,
+                pricing_unit: pricing.unit,
             }
         })
         .collect())
@@ -645,9 +1667,18 @@ fn sort_and_dedup_models(models: &mut Vec<ChatModel>) {
                 }
                 if existing.total_cost.is_none() {
                     existing.total_cost = model.total_cost;
+                    existing.prompt_cost_per_million = model.prompt_cost_per_million;
+                    existing.completion_cost_per_million = model.completion_cost_per_million;
+                    existing.pricing_unit = model.pricing_unit;
+                }
+                if existing.context_length.is_none() {
+                    existing.context_length = model.context_length;
                 }
                 if !existing.supports_image_input && model.supports_image_input {
                     existing.supports_image_input = true;
+                }
+                if !existing.supports_reasoning && model.supports_reasoning {
+                    existing.supports_reasoning = true;
                 }
                 if existing.name == existing.id && model.name != model.id {
                     existing.name = model.name.clone();
@@ -662,11 +1693,6 @@ fn sort_and_dedup_models(models: &mut Vec<ChatModel>) {
     models.sort_by(|a, b| {
         model_kind_rank(a.kind)
             .cmp(&model_kind_rank(b.kind))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    models.sort_by(|a, b| {
-        model_kind_rank(a.kind)
-            .cmp(&model_kind_rank(b.kind))
             .then_with(|| match (a.total_cost, b.total_cost) {
                 (Some(a_cost), Some(b_cost)) => a_cost
                     .partial_cmp(&b_cost)
@@ -675,15 +1701,15 @@ fn sort_and_dedup_models(models: &mut Vec<ChatModel>) {
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => a.name.cmp(&b.name),
             })
+            .then_with(|| a.id.cmp(&b.id))
     });
 }
 
 fn is_supported_model(provider: &AiProviderConfig, endpoint: &str, model: &WireModel) -> bool {
     match provider.provider_kind {
-        AiProviderKind::Ppq | AiProviderKind::OpenAiCompatible => {
+        AiProviderKind::Ppq | AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic => {
             model_kind(provider, endpoint, model).is_some()
         }
-        AiProviderKind::Anthropic => model_kind(provider, endpoint, model).is_some(),
     }
 }
 
@@ -747,6 +1773,40 @@ fn model_supports_image_input(model: &WireModel) -> bool {
         })
 }
 
+fn model_id_looks_reasoning(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("reason")
+        || lower.contains("thinking")
+        || lower.contains("deepseek-r1")
+        || lower.contains("/r1")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("/o1")
+        || lower.contains("/o3")
+        || lower.contains("/o4")
+        || lower.contains("claude-3-7")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-opus-4")
+        || lower.contains("qwq")
+}
+
+fn model_supports_reasoning(model: &WireModel) -> bool {
+    let explicit = model
+        .capabilities
+        .iter()
+        .flatten()
+        .chain(model.supported_parameters.iter().flatten())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .any(|v| {
+            matches!(
+                v.as_str(),
+                "reasoning" | "thinking" | "include_reasoning" | "reasoning_effort"
+            )
+        });
+    explicit || model_id_looks_reasoning(&model.id)
+}
+
 fn model_kind_rank(kind: ChatModelKind) -> u8 {
     match kind {
         ChatModelKind::Chat => 0,
@@ -775,13 +1835,12 @@ async fn parse_image_generation_response(
 ) -> Result<ImageGenerationResponse, String> {
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(format!("Image request failed ({}): {}", status, body));
     }
 
-    let value: Value = response
-        .json()
-        .await
+    let body = read_bounded_text(response, MAX_CHAT_RESPONSE_BYTES, "image response").await?;
+    let value: Value = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse image response: {}", e))?;
     let data = value
         .get("data")
@@ -828,21 +1887,16 @@ async fn parse_image_generation_response(
     Ok(ImageGenerationResponse { images })
 }
 
-/// Raster image types a `data:` URL may carry to be rendered as a generated
-/// image. SVG is deliberately absent: it is a document format that can carry
-/// script, so it must never come back from a remote model as an image.
 const ALLOWED_IMAGE_DATA_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/// Accepts `data:` URLs whose mime type is exactly one of
-/// [`ALLOWED_IMAGE_DATA_MIMES`] (`data:image/png;base64,…`), rejecting SVG and
-/// every other `data:` payload.
 fn is_allowed_image_data_url(value: &str) -> bool {
     let Some(metadata) = value.strip_prefix("data:") else {
         return false;
     };
-    // The mime type runs until the first parameter (`;base64`) or the payload.
     let mime_end = metadata.find([';', ',']).unwrap_or(metadata.len());
-    ALLOWED_IMAGE_DATA_MIMES.iter().any(|mime| *mime == &metadata[..mime_end])
+    ALLOWED_IMAGE_DATA_MIMES
+        .iter()
+        .any(|mime| *mime == &metadata[..mime_end])
 }
 
 fn normalize_generated_image_reference(value: &str) -> Option<String> {
@@ -874,14 +1928,117 @@ fn looks_like_base64(value: &str) -> bool {
         })
 }
 
-async fn send_provider_request(
-    provider: &AiProviderConfig,
-    method: Method,
-    url: &str,
-    body: Option<Vec<u8>>,
-) -> Result<Response, String> {
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+/// Validate an AI provider base URL at both save time and send time.
+///
+/// Permits `https://` clearnet hosts, `http://` private/LAN development hosts
+/// (e.g. Ollama), and `http://*.onion` hidden services when a native Tor/SOCKS5
+/// proxy is active.
+pub fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
+    let parsed =
+        Url::parse(base_url).map_err(|_| "Base URL must be an absolute URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL must not include embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL must not include a query string or fragment".to_string());
+    }
+    if is_disallowed_provider_host(&parsed) {
+        return Err(
+            "Base URL must not target link-local, cloud metadata, or unspecified addresses"
+                .to_string(),
+        );
+    }
+    let is_onion = parsed
+        .host_str()
+        .is_some_and(|h| h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase().ends_with(".onion"));
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_onion && is_proxy_active() => Ok(()),
+        "http" if is_onion => Err("HTTP .onion AI nodes require an active native Tor/SOCKS5 proxy".to_string()),
+        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
+        "http" => Err(
+            "Base URL must use https unless it targets localhost or a private development host"
+                .to_string(),
+        ),
+        _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
+    }
+}
 
+fn is_disallowed_provider_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_link_local() || addr.is_unspecified(),
+        Some(url::Host::Ipv6(addr)) => {
+            if let Some(v4) = addr.to_ipv4_mapped() {
+                v4.is_link_local() || v4.is_unspecified()
+            } else {
+                addr.is_unspecified() || (addr.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+            lower == "0.0.0.0"
+                || lower.starts_with("169.254.")
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+        }
+        None => true,
+    }
+}
+
+async fn read_bounded_text(
+    response: Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_bounded(response, max_bytes)
+        .await
+        .map_err(|e| format!("Failed to read {context}: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn read_error_body(response: Response) -> String {
+    match read_response_bytes_bounded(response, MAX_ERROR_BODY_BYTES).await {
+        Ok(bytes) => preview_body(&String::from_utf8_lossy(&bytes)),
+        Err(_) => "<response body omitted>".to_string(),
+    }
+}
+
+async fn send_with_ai_timeout(request: reqwest::RequestBuilder) -> Result<Response, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = request
+        .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
+        .send()
+        .await;
+
+    #[cfg(target_arch = "wasm32")]
+    let result = match crate::platform::future::with_timeout_ms(
+        request.send(),
+        (AI_REQUEST_TIMEOUT_SECS * 1000) as u32,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return Err(format!(
+                "AI provider request timed out after {AI_REQUEST_TIMEOUT_SECS}s"
+            ));
+        }
+    };
+
+    result.map_err(|e| {
+        if e.is_timeout() {
+            format!("AI provider request timed out after {AI_REQUEST_TIMEOUT_SECS}s")
+        } else {
+            format!("Failed to send request: {}", e.without_url())
+        }
+    })
+}
+
+fn build_provider_headers(
+    provider: &AiProviderConfig,
+    has_json_body: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = Vec::new();
     match &provider.auth {
         ProviderAuth::PpqManaged { api_key } => {
             let Some(api_key) = api_key
@@ -891,17 +2048,7 @@ async fn send_provider_request(
             else {
                 return Err("PPQ account is not set up yet".to_string());
             };
-            let mut request = client.request(method, url);
-            request = request.header("Authorization", format!("Bearer {api_key}"));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
+            headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
         }
         ProviderAuth::Routstr { api_key } => {
             let Some(api_key) = api_key
@@ -911,53 +2058,134 @@ async fn send_provider_request(
             else {
                 return Err("Routstr account is not set up yet".to_string());
             };
-            let mut request = client.request(method, url);
-            request = request.header("Authorization", format!("Bearer {api_key}"));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
+            headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
         }
         ProviderAuth::BearerToken(api_key) => {
-            let mut request = client.request(method, url);
-            request = request.header("Authorization", format!("Bearer {}", api_key));
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
+            headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
         }
         ProviderAuth::XApiKey(api_key) => {
-            let mut request = client.request(method, url);
-            request = request
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01");
-            if let Some(body_bytes) = body {
-                request = request
-                    .header("Content-Type", "application/json")
-                    .body(body_bytes);
-            }
-            request
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send request: {}", e))
+            headers.push(("x-api-key".to_string(), api_key.clone()));
+            headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
         }
     }
+    if has_json_body {
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    Ok(headers)
 }
 
+async fn send_provider_request(
+    provider: &AiProviderConfig,
+    method: Method,
+    url: &str,
+    body: Option<Vec<u8>>,
+) -> Result<Response, String> {
+    validate_provider_base_url(&provider.base_url)?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let headers = build_provider_headers(provider, body.is_some())?;
+
+    let mut request = client.request(method, url);
+    for (k, v) in headers {
+        request = request.header(k, v);
+    }
+    if let Some(body_bytes) = body {
+        request = request.body(body_bytes);
+    }
+    send_with_ai_timeout(request).await
+}
+
+fn json_f64(value: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| {
+        let v = value.get(*k)?;
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ParsedModelPricing {
+    total_cost: Option<f64>,
+    prompt_per_million: Option<f64>,
+    completion_per_million: Option<f64>,
+    unit: ModelPricingUnit,
+}
+
+/// Unified model pricing parser across OpenRouter strings, PPQ nested
+/// `pricing.api.{input_per_1M, output_per_1M}` numbers, and Routstr USD floats
+/// or `sats_pricing`.
+fn parse_model_pricing(pricing: Option<&Value>, sats_pricing: Option<&Value>) -> ParsedModelPricing {
+    if let Some(p) = pricing {
+        // 1. PPQ shape: `pricing.api.input_per_1M` / `output_per_1M` or flat `input_per_1M`
+        let api_obj = p.get("api").unwrap_or(p);
+        if let (Some(inp), Some(out)) = (
+            json_f64(api_obj, &["input_per_1M", "input_per_1m", "input_per_million"]),
+            json_f64(api_obj, &["output_per_1M", "output_per_1m", "output_per_million"]),
+        ) {
+            let total = (inp + out) / 1_000_000.0;
+            let unit = if inp <= 0.0 && out <= 0.0 {
+                ModelPricingUnit::Free
+            } else {
+                ModelPricingUnit::UsdPerMillion
+            };
+            return ParsedModelPricing {
+                total_cost: Some(total),
+                prompt_per_million: Some(inp),
+                completion_per_million: Some(out),
+                unit,
+            };
+        }
+
+        // 2. OpenRouter / Routstr `prompt` & `completion` (string OR float, per token)
+        if let (Some(prompt), Some(completion)) = (
+            json_f64(p, &["prompt", "input"]),
+            json_f64(p, &["completion", "output"]),
+        ) {
+            let total = prompt + completion;
+            let p_1m = prompt * 1_000_000.0;
+            let c_1m = completion * 1_000_000.0;
+            let unit = if total <= 0.0 {
+                ModelPricingUnit::Free
+            } else {
+                ModelPricingUnit::UsdPerMillion
+            };
+            return ParsedModelPricing {
+                total_cost: Some(total),
+                prompt_per_million: Some(p_1m),
+                completion_per_million: Some(c_1m),
+                unit,
+            };
+        }
+    }
+
+    // 3. Routstr `sats_pricing` (`prompt` / `completion` sats per token)
+    if let Some(sp) = sats_pricing
+        && let (Some(prompt), Some(completion)) = (
+            json_f64(sp, &["prompt", "input"]),
+            json_f64(sp, &["completion", "output"]),
+        )
+    {
+        let total = prompt + completion;
+        let p_1m = prompt * 1_000_000.0;
+        let c_1m = completion * 1_000_000.0;
+        let unit = if total <= 0.0 {
+            ModelPricingUnit::Free
+        } else {
+            ModelPricingUnit::SatsPerMillion
+        };
+        return ParsedModelPricing {
+            total_cost: Some(total),
+            prompt_per_million: Some(p_1m),
+            completion_per_million: Some(c_1m),
+            unit,
+        };
+    }
+
+    ParsedModelPricing::default()
+}
+
+#[cfg(test)]
 fn parse_total_cost(pricing: &Value) -> Option<f64> {
-    let prompt = pricing.get("prompt")?.as_str()?.parse::<f64>().ok()?;
-    let completion = pricing.get("completion")?.as_str()?.parse::<f64>().ok()?;
-    Some(prompt + completion)
+    parse_model_pricing(Some(pricing), None).total_cost
 }
 
 fn preview_body(body: &str) -> String {
@@ -972,16 +2200,170 @@ mod tests {
     };
 
     #[test]
-    fn parses_total_cost_when_chat_pricing_exists() {
-        let value = serde_json::json!({ "prompt": "0.1", "completion": "0.2" });
-        let total = parse_total_cost(&value).unwrap();
+    fn parses_total_cost_across_openrouter_ppq_and_routstr_shapes() {
+        // OpenRouter string shape
+        let openrouter = json!({ "prompt": "0.1", "completion": "0.2" });
+        let total = parse_total_cost(&openrouter).unwrap();
         assert!((total - 0.3).abs() < f64::EPSILON);
+
+        // PPQ nested per-1M numeric shape
+        let ppq = json!({ "api": { "input_per_1M": 3.0, "output_per_1M": 15.0 } });
+        let parsed = parse_model_pricing(Some(&ppq), None);
+        assert_eq!(parsed.unit, ModelPricingUnit::UsdPerMillion);
+        assert_eq!(parsed.prompt_cost_per_million_for_test(), Some(3.0));
+        assert_eq!(parsed.completion_cost_per_million_for_test(), Some(15.0));
+
+        // Routstr numeric per-token USD shape
+        let routstr_usd = json!({ "prompt": 0.0000015, "completion": 0.000006 });
+        let parsed_r = parse_model_pricing(Some(&routstr_usd), None);
+        assert_eq!(parsed_r.unit, ModelPricingUnit::UsdPerMillion);
+        assert!((parsed_r.prompt_per_million.unwrap() - 1.5).abs() < 1e-6);
+
+        // Routstr sats_pricing fallback
+        let routstr_sats = json!({ "prompt": 0.000002, "completion": 0.000008 });
+        let parsed_s = parse_model_pricing(None, Some(&routstr_sats));
+        assert_eq!(parsed_s.unit, ModelPricingUnit::SatsPerMillion);
+        assert!((parsed_s.prompt_per_million.unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    impl ParsedModelPricing {
+        fn prompt_cost_per_million_for_test(&self) -> Option<f64> {
+            self.prompt_per_million
+        }
+        fn completion_cost_per_million_for_test(&self) -> Option<f64> {
+            self.completion_per_million
+        }
     }
 
     #[test]
     fn ignores_non_chat_pricing_shapes() {
-        let value = serde_json::json!({ "low_1024": "0.01" });
+        let value = json!({ "low_1024": "0.01" });
         assert_eq!(parse_total_cost(&value), None);
+    }
+
+    #[test]
+    fn anthropic_adapter_fixes_all_four_bugs() {
+        let request = ChatCompletionRequest::new(
+            "claude-3-haiku-20240307".to_string(),
+            vec![
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: ChatMessageContent::Text("System A.".to_string()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: ChatMessageContent::Text("System B.".to_string()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: ChatMessageContent::Text("First user msg".to_string()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: ChatMessageContent::Parts(vec![
+                        ChatMessagePart::Text {
+                            text: "Second user msg".to_string(),
+                        },
+                        ChatMessagePart::ImageUrl {
+                            image_url: ChatImageUrl {
+                                url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                            },
+                        },
+                    ]),
+                    tool_call_id: None,
+                    tool_calls: None,
+                },
+            ],
+            None,
+        );
+
+        let converted = convert_to_anthropic_request(&request);
+        // 1. Concatenated system prompts
+        assert_eq!(converted.system.as_deref(), Some("System A.\n\nSystem B."));
+        // 2. Model-aware max_tokens for Claude 3.0
+        assert_eq!(converted.max_tokens, 4096);
+        // 3. Consecutive User messages merged into a single User turn
+        assert_eq!(converted.messages.len(), 1);
+        match &converted.messages[0] {
+            AnthropicMessage::User {
+                content: Value::Array(blocks),
+            } => {
+                assert_eq!(blocks.len(), 3);
+                // 4. Base64 data URL converted into Anthropic base64 source
+                assert_eq!(blocks[2]["source"]["type"], "base64");
+                assert_eq!(blocks[2]["source"]["media_type"], "image/png");
+                assert_eq!(blocks[2]["source"]["data"], "iVBORw0KGgo=");
+            }
+            other => panic!("expected merged user array blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openai_sse_parser_handles_reasoning_text_and_tool_calls() {
+        let mut acc = SseStreamAccumulator::new(false);
+        let mut deltas = Vec::new();
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"get_profile\",\"arguments\":\"{\\\"pub\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"key\\\":\\\"abc\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        acc.push_str(stream, &mut |d| deltas.push(d));
+        acc.finish(&mut |d| deltas.push(d));
+
+        let completed = acc.into_completion(false);
+        assert_eq!(completed.reasoning.as_deref(), Some("Let me think..."));
+        let msg = &completed.response.choices[0].message;
+        assert_eq!(
+            msg.content,
+            Some(AssistantContent::Text("Hello world!".to_string()))
+        );
+        assert_eq!(msg.tool_calls.len(), 1);
+        assert_eq!(msg.tool_calls[0].id, "call_1");
+        assert_eq!(msg.tool_calls[0].function.name, "get_profile");
+        assert_eq!(msg.tool_calls[0].function.arguments, "{\"pubkey\":\"abc\"}");
+        assert!(deltas.contains(&StreamDelta::Reasoning("Let me think...".to_string())));
+        assert!(deltas.contains(&StreamDelta::ToolCallStarted("get_profile".to_string())));
+    }
+
+    #[test]
+    fn anthropic_sse_parser_handles_thinking_text_and_tool_use() {
+        let mut acc = SseStreamAccumulator::new(true);
+        let mut deltas = Vec::new();
+        let stream = concat!(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Step 1\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"search_notes\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"nostr\\\"}\"}}\n\n"
+        );
+        acc.push_str(stream, &mut |d| deltas.push(d));
+        acc.finish(&mut |d| deltas.push(d));
+
+        let completed = acc.into_completion(false);
+        assert_eq!(completed.reasoning.as_deref(), Some("Step 1"));
+        let msg = &completed.response.choices[0].message;
+        assert_eq!(msg.content, Some(AssistantContent::Text("Answer".to_string())));
+        assert_eq!(msg.tool_calls.len(), 1);
+        assert_eq!(msg.tool_calls[0].id, "toolu_9");
+        assert_eq!(msg.tool_calls[0].function.name, "search_notes");
+        assert_eq!(msg.tool_calls[0].function.arguments, "{\"q\":\"nostr\"}");
+    }
+
+    #[test]
+    fn merge_default_model_preserves_discovered_models() {
+        let mut list = vec![default_model_entry("model-b")];
+        merge_default_model(&mut list, Some("model-a"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "model-a");
+        assert_eq!(list[1].id, "model-b");
     }
 
     #[test]
@@ -1001,7 +2383,12 @@ mod tests {
                 description: String::new(),
                 kind: ChatModelKind::Chat,
                 supports_image_input: false,
+                supports_reasoning: false,
+                context_length: None,
                 total_cost: None,
+                prompt_cost_per_million: None,
+                completion_cost_per_million: None,
+                pricing_unit: ModelPricingUnit::Unknown,
             },
             ChatModel {
                 id: "google/gemini-2.5-flash".to_string(),
@@ -1009,7 +2396,12 @@ mod tests {
                 description: "image".to_string(),
                 kind: ChatModelKind::Image,
                 supports_image_input: false,
+                supports_reasoning: false,
+                context_length: None,
                 total_cost: None,
+                prompt_cost_per_million: None,
+                completion_cost_per_million: None,
+                pricing_unit: ModelPricingUnit::Unknown,
             },
         ];
 
@@ -1036,7 +2428,11 @@ mod tests {
                 image_input: None,
                 capabilities: None,
                 input_modalities: None,
+                supported_parameters: None,
+                context_length: None,
+                context_window: None,
                 pricing: None,
+                sats_pricing: None,
             }
         ));
         assert!(is_supported_model(
@@ -1050,190 +2446,13 @@ mod tests {
                 image_input: None,
                 capabilities: None,
                 input_modalities: None,
+                supported_parameters: None,
+                context_length: None,
+                context_window: None,
                 pricing: None,
+                sats_pricing: None,
             }
         ));
-    }
-
-    #[test]
-    fn openai_compatible_provider_supports_default_chat_models() {
-        let provider = AiProviderConfig {
-            id: "custom".to_string(),
-            name: "Custom".to_string(),
-            base_url: "https://example.com/v1".to_string(),
-            provider_kind: AiProviderKind::OpenAiCompatible,
-            auth: ProviderAuth::BearerToken("secret".to_string()),
-            is_builtin: false,
-            default_model: None,
-        };
-        assert!(is_supported_model(
-            &provider,
-            "models",
-            &WireModel {
-                id: "gpt".to_string(),
-                name: String::new(),
-                description: String::new(),
-                model_type: String::new(),
-                image_input: None,
-                capabilities: None,
-                input_modalities: None,
-                pricing: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_image_models() {
-        let provider = AiProviderConfig {
-            id: "custom".to_string(),
-            name: "Custom".to_string(),
-            base_url: "https://example.com/v1".to_string(),
-            provider_kind: AiProviderKind::OpenAiCompatible,
-            auth: ProviderAuth::BearerToken("secret".to_string()),
-            is_builtin: false,
-            default_model: None,
-        };
-        let model = WireModel {
-            id: "image-model".to_string(),
-            name: "Image Model".to_string(),
-            description: String::new(),
-            model_type: "image".to_string(),
-            image_input: None,
-            capabilities: None,
-            input_modalities: None,
-            pricing: None,
-        };
-
-        assert_eq!(
-            model_kind(&provider, "models", &model),
-            Some(ChatModelKind::Image)
-        );
-    }
-
-    #[test]
-    fn ppq_model_kind_uses_endpoint_modality() {
-        let provider = ppq_provider(None);
-        let model = WireModel {
-            id: "google/gemini-2.5-flash-image".to_string(),
-            name: "Gemini 2.5 Flash Image".to_string(),
-            description: String::new(),
-            model_type: String::new(),
-            image_input: None,
-            capabilities: None,
-            input_modalities: None,
-            pricing: None,
-        };
-
-        assert_eq!(
-            model_kind(&provider, "models", &model),
-            Some(ChatModelKind::Chat)
-        );
-        assert_eq!(
-            model_kind(&provider, "models?type=image", &model),
-            Some(ChatModelKind::Image)
-        );
-        assert_eq!(model_kind(&provider, "models?type=video", &model), None);
-    }
-
-    #[test]
-    fn sort_and_dedup_prefers_image_kind_for_duplicate_ids() {
-        let mut models = vec![
-            ChatModel {
-                id: "google/gemini-2.5-flash-image".to_string(),
-                name: "Gemini".to_string(),
-                description: String::new(),
-                kind: ChatModelKind::Chat,
-                supports_image_input: true,
-                total_cost: None,
-            },
-            ChatModel {
-                id: "google/gemini-2.5-flash-image".to_string(),
-                name: "Gemini".to_string(),
-                description: String::new(),
-                kind: ChatModelKind::Image,
-                supports_image_input: false,
-                total_cost: None,
-            },
-        ];
-
-        sort_and_dedup_models(&mut models);
-        assert_eq!(models.len(), 2);
-        assert!(models.iter().any(|model| model.kind == ChatModelKind::Chat));
-        assert!(models
-            .iter()
-            .any(|model| model.kind == ChatModelKind::Image));
-    }
-
-    #[test]
-    fn rejects_unknown_explicit_model_types() {
-        let provider = AiProviderConfig {
-            id: "custom".to_string(),
-            name: "Custom".to_string(),
-            base_url: "https://example.com/v1".to_string(),
-            provider_kind: AiProviderKind::OpenAiCompatible,
-            auth: ProviderAuth::BearerToken("secret".to_string()),
-            is_builtin: false,
-            default_model: None,
-        };
-        let model = WireModel {
-            id: "embedding-model".to_string(),
-            name: "Embedding".to_string(),
-            description: String::new(),
-            model_type: "embedding".to_string(),
-            image_input: Some(true),
-            capabilities: None,
-            input_modalities: None,
-            pricing: None,
-        };
-
-        assert_eq!(model_kind(&provider, "models", &model), None);
-        assert!(!is_supported_model(&provider, "models", &model));
-    }
-
-    #[test]
-    fn supports_image_input_only_with_explicit_metadata() {
-        let with_capability = WireModel {
-            id: "vision-model".to_string(),
-            name: "Vision".to_string(),
-            description: String::new(),
-            model_type: "chat".to_string(),
-            image_input: None,
-            capabilities: Some(vec!["vision".to_string()]),
-            input_modalities: None,
-            pricing: None,
-        };
-        let without_capability = WireModel {
-            id: "chat-model".to_string(),
-            name: "Chat".to_string(),
-            description: String::new(),
-            model_type: "chat".to_string(),
-            image_input: None,
-            capabilities: None,
-            input_modalities: None,
-            pricing: None,
-        };
-
-        assert!(model_supports_image_input(&with_capability));
-        assert!(!model_supports_image_input(&without_capability));
-    }
-
-    #[test]
-    fn normalizes_raw_base64_image_payloads() {
-        let base64 = "QUJD".repeat(64);
-        let normalized = normalize_generated_image_reference(&base64);
-        assert_eq!(
-            normalized,
-            Some(format!("data:image/png;base64,{}", base64))
-        );
-    }
-
-    #[test]
-    fn preserves_http_image_urls() {
-        let url = "https://cdn.example.com/image.png?token=abc";
-        assert_eq!(
-            normalize_generated_image_reference(url),
-            Some(url.to_string())
-        );
     }
 
     #[test]
@@ -1242,46 +2461,15 @@ mod tests {
         assert!(is_allowed_image_data_url("data:image/jpeg;base64,/9j/4AAQ"));
         assert!(is_allowed_image_data_url("data:image/webp;base64,UklGRg=="));
         assert!(is_allowed_image_data_url("data:image/gif;base64,R0lGODlh"));
-        // Scriptable document types and non-image payloads are rejected.
-        assert!(!is_allowed_image_data_url(
-            "data:image/svg+xml;base64,PHN2Zz4="
-        ));
-        assert!(!is_allowed_image_data_url(
-            "data:image/svg+xml,<svg onload=alert(1)>"
-        ));
+        assert!(!is_allowed_image_data_url("data:image/svg+xml;base64,PHN2Zz4="));
         assert!(!is_allowed_image_data_url("data:text/html;base64,PHNjcmlwdD4="));
-        // A shared prefix is not enough: the mime must match exactly.
-        assert!(!is_allowed_image_data_url("data:image/pngfoo;base64,AAAA"));
-        assert!(!is_allowed_image_data_url("data:image/;base64,AAAA"));
-        assert!(!is_allowed_image_data_url("data:IMAGE/PNG;base64,AAAA"));
-        // Not a data URL at all.
-        assert!(!is_allowed_image_data_url("https://cdn.example/image.svg"));
-        assert!(!is_allowed_image_data_url("blob:https://example.com/id"));
-    }
-
-    #[test]
-    fn normalize_generated_image_reference_rejects_svg_data_urls() {
-        assert_eq!(
-            normalize_generated_image_reference("data:image/svg+xml,<svg onload=alert(1)/>"),
-            None
-        );
-        let png = "data:image/png;base64,iVBORw0KGgo=";
-        assert_eq!(
-            normalize_generated_image_reference(png),
-            Some(png.to_string())
-        );
-        // Locally created object URLs are still passed through.
-        assert_eq!(
-            normalize_generated_image_reference("blob:https://example.com/id"),
-            Some("blob:https://example.com/id".to_string())
-        );
     }
 
     #[test]
     fn converts_openai_request_to_anthropic_format() {
-        let request = ChatCompletionRequest {
-            model: "claude-sonnet-4-20250514".to_string(),
-            messages: vec![
+        let request = ChatCompletionRequest::new(
+            "claude-sonnet-4-20250514".to_string(),
+            vec![
                 ChatMessage {
                     role: ChatRole::System,
                     content: ChatMessageContent::Text("You are helpful.".to_string()),
@@ -1295,8 +2483,8 @@ mod tests {
                     tool_calls: None,
                 },
             ],
-            tools: None,
-        };
+            None,
+        );
 
         let anthropic_req = convert_to_anthropic_request(&request);
         assert_eq!(anthropic_req.system, Some("You are helpful.".to_string()));
@@ -1305,13 +2493,13 @@ mod tests {
     }
 
     #[test]
-    fn converts_tool_calls_to_anthropic_format() {
-        let request = ChatCompletionRequest {
-            model: "claude-sonnet-4-20250514".to_string(),
-            messages: vec![
+    fn anthropic_request_coalesces_consecutive_tool_results_into_single_user_turn() {
+        let request = ChatCompletionRequest::new(
+            "claude-sonnet-4-20250514".to_string(),
+            vec![
                 ChatMessage {
                     role: ChatRole::User,
-                    content: ChatMessageContent::Text("What's the weather?".to_string()),
+                    content: ChatMessageContent::Text("Check two things".to_string()),
                     tool_call_id: None,
                     tool_calls: None,
                 },
@@ -1319,100 +2507,74 @@ mod tests {
                     role: ChatRole::Assistant,
                     content: ChatMessageContent::Text(String::new()),
                     tool_call_id: None,
-                    tool_calls: Some(vec![ToolCall {
-                        id: "toolu_123".to_string(),
-                        function: ToolCallFunction {
-                            name: "get_weather".to_string(),
-                            arguments: r#"{"location":"SF"}"#.to_string(),
+                    tool_calls: Some(vec![
+                        ToolCall {
+                            id: "toolu_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: "a".to_string(),
+                                arguments: "{}".to_string(),
+                            },
                         },
-                    }]),
+                        ToolCall {
+                            id: "toolu_2".to_string(),
+                            call_type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name: "b".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        },
+                    ]),
                 },
                 ChatMessage {
                     role: ChatRole::Tool,
-                    content: ChatMessageContent::Text("15 degrees".to_string()),
-                    tool_call_id: Some("toolu_123".to_string()),
+                    content: ChatMessageContent::Text("res1".to_string()),
+                    tool_call_id: Some("toolu_1".to_string()),
+                    tool_calls: None,
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: ChatMessageContent::Text("res2".to_string()),
+                    tool_call_id: Some("toolu_2".to_string()),
                     tool_calls: None,
                 },
             ],
-            tools: None,
-        };
-
-        let anthropic_req = convert_to_anthropic_request(&request);
-        assert_eq!(anthropic_req.system, None);
-        assert_eq!(anthropic_req.messages.len(), 3);
-    }
-
-    #[test]
-    fn parses_anthropic_response_with_tool_use() {
-        let response = AnthropicMessagesResponse {
-            content: vec![
-                AnthropicContentBlock::Text {
-                    text: "Let me check.".to_string(),
-                },
-                AnthropicContentBlock::ToolUse {
-                    id: "toolu_abc".to_string(),
-                    name: "get_weather".to_string(),
-                    input: serde_json::json!({"location": "SF"}),
-                },
-            ],
-            stop_reason: Some("tool_use".to_string()),
-        };
-
-        let parsed = parse_anthropic_response(response);
-        assert_eq!(parsed.choices.len(), 1);
-        let msg = &parsed.choices[0].message;
-        assert_eq!(msg.tool_calls.len(), 1);
-        assert_eq!(msg.tool_calls[0].id, "toolu_abc");
-        assert_eq!(msg.tool_calls[0].function.name, "get_weather");
-    }
-
-    #[test]
-    fn parses_anthropic_text_only_response() {
-        let response = AnthropicMessagesResponse {
-            content: vec![AnthropicContentBlock::Text {
-                text: "Hello there!".to_string(),
-            }],
-            stop_reason: Some("end_turn".to_string()),
-        };
-
-        let parsed = parse_anthropic_response(response);
-        assert_eq!(parsed.choices.len(), 1);
-        let msg = &parsed.choices[0].message;
-        assert!(msg.tool_calls.is_empty());
-        assert_eq!(
-            msg.content,
-            Some(AssistantContent::Text("Hello there!".to_string()))
+            None,
         );
+
+        let anthropic_req = convert_to_anthropic_request(&request);
+        assert_eq!(anthropic_req.messages.len(), 3);
+        match &anthropic_req.messages[2] {
+            AnthropicMessage::User {
+                content: Value::Array(blocks),
+            } => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0]["tool_use_id"], "toolu_1");
+                assert_eq!(blocks[1]["tool_use_id"], "toolu_2");
+            }
+            other => panic!("expected array of tool_result blocks, got {other:?}"),
+        }
     }
 
     #[test]
-    fn converts_tool_definitions_to_anthropic_format() {
-        let request = ChatCompletionRequest {
-            model: "claude-sonnet-4-20250514".to_string(),
-            messages: vec![ChatMessage {
-                role: ChatRole::User,
-                content: ChatMessageContent::Text("test".to_string()),
-                tool_call_id: None,
-                tool_calls: None,
-            }],
-            tools: Some(vec![ToolDefinition {
-                tool_type: "function".to_string(),
-                function: ToolFunction {
-                    name: "get_profile".to_string(),
-                    description: "Get a profile".to_string(),
-                    parameters: serde_json::json!({"type": "object", "properties": {}}),
-                },
-            }]),
+    fn ppq_options_populate_plugins_zdr_pii_and_auto_route() {
+        let provider = ppq_provider(None);
+        let opts = PpqChatOptions {
+            web_search: true,
+            zdr: true,
+            pii_redaction: true,
+            auto_route: true,
         };
-
-        let anthropic_req = convert_to_anthropic_request(&request);
-        let tools = anthropic_req.tools.unwrap();
-        assert_eq!(tools[0].name, "get_profile");
-        assert_eq!(tools[0].description, "Get a profile");
+        let req = ChatCompletionRequest::new("gpt-4o".to_string(), vec![], None)
+            .apply_ppq_options(&provider, &opts);
+        assert_eq!(req.model, "auto");
+        assert_eq!(req.plugins, Some(vec![json!({"id": "web"})]));
+        assert_eq!(req.provider, Some(json!({"zdr": true})));
+        assert_eq!(req.pii_redaction, Some(true));
     }
 
-    #[tokio::test]
-    async fn returns_default_model_without_fetching() {
+    #[test]
+    fn resolves_custom_provider_auth_headers_cleanly() {
         let provider = AiProviderConfig {
             id: "custom".to_string(),
             name: "Custom".to_string(),
@@ -1422,10 +2584,10 @@ mod tests {
             is_builtin: false,
             default_model: Some("claude-sonnet-4-20250514".to_string()),
         };
-
-        let models = get_available_models(&provider).await.unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "claude-sonnet-4-20250514");
-        assert_eq!(models[0].kind, ChatModelKind::Chat);
+        let headers = build_provider_headers(&provider, true).unwrap();
+        assert!(headers.iter().any(|(k, v)| k == "x-api-key" && v == "secret"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
     }
 }

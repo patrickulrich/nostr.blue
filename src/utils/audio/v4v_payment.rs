@@ -1,10 +1,18 @@
-use crate::platform::http::http_client;
+use crate::platform::http::{
+    http_client, read_response_json_bounded, send_with_timeout, validate_outbound_url,
+};
 use crate::services::lnurl;
 use crate::stores::nwc_store;
 use crate::utils::audio::blip10::{build_blip10_json, build_custom_records, BoostMetadata};
+use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
 use crate::utils::podcast::{ValueBlock, ValueRecipient};
 use nwc::prelude::KeysendTLVRecord;
-use url::Url;
+
+/// Hard ceiling on LNURL-pay callback JSON responses (256 KiB).
+const MAX_V4V_CALLBACK_JSON_BYTES: usize = 256 * 1024;
+/// Maximum number of V4V recipients processed in a single boost or stream tick
+/// (bounds outbound NWC/LNURL fan-out from untrusted RSS `<podcast:value>` tags).
+pub const MAX_V4V_RECIPIENTS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipientSplit {
@@ -18,21 +26,21 @@ pub enum RecipientPaymentStatus {
     Pending,
     Paying,
     Success,
+    Uncertain(String),
     Failed(String),
     Skipped(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PaymentOutcome {
-    FullSuccess,
-    PartialSuccess {
-        success_count: usize,
-        attempted_count: usize,
-        failed_recipients: Vec<String>,
-    },
-    NoAttempts,
+/// Strict 3-state outcome per recipient so ambiguous timeouts are NEVER
+/// blindly retried or double-charged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipientPaymentOutcome {
+    Paid,
+    Uncertain(String),
+    Failed(String),
 }
 
+#[derive(Clone, Debug, Default)]
 pub struct BoostContext {
     pub podcast_name: Option<String>,
     pub episode_name: Option<String>,
@@ -41,47 +49,147 @@ pub struct BoostContext {
     pub feed_url: Option<String>,
     pub sender_name: Option<String>,
     pub message: Option<String>,
+    pub action: Option<String>,
+    pub timestamp_secs: Option<u64>,
 }
 
+fn distribute_proportional(
+    indices_and_splits: &[(usize, u32)],
+    budget_sats: u64,
+    total_sats: u64,
+    out_amounts: &mut [u64],
+    out_percentages: &mut [u32],
+) {
+    let total_split: u64 = indices_and_splits
+        .iter()
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
+        .unwrap_or(0);
+    if total_split == 0 || budget_sats == 0 {
+        return;
+    }
+    let mut remaining_sats = budget_sats;
+    let mut remaining_split = total_split;
+    let len = indices_and_splits.len();
+    for (pos, &(orig_idx, split_val)) in indices_and_splits.iter().enumerate() {
+        let amount = if pos == len - 1 {
+            remaining_sats
+        } else {
+            ((remaining_sats as f64) * (split_val as f64) / (remaining_split as f64))
+                .round()
+                .min(remaining_sats as f64) as u64
+        };
+        remaining_sats = remaining_sats.saturating_sub(amount);
+        remaining_split = remaining_split.saturating_sub(split_val as u64);
+        out_amounts[orig_idx] = amount;
+        out_percentages[orig_idx] = if total_sats > 0 {
+            ((amount as f64 / total_sats as f64) * 100.0).round() as u32
+        } else {
+            0
+        };
+    }
+}
+
+/// Calculate Podcasting 2.0 V4V splits.
+///
+/// Follows the Podcasting 2.0 `<podcast:value>` specification:
+/// - A single recipient always receives 100% of `total_sats`, even if its
+///   `split` is `0`.
+/// - When multiple recipients are present, `fee == Some(true)` recipients are
+///   deducted off the top as percentages of `total_sats` (capped at 100%,
+///   scaled proportionally if fee splits sum to ≥ 100% or if there are no
+///   non-fee recipients), and the remaining budget is split proportionally
+///   across non-fee recipients by their `split` shares.
 pub fn calculate_splits(value_block: &ValueBlock, total_sats: u64) -> Vec<RecipientSplit> {
     if value_block.recipients.is_empty() || total_sats == 0 {
         return Vec::new();
     }
-    let total_split: u64 = value_block
-        .recipients
+    let recipients = &value_block.recipients[..value_block.recipients.len().min(MAX_V4V_RECIPIENTS)];
+    if recipients.len() == 1 {
+        return vec![RecipientSplit {
+            recipient: recipients[0].clone(),
+            amount_sats: total_sats,
+            percentage: 100,
+        }];
+    }
+
+    let n = recipients.len();
+    let mut amounts = vec![0u64; n];
+    let mut percentages = vec![0u32; n];
+
+    let mut fee_entries: Vec<(usize, u32)> = Vec::new();
+    let mut normal_entries: Vec<(usize, u32)> = Vec::new();
+    for (idx, recipient) in recipients.iter().enumerate() {
+        if recipient.fee == Some(true) {
+            fee_entries.push((idx, recipient.split));
+        } else {
+            normal_entries.push((idx, recipient.split));
+        }
+    }
+
+    let fee_split_sum: u64 = fee_entries
         .iter()
-        .try_fold(0u64, |acc, r| acc.checked_add(r.split as u64))
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
+        .unwrap_or(u64::MAX);
+    let normal_split_sum: u64 = normal_entries
+        .iter()
+        .try_fold(0u64, |acc, &(_, s)| acc.checked_add(s as u64))
         .unwrap_or(0);
-    if total_split == 0 {
+
+    if fee_split_sum == 0 && normal_split_sum == 0 {
         return Vec::new();
     }
-    let mut splits = Vec::with_capacity(value_block.recipients.len());
-    let mut remaining_sats = total_sats;
-    let mut remaining_split = total_split;
-    let recipients_len = value_block.recipients.len();
-    for (idx, recipient) in value_block.recipients.iter().enumerate() {
-        let amount = if idx == recipients_len - 1 {
-            remaining_sats
-        } else {
-            let rem_sats = remaining_sats as f64;
-            let rem_split = remaining_split as f64;
-            let recipient_split = recipient.split as f64;
-            (rem_sats * recipient_split / rem_split).round() as u64
-        };
-        remaining_sats = remaining_sats.saturating_sub(amount);
-        remaining_split = remaining_split.saturating_sub(recipient.split as u64);
-        let percentage = if total_split > 0 {
-            (recipient.split as f64 / total_split as f64 * 100.0).round() as u32
-        } else {
-            0
-        };
-        splits.push(RecipientSplit {
-            recipient: recipient.clone(),
-            amount_sats: amount,
-            percentage,
-        });
+
+    if normal_entries.is_empty() || normal_split_sum == 0 {
+        // Only fee recipients have non-zero shares: divide entire total among them.
+        distribute_proportional(
+            &fee_entries,
+            total_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
+    } else if fee_split_sum >= 100 {
+        // Fees consume 100% of the transaction: scale proportionally among fee recipients.
+        distribute_proportional(
+            &fee_entries,
+            total_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
+    } else {
+        // Deduct fee percentages off the top of `total_sats`, then split the
+        // remaining sats proportionally among non-fee recipients.
+        let mut remaining_sats = total_sats;
+        for &(orig_idx, split_val) in &fee_entries {
+            if split_val == 0 || remaining_sats == 0 {
+                continue;
+            }
+            let fee_amount = ((total_sats as f64) * (split_val as f64) / 100.0)
+                .round()
+                .min(remaining_sats as f64) as u64;
+            remaining_sats = remaining_sats.saturating_sub(fee_amount);
+            amounts[orig_idx] = fee_amount;
+            percentages[orig_idx] = split_val;
+        }
+        distribute_proportional(
+            &normal_entries,
+            remaining_sats,
+            total_sats,
+            &mut amounts,
+            &mut percentages,
+        );
     }
-    splits
+
+    recipients
+        .iter()
+        .enumerate()
+        .map(|(idx, recipient)| RecipientSplit {
+            recipient: recipient.clone(),
+            amount_sats: amounts[idx],
+            percentage: percentages[idx],
+        })
+        .collect()
 }
 
 fn build_boost_metadata(
@@ -89,10 +197,14 @@ fn build_boost_metadata(
     total_sats: u64,
     ctx: &BoostContext,
 ) -> BoostMetadata {
+    let action: &'static str = match ctx.action.as_deref() {
+        Some("stream") => "stream",
+        _ => "boost",
+    };
     BoostMetadata {
-        action: "boost",
-        value_msat_total: total_sats * 1000,
-        value_msat: split.amount_sats * 1000,
+        action,
+        value_msat_total: total_sats.saturating_mul(1000),
+        value_msat: split.amount_sats.saturating_mul(1000),
         app_name: Some("nostr.blue".to_string()),
         app_version: None,
         sender_name: ctx.sender_name.clone(),
@@ -103,190 +215,301 @@ fn build_boost_metadata(
         episode_guid: ctx.episode_guid.clone(),
         url: ctx.feed_url.clone(),
         feed_id: None,
-        ts: None,
-        time: None,
+        ts: ctx.timestamp_secs,
+        time: ctx.timestamp_secs.map(|s| {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            let sec = s % 60;
+            format!("{h:02}:{m:02}:{sec:02}")
+        }),
         recipient_name: split.recipient.name.clone(),
     }
 }
 
 async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String, String> {
-    let info = lnurl::get_lnurl_pay_info(Some(address), None)
+    // Use standard LNURL-pay resolution (`fetch_lnurl_pay_info_simple`) rather
+    // than NIP-57 `get_lnurl_pay_info`, since Podcasting 2.0 `type="lnaddress"`
+    // endpoints do not require `allowsNostr: true`.
+    let lnurl_endpoint = lnurl::lud16_to_url(address)
+        .map_err(|e| format!("Invalid Lightning Address '{}': {}", address, e))?;
+    let info = lnurl::fetch_lnurl_pay_info_simple(&lnurl_endpoint)
         .await
         .map_err(|e| format!("LNURL resolution failed for {}: {:?}", address, e))?;
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or_else(|| format!("Amount {} sats overflows msats for {}", amount_sats, address))?;
     if amount_msats < info.min_sendable || amount_msats > info.max_sendable {
         return Err(format!(
             "Amount {} out of range for {} (min {} max {})",
             amount_sats, address, info.min_sendable / 1000, info.max_sendable / 1000
         ));
     }
-    let parsed_callback = Url::parse(&info.callback)
-        .map_err(|e| format!("Invalid callback URL for {}: {}", address, e))?;
-    // The callback comes from the podcast's LNURL metadata, i.e. remote
-    // input: never send the request to a loopback, private, CGNAT or
-    // link-local host (SSRF).
-    if !crate::utils::validation::is_public_host(&parsed_callback) {
-        return Err(format!(
-            "Unsafe LNURL callback for {}: private or local addresses are not allowed",
-            address
-        ));
-    }
-    let mut callback_url = parsed_callback;
+    // The callback comes from remote LNURL metadata: require HTTPS (or
+    // http://*.onion only when a native Tor/SOCKS5 proxy is configured),
+    // forbid embedded credentials, and reject private/local hosts (SSRF).
+    let mut callback_url = validate_outbound_url(&info.callback, true)
+        .map_err(|e| format!("Unsafe LNURL callback for {}: {}", address, e))?;
     callback_url
         .query_pairs_mut()
         .append_pair("amount", &amount_msats.to_string());
     let client = http_client()
         .map_err(|e| format!("HTTP client init failed for {}: {}", address, e))?;
-    let response = client
-        .get(callback_url.as_str())
-        .send()
-        .await
-        .map_err(|e| format!("Invoice request failed for {}: {}", address, e))?;
-    let raw_response = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response for {}: {}", address, e))?;
-    let invoice_response: serde_json::Value = serde_json::from_str(&raw_response)
-        .map_err(|e| format!("Failed to parse invoice response for {}: {}", address, e))?;
-    if let Some(error) = invoice_response.get("status").and_then(|v| v.as_str()) {
-        if error.to_uppercase() == "ERROR" {
-            let reason = invoice_response
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown error");
-            return Err(format!("Invoice error for {}: {}", address, reason));
-        }
+    let response = send_with_timeout(
+        client.get(callback_url.as_str()),
+        &format!("fetch V4V invoice for {address}"),
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Invoice request returned HTTP {} for {}",
+            response.status(),
+            address
+        ));
+    }
+    let invoice_response: serde_json::Value =
+        read_response_json_bounded(response, MAX_V4V_CALLBACK_JSON_BYTES)
+            .await
+            .map_err(|e| format!("Invalid invoice response for {}: {}", address, e))?;
+    if let Some(error) = invoice_response.get("status").and_then(|v| v.as_str())
+        && error.to_uppercase() == "ERROR"
+    {
+        let reason = invoice_response
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error");
+        return Err(format!("Invoice error for {}: {}", address, reason));
     }
     let pr = invoice_response
         .get("pr")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("No invoice in response for {}", address))?;
-    let expected_msats = amount_sats * 1000;
-    match crate::utils::bolt11::parse_bolt11_amount_msats(pr) {
-        Some(parsed) if parsed == expected_msats => Ok(pr.to_string()),
-        Some(parsed) => Err(format!(
-            "Bolt11 amount mismatch for {}: expected {} msats, got {} msats",
-            address, expected_msats, parsed
-        )),
-        None => Err(format!(
-            "Could not parse bolt11 amount for {}",
-            address
-        )),
-    }
+    let expectation = InvoiceExpectation::for_sats(amount_sats)?;
+    validate_invoice(pr, expectation)
+        .map_err(|e| format!("Invalid bolt11 invoice for {}: {}", address, e))?;
+    Ok(pr.to_string())
 }
 
-pub async fn pay_recipient_via_nwc(
+/// Pay one V4V split recipient with strict 3-state verification (`Paid`,
+/// `Uncertain`, `Failed`) using `pay_invoice_verified` or `pay_keysend_verified`.
+pub async fn pay_recipient_via_nwc_verified(
     split: &RecipientSplit,
     total_sats: u64,
     ctx: &BoostContext,
-) -> Result<(), String> {
+) -> RecipientPaymentOutcome {
     let meta = build_boost_metadata(split, total_sats, ctx);
-    match split.recipient.recipient_type.as_str() {
+    let recipient_kind = split.recipient.recipient_type.trim().to_ascii_lowercase();
+    match recipient_kind.as_str() {
         "lnaddress" => {
-            let invoice =
-                resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await?;
-            nwc_store::pay_invoice(invoice).await?;
-            log::info!(
-                "V4V payment sent: {} sats to {} (lnaddress)",
-                split.amount_sats,
-                split.recipient.address
-            );
-            Ok(())
+            let invoice = match resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await {
+                Ok(inv) => inv,
+                Err(e) => return RecipientPaymentOutcome::Failed(e),
+            };
+            match nwc_store::pay_invoice_verified(invoice).await {
+                nwc_store::NwcPayOutcome::Paid { .. } => {
+                    log::info!(
+                        "V4V payment sent: {} sats to {} (lnaddress)",
+                        split.amount_sats,
+                        split.recipient.address
+                    );
+                    RecipientPaymentOutcome::Paid
+                }
+                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                    RecipientPaymentOutcome::Uncertain(format!(
+                        "Payment to {} unconfirmed: {}",
+                        split.recipient.address, msg
+                    ))
+                }
+                nwc_store::NwcPayOutcome::Failed(e) => RecipientPaymentOutcome::Failed(e),
+            }
         }
         "node" => {
+            let node_pubkey = split.recipient.address.trim();
+            if node_pubkey.len() != 66
+                || (!node_pubkey.starts_with("02") && !node_pubkey.starts_with("03"))
+                || !node_pubkey.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return RecipientPaymentOutcome::Failed(format!(
+                    "Invalid Lightning node public key for keysend: expected 66-char compressed hex pubkey, got '{}'",
+                    node_pubkey
+                ));
+            }
             let blip_json = build_blip10_json(&meta);
             let custom_records = build_custom_records(
                 &blip_json,
                 split.recipient.custom_key.as_deref(),
                 split.recipient.custom_value.as_deref(),
             );
+            // NIP-47 `pay_keysend` requires hex-encoded TLV record values.
             let tlv_records: Vec<KeysendTLVRecord> = custom_records
                 .into_iter()
                 .map(|r| KeysendTLVRecord {
                     tlv_type: r.tlv_type,
-                    value: r.value,
+                    value: hex::encode(r.value.as_bytes()),
                 })
                 .collect();
-            let amount_msats = split.amount_sats * 1000;
-            nwc_store::pay_keysend(
-                split.recipient.address.clone(),
+            let Some(amount_msats) = split.amount_sats.checked_mul(1000) else {
+                return RecipientPaymentOutcome::Failed(format!(
+                    "V4V keysend amount {} sats overflows msats for {}",
+                    split.amount_sats, node_pubkey
+                ));
+            };
+            match nwc_store::pay_keysend_verified(
+                node_pubkey.to_string(),
                 amount_msats,
                 tlv_records,
             )
-            .await?;
-            log::info!(
-                "V4V keysend sent: {} sats to {} (node)",
-                split.amount_sats,
-                split.recipient.address
-            );
-            Ok(())
-        }
-        _ => Err(format!(
-            "Unknown recipient type: {}",
-            split.recipient.recipient_type
-        )),
-    }
-}
-
-#[allow(dead_code)]
-pub async fn generate_recipient_invoice(split: &RecipientSplit) -> Result<String, String> {
-    match split.recipient.recipient_type.as_str() {
-        "lnaddress" => resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await,
-        "node" => Err(format!(
-            "Keysend to node {} requires a wallet connection (NWC)",
-            split.recipient.address
-        )),
-        _ => Err(format!(
-            "Unknown recipient type: {}",
-            split.recipient.recipient_type
-        )),
-    }
-}
-
-pub async fn execute_v4v_boost(
-    value_block: &ValueBlock,
-    total_sats: u64,
-    ctx: &BoostContext,
-) -> Result<PaymentOutcome, String> {
-    if value_block.recipients.is_empty() {
-        return Err("No recipients configured".to_string());
-    }
-    let splits = calculate_splits(value_block, total_sats);
-    if splits.is_empty() {
-        return Err("No valid splits calculated".to_string());
-    }
-    let mut success_count = 0;
-    let mut attempted_count = 0;
-    let mut failed_recipients = Vec::new();
-    for split in &splits {
-        if split.amount_sats == 0 {
-            continue;
-        }
-        attempted_count += 1;
-        match pay_recipient_via_nwc(split, total_sats, ctx).await {
-            Ok(()) => success_count += 1,
-            Err(e) => {
-                log::error!(
-                    "V4V payment failed for {} ({}): {}",
-                    split.recipient.address,
-                    split.recipient.recipient_type,
-                    e
-                );
-                failed_recipients.push(split.recipient.address.clone());
+            .await
+            {
+                nwc_store::NwcPayOutcome::Paid { .. } => {
+                    log::info!(
+                        "V4V keysend sent: {} sats to {} (node)",
+                        split.amount_sats,
+                        node_pubkey
+                    );
+                    RecipientPaymentOutcome::Paid
+                }
+                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                    RecipientPaymentOutcome::Uncertain(msg)
+                }
+                nwc_store::NwcPayOutcome::Failed(e) => RecipientPaymentOutcome::Failed(e),
             }
         }
+        _ => RecipientPaymentOutcome::Failed(format!(
+            "Unknown recipient type: {}",
+            split.recipient.recipient_type
+        )),
     }
-    if attempted_count == 0 {
-        Ok(PaymentOutcome::NoAttempts)
-    } else if success_count == 0 {
-        Err("All payment attempts failed".to_string())
-    } else if success_count < attempted_count {
-        Ok(PaymentOutcome::PartialSuccess {
-            success_count,
-            attempted_count,
-            failed_recipients,
-        })
+}
+
+/// Publish a public NIP-73 Kind-1 boostagram note when the user opts in after
+/// a confirmed V4V boost.
+pub async fn publish_nip73_boostagram(
+    track: &crate::stores::music_player::MusicTrack,
+    amount_sats: u64,
+    comment: &str,
+) -> Result<String, String> {
+    use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+    if !crate::stores::nostr_client::has_signer() {
+        return Err("Sign in to publish a boostagram note".to_string());
+    }
+    let mut tags: Vec<Tag> = vec![
+        Tag::hashtag("boostagram"),
+        Tag::custom("amount", [format!("{}", amount_sats.saturating_mul(1000))]),
+    ];
+    match &track.source {
+        crate::stores::nostr_music::TrackSource::RssPodcast {
+            episode_guid,
+            feed_url,
+            ..
+        } => {
+            if !episode_guid.is_empty() {
+                tags.push(Tag::custom("i", [format!("podcast:item:guid:{episode_guid}")]));
+                tags.push(Tag::custom("k", ["podcast:item:guid"]));
+            }
+            if !feed_url.is_empty() {
+                tags.push(Tag::custom("r", [feed_url.clone()]));
+            }
+        }
+        crate::stores::nostr_music::TrackSource::RssMusic {
+            episode_id,
+            feed_url,
+            ..
+        } => {
+            tags.push(Tag::custom("i", [format!("podcast:item:{episode_id}")]));
+            tags.push(Tag::custom("k", ["podcast:item"]));
+            if !feed_url.is_empty() {
+                tags.push(Tag::custom("r", [feed_url.clone()]));
+            }
+        }
+        _ => {}
+    }
+
+    let body = if comment.trim().is_empty() {
+        format!(
+            "Boosted {} sats to \"{}\" by {} #boostagram",
+            amount_sats, track.title, track.artist
+        )
     } else {
-        Ok(PaymentOutcome::FullSuccess)
+        format!(
+            "{}\n\n— Boosted {} sats to \"{}\" by {} #boostagram",
+            comment.trim(),
+            amount_sats,
+            track.title,
+            track.artist
+        )
+    };
+    let builder = EventBuilder::new(Kind::TextNote, body).tags(tags);
+    let ev = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("boostagram".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to publish boostagram: {e}"))?;
+    Ok(ev.id.to_hex())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipient(name: &str, split: u32, fee: Option<bool>) -> ValueRecipient {
+        ValueRecipient {
+            name: Some(name.to_string()),
+            recipient_type: "node".to_string(),
+            address: format!("02{name}"),
+            split,
+            custom_key: None,
+            custom_value: None,
+            fee,
+        }
+    }
+
+    #[test]
+    fn single_recipient_receives_100_percent_even_with_zero_split() {
+        let block = ValueBlock {
+            recipients: vec![recipient("Host", 0, None)],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 500);
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].amount_sats, 500);
+        assert_eq!(splits[0].percentage, 100);
+    }
+
+    #[test]
+    fn fee_recipients_are_deducted_off_the_top_before_normal_splits() {
+        let block = ValueBlock {
+            recipients: vec![
+                recipient("Host", 50, None),
+                recipient("Co-Host", 50, None),
+                recipient("AppFee", 1, Some(true)),
+            ],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 1_000);
+        assert_eq!(splits.len(), 3);
+        assert_eq!(splits[0].amount_sats, 495);
+        assert_eq!(splits[1].amount_sats, 495);
+        assert_eq!(splits[2].amount_sats, 10);
+        assert_eq!(splits[2].percentage, 1);
+        let sum: u64 = splits.iter().map(|s| s.amount_sats).sum();
+        assert_eq!(sum, 1_000);
+    }
+
+    #[test]
+    fn excessive_fee_splits_cap_at_total_sats() {
+        let block = ValueBlock {
+            recipients: vec![
+                recipient("Host", 100, None),
+                recipient("FeeA", 60, Some(true)),
+                recipient("FeeB", 60, Some(true)),
+            ],
+            ..Default::default()
+        };
+        let splits = calculate_splits(&block, 1_000);
+        assert_eq!(splits[0].amount_sats, 0);
+        assert_eq!(splits[1].amount_sats + splits[2].amount_sats, 1_000);
     }
 }

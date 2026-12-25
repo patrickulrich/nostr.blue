@@ -1,6 +1,6 @@
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::list_encryption::get_all_list_members_with_status;
-use crate::utils::list_kinds::{get_p_tag_count, LIST_KINDS, NAMED_PEOPLE};
+use crate::utils::list_kinds::{get_p_tag_count, ALL_LIST_KINDS, INTEREST_LIST, NAMED_PEOPLE};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind, PublicKey};
 /// User list data structure
@@ -23,12 +23,19 @@ pub struct UserList {
 impl UserList {
     /// Create a UserList from a Nostr event
     pub fn from_event(event: Event) -> Option<Self> {
-        let identifier = event
+        let kind_u16 = event.kind.as_u16();
+        let identifier = match event
             .tags
             .iter()
             .find(|tag| tag.kind() == "d")
             .and_then(|tag| tag.content())
-            .map(|s| s.to_string())?;
+            .map(|s| s.to_string())
+        {
+            Some(d) => d,
+            // Replaceable kind-10015 Interest Lists do not require a `d` tag.
+            None if kind_u16 == INTEREST_LIST => String::new(),
+            None => return None,
+        };
         let name = event
             .tags
             .iter()
@@ -43,7 +50,15 @@ impl UserList {
                     .and_then(|tag| tag.content())
                     .map(|s| s.to_string())
             })
-            .or_else(|| Some(identifier.clone()))
+            .or_else(|| {
+                if !identifier.is_empty() {
+                    Some(identifier.clone())
+                } else if kind_u16 == INTEREST_LIST {
+                    Some("My Interests".to_string())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| "Untitled List".to_string());
         let description = event
             .tags
@@ -149,7 +164,7 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
     log::info!("Fetching lists for {}", pubkey_str);
     let filter = Filter::new()
         .author(pubkey)
-        .kinds(LIST_KINDS.iter().map(|&k| Kind::from(k)));
+        .kinds(ALL_LIST_KINDS.iter().map(|&k| Kind::from(k)));
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
@@ -157,10 +172,23 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
     )
     .await
     .map_err(|e| format!("Failed to fetch events: {}", e))?;
-    let mut lists: Vec<UserList> = events
-        .into_iter()
-        .filter_map(UserList::from_event)
-        .collect();
+    // Deduplicate replaceable & addressable lists by (kind, identifier), keeping newest.
+    let mut newest_by_key: std::collections::HashMap<(u16, String), UserList> =
+        std::collections::HashMap::new();
+    for list in events.into_iter().filter_map(UserList::from_event) {
+        let key = (list.kind, list.identifier.clone());
+        newest_by_key
+            .entry(key)
+            .and_modify(|existing| {
+                if list.created_at > existing.created_at
+                    || (list.created_at == existing.created_at && list.id < existing.id)
+                {
+                    *existing = list.clone();
+                }
+            })
+            .or_insert(list);
+    }
+    let mut lists: Vec<UserList> = newest_by_key.into_values().collect();
     for list in &mut lists {
         if list.kind == NAMED_PEOPLE && !list.has_private_content {
             list.total_member_count = Some(get_p_tag_count(&list.tags));
@@ -200,29 +228,4 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
     lists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     log::info!("Fetched {} lists", lists.len());
     Ok(lists)
-}
-/// Delete a list by publishing a deletion event (kind 5)
-pub async fn delete_list(event: &Event) -> Result<(), String> {
-    use nostr::prelude::{EventBuilder, Kind, Tag};
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    if !auth_store::is_authenticated() {
-        return Err("Must be logged in to delete lists".to_string());
-    }
-    log::info!("Deleting list: {}", event.id);
-    let tags = vec![
-        Tag::event(event.id),
-        Tag::custom("k", vec![event.kind.as_u16().to_string()]),
-    ];
-    let builder = EventBuilder::new(Kind::EventDeletion, "Deleted list").tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    Ok(())
 }

@@ -105,17 +105,21 @@ fn peer_reputation_snapshot(peer: &mostro_core::prelude::Peer) -> Option<(String
             );
             None
         })?;
-    let rounded = info.rating.round().clamp(1.0, 5.0) as u8;
-    Some((
-        hex,
-        Rating::new(
-            info.reviews.max(0) as u64,
-            info.rating,
-            rounded,
-            rounded,
-            rounded,
-        ),
-    ))
+    let reviews = info.reviews.max(0) as u64;
+    let rounded = if reviews == 0 || !info.rating.is_finite() || info.rating <= 0.0 {
+        0
+    } else {
+        info.rating.round().clamp(1.0, 5.0) as u8
+    };
+    let mut rating = Rating::new(
+        reviews,
+        if reviews == 0 { 0.0 } else { info.rating },
+        rounded,
+        rounded,
+        rounded,
+    );
+    rating.since = info.since;
+    Some((hex, rating))
 }
 
 /// Build a subscription filter for a single user's rating event.
@@ -131,7 +135,7 @@ pub fn rating_filter(author: PublicKey, user_pubkey_hex: &str) -> nostr::filter:
 }
 
 /// Build a batch subscription filter for multiple users' ratings.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn rating_filter_batch(
     author: PublicKey,
     user_pubkeys_hex: &[String],
@@ -154,36 +158,50 @@ pub fn rating_filter_batch(
 /// with a real `lru::LruCache` that tracks access order properly.
 const MAX_CACHE: usize = 500;
 
-/// Global reactive cache: hex master pubkey → Rating.
-///
-/// Read with `RATINGS.read().peek(&hex)` (immutable, doesn't touch LRU
-/// order) or `get_rating(&hex)` (helper that does the same). For
-/// iteration, use `RATINGS.read().iter()`.
-pub static RATINGS: GlobalSignal<lru::LruCache<String, Rating>> =
-    Signal::global(|| lru::LruCache::new(std::num::NonZeroUsize::new(MAX_CACHE).unwrap()));
+/// Newtype around `mostro_core::Rating` adding `PartialEq` so `RATINGS`
+/// can live in an O(1) per-pubkey [`GlobalEntityStore`].
+#[derive(Clone, Debug)]
+pub struct CachedRating(pub Rating);
 
-/// Insert a rating into the cache. `LruCache::put` handles automatic
-/// LRU eviction when the capacity is exceeded — no manual eviction
-/// logic needed (unlike the previous HashMap implementation).
-pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
-    RATINGS.write().put(pubkey_hex, rating);
+impl PartialEq for CachedRating {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_reviews == other.0.total_reviews
+            && self.0.total_rating.to_bits() == other.0.total_rating.to_bits()
+            && self.0.last_rating == other.0.last_rating
+            && self.0.max_rate == other.0.max_rate
+            && self.0.min_rate == other.0.min_rate
+            && self.0.since == other.0.since
+    }
 }
 
-/// Get a cached rating by hex pubkey. Uses `peek` (immutable borrow)
-/// so reading a rating doesn't affect its LRU position — important
-/// because `RATINGS()` clones the entire cache for reactive reads,
-/// and mutating LRU order on every clone would be incorrect.
-#[allow(dead_code)]
-pub fn get_rating(pubkey_hex: &str) -> Option<Rating> {
-    RATINGS.read().peek(pubkey_hex).cloned()
+/// Global O(1) per-pubkey reactive cache: hex master pubkey → Rating.
+pub static RATINGS: crate::stores::entity_store::GlobalEntityStore<String, CachedRating> =
+    Global::new(|| crate::stores::entity_store::EntityMap::new(MAX_CACHE));
+
+/// O(1) per-pubkey reactive read for UI components.
+pub fn get_rating_tracked(pubkey_hex: &str) -> Option<Rating> {
+    use crate::stores::entity_store::EntityStoreExt;
+    RATINGS.resolve().get_tracked(pubkey_hex).map(|c| c.0)
+}
+
+/// Insert a rating into the cache (dirties only `pubkey_hex`).
+pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        RATINGS.resolve().insert_entry(pubkey_hex, CachedRating(rating));
+    }
 }
 
 /// Clear the ratings cache (e.g., on logout).
 pub fn clear_ratings() {
-    RATINGS.write().clear();
+    use crate::stores::entity_store::EntityStoreExt;
+    if dioxus_core::Runtime::try_current().is_some() {
+        RATINGS.resolve().clear_entries();
+    }
 }
 
 /// Format a rating as a star string (e.g., "★★★☆☆" for 3.0).
+#[cfg(test)]
 pub fn format_stars(rating: f64) -> String {
     let rounded = rating.round() as u8;
     let stars: String = (1..=5)
@@ -221,6 +239,7 @@ mod tests {
             rating: 4.6,
             reviews: 21,
             operating_days: 90,
+            since: None,
         };
         let peer = mostro_core::prelude::Peer::new(pk.to_hex(), Some(info));
         let (hex, rating) = peer_reputation_snapshot(&peer).expect("snapshot");
@@ -235,6 +254,7 @@ mod tests {
                 rating: 3.0,
                 reviews: 1,
                 operating_days: 1,
+                since: None,
             },
         ));
         assert!(peer_reputation_snapshot(&junk).is_none());

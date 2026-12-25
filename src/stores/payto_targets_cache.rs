@@ -76,8 +76,11 @@ pub struct CacheEntry {
     fetched_at: u64,
 }
 
-pub static PAYTO_TARGETS_CACHE: GlobalSignal<LruCache<String, CacheEntry>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(500).unwrap()));
+pub static PAYTO_TARGETS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, CacheEntry>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(500).unwrap()))
+});
 
 /// Bumped on every cache insert (LruCache mutation alone is not reactive).
 pub static PAYTO_TARGETS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
@@ -123,7 +126,7 @@ impl Drop for InFlightGuard {
 /// Cached targets for a hex pubkey, if fresh enough to display without a
 /// refetch.
 pub fn cached_targets(pubkey_hex: &str) -> Option<Vec<PayToTarget>> {
-    let cache = PAYTO_TARGETS_CACHE.read();
+    let cache = PAYTO_TARGETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .peek(pubkey_hex)
         .filter(|entry| {
@@ -135,7 +138,7 @@ pub fn cached_targets(pubkey_hex: &str) -> Option<Vec<PayToTarget>> {
 /// Read the last-known targets regardless of freshness (for instant paint
 /// while a refresh is in flight).
 pub fn peek_targets(pubkey_hex: &str) -> Option<Vec<PayToTarget>> {
-    let cache = PAYTO_TARGETS_CACHE.read();
+    let cache = PAYTO_TARGETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.peek(pubkey_hex).map(|entry| entry.targets.clone())
 }
 
@@ -190,7 +193,7 @@ pub async fn store_targets(pubkey_hex: String, targets: Vec<PayToTarget>) {
 
 async fn insert(pubkey_hex: String, targets: Vec<PayToTarget>) {
     {
-        let mut cache = PAYTO_TARGETS_CACHE.write();
+        let mut cache = PAYTO_TARGETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.put(
             pubkey_hex,
             CacheEntry {

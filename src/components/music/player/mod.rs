@@ -1,9 +1,15 @@
+pub mod audio_controls_sheet;
+pub mod clip_maker_sheet;
 pub mod expanded_seek_bar;
 pub mod player_bar;
 pub mod player_expanded;
 pub mod player_floating;
+pub mod queue_drawer;
+pub mod sleep_timer_sheet;
 
-use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MUSIC_PLAYER, PlayerViewMode};
+use crate::stores::music_player::{
+    self, ActivePlayerSheet, MusicPlayerStateStoreExt, PlayerViewMode, MUSIC_PLAYER,
+};
 #[cfg(not(feature = "mobile_platform"))]
 use crate::utils::radio::NowPlaying;
 use dioxus::prelude::*;
@@ -21,12 +27,18 @@ pub use player_expanded::PlayerExpanded;
 pub use player_floating::PlayerFloating;
 
 pub fn format_time(seconds: f64) -> String {
-    if seconds.is_nan() {
+    if !seconds.is_finite() || seconds < 0.0 {
         return "0:00".to_string();
     }
-    let mins = (seconds / 60.0).floor() as u32;
-    let secs = (seconds % 60.0).floor() as u32;
-    format!("{}:{:02}", mins, secs)
+    let total_secs = seconds.floor() as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{}:{:02}:{:02}", hours, mins, secs)
+    } else {
+        format!("{}:{:02}", mins, secs)
+    }
 }
 
 #[cfg(not(feature = "mobile_platform"))]
@@ -46,28 +58,7 @@ pub(crate) fn parse_audio_bind_result(val: serde_json::Value) -> String {
 
 #[cfg(not(feature = "mobile_platform"))]
 pub(crate) async fn ensure_audio_hls_manager() -> Result<(), String> {
-    let check = document::eval("return typeof window.hlsManager !== 'undefined'")
-        .await
-        .map_err(|e| format!("Failed to check HLS manager: {:?}", e))?;
-    let loaded = check.as_bool().unwrap_or(false);
-    if loaded {
-        return Ok(());
-    }
-    log::info!("[Audio] Injecting HLS manager into WebView");
-    let hls_js = include_str!("../../../../public/hls-manager.js");
-    document::eval(hls_js)
-        .await
-        .map_err(|e| format!("Failed to inject HLS manager: {:?}", e))?;
-    for _ in 0..10 {
-        let check = document::eval("return typeof window.hlsManager !== 'undefined'")
-            .await
-            .map_err(|e| format!("Failed to confirm HLS manager: {:?}", e))?;
-        if check.as_bool().unwrap_or(false) {
-            return Ok(());
-        }
-        crate::platform::timer::sleep_ms(25).await;
-    }
-    Err("HLS manager did not become available".to_string())
+    crate::utils::audio::hls::ensure_hls_manager().await
 }
 
 /// Whether the MPRIS/media-session position poller should publish on this
@@ -119,17 +110,385 @@ pub fn PersistentMusicPlayer() -> Element {
         use_future(move || async move {
             let mut last_flushed_gen = 0u64;
             loop {
-                let gen = music_player::queue_save_gen();
-                if gen != last_flushed_gen {
+                let generation = music_player::queue_save_gen();
+                if generation != last_flushed_gen {
                     crate::platform::timer::sleep_ms(1200).await;
                     let latest = music_player::queue_save_gen();
-                    if latest == gen {
+                    if latest == generation {
                         music_player::persist_queue_snapshot();
-                        last_flushed_gen = gen;
+                        last_flushed_gen = generation;
                     }
                 } else {
                     crate::platform::timer::sleep_ms(250).await;
                 }
+            }
+        });
+    }
+
+    // Opt-in audible-gated V4V Streaming Sats heartbeat (peeks only — zero root subscriptions).
+    {
+        use_future(move || async move {
+            let mut last_track_id: Option<String> = None;
+            let mut last_pos_f64: f64 = 0.0;
+            loop {
+                crate::platform::timer::sleep_ms(15_000).await;
+                let snapshot = {
+                    let s = MUSIC_PLAYER.peek();
+                    s.current_track.clone().map(|track| {
+                        (
+                            track,
+                            s.is_playing,
+                            s.is_buffering,
+                            s.is_muted,
+                            s.volume,
+                            s.playback_error.is_some(),
+                            s.current_time.max(0.0),
+                        )
+                    })
+                };
+                if let Some((
+                    track,
+                    is_playing,
+                    is_buffering,
+                    is_muted,
+                    volume,
+                    has_error,
+                    pos_f64,
+                )) = snapshot
+                {
+                    let same_track = last_track_id.as_deref() == Some(track.id.as_str());
+                    let has_progressed = same_track && pos_f64 > last_pos_f64 + 0.5;
+                    last_track_id = Some(track.id.clone());
+                    last_pos_f64 = pos_f64;
+                    if track.value_block.is_some() {
+                        crate::stores::audio::v4v_stream::tick_audible_stream(
+                            &track,
+                            15,
+                            is_playing,
+                            is_buffering,
+                            has_progressed,
+                            is_muted,
+                            volume,
+                            has_error,
+                            pos_f64.floor() as u64,
+                        )
+                        .await;
+                    }
+                } else {
+                    last_track_id = None;
+                    last_pos_f64 = 0.0;
+                }
+            }
+        });
+    }
+
+    // 1-second sleep timer & 30-second live stream stalled-start detector (peeks only).
+    {
+        use_future(move || async move {
+            let mut live_stall_track_id: Option<String> = None;
+            let mut live_stall_secs: u32 = 0;
+            loop {
+                crate::platform::timer::sleep_ms(1000).await;
+                music_player::tick_sleep_timer();
+
+                let live_snap = {
+                    let s = MUSIC_PLAYER.peek();
+                    s.current_track.as_ref().and_then(|t| {
+                        t.is_live_stream.then(|| {
+                            (
+                                t.id.clone(),
+                                s.is_playing,
+                                s.is_buffering,
+                                s.current_time,
+                                s.playback_error.is_some(),
+                            )
+                        })
+                    })
+                };
+                if let Some((id, is_playing, is_buffering, cur_time, has_err)) = live_snap {
+                    if is_playing && !has_err && (is_buffering || cur_time <= 0.1) {
+                        if live_stall_track_id.as_deref() == Some(id.as_str()) {
+                            live_stall_secs = live_stall_secs.saturating_add(1);
+                        } else {
+                            live_stall_track_id = Some(id);
+                            live_stall_secs = 1;
+                        }
+                        if live_stall_secs == 30 {
+                            #[cfg(feature = "mobile_platform")]
+                            let switched = music_player::try_next_stream_mobile();
+                            #[cfg(not(feature = "mobile_platform"))]
+                            let switched = music_player::try_next_stream();
+                            if !switched {
+                                music_player::set_playback_error(Some(
+                                    "Stream stalled — tap Go Live to reconnect".to_string(),
+                                ));
+                            }
+                            live_stall_secs = 0;
+                        }
+                    } else {
+                        live_stall_secs = 0;
+                    }
+                } else {
+                    live_stall_track_id = None;
+                    live_stall_secs = 0;
+                }
+            }
+        });
+    }
+
+    // Automatic podcast JSON chapters loader -> populates unified `MUSIC_PLAYER.active_markers`.
+    #[cfg(feature = "podcasts")]
+    {
+        let chapters_key = store.current_track().cloned().and_then(|t| {
+            t.chapters_url.map(|u| (t.id, u))
+        });
+        let chapters_guard = use_stale_guard();
+        use_effect(use_reactive((&chapters_key,), move |(key_opt,)| {
+            let Some((track_id, url)) = key_opt else {
+                return;
+            };
+            let stamp = chapters_guard.bump();
+            spawn(async move {
+                // Try offline SQLite chapters bundle first on native builds.
+                #[cfg(feature = "native")]
+                let offline_json: Option<String> =
+                    crate::stores::downloads::db::get_offline_bundle(&track_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|b| b.chapters_json);
+                #[cfg(not(feature = "native"))]
+                let offline_json: Option<String> = None;
+
+                let parsed = if let Some(json_str) = offline_json {
+                    serde_json::from_str::<nostrblue_protocol::audio::podcast::ChaptersFile>(&json_str).ok()
+                } else {
+                    match crate::services::podcast_rss::fetch_chapters(&url).await {
+                        Ok(file) => Some(file),
+                        Err(_) => crate::services::podcast_index::fetch_chapters_proxied(&url)
+                            .await
+                            .ok(),
+                    }
+                };
+                if chapters_guard.is_stale(stamp) {
+                    return;
+                }
+                if let Some(chapters_file) = parsed {
+                    let markers: Vec<music_player::PlayerMarker> = chapters_file
+                        .chapters
+                        .into_iter()
+                        .filter(|c| !c.toc.is_some_and(|v| !v))
+                        .map(|c| music_player::PlayerMarker {
+                            start_time: c.start_time,
+                            title: c.title.unwrap_or_else(|| format_time(c.start_time)),
+                            img: c.img,
+                            url: c.url,
+                            is_verse: false,
+                        })
+                        .collect();
+                    if !markers.is_empty() {
+                        music_player::set_active_markers(track_id, markers);
+                    }
+                }
+            });
+        }));
+    }
+
+    // Web/Desktop CORS-safe Voice Boost (`DynamicsCompressorNode` on local/same-origin/blob audio).
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        let voice_boost_active = use_memo(move || {
+            let store = MUSIC_PLAYER.resolve();
+            let enabled = *store.voice_boost().read();
+            let supports = store
+                .current_track()
+                .cloned()
+                .is_some_and(|t| t.capabilities().supports_voice_boost);
+            enabled && supports
+        });
+        use_effect(move || {
+            let active = *voice_boost_active.read();
+            let audio_id_json = serde_json::to_string(&audio_id)
+                .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
+            let active_lit = if active { "true" } else { "false" };
+            spawn(async move {
+                let script = format!(
+                    r#"
+                    (function() {{
+                        const audio = document.getElementById({audio_id});
+                        if (!audio) return;
+                        const src = audio.currentSrc || audio.src || '';
+                        const isSafeOrigin = src.startsWith('blob:') || src.startsWith('http://127.0.0.1') || src.startsWith(window.location.origin);
+                        if (!isSafeOrigin) return;
+                        try {{
+                            if (!audio._nbVoiceBoost && {active}) {{
+                                const Ctx = window.AudioContext || window.webkitAudioContext;
+                                if (!Ctx) return;
+                                const ctx = new Ctx();
+                                const source = ctx.createMediaElementSource(audio);
+                                const comp = ctx.createDynamicsCompressor();
+                                source.connect(comp);
+                                comp.connect(ctx.destination);
+                                audio._nbVoiceBoost = {{ ctx, comp }};
+                            }}
+                            if (audio._nbVoiceBoost) {{
+                                const {{ ctx, comp }} = audio._nbVoiceBoost;
+                                if (ctx.state === 'suspended') ctx.resume().catch(() => {{}});
+                                if ({active}) {{
+                                    comp.threshold.value = -24;
+                                    comp.knee.value = 18;
+                                    comp.ratio.value = 4;
+                                    comp.attack.value = 0.005;
+                                    comp.release.value = 0.15;
+                                }} else {{
+                                    comp.threshold.value = 0;
+                                    comp.knee.value = 0;
+                                    comp.ratio.value = 1;
+                                }}
+                            }}
+                        }} catch (_) {{}}
+                    }})();
+                    "#,
+                    audio_id = audio_id_json,
+                    active = active_lit,
+                );
+                let _ = document::eval(&script).await;
+            });
+        });
+    }
+
+    // Web/Desktop profile-scoped keyboard shortcuts (ignored inside editable inputs).
+    // Push-based `document::eval` loop (zero polling): JS pushes recognized key
+    // commands via `dioxus.send(cmd)` and exits cleanly when `use_drop` sends `"stop"`,
+    // releasing both Web `globalThis.__channels` and Desktop `Slab` entries.
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        type KeyEvalSlot = std::rc::Rc<std::cell::RefCell<Option<document::Eval>>>;
+        let key_eval_slot: KeyEvalSlot =
+            use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let key_eval_for_future = key_eval_slot.clone();
+        let key_eval_for_effect = key_eval_slot.clone();
+        let key_eval_for_drop = key_eval_slot;
+
+        use_future(move || {
+            let slot = key_eval_for_future.clone();
+            async move {
+                let eval = document::eval(
+                    r#"
+                    (async function() {
+                        let active = false;
+                        const handler = function(e) {
+                            if (!active) return;
+                            if (e.ctrlKey || e.metaKey || e.altKey) return;
+                            const t = e.target;
+                            if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+                            const k = e.key;
+                            let cmd = null;
+                            if (k === ' ') cmd = 'space';
+                            else if (k === 'j' || k === 'J') cmd = 'back';
+                            else if (k === 'l' || k === 'L') cmd = 'fwd';
+                            else if (k === 'ArrowLeft') cmd = e.shiftKey ? 'prev' : 'back';
+                            else if (k === 'ArrowRight') cmd = e.shiftKey ? 'next' : 'fwd';
+                            else if (k === '[') cmd = 'slower';
+                            else if (k === ']') cmd = 'faster';
+                            else if (k === 'm' || k === 'M') cmd = 'mute';
+                            else if (k === 'b' || k === 'B') cmd = 'boost';
+                            if (cmd) {
+                                if (cmd === 'space') e.preventDefault();
+                                dioxus.send(cmd);
+                            }
+                        };
+                        window.addEventListener('keydown', handler, { passive: false });
+                        try {
+                            while (true) {
+                                const msg = await dioxus.recv();
+                                if (msg === 'stop') break;
+                                active = !!msg;
+                            }
+                        } finally {
+                            window.removeEventListener('keydown', handler);
+                        }
+                    })();
+                    "#,
+                );
+                let initial_active =
+                    MUSIC_PLAYER.peek().is_visible && MUSIC_PLAYER.peek().current_track.is_some();
+                let _ = eval.send(initial_active);
+                *slot.borrow_mut() = Some(eval);
+
+                loop {
+                    let next_cmd = {
+                        let mut eval_opt = *slot.borrow();
+                        let Some(ref mut handle) = eval_opt else {
+                            break;
+                        };
+                        handle.recv::<String>().await
+                    };
+                    let Ok(cmd) = next_cmd else {
+                        break;
+                    };
+                    let track_opt = MUSIC_PLAYER.peek().current_track.clone();
+                    let Some(track) = track_opt else { continue };
+                    let caps = track.capabilities();
+                    match cmd.as_str() {
+                        "space" => music_player::toggle_play(),
+                        "back" => {
+                            if caps.supports_skip_buttons {
+                                music_player::skip_backward(caps.skip_back_secs);
+                            } else if caps.supports_seek {
+                                music_player::skip_backward(10.0);
+                            }
+                        }
+                        "fwd" => {
+                            if caps.supports_skip_buttons {
+                                music_player::skip_forward(caps.skip_forward_secs);
+                            } else if caps.supports_seek {
+                                music_player::skip_forward(10.0);
+                            }
+                        }
+                        "prev" => {
+                            if !MUSIC_PLAYER.peek().active_markers.is_empty() {
+                                music_player::jump_prev_marker();
+                            } else {
+                                music_player::previous_track();
+                            }
+                        }
+                        "next" => {
+                            if !MUSIC_PLAYER.peek().active_markers.is_empty() {
+                                music_player::jump_next_marker();
+                            } else {
+                                music_player::next_track();
+                            }
+                        }
+                        "slower" if caps.supports_variable_speed => {
+                            let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
+                            music_player::set_playback_speed((cur - 0.25).clamp(0.5, 3.0));
+                        }
+                        "faster" if caps.supports_variable_speed => {
+                            let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
+                            music_player::set_playback_speed((cur + 0.25).clamp(0.5, 3.0));
+                        }
+                        "mute" => music_player::toggle_mute(),
+                        "boost" if caps.supports_monetization => music_player::show_zap_dialog(),
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        use_effect(move || {
+            let active = {
+                let s = MUSIC_PLAYER.read();
+                s.is_visible && s.current_track.is_some()
+            };
+            if let Some(eval) = *key_eval_for_effect.borrow() {
+                let _ = eval.send(active);
+            }
+        });
+
+        use_drop(move || {
+            if let Some(eval) = key_eval_for_drop.borrow_mut().take() {
+                let _ = eval.send("stop");
             }
         });
     }
@@ -184,9 +543,14 @@ pub fn PersistentMusicPlayer() -> Element {
                 let pos = *store.current_time().peek();
                 let dur = *store.duration().peek();
                 let is_playing = *store.is_playing().peek();
+                let rate = {
+                    let cur = store.current_track().peek().clone();
+                    let speed = *store.playback_speed().peek();
+                    music_player::effective_playback_speed(cur.as_ref(), speed)
+                };
                 if should_publish_position(is_playing, was_playing, pos, dur, published) {
                     crate::platform::mpris::update_position(pos);
-                    crate::platform::media_session::set_position_state(dur, pos, 1.0).await;
+                    crate::platform::media_session::set_position_state(dur, pos, rate).await;
                     published = (pos, dur);
                 }
                 was_playing = is_playing;
@@ -210,13 +574,25 @@ pub fn PersistentMusicPlayer() -> Element {
     {
         let current_track_for_bind = store.current_track().cloned();
         let is_playing_for_bind = store.is_playing().cloned();
+        let is_visible_for_bind = store.is_visible().cloned();
+        let replay_seq_for_bind = store.replay_seq().cloned();
+        let mut last_replay_seq = use_signal(|| replay_seq_for_bind);
         use_effect(use_reactive(
-            (&current_track_for_bind, &is_playing_for_bind),
-            move |(current_track, is_playing)| {
+            (
+                &current_track_for_bind,
+                &is_playing_for_bind,
+                &is_visible_for_bind,
+                &replay_seq_for_bind,
+            ),
+            move |(current_track, is_playing, is_visible, replay_seq)| {
+            let force_replay = replay_seq != *last_replay_seq.peek();
+            if force_replay {
+                last_replay_seq.set(replay_seq);
+            }
             native_source_bound.set(false);
             let bind_token = native_bind_token.bump();
 
-            let Some(track) = current_track.as_ref() else {
+            let Some(track) = (if is_visible { current_track.as_ref() } else { None }) else {
                 spawn(async move {
                     let audio_id_json = serde_json::to_string(&"global-music-player-audio")
                         .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
@@ -224,16 +600,20 @@ pub fn PersistentMusicPlayer() -> Element {
                         r#"
                         (function() {{
                             let audio = document.getElementById({audio_id});
+                            if (window.hlsManager) {{
+                                window.hlsManager.detach({audio_id});
+                            }}
                             if (!audio) return;
                             audio.pause();
                             audio.src = "";
                             audio.currentTime = 0;
+                            if (window.podcastStorage && audio.dataset.opfsId) {{
+                                window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
+                                delete audio.dataset.opfsId;
+                            }}
                             delete audio.dataset.currentUrl;
                             delete audio.dataset.pendingUrl;
                             delete audio.dataset.bindToken;
-                            if (window.hlsManager) {{
-                                window.hlsManager.detach({audio_id});
-                            }}
                         }})();
                         "#,
                         audio_id = audio_id_json,
@@ -244,10 +624,29 @@ pub fn PersistentMusicPlayer() -> Element {
             };
 
             let media_url = track.media_url.clone();
-            let is_hls = media_url.to_lowercase().contains(".m3u8");
+            let is_live_stream = track.is_live_stream;
+            let is_hls = music_player::current_stream_is_hls()
+                || crate::utils::radio::StreamFormat::from_url(&media_url).is_hls();
+            #[cfg(feature = "web")]
+            let web_opfs_id = if !is_live_stream && !is_hls {
+                crate::stores::downloads::store::completed_download_id_for_track(track)
+            } else {
+                None
+            };
+            let effective_speed = music_player::effective_playback_speed(
+                Some(track),
+                *MUSIC_PLAYER.resolve().playback_speed().peek(),
+            );
+            let pending_seek = music_player::take_pending_seek();
+            let pending_seek_js = pending_seek
+                .filter(|s| s.is_finite() && *s > 0.0 && !is_live_stream)
+                .map(|s| format!("{s:.3}"))
+                .unwrap_or_else(|| "null".to_string());
+            let force_replay_literal = if force_replay { "true" } else { "false" };
+            let hls_mode_literal = if is_live_stream { "\"radio\"" } else { "\"vod\"" };
             spawn(async move {
-                if is_hls {
-                    if let Err(e) = ensure_audio_hls_manager().await {
+                if is_hls
+                    && let Err(e) = ensure_audio_hls_manager().await {
                         if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
@@ -259,11 +658,27 @@ pub fn PersistentMusicPlayer() -> Element {
                         }
                         return;
                     }
-                }
+                #[cfg(feature = "web")]
+                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
+                    if let Some(ref dl_id) = web_opfs_id {
+                        match crate::stores::downloads::web_media::resolve_blob_url(dl_id).await {
+                            Some(blob_url) => (blob_url, Some(dl_id.clone())),
+                            None => (media_url.clone(), None),
+                        }
+                    } else {
+                        (media_url.clone(), None)
+                    };
+                #[cfg(not(feature = "web"))]
+                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
+                    (media_url.clone(), None);
                 let audio_id_json = serde_json::to_string(&audio_id)
                     .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
-                let media_url_json =
-                    serde_json::to_string(&media_url).unwrap_or_else(|_| "\"\"".to_string());
+                let media_url_json = serde_json::to_string(&effective_media_url)
+                    .unwrap_or_else(|_| "\"\"".to_string());
+                let opfs_id_json = match &resolved_opfs_id {
+                    Some(id) => serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()),
+                    None => "null".to_string(),
+                };
                 let is_playing_literal = if is_playing { "true" } else { "false" };
                 let script = if is_hls {
                     format!(
@@ -273,10 +688,31 @@ pub fn PersistentMusicPlayer() -> Element {
                                     let audio = document.getElementById({audio_id});
                                     if (!audio) return "missing";
                                     audio.dataset.isPlaying = {is_playing};
+                                    audio.playbackRate = {effective_speed};
                                     if (audio.dataset.currentUrl === {media_url}) {{
                                         audio.dataset.bindToken = "{bind_token}";
-                                        if ({is_playing} && audio.paused) {{
-                                            audio.play().catch(e => console.log('Play failed:', e));
+                                        if ({force_replay}) {{
+                                            try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
+                                        }} else if ({pending_seek} !== null) {{
+                                            try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
+                                            if ({is_playing} && audio.paused) {{
+                                                try {{ await audio.play(); }} catch (e) {{
+                                                    audio.dataset.isPlaying = 'false';
+                                                    console.log('Play failed:', e);
+                                                    return "play_rejected:" + (e.name || e.message || 'blocked');
+                                                }}
+                                            }}
+                                        }} else if ({is_playing} && audio.paused) {{
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
                                         }} else if (!{is_playing} && !audio.paused) {{
                                             audio.pause();
                                         }}
@@ -285,7 +721,11 @@ pub fn PersistentMusicPlayer() -> Element {
                                     if (!window.hlsManager) {{
                                         return "error:HLS manager unavailable";
                                     }}
-                                    const result = await window.hlsManager.attachToMedia({audio_id}, {media_url});
+                                    const result = await window.hlsManager.attachToMedia(
+                                        {audio_id},
+                                        {media_url},
+                                        {{ forceHls: true, mode: {hls_mode} }}
+                                    );
                                     console.log('[Radio] Stream attached:', result);
                                     if (result && result.type === 'error') {{
                                         console.error('[Radio] Stream attach returned error:', result.error || 'unknown');
@@ -296,8 +736,16 @@ pub fn PersistentMusicPlayer() -> Element {
                                     }}
                                     audio.dataset.currentUrl = {media_url};
                                     audio.dataset.bindToken = "{bind_token}";
+                                    audio.playbackRate = {effective_speed};
+                                    if ({pending_seek} !== null) {{
+                                        try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
+                                    }}
                                     if ({is_playing}) {{
-                                        audio.play().catch(e => console.log('Play failed:', e));
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
                                     }}
                                     return "bound:" + audio.dataset.currentUrl;
                                 }} catch (e) {{
@@ -310,11 +758,15 @@ pub fn PersistentMusicPlayer() -> Element {
                         media_url = media_url_json,
                         is_playing = is_playing_literal,
                         bind_token = bind_token,
+                        force_replay = force_replay_literal,
+                        effective_speed = effective_speed,
+                        pending_seek = pending_seek_js,
+                        hls_mode = hls_mode_literal,
                     )
                 } else {
                     format!(
                         r#"
-                            return (function() {{
+                            return (async function() {{
                                 let audio = document.getElementById({audio_id});
                                 if (!audio) return "missing";
                                 audio.dataset.isPlaying = {is_playing};
@@ -326,10 +778,36 @@ pub fn PersistentMusicPlayer() -> Element {
                                     audio.removeEventListener('canplay', audio._nostrBlueOnCanPlay);
                                     audio._nostrBlueOnCanPlay = null;
                                 }}
+                                if (audio._nostrBlueOnLoadedMeta) {{
+                                    audio.removeEventListener('loadedmetadata', audio._nostrBlueOnLoadedMeta);
+                                    audio._nostrBlueOnLoadedMeta = null;
+                                }}
+                                const seekTarget = {pending_seek};
+                                const nextOpfsId = {opfs_id};
                                 if (urlChanged) {{
+                                    if (window.podcastStorage && audio.dataset.opfsId && audio.dataset.opfsId !== nextOpfsId) {{
+                                        window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
+                                    }}
+                                    if (nextOpfsId) {{
+                                        audio.dataset.opfsId = nextOpfsId;
+                                    }} else {{
+                                        delete audio.dataset.opfsId;
+                                    }}
                                     audio.dataset.currentUrl = {media_url};
                                     audio.dataset.bindToken = "{bind_token}";
                                     audio.src = {media_url};
+                                    audio.playbackRate = {effective_speed};
+                                    const onLoadedMeta = function() {{
+                                        if (audio.dataset.currentUrl !== {media_url}) return;
+                                        audio.removeEventListener('loadedmetadata', onLoadedMeta);
+                                        audio._nostrBlueOnLoadedMeta = null;
+                                        audio.playbackRate = {effective_speed};
+                                        if (seekTarget !== null) {{
+                                            try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                        }}
+                                    }};
+                                    audio._nostrBlueOnLoadedMeta = onLoadedMeta;
+                                    audio.addEventListener('loadedmetadata', onLoadedMeta);
                                     if ({is_playing}) {{
                                         const onCanPlay = function() {{
                                             if (audio.dataset.currentUrl !== {media_url}) return;
@@ -337,7 +815,15 @@ pub fn PersistentMusicPlayer() -> Element {
                                             if (audio.dataset.isPlaying !== 'true') return;
                                             audio.removeEventListener('canplay', onCanPlay);
                                             audio._nostrBlueOnCanPlay = null;
-                                            audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                            audio.playbackRate = {effective_speed};
+                                            if (seekTarget !== null && audio.currentTime < 1.0) {{
+                                                try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                            }}
+                                            audio.play().catch(e => {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                audio.dispatchEvent(new Event('pause'));
+                                            }});
                                         }};
                                         audio._nostrBlueOnCanPlay = onCanPlay;
                                         audio.dataset.pendingUrl = {media_url};
@@ -346,8 +832,29 @@ pub fn PersistentMusicPlayer() -> Element {
                                     }}
                                 }} else {{
                                     audio.dataset.bindToken = "{bind_token}";
-                                    if ({is_playing} && audio.paused) {{
-                                        audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                    audio.playbackRate = {effective_speed};
+                                    if ({force_replay}) {{
+                                        try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
+                                    }} else if (seekTarget !== null) {{
+                                        try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                        if ({is_playing} && audio.paused) {{
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
+                                        }}
+                                    }} else if ({is_playing} && audio.paused) {{
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
                                     }} else if (!{is_playing} && !audio.paused) {{
                                         audio.pause();
                                     }}
@@ -359,15 +866,24 @@ pub fn PersistentMusicPlayer() -> Element {
                         media_url = media_url_json,
                         is_playing = is_playing_literal,
                         bind_token = bind_token,
+                        force_replay = force_replay_literal,
+                        effective_speed = effective_speed,
+                        pending_seek = pending_seek_js,
+                        opfs_id = opfs_id_json,
                     )
                 };
                 match document::eval(&script).await {
                     Ok(val) => {
                         let result = parse_audio_bind_result(val);
                         if native_bind_token.current() == bind_token {
-                            if result == format!("bound:{}", media_url) {
+                            if result == format!("bound:{}", effective_media_url) {
                                 native_source_bound.set(true);
                                 music_player::set_playback_error(None);
+                            } else if result.starts_with("play_rejected:") {
+                                // Clear `is_playing` when browser autoplay or audio.play() rejects
+                                // so V4V streaming and UI state never think stalled audio is playing.
+                                native_source_bound.set(true);
+                                music_player::pause_if_playing();
                             } else {
                                 native_source_bound.set(false);
                                 if result == "cancelled" {
@@ -437,10 +953,10 @@ pub fn PersistentMusicPlayer() -> Element {
     use_effect(move || {
         let store = MUSIC_PLAYER.resolve();
         let current_time = store.current_time().cloned();
-        let last_time = last_synced_time();
+        let last_time = *last_synced_time.peek();
         if (current_time - last_time).abs() > 0.5 {
             last_synced_time.set(current_time);
-            let gen = seek_gen.bump();
+            let generation = seek_gen.bump();
             is_seeking.set(true);
             spawn(async move {
                 {
@@ -462,7 +978,7 @@ pub fn PersistentMusicPlayer() -> Element {
                     let _ = document::eval(&script).await;
                 }
                 crate::platform::timer::sleep_ms(500).await;
-                if seek_gen.current() == gen {
+                if seek_gen.current() == generation {
                     is_seeking.set(false);
                 }
             });
@@ -516,10 +1032,15 @@ pub fn PersistentMusicPlayer() -> Element {
     }
 
     #[cfg(not(feature = "mobile_platform"))]
-    let playback_speed = use_memo(move || MUSIC_PLAYER.resolve().playback_speed().cloned());
+    let effective_speed_memo = use_memo(move || {
+        let store = MUSIC_PLAYER.resolve();
+        let track = store.current_track().cloned();
+        let desired = store.playback_speed().cloned();
+        music_player::effective_playback_speed(track.as_ref(), desired)
+    });
     #[cfg(not(feature = "mobile_platform"))]
     use_effect(move || {
-        let speed = playback_speed();
+        let speed = effective_speed_memo();
         {
             spawn(async move {
                 let audio_id_json = serde_json::to_string(&audio_id)
@@ -579,25 +1100,49 @@ pub fn PersistentMusicPlayer() -> Element {
 
     #[cfg(not(feature = "mobile_platform"))]
     let _now_playing_poller = use_coroutine(move |_rx: UnboundedReceiver<()>| async move {
+        let mut last_hls_error_seq: u64 = 0;
         loop {
-            crate::platform::timer::sleep_ms(2000).await;
-            if !is_live() {
-                continue;
-            }
+            crate::platform::timer::sleep_ms(1500).await;
+            let live_now = is_live();
             let result = document::eval(
                 r#"
-                if (window.hlsManager && window.hlsManager.nowPlaying) {
-                    return JSON.stringify(window.hlsManager.nowPlaying);
-                }
-                return null;
+                if (!window.hlsManager) return null;
+                return JSON.stringify({
+                    nowPlaying: window.hlsManager.nowPlaying || null,
+                    lastError: window.hlsManager.lastError || null
+                });
                 "#,
             )
             .await;
-            if let Ok(json_val) = result {
-                if let Some(json_str) = json_val.as_str() {
-                    if let Ok(now_playing) = serde_json::from_str::<NowPlaying>(json_str) {
-                        if now_playing.has_data() {
-                            music_player::set_now_playing(Some(now_playing));
+            if let Ok(json_val) = result
+                && let Some(json_str) = json_val.as_str()
+                && let Ok(payload) = serde_json::from_str::<serde_json::Value>(json_str)
+            {
+                if live_now
+                    && let Some(np_val) = payload.get("nowPlaying")
+                    && !np_val.is_null()
+                    && let Ok(now_playing) = serde_json::from_value::<NowPlaying>(np_val.clone())
+                    && now_playing.has_data()
+                {
+                    music_player::set_now_playing(Some(now_playing));
+                }
+                if let Some(err_obj) = payload.get("lastError").and_then(|v| v.as_object()) {
+                    let elem_ok = err_obj
+                        .get("elementId")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| id == audio_id);
+                    let seq = err_obj.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if elem_ok && seq > last_hls_error_seq {
+                        last_hls_error_seq = seq;
+                        let err_detail = err_obj
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("HLS stream failed");
+                        log::warn!("[Radio] Mid-stream fatal HLS error: {err_detail}");
+                        if !music_player::try_next_stream() {
+                            music_player::set_playback_error(Some(format!(
+                                "Stream interrupted: {err_detail}"
+                            )));
                         }
                     }
                 }
@@ -642,37 +1187,37 @@ pub fn PersistentMusicPlayer() -> Element {
                 ontimeupdate: move |_evt| {
                     if !*is_seeking.read() {
                         #[cfg(feature = "web")]
-                        if let Some(target) = _evt.data.as_web_event().target() {
-                            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                        if let Some(target) = _evt.data.as_web_event().target()
+                            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                                 let current_time = audio.current_time();
                                 if !current_time.is_nan() {
                                     last_synced_time.set(current_time);
                                     music_player::set_current_time(current_time);
                                     let dur = audio.duration();
+                                    let rate = audio.playback_rate();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, rate).await;
                                         });
                                     }
                                 }
                             }
-                        }
                     }
                 },
                 onloadedmetadata: move |_evt| {
                     #[cfg(feature = "web")]
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                    if let Some(target) = _evt.data.as_web_event().target()
+                        && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                             let duration = audio.duration();
                             if !duration.is_nan() {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
+                                let rate = audio.playback_rate();
                                 spawn(async move {
-                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, rate).await;
                                 });
                             }
                         }
-                    }
                 },
                 onended: move |_| {
                     music_player::next_track();
@@ -681,8 +1226,9 @@ pub fn PersistentMusicPlayer() -> Element {
         };
     }
 
-    let track = current_track.as_ref().unwrap();
-    let is_hls_track = track.media_url.to_lowercase().contains(".m3u8");
+    let Some(track) = current_track.as_ref() else {
+        return rsx! {};
+    };
 
     rsx! {
         if cfg!(not(feature = "mobile_platform")) {
@@ -690,45 +1236,40 @@ pub fn PersistentMusicPlayer() -> Element {
                 id: "{audio_id}",
                 preload: if track.is_live_stream { "none" } else { "metadata" },
                 style: "display: none;",
-                src: if cfg!(feature = "web") && !is_hls_track {
-                    track.media_url.as_str()
-                } else {
-                    ""
-                },
                 ontimeupdate: move |_evt| {
                     if !*is_seeking.read() {
                         #[cfg(feature = "web")]
-                        if let Some(target) = _evt.data.as_web_event().target() {
-                            if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                        if let Some(target) = _evt.data.as_web_event().target()
+                            && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                                 let current_time = audio.current_time();
                                 if !current_time.is_nan() {
                                     last_synced_time.set(current_time);
                                     music_player::set_current_time(current_time);
                                     let dur = audio.duration();
+                                    let rate = audio.playback_rate();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, rate).await;
                                         });
                                     }
                                 }
                             }
-                        }
                     }
                 },
                 onloadedmetadata: move |_evt| {
                     #[cfg(feature = "web")]
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
+                    if let Some(target) = _evt.data.as_web_event().target()
+                        && let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                             let duration = audio.duration();
                             if !duration.is_nan() {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
+                                let rate = audio.playback_rate();
                                 spawn(async move {
-                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, rate).await;
                                 });
                             }
                         }
-                    }
                 },
                 onended: move |_| {
                     music_player::next_track();
@@ -741,6 +1282,9 @@ pub fn PersistentMusicPlayer() -> Element {
                     music_player::set_buffering(false);
                     music_player::set_playback_error(None);
                 },
+                onpause: move |_| {
+                    music_player::pause_if_playing();
+                },
             }
         }
         if matches!(view_mode, PlayerViewMode::Bar) {
@@ -751,6 +1295,15 @@ pub fn PersistentMusicPlayer() -> Element {
         }
         if matches!(view_mode, PlayerViewMode::Floating) {
             PlayerFloating { }
+        }
+        match *store.active_sheet().read() {
+            ActivePlayerSheet::SleepTimer => rsx! { sleep_timer_sheet::SleepTimerSheet {} },
+            ActivePlayerSheet::AudioControls => rsx! { audio_controls_sheet::AudioControlsSheet {} },
+            ActivePlayerSheet::Queue => rsx! { queue_drawer::QueueSheet {} },
+            ActivePlayerSheet::ClipMaker => rsx! { clip_maker_sheet::ClipMakerSheet {} },
+            ActivePlayerSheet::None
+            | ActivePlayerSheet::SpeedPopover
+            | ActivePlayerSheet::AlternateEnclosures => rsx! {},
         }
     }
 }
@@ -797,5 +1350,15 @@ mod position_publish_tests {
         let nan = (f64::NAN, f64::NAN);
         assert!(!should_publish_position(false, false, f64::NAN, f64::NAN, nan));
         assert!(should_publish_position(false, false, 0.0, f64::NAN, nan));
+    }
+
+    #[test]
+    fn format_time_handles_hours_and_edge_values() {
+        assert_eq!(super::format_time(f64::NAN), "0:00");
+        assert_eq!(super::format_time(-5.0), "0:00");
+        assert_eq!(super::format_time(0.0), "0:00");
+        assert_eq!(super::format_time(65.0), "1:05");
+        assert_eq!(super::format_time(3661.0), "1:01:01");
+        assert_eq!(super::format_time(7322.9), "2:02:02");
     }
 }

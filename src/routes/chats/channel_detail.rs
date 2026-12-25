@@ -1,187 +1,656 @@
+//! Public Chat Channel Room (`/chats/:channel_id`, NIP-28 Kind 40/41/42).
+//!
+//! Single unified `52px` frosted header (zero double header / zero double fetch),
+//! room-relay lifecycle management, NIP-51 `kind:10005` Join/Leave, WoT message
+//! filter toggle, Channel Info `Sheet`, creator `kind:41` Edit modal, and `ShareModal`.
+
+use crate::components::composer::ComposerTagChips;
+use crate::components::icons::{
+    ArrowLeftIcon, CheckIcon, EditIcon, GlobeIcon, HashIcon, InfoIcon, PlusIcon, ShareIcon,
+    ShieldIcon,
+};
 use crate::components::live::channel_chat::ChannelChat;
+use crate::components::{
+    ArticleCoverUploader, ClientInitializing, Modal, ShareModal, ShareTarget, Sheet, SheetContent,
+    SheetHeader, SheetSide, SheetTitle, UserAvatar, WotTogglePill,
+};
+use crate::hooks::{use_author_metadata, use_stale_guard};
 use crate::routes::Route;
-use crate::stores::nostr_client::{fetch_events_aggregated, CLIENT_INITIALIZED};
+use crate::stores::nostr_client::{fetch_events_db_merge, get_client, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
-    cache_channel, cache_channel_metadata, channel_creation_by_id_filter, channel_metadata_filter,
-    decode_channel_id, get_cached_channel, get_channel_display_info, parse_channel_creation,
-    parse_channel_metadata, Channel,
+    self, cache_channel, cache_channel_metadata, channel_creation_by_id_filter,
+    channel_metadata_filter, decode_channel_id, get_cached_channel,
+    get_channel_effective_info_tracked, is_public_chat_joined_tracked, join_public_chat,
+    leave_public_chat, parse_channel_creation, parse_channel_metadata, update_channel_metadata,
+    Channel,
 };
-use crate::utils::truncate_pubkey;
-use crate::utils::validation::is_valid_http_url;
+use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
-use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn ChatDetail(channel_id: String) -> Element {
+    let toast = consume_toast();
     let mut channel_info: Signal<Option<Channel>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
-    let client_ready = use_memo(move || *CLIENT_INITIALIZED.read());
-    let request_id = use_stale_guard();
+    let mut wot_only = use_signal(|| false);
+    let mut show_info_sheet = use_signal(|| false);
+    let mut show_edit_modal = use_signal(|| false);
+    let mut show_share_modal = use_signal(|| false);
+    let mut toggling_join = use_signal(|| false);
+    let mut added_room_relays: Signal<Vec<String>> = use_signal(Vec::new);
 
-    let channel_id_for_effect = channel_id.clone();
-    let channel_id_for_chat = channel_id.clone();
+    let client_ready = *CLIENT_INITIALIZED.read();
+    let has_signer = *HAS_SIGNER.read();
+    let request_guard = use_stale_guard();
 
+    // Clean up any temporarily attached room relays when navigating away.
+    use_drop(move || {
+        let to_clean = added_room_relays.peek().clone();
+        if !to_clean.is_empty() {
+            crate::platform::spawn::spawn_forever_catch_unwind("chat_room_relays_cleanup", async move {
+                if let Some(client) = get_client() {
+                    crate::stores::relay::room_relays::cleanup_room_relays(&client, &to_clean)
+                        .await;
+                }
+            });
+        }
+    });
+
+    // Load channel kind:40 + kind:41 metadata and attach relay hints / channel relays
     use_effect(use_reactive(
-        (&channel_id_for_effect, &*client_ready.read()),
+        (&channel_id, &client_ready),
         move |(cid, ready)| {
             if !ready {
                 return;
             }
-            let current_id = request_id.bump();
+            let stamp = request_guard.bump();
             spawn(async move {
-                let is_stale = || request_id.current() != current_id;
                 loading.set(true);
                 channel_info.set(None);
 
-                let (event_id, _relay_hints) = match decode_channel_id(&cid) {
+                let (event_id, relay_hints) = match decode_channel_id(&cid) {
                     Ok(v) => v,
                     Err(e) => {
-                        log::error!("Failed to decode channel ID: {}", e);
-                        if !is_stale() {
+                        log::error!("Failed to decode channel ID: {e}");
+                        if !request_guard.is_stale(stamp) {
                             loading.set(false);
                         }
                         return;
                     }
                 };
 
-                let hex_id = event_id.to_hex();
-
-                // Try cache first
-                if let Some(cached) = get_cached_channel(&hex_id) {
-                    if !is_stale() {
-                        channel_info.set(Some(cached));
+                // Attach nevent relay hints if provided
+                let mut relay_urls: Vec<String> =
+                    relay_hints.iter().map(|r| r.to_string()).collect();
+                if !relay_urls.is_empty()
+                    && let Some(client) = get_client()
+                {
+                    let membership =
+                        crate::stores::relay::ensure_room_relays(&client, &relay_urls).await;
+                    if !request_guard.is_stale(stamp) && !membership.newly_added.is_empty() {
+                        added_room_relays.write().extend(membership.newly_added);
                     }
-                } else {
-                    // Fetch kind 40
-                    match fetch_events_aggregated(
+                }
+
+                let hex_id = event_id.to_hex();
+                let mut loaded_channel = get_cached_channel(&hex_id);
+                if loaded_channel.is_none()
+                    && let Ok(events) = fetch_events_db_merge(
                         channel_creation_by_id_filter(event_id),
                         Duration::from_secs(10),
                     )
                     .await
-                    {
-                        Ok(events) => {
-                            if is_stale() {
-                                return;
-                            }
-                            if let Some(event) = events.first() {
-                                if let Some(ch) = parse_channel_creation(event) {
-                                    cache_channel(ch.clone());
-                                    channel_info.set(Some(ch));
-                                }
-                            }
-                        }
-                        Err(e) => log::error!("Failed to fetch channel: {}", e),
-                    }
+                    && !request_guard.is_stale(stamp)
+                    && let Some(ev) = events.first()
+                    && let Some(ch) = parse_channel_creation(ev)
+                {
+                    cache_channel(ch.clone());
+                    loaded_channel = Some(ch);
                 }
 
-                // Fetch latest metadata (kind 41)
-                if let Some(ref ch) = *channel_info.peek() {
-                    match fetch_events_aggregated(
-                        channel_metadata_filter(event_id),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        Ok(events) => {
-                            if is_stale() {
-                                return;
-                            }
-                            if let Some(event) = events.first() {
-                                if let Some(meta) = parse_channel_metadata(event, &ch.pubkey) {
-                                    cache_channel_metadata(meta);
-                                }
-                            }
-                        }
-                        Err(e) => log::warn!("Failed to fetch channel metadata: {}", e),
-                    }
-                }
-
-                if is_stale() {
+                if request_guard.is_stale(stamp) {
                     return;
                 }
-                loading.set(false);
+
+                if let Some(ref ch) = loaded_channel {
+                    channel_info.set(Some(ch.clone()));
+
+                    // Connect channel's declared relays via room_relays
+                    for r in &ch.relays {
+                        if !relay_urls.contains(r) {
+                            relay_urls.push(r.clone());
+                        }
+                    }
+                    if !ch.relays.is_empty()
+                        && let Some(client) = get_client()
+                    {
+                        let membership =
+                            crate::stores::relay::ensure_room_relays(&client, &ch.relays).await;
+                        if !request_guard.is_stale(stamp) && !membership.newly_added.is_empty() {
+                            added_room_relays.write().extend(membership.newly_added);
+                        }
+                    }
+
+                    // Fetch latest creator-signed kind:41 metadata
+                    if let Ok(events) = fetch_events_db_merge(
+                        channel_metadata_filter(event_id),
+                        Duration::from_secs(6),
+                    )
+                    .await
+                        && !request_guard.is_stale(stamp)
+                    {
+                        let newest = events
+                            .iter()
+                            .filter_map(|e| parse_channel_metadata(e, &ch.pubkey))
+                            .max_by_key(|m| m.updated_at);
+                        if let Some(meta) = newest {
+                            cache_channel_metadata(meta);
+                        }
+                    }
+                }
+
+                if has_signer {
+                    channel_store::fetch_channel_moderation_lists().await;
+                }
+
+                if !request_guard.is_stale(stamp) {
+                    loading.set(false);
+                }
             });
         },
     ));
 
-    // Derive display info
-    let channel_name = use_memo(move || {
-        channel_info
-            .read()
-            .as_ref()
-            .map(|ch| {
-                let (name, _, _) = get_channel_display_info(ch);
-                name.unwrap_or_else(|| "Unnamed Channel".to_string())
-            })
-            .unwrap_or_else(|| "Channel".to_string())
-    });
-    let channel_about = use_memo(move || {
-        channel_info.read().as_ref().and_then(|ch| {
-            let (_, about, _) = get_channel_display_info(ch);
-            about
-        })
-    });
-    let channel_picture = use_memo(move || {
-        channel_info.read().as_ref().and_then(|ch| {
-            let (_, _, pic) = get_channel_display_info(ch);
-            pic
-        })
-    });
-    let creator_pubkey = use_memo(move || channel_info.read().as_ref().map(|ch| ch.pubkey.clone()));
-    let creator_display_name = use_memo(move || {
-        creator_pubkey.read().as_ref().map(|pk| {
-            let meta = profiles::get_profile(pk);
-            meta.as_ref()
-                .and_then(crate::stores::profiles::display_name_or_name)
-                .unwrap_or_else(|| truncate_pubkey(pk))
-        })
-    });
+    if !client_ready {
+        return rsx! { ClientInitializing {} };
+    }
 
-    // Resolve hex channel_id for the ChannelChat component
-    let hex_channel_id = decode_channel_id(&channel_id_for_chat)
-        .map(|(eid, _)| eid.to_hex())
-        .ok();
+    let decoded = decode_channel_id(&channel_id).ok();
+    let hex_channel_id = decoded.as_ref().map(|(eid, _)| eid.to_hex());
+
+    let loaded_ch = channel_info.read().clone();
+    let info = loaded_ch
+        .as_ref()
+        .map(get_channel_effective_info_tracked)
+        .unwrap_or_default();
+    let (ch_name, ch_about, ch_picture, ch_relays, ch_categories) = (
+        info.name,
+        info.about,
+        info.picture,
+        info.relays,
+        info.categories,
+    );
+    let display_name = ch_name.unwrap_or_else(|| {
+        if *loading.read() {
+            "Loading channel…".to_string()
+        } else {
+            "Public Channel".to_string()
+        }
+    });
+    let valid_pic = ch_picture
+        .as_ref()
+        .filter(|u| is_valid_http_url(u))
+        .cloned();
+
+    let creator_pk = loaded_ch
+        .as_ref()
+        .map(|c| c.pubkey.clone())
+        .unwrap_or_default();
+    let creator_meta = use_author_metadata(creator_pk.clone());
+    let creator_name = creator_meta
+        .read()
+        .as_ref()
+        .and_then(profiles::display_name_or_name)
+        .unwrap_or_else(|| truncate_pubkey(&creator_pk));
+    let creator_pic = creator_meta
+        .read()
+        .as_ref()
+        .and_then(|m| m.picture.clone())
+        .filter(|u| is_valid_http_url(u));
+
+    let is_creator = has_signer
+        && !creator_pk.is_empty()
+        && crate::stores::auth_store::get_pubkey()
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&creator_pk));
+
+    let is_joined = hex_channel_id
+        .as_deref()
+        .is_some_and(is_public_chat_joined_tracked);
+
+    let hex_for_join = hex_channel_id.clone();
+    let relay_hint_join = ch_relays.first().cloned();
 
     rsx! {
-        div { class: "flex flex-col min-h-mobile-shell lg:h-screen",
-            // Channel header
-            div { class: "shrink-0 border-b border-border px-4 py-3",
-                div { class: "flex items-center gap-3",
-                    Link {
-                        to: Route::Chats {},
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        "← Back"
-                    }
-                    if let Some(pic) = channel_picture.read().as_ref().filter(|u| is_valid_http_url(u)) {
-                        img {
-                            src: "{pic}",
-                            class: "w-10 h-10 rounded-full object-cover",
-                            alt: "Channel",
-                            loading: "lazy",
+        div { class: "flex flex-col h-dynamic-screen pb-mobile-shell lg:pb-0 bg-background",
+            // Single unified 52px frosted header (Design System §8A)
+            header { class: "shrink-0 sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "px-3 sm:px-4 h-[52px] flex items-center justify-between gap-2",
+                    // Left: back button + channel avatar + name
+                    div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                        Link {
+                            to: Route::Chats {},
+                            aria_label: "Back to Chats",
+                            class: "p-2 -ml-1 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
                         }
-                    }
-                    div { class: "flex-1 min-w-0",
-                        h1 { class: "font-bold text-lg truncate", "{channel_name}" }
-                        if let Some(ref about) = *channel_about.read() {
-                            p { class: "text-xs text-muted-foreground truncate", "{about}" }
-                        }
-                        if let Some(ref name) = *creator_display_name.read() {
-                            p { class: "text-xs text-muted-foreground",
-                                "Created by {name}"
+                        if let Some(ref pic) = valid_pic {
+                            img {
+                                src: "{pic}",
+                                class: "w-8 h-8 rounded-xl object-cover shrink-0 bg-muted",
+                                alt: "{display_name}",
                             }
+                        } else {
+                            div { class: "w-8 h-8 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0",
+                                HashIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "min-w-0 text-left flex-1 cursor-pointer group",
+                            onclick: move |_| show_info_sheet.set(true),
+                            h1 { class: "text-sm sm:text-base font-bold text-foreground group-hover:text-blue-600 dark:group-hover:text-blue-400 transition truncate leading-tight",
+                                "{display_name}"
+                            }
+                            if let Some(ref about) = ch_about {
+                                p { class: "text-[11px] text-muted-foreground truncate leading-tight", "{about}" }
+                            }
+                        }
+                    }
+
+                    // Right: Join/Leave, WoT filter, Share, Info
+                    div { class: "flex items-center gap-1 shrink-0",
+                        if has_signer && hex_channel_id.is_some() {
+                            button {
+                                r#type: "button",
+                                disabled: *toggling_join.read(),
+                                class: if is_joined {
+                                    "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/20 transition cursor-pointer disabled:opacity-50"
+                                } else {
+                                    "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-blue-500 hover:bg-blue-600 text-white transition cursor-pointer disabled:opacity-50"
+                                },
+                                onclick: move |_| {
+                                    if *toggling_join.peek() {
+                                        return;
+                                    }
+                                    let Some(cid) = hex_for_join.clone() else { return };
+                                    let hint = relay_hint_join.clone();
+                                    let was_joined = is_joined;
+                                    let toast_c = toast;
+                                    toggling_join.set(true);
+                                    spawn(async move {
+                                        let res = if was_joined {
+                                            leave_public_chat(&cid).await
+                                        } else {
+                                            join_public_chat(&cid, hint.as_deref()).await
+                                        };
+                                        toggling_join.set(false);
+                                        match res {
+                                            Ok(()) => toast_c.success(
+                                                if was_joined {
+                                                    "Left channel".to_string()
+                                                } else {
+                                                    "Joined channel".to_string()
+                                                },
+                                                ToastOptions::new().duration(Duration::from_secs(2)),
+                                            ),
+                                            Err(e) => toast_c.error(
+                                                e,
+                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                            ),
+                                        }
+                                    });
+                                },
+                                if is_joined {
+                                    CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { class: "hidden sm:inline", "Joined" }
+                                } else {
+                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Join" }
+                                }
+                            }
+                        }
+
+                        WotTogglePill {
+                            active: *wot_only.read(),
+                            compact: true,
+                            on_toggle: move |_| {
+                                let next = !*wot_only.peek();
+                                wot_only.set(next);
+                            },
+                        }
+
+                        if loaded_ch.is_some() {
+                            button {
+                                r#type: "button",
+                                aria_label: "Share channel",
+                                title: "Share channel",
+                                class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| show_share_modal.set(true),
+                                ShareIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+
+                        button {
+                            r#type: "button",
+                            aria_label: "Channel info",
+                            title: "Channel info & settings",
+                            class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| show_info_sheet.set(true),
+                            InfoIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                 }
             }
 
-            // Chat takes remaining space
+            // Chat stream (single header, single fetch)
             if let Some(ref hex_id) = hex_channel_id {
-                ChannelChat { channel_id: hex_id.clone() }
+                ChannelChat {
+                    channel_id: hex_id.clone(),
+                    show_header: false,
+                    wot_only: *wot_only.read(),
+                    prefetched_channel: loaded_ch.clone(),
+                }
             } else {
-                div { class: "flex-1 flex items-center justify-center text-muted-foreground",
-                    p { "Invalid channel ID" }
+                div { class: "flex-1 flex flex-col items-center justify-center text-muted-foreground p-6 text-center",
+                    p { class: "text-sm font-semibold text-foreground", "Invalid channel ID" }
+                    p { class: "text-xs mt-1", "Check the link or browse available public rooms." }
+                    Link {
+                        to: Route::Chats {},
+                        class: "mt-4 px-4 py-2 rounded-xl bg-blue-500 text-white text-xs font-medium",
+                        "Back to Chats"
+                    }
+                }
+            }
+
+            // Channel Info Sheet
+            if *show_info_sheet.read() {
+                Sheet {
+                    open: *show_info_sheet.read(),
+                    on_open_change: move |open: bool| show_info_sheet.set(open),
+                    SheetContent {
+                        side: SheetSide::Right,
+                        class: Some("w-full max-w-md overflow-y-auto scrollbar-minimal".to_string()),
+                        SheetHeader {
+                            SheetTitle { "Channel Info" }
+                        }
+                        div { class: "p-4 space-y-4",
+                        div { class: "flex items-center gap-3",
+                            if let Some(ref pic) = valid_pic {
+                                img {
+                                    src: "{pic}",
+                                    class: "w-14 h-14 rounded-2xl object-cover bg-muted shrink-0",
+                                    alt: "{display_name}",
+                                }
+                            } else {
+                                div { class: "w-14 h-14 rounded-2xl bg-blue-500/12 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0",
+                                    HashIcon { class: "w-7 h-7".to_string() }
+                                }
+                            }
+                            div { class: "min-w-0 flex-1",
+                                h2 { class: "text-base font-bold text-foreground truncate", "{display_name}" }
+                                if !creator_pk.is_empty() {
+                                    Link {
+                                        to: Route::AddressViewer {
+                                            address: crate::utils::nips::nip19_urls::profile_route_id(&creator_pk),
+                                        },
+                                        class: "inline-flex items-center gap-1.5 mt-1 text-xs text-muted-foreground hover:text-foreground",
+                                        UserAvatar {
+                                            picture: creator_pic.clone(),
+                                            name: creator_name.clone(),
+                                            class: "w-4 h-4 rounded-full overflow-hidden".to_string(),
+                                            disc_class: "bg-primary/15 text-primary text-[9px] font-semibold".to_string(),
+                                            alt: creator_name.clone(),
+                                        }
+                                        span { "Created by {creator_name}" }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(ref about) = ch_about {
+                            p { class: "text-sm text-muted-foreground leading-relaxed", "{about}" }
+                        }
+
+                        if !ch_categories.is_empty() {
+                            div { class: "space-y-1.5",
+                                p { class: "text-xs font-semibold text-muted-foreground uppercase tracking-wide", "Topics" }
+                                div { class: "flex flex-wrap gap-1.5",
+                                    for cat in ch_categories.iter() {
+                                        span {
+                                            key: "info-cat-{cat}",
+                                            class: "px-2.5 py-0.5 rounded-full bg-muted text-xs font-medium text-foreground",
+                                            "#{cat}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !ch_relays.is_empty() {
+                            div { class: "space-y-1.5",
+                                p { class: "text-xs font-semibold text-muted-foreground uppercase tracking-wide", "Recommended Relays" }
+                                div { class: "space-y-1",
+                                    for r in ch_relays.iter() {
+                                        div {
+                                            key: "info-relay-{r}",
+                                            class: "flex items-center gap-2 px-3 py-1.5 rounded-xl bg-muted/50 text-xs font-mono text-muted-foreground truncate",
+                                            GlobeIcon { class: "w-3.5 h-3.5 shrink-0 text-blue-500".to_string() }
+                                            span { class: "truncate", "{r}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        div { class: "p-3 rounded-xl bg-muted/40 border border-border/60 text-xs text-muted-foreground flex items-start gap-2",
+                            ShieldIcon { class: "w-4 h-4 text-blue-500 shrink-0 mt-0.5".to_string() }
+                            p {
+                                "NIP-28 rooms are open and unmoderated on relays. Use WoT filtering or hide/mute actions on individual messages. For server-moderated rooms, try "
+                                Link {
+                                    to: Route::Groups {},
+                                    class: "font-semibold text-blue-600 dark:text-blue-400 hover:underline",
+                                    "NIP-29 Groups"
+                                }
+                                "."
+                            }
+                        }
+
+                        if is_creator && loaded_ch.is_some() {
+                            button {
+                                r#type: "button",
+                                class: "w-full py-2.5 px-4 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition cursor-pointer",
+                                onclick: move |_| {
+                                    show_info_sheet.set(false);
+                                    show_edit_modal.set(true);
+                                },
+                                EditIcon { class: "w-4 h-4".to_string() }
+                                span { "Edit Channel Metadata (NIP-28)" }
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+
+            // Creator kind:41 Edit Metadata Modal
+            if *show_edit_modal.read()
+                && let Some(ref ch) = loaded_ch
+            {
+                EditChannelMetadataModal {
+                    channel: ch.clone(),
+                    initial_name: display_name.clone(),
+                    initial_about: ch_about.clone().unwrap_or_default(),
+                    initial_picture: ch_picture.clone().unwrap_or_default(),
+                    initial_relays: ch_relays.clone(),
+                    initial_categories: ch_categories.clone(),
+                    on_close: move |_| show_edit_modal.set(false),
+                }
+            }
+
+            // Share Modal
+            if *show_share_modal.read()
+                && let Some(ref ch) = loaded_ch
+            {
+                ShareModal {
+                    target: ShareTarget::event(&ch.event, None),
+                    on_close: move |_| show_share_modal.set(false),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn EditChannelMetadataModal(
+    channel: Channel,
+    initial_name: String,
+    initial_about: String,
+    initial_picture: String,
+    initial_relays: Vec<String>,
+    initial_categories: Vec<String>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let toast = consume_toast();
+    let open = use_signal(|| true);
+    let mut name = use_signal(|| initial_name);
+    let mut about = use_signal(|| initial_about);
+    let picture = use_signal(|| initial_picture);
+    let mut relays_text = use_signal(|| initial_relays.join("\n"));
+    let categories = use_signal(|| initial_categories);
+    let mut saving = use_signal(|| false);
+    let mut error_msg = use_signal(|| None::<String>);
+
+    let ch_id_hex = channel.id.clone();
+
+    rsx! {
+        Modal {
+            open,
+            title: Some("Edit Channel Metadata".to_string()),
+            on_close: move |_| on_close.call(()),
+            div { class: "p-5 space-y-4 max-w-lg w-full",
+
+                if let Some(ref err) = *error_msg.read() {
+                    div { class: "p-2.5 rounded-xl bg-destructive/10 border border-destructive/30 text-xs text-destructive",
+                        "{err}"
+                    }
+                }
+
+                div { class: "space-y-3",
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground", "Channel Name" }
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3 py-2 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                            value: "{name}",
+                            disabled: *saving.read(),
+                            oninput: move |e| name.set(e.value()),
+                        }
+                    }
+
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground", "Description" }
+                        textarea {
+                            rows: "3",
+                            class: "w-full px-3 py-2 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-y",
+                            value: "{about}",
+                            disabled: *saving.read(),
+                            oninput: move |e| about.set(e.value()),
+                        }
+                    }
+
+                    ArticleCoverUploader {
+                        cover_url: picture,
+                        label: "Channel Picture".to_string(),
+                        show_url_input: true,
+                    }
+
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground", "Topics (#tags)" }
+                        ComposerTagChips {
+                            tags: categories,
+                            placeholder: "Add topic…".to_string(),
+                            disabled: *saving.read(),
+                        }
+                    }
+
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground", "Recommended Relays (one wss:// URL per line)" }
+                        textarea {
+                            rows: "2",
+                            class: "w-full px-3 py-2 text-xs font-mono rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-y",
+                            placeholder: "wss://relay.damus.io",
+                            value: "{relays_text}",
+                            disabled: *saving.read(),
+                            oninput: move |e| relays_text.set(e.value()),
+                        }
+                    }
+                }
+
+                div { class: "flex items-center justify-end gap-2 pt-2",
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 rounded-xl border border-border text-xs font-medium hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *saving.read() || name.read().trim().is_empty(),
+                        class: "px-4 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium transition cursor-pointer disabled:opacity-50",
+                        onclick: move |_| {
+                            if *saving.peek() {
+                                return;
+                            }
+                            let Ok(eid) = nostr::event::EventId::from_hex(&ch_id_hex) else {
+                                error_msg.set(Some("Invalid channel ID".to_string()));
+                                return;
+                            };
+                            let n = name.peek().trim().to_string();
+                            let a = about.peek().trim().to_string();
+                            let p = picture.peek().trim().to_string();
+                            let relays: Vec<String> = relays_text
+                                .peek()
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            let cats = categories.peek().clone();
+                            let hint = relays.first().cloned();
+                            let toast_c = toast;
+                            saving.set(true);
+                            error_msg.set(None);
+                            spawn(async move {
+                                match update_channel_metadata(
+                                    eid,
+                                    hint.as_deref(),
+                                    &n,
+                                    &a,
+                                    &p,
+                                    &relays,
+                                    &cats,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        saving.set(false);
+                                        toast_c.success(
+                                            "Channel updated".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        );
+                                        on_close.call(());
+                                    }
+                                    Err(err) => {
+                                        saving.set(false);
+                                        error_msg.set(Some(err));
+                                    }
+                                }
+                            });
+                        },
+                        if *saving.read() { "Saving…" } else { "Save Changes" }
+                    }
                 }
             }
         }

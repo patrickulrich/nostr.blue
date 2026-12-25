@@ -3,10 +3,74 @@ use nostr::event::{Event, Kind};
 pub fn is_repost(event: &Event) -> bool {
     event.kind == Kind::Repost || event.kind == Kind::GenericRepost
 }
-/// Extract the original event from a repost's content field
+/// Validate that `original` is a permissible, signature-valid, unexpired target
+/// for `repost` (used by both inline NIP-18 unwrapping and empty-content relay
+/// hydration so both paths enforce identical rules).
+pub fn validate_repost_target(repost: &Event, original: &Event) -> Result<(), String> {
+    if !is_repost(repost) {
+        return Err(format!(
+            "Event is not a repost (kind {})",
+            repost.kind.as_u16()
+        ));
+    }
+    original
+        .verify()
+        .map_err(|e| format!("Reposted event failed signature verification: {}", e))?;
+    let now = nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs());
+    if original.is_expired_at(now) {
+        return Err("Reposted event has expired (NIP-40)".to_string());
+    }
+    if let Some(expected_id) = repost_original_ref(repost)
+        && original.id != expected_id
+    {
+        return Err(format!(
+            "Reposted event id {} does not match repost e-tag {}",
+            original.id, expected_id
+        ));
+    }
+    if repost.kind == Kind::Repost && original.kind != Kind::TextNote {
+        return Err(format!(
+            "Kind 6 repost referenced non-text-note kind {}",
+            original.kind.as_u16()
+        ));
+    }
+    if repost.kind == Kind::GenericRepost {
+        // Reject private/sensitive event kinds from being unwrapped as public reposts.
+        match original.kind.as_u16() {
+            4 | 13 | 1059 | 7375 | 17375 | 30078 => {
+                return Err(format!(
+                    "Kind 16 repost cannot reference sensitive kind {}",
+                    original.kind.as_u16()
+                ));
+            }
+            _ => {}
+        }
+        // Per NIP-18, if a `k` tag is present, it must match the target event's kind.
+        if let Some(k_str) = repost
+            .tags
+            .iter()
+            .find(|t| t.kind() == "k")
+            .and_then(|t| t.content())
+            && let Ok(expected_kind) = k_str.parse::<u16>()
+            && original.kind.as_u16() != expected_kind
+        {
+            return Err(format!(
+                "Kind 16 repost k-tag ({}) does not match target kind ({})",
+                expected_kind,
+                original.kind.as_u16()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Extract and cryptographically verify the original event embedded in a
+/// NIP-18 repost's content field.
 ///
-/// According to NIP-18, repost events contain the stringified JSON of the
-/// original event in their content field
+/// Rejects forged or corrupted embedded JSON (via `Event::verify`), expired
+/// NIP-40 originals, kind/k-tag mismatches, sensitive kinds, and any embedded
+/// event whose ID disagrees with the repost's `e` tag. Callers fall back to
+/// hydrating by [`repost_original_ref`] when extraction fails.
 pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
     if !is_repost(repost) {
         return Err(format!(
@@ -14,8 +78,10 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
             repost.kind.as_u16()
         ));
     }
-    Event::from_json(&repost.content)
-        .map_err(|e| format!("Failed to parse repost content as event JSON: {}", e))
+    let original = Event::from_json(&repost.content)
+        .map_err(|e| format!("Failed to parse repost content as event JSON: {}", e))?;
+    validate_repost_target(repost, &original)?;
+    Ok(original)
 }
 /// The `e`-tag reference to the original event of a repost whose `content`
 /// does not embed it.
@@ -122,6 +188,42 @@ mod tests {
         assert!(result.unwrap_err().contains("Failed to parse"));
     }
     #[test]
+    fn test_extract_reposted_event_rejects_forged_signature() {
+        let original = create_test_event(Kind::TextNote, "Authentic content");
+        let forged_json = original
+            .as_json()
+            .replace("Authentic content", "Forged impersonation");
+        let repost = EventBuilder::new(Kind::Repost, &forged_json)
+            .tags(vec![nostr::event::Tag::event(original.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let err = extract_reposted_event(&repost)
+            .expect_err("forged embedded event must be rejected");
+        assert!(err.contains("signature verification"), "{err}");
+    }
+    #[test]
+    fn test_extract_reposted_event_rejects_mismatched_e_tag() {
+        let original_a = create_test_event(Kind::TextNote, "Note A");
+        let original_b = create_test_event(Kind::TextNote, "Note B");
+        let repost = EventBuilder::new(Kind::Repost, original_a.as_json())
+            .tags(vec![nostr::event::Tag::event(original_b.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let err = extract_reposted_event(&repost)
+            .expect_err("embedded event disagreeing with e-tag must be rejected");
+        assert!(err.contains("does not match"), "{err}");
+    }
+    #[test]
+    fn test_extract_reposted_event_accepts_verified_matching_e_tag() {
+        let original = create_test_event(Kind::TextNote, "Verified note");
+        let repost = EventBuilder::new(Kind::Repost, original.as_json())
+            .tags(vec![nostr::event::Tag::event(original.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let extracted = extract_reposted_event(&repost).unwrap();
+        assert_eq!(extracted.id, original.id);
+    }
+    #[test]
     fn test_repost_original_ref_empty_content_with_e_tag() {
         use nostr_sdk::prelude::EventId;
         let original_id = EventId::from_slice(&[7u8; 32]).unwrap();
@@ -145,7 +247,7 @@ mod tests {
     #[test]
     fn test_feed_item_original_post() {
         let event = create_test_event(Kind::TextNote, "Hello");
-        let item = FeedItem::OriginalPost(event.clone());
+        let item = FeedItem::original(event.clone());
         assert_eq!(item.event().id, event.id);
         assert_eq!(item.sort_timestamp(), event.created_at);
         assert!(item.repost_info().is_none());
@@ -155,11 +257,7 @@ mod tests {
         let original = create_test_event(Kind::TextNote, "Original");
         let reposter = PublicKey::from_slice(&[2u8; 32]).unwrap();
         let repost_time = Timestamp::from(1234567890);
-        let item = FeedItem::Repost {
-            original: original.clone(),
-            reposted_by: reposter,
-            repost_timestamp: repost_time,
-        };
+        let item = FeedItem::repost(original.clone(), reposter, repost_time);
         assert_eq!(item.event().id, original.id);
         assert_eq!(item.sort_timestamp(), repost_time);
         let (by, time) = item.repost_info().unwrap();

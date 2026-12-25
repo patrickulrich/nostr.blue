@@ -4,7 +4,7 @@
 
 use crate::components::code::page_header::{CodeIcon, CodePageHeader};
 use crate::components::code::{FilterBar, StatusFilter};
-use crate::components::icons::{CheckCircleIcon, InfoIcon, IssueIcon};
+use crate::components::icons::{CheckCircleIcon, InfoIcon, IssueIcon, PullRequestIcon};
 use crate::hooks::{GlobalFilters, GlobalTab, ItemFilters, OpenClosed};
 use crate::routes::Route;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
@@ -205,7 +205,7 @@ pub fn CodeItemListView(
     let (none_yet, none_yet_line) = kind.none_yet();
     let has_filters = !filters.search.read().is_empty()
         || !filters.selected_labels.read().is_empty()
-        || (any && *filters.status.read() != StatusFilter::Open);
+        || any;
     rsx! {
         if let Some(err) = error.as_ref() {
             div { class: "text-center py-12",
@@ -237,7 +237,11 @@ pub fn CodeItemListView(
             if shown == 0 {
                 div { class: "text-center py-12",
                     StateIcon { tone: "bg-muted",
-                        IssueIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+                        if kind == ItemKind::PullRequests {
+                            PullRequestIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+                        } else {
+                            IssueIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+                        }
                     }
                     h3 { class: "font-semibold text-lg mb-2",
                         if has_filters { "{none_match}" } else { "{none_yet}" }
@@ -316,7 +320,11 @@ pub fn CodeGlobalListView(
                             "flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/50 transition"
                         },
                         onclick: move |_| filters.status.set(OpenClosed::Open),
-                        IssueIcon { class: "w-4 h-4 text-green-500".to_string() }
+                        if kind == ItemKind::PullRequests {
+                            PullRequestIcon { class: "w-4 h-4 text-emerald-500".to_string() }
+                        } else {
+                            IssueIcon { class: "w-4 h-4 text-emerald-500".to_string() }
+                        }
                         "{open_label}"
                     }
                     button {
@@ -388,6 +396,7 @@ mod tests {
             repository_naddr: String::new(),
             content: content.to_string(),
             subject: None,
+            euc: None,
             labels: labels.iter().map(|label| label.to_string()).collect(),
             assignees: Vec::new(),
             event_id: id.to_string(),

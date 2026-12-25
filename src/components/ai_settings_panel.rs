@@ -1,8 +1,12 @@
+use crate::components::icons::{CheckCircleIcon, RefreshIcon, SparklesIcon, WarningTriangleAltIcon};
 use crate::components::ppq_settings_panel::PpqSettingsPanel;
 use crate::components::routstr_settings_panel::RoutstrSettingsPanel;
+use crate::services::ai_chat;
+use crate::services::mcp_client::{self, McpAuth};
 use crate::stores::ai_provider_store::{
     self, normalize_base_url, ppq_provider, resolve_providers, routstr_provider,
-    sanitize_provider_input, AiProviderKind, AiProviderState, CustomAiProvider, ProviderAuth,
+    sanitize_provider_input, AiProviderConfig, AiProviderKind, AiProviderState, CustomAiProvider,
+    CustomMcpServer, ProviderAuth, CUSTOM_PROVIDER_PRESETS,
 };
 use crate::hooks::{use_provider_state_sync, ProviderStateSync};
 use dioxus::prelude::*;
@@ -32,6 +36,17 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
     let mut api_key = use_signal(String::new);
     let mut provider_kind = use_signal(|| AiProviderKind::OpenAiCompatible);
     let mut model_name = use_signal(String::new);
+    let mut mcp_name = use_signal(String::new);
+    let mut mcp_endpoint = use_signal(String::new);
+    let mut mcp_bearer = use_signal(String::new);
+    let mut mcp_error = use_signal(|| None::<String>);
+    let mut mcp_test_status = use_signal(|| None::<(bool, String)>);
+    let mut mcp_testing = use_signal(|| false);
+    let mut test_connection_action = use_action(|prov: AiProviderConfig| async move {
+        ai_chat::test_provider_connection(&prov)
+            .await
+            .map_err(dioxus::CapturedError::from_display)
+    });
     let provider_state_ready = matches!(provider_state_load.read().as_ref(), Some(Ok(_)));
 
     use_effect(move || {
@@ -199,7 +214,33 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                     if editing_provider_id.read().is_some() { "Edit Custom Provider" } else { "Add Custom Provider" }
                 }
                 p { class: "mt-1 text-sm text-muted-foreground",
-                    "Configure a custom AI provider with local-only credentials."
+                    "Configure a custom AI provider with local-only credentials, or pick a 1-click preset below."
+                }
+                div { class: "mt-3 flex flex-wrap items-center gap-2",
+                    for preset in CUSTOM_PROVIDER_PRESETS {
+                        button {
+                            key: "{preset.id}",
+                            r#type: "button",
+                            disabled: !provider_state_ready || *is_saving.read(),
+                            class: "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1 text-xs font-medium text-foreground hover:border-primary/40 hover:bg-primary/5 transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                editing_provider_id.set(None);
+                                name.set(preset.name.to_string());
+                                provider_id.set(preset.id.to_string());
+                                base_url.set(preset.base_url.to_string());
+                                provider_kind.set(if preset.is_anthropic {
+                                    AiProviderKind::Anthropic
+                                } else {
+                                    AiProviderKind::OpenAiCompatible
+                                });
+                                model_name.set(preset.default_model_hint.to_string());
+                                save_error.set(None);
+                                test_connection_action.reset();
+                            },
+                            SparklesIcon { class: "w-3 h-3 text-primary".to_string() }
+                            "{preset.name}"
+                        }
+                    }
                 }
                 div { class: "mt-4 grid gap-4 md:grid-cols-2",
                     label { class: "block space-y-2",
@@ -264,7 +305,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                             disabled: !provider_state_ready || *is_saving.read(),
                             oninput: move |evt| model_name.set(evt.value()),
                         }
-                        p { class: "text-xs text-muted-foreground", "Leave blank to auto-detect models. Set to skip model discovery and use this model directly." }
+                        p { class: "text-xs text-muted-foreground", "Optional preferred model. Available models are still discovered automatically (falling back to this model if discovery is unavailable)." }
                     }
                     div { class: "space-y-2 md:col-span-2",
                         span { class: "text-sm font-medium text-foreground", "Authentication" }
@@ -287,7 +328,53 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                     p { class: "mt-4 text-sm text-red-600 dark:text-red-400", "{err}" }
                 }
 
+                if let Some(res) = test_connection_action.value() {
+                    match res {
+                        Ok(count_sig) => {
+                            let count = *count_sig.read();
+                            rsx! {
+                                div { class: "mt-4 inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300",
+                                    CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Connected · {count} model(s) discovered"
+                                }
+                            }
+                        }
+                        Err(err) => rsx! {
+                            div { class: "mt-4 inline-flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs font-medium text-destructive",
+                                WarningTriangleAltIcon { class: "w-3.5 h-3.5".to_string() }
+                                "{err}"
+                            }
+                        },
+                    }
+                }
+
                 div { class: "mt-5 flex flex-wrap items-center gap-3",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer",
+                        disabled: !provider_state_ready || test_connection_action.pending() || base_url.read().trim().is_empty() || api_key.read().trim().is_empty(),
+                        onclick: move |_| {
+                            let url = normalize_base_url(&base_url.read());
+                            let key = sanitize_provider_input(&api_key.read());
+                            let kind = provider_kind.read().clone();
+                            let auth = match kind {
+                                AiProviderKind::Anthropic => ProviderAuth::XApiKey(key),
+                                AiProviderKind::Ppq | AiProviderKind::OpenAiCompatible => ProviderAuth::BearerToken(key),
+                            };
+                            let probe = AiProviderConfig {
+                                id: "probe".to_string(),
+                                name: sanitize_provider_input(&name.read()),
+                                base_url: url,
+                                provider_kind: kind,
+                                auth,
+                                is_builtin: false,
+                                default_model: None,
+                            };
+                            test_connection_action.call(probe);
+                        },
+                        RefreshIcon { class: if test_connection_action.pending() { "w-3.5 h-3.5 animate-spin".to_string() } else { "w-3.5 h-3.5".to_string() } }
+                        if test_connection_action.pending() { "Testing..." } else { "Test Connection" }
+                    }
                     button {
                         r#type: "button",
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60",
@@ -322,11 +409,10 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                         {
                                             *existing = provider.clone();
                                         }
-                                        if original_id != provider.id {
-                                            if let Some(saved_model) = next_state.selected_model_by_provider.remove(original_id) {
+                                        if original_id != provider.id
+                                            && let Some(saved_model) = next_state.selected_model_by_provider.remove(original_id) {
                                                 next_state.selected_model_by_provider.insert(provider.id.clone(), saved_model);
                                             }
-                                        }
                                         if Some(current_selected.as_str()) == editing.as_deref() {
                                             next_state.selected_provider_id = provider.id.clone();
                                         }
@@ -364,6 +450,258 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                             },
                             "Cancel"
                         }
+                    }
+                }
+            }
+
+            div { class: "rounded-xl border border-border bg-card p-6 space-y-5",
+                div {
+                    h3 { class: "text-base font-semibold text-foreground",
+                        "Tools & MCP Servers"
+                    }
+                    p { class: "mt-1 text-sm text-muted-foreground",
+                        "Control Web-of-Trust search/analytics tools and optional Streamable HTTP MCP servers available to Nostrich."
+                    }
+                }
+
+                div { class: "rounded-lg border border-border p-4 flex items-start justify-between gap-4",
+                    div { class: "space-y-1",
+                        p { class: "text-sm font-medium text-foreground",
+                            "Brainstorm Web-of-Trust & Search MCP tools"
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            "Enables event search & NIP-45 counts via search.brainstorm.world/mcp and GrapeRank trust, profile, connection, and merchant tools via api.brainstorm.world. Works automatically across Web, Desktop, and Mobile with no sign-in required."
+                        }
+                    }
+                    label { class: "relative inline-flex items-center cursor-pointer shrink-0",
+                        input {
+                            r#type: "checkbox",
+                            class: "sr-only peer",
+                            aria_label: "Enable Brainstorm Web-of-Trust and Search MCP tools",
+                            checked: state.read().enable_brainstorm_mcp,
+                            disabled: !provider_state_ready || *is_saving.read(),
+                            onchange: move |evt| {
+                                let mut next_state = state.read().clone();
+                                next_state.enable_brainstorm_mcp = evt.checked();
+                                save.call((next_state, None));
+                            },
+                        }
+                        div { class: "w-11 h-6 bg-muted rounded-full peer peer-checked:bg-primary transition-colors" }
+                        div { class: "absolute left-1 top-1 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5" }
+                    }
+                }
+
+                div { class: "space-y-3",
+                    h4 { class: "text-sm font-semibold text-foreground",
+                        "Custom Streamable HTTP MCP Servers"
+                    }
+                    if state.read().custom_mcp_servers.is_empty() {
+                        p { class: "text-xs text-muted-foreground",
+                            "No custom MCP servers configured yet."
+                        }
+                    } else {
+                        div { class: "space-y-2",
+                            for server in state.read().custom_mcp_servers.iter() {
+                                {
+                                    let srv_id_toggle = server.id.clone();
+                                    let srv_id_del = server.id.clone();
+                                    let srv_endpoint_test = server.endpoint.clone();
+                                    let srv_token_test = server.bearer_token.clone();
+                                    let srv_name_test = server.name.clone();
+                                    let enabled = server.enabled;
+                                    let display_ep = sanitize_display_base_url(&server.endpoint);
+                                    rsx! {
+                                        div {
+                                            key: "{server.id}",
+                                            class: "flex flex-col gap-2 rounded-lg border border-border p-3 md:flex-row md:items-center md:justify-between",
+                                            div { class: "min-w-0",
+                                                div { class: "flex items-center gap-2",
+                                                    p { class: "text-sm font-medium text-foreground truncate", "{server.name}" }
+                                                    if enabled {
+                                                        span { class: "rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400", "Enabled" }
+                                                    } else {
+                                                        span { class: "rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground", "Paused" }
+                                                    }
+                                                }
+                                                p { class: "text-xs text-muted-foreground break-all", "{display_ep}" }
+                                            }
+                                            div { class: "flex flex-wrap items-center gap-2 shrink-0",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "rounded-lg border border-border px-2.5 py-1.5 text-xs transition hover:bg-accent",
+                                                    disabled: *mcp_testing.read(),
+                                                    onclick: move |_| {
+                                                        let ep = srv_endpoint_test.clone();
+                                                        let tok = srv_token_test.clone();
+                                                        let label = srv_name_test.clone();
+                                                        spawn(async move {
+                                                            mcp_testing.set(true);
+                                                            mcp_test_status.set(Some((true, format!("Testing {label}..."))));
+                                                            let auth = match tok.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                                                                Some(t) => McpAuth::Bearer(t.to_string()),
+                                                                None => McpAuth::None,
+                                                            };
+                                                            let allow_priv = cfg!(not(target_arch = "wasm32"));
+                                                            let sid = mcp_client::initialize(&ep, &auth, allow_priv)
+                                                                .await
+                                                                .ok()
+                                                                .and_then(|i| i.session_id);
+                                                            match mcp_client::list_tools(&ep, sid.as_deref(), &auth, allow_priv).await {
+                                                                Ok(tools) => {
+                                                                    mcp_test_status.set(Some((
+                                                                        true,
+                                                                        format!(
+                                                                            "{label}: connected ({} tool{} discovered)",
+                                                                            tools.len(),
+                                                                            if tools.len() == 1 { "" } else { "s" }
+                                                                        ),
+                                                                    )));
+                                                                }
+                                                                Err(e) => {
+                                                                    mcp_test_status.set(Some((false, format!("{label}: {e}"))));
+                                                                }
+                                                            }
+                                                            mcp_testing.set(false);
+                                                        });
+                                                    },
+                                                    "Test"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "rounded-lg border border-border px-2.5 py-1.5 text-xs transition hover:bg-accent",
+                                                    disabled: !provider_state_ready || *is_saving.read(),
+                                                    onclick: move |_| {
+                                                        let mut next_state = state.read().clone();
+                                                        if let Some(item) = next_state.custom_mcp_servers.iter_mut().find(|s| s.id == srv_id_toggle) {
+                                                            item.enabled = !item.enabled;
+                                                        }
+                                                        crate::services::ai_tools::clear_mcp_cache();
+                                                        save.call((next_state, None));
+                                                    },
+                                                    if enabled { "Disable" } else { "Enable" }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "rounded-lg border border-red-500/20 px-2.5 py-1.5 text-xs text-red-600 transition hover:bg-red-500/10 dark:text-red-400",
+                                                    disabled: !provider_state_ready || *is_saving.read(),
+                                                    onclick: move |_| {
+                                                        let mut next_state = state.read().clone();
+                                                        next_state.custom_mcp_servers.retain(|s| s.id != srv_id_del);
+                                                        crate::services::ai_tools::clear_mcp_cache();
+                                                        save.call((next_state, None));
+                                                    },
+                                                    "Remove"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((ok, status)) = mcp_test_status.read().as_ref() {
+                        div {
+                            class: if *ok {
+                                "inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400"
+                            } else {
+                                "inline-flex items-center gap-1.5 text-xs text-destructive"
+                            },
+                            if *ok {
+                                CheckCircleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                            } else {
+                                WarningTriangleAltIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                            }
+                            span { "{status}" }
+                        }
+                    }
+
+                    div { class: "grid gap-3 pt-2 md:grid-cols-2",
+                        label { class: "block space-y-1",
+                            span { class: "text-xs font-medium text-foreground", "Server Name *" }
+                            input {
+                                class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm",
+                                placeholder: "e.g., My Docs MCP",
+                                value: "{mcp_name}",
+                                disabled: !provider_state_ready || *is_saving.read(),
+                                oninput: move |evt| mcp_name.set(evt.value()),
+                            }
+                        }
+                        label { class: "block space-y-1",
+                            span { class: "text-xs font-medium text-foreground", "Bearer Token (optional)" }
+                            input {
+                                r#type: "password",
+                                autocomplete: "new-password",
+                                class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm",
+                                placeholder: "Optional Authorization header",
+                                value: "{mcp_bearer}",
+                                disabled: !provider_state_ready || *is_saving.read(),
+                                oninput: move |evt| mcp_bearer.set(evt.value()),
+                            }
+                        }
+                        label { class: "block space-y-1 md:col-span-2",
+                            span { class: "text-xs font-medium text-foreground", "Streamable HTTP Endpoint URL *" }
+                            input {
+                                class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm",
+                                placeholder: "https://mcp.example.com/mcp",
+                                value: "{mcp_endpoint}",
+                                disabled: !provider_state_ready || *is_saving.read(),
+                                oninput: move |evt| mcp_endpoint.set(evt.value()),
+                            }
+                        }
+                    }
+
+                    if let Some(err) = mcp_error.read().as_ref() {
+                        p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
+                    }
+
+                    button {
+                        r#type: "button",
+                        class: "rounded-lg border border-border px-3 py-2 text-sm font-medium transition hover:bg-accent disabled:opacity-60",
+                        disabled: !provider_state_ready || *is_saving.read(),
+                        onclick: move |_| {
+                            let label = sanitize_provider_input(&mcp_name.read());
+                            let raw_ep = mcp_endpoint.read().trim().to_string();
+                            let token = sanitize_provider_input(&mcp_bearer.read());
+                            if label.is_empty() {
+                                mcp_error.set(Some("Server name is required".to_string()));
+                                return;
+                            }
+                            let allow_priv = cfg!(not(target_arch = "wasm32"));
+                            let valid_ep = match mcp_client::validate_mcp_endpoint(&raw_ep, allow_priv) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    mcp_error.set(Some(e.to_string()));
+                                    return;
+                                }
+                            };
+                            let slug: String = label
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                                .collect::<String>()
+                                .trim_matches('-')
+                                .to_string();
+                            let id = format!(
+                                "{}-{}",
+                                if slug.is_empty() { "mcp" } else { slug.as_str() },
+                                crate::platform::timestamp::now_millis() % 100_000
+                            );
+                            let mut next_state = state.read().clone();
+                            next_state.custom_mcp_servers.push(CustomMcpServer {
+                                id,
+                                name: label,
+                                endpoint: valid_ep,
+                                bearer_token: (!token.is_empty()).then_some(token),
+                                enabled: true,
+                            });
+                            mcp_name.set(String::new());
+                            mcp_endpoint.set(String::new());
+                            mcp_bearer.set(String::new());
+                            mcp_error.set(None);
+                            crate::services::ai_tools::clear_mcp_cache();
+                            save.call((next_state, None));
+                        },
+                        "Add MCP Server"
                     }
                 }
             }
@@ -434,24 +772,7 @@ fn build_custom_provider(
 }
 
 fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
-    let parsed =
-        Url::parse(base_url).map_err(|_| "Base URL must be an absolute URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Base URL must not include embedded credentials".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("Base URL must not include a query string or fragment".to_string());
-    }
-    match parsed.scheme() {
-        "https" => Ok(()),
-        // Plain http is accepted only for non-public hosts (localhost, RFC 1918,
-        // link-local, ...): the canonical host rules decide, not a local list.
-        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
-        "http" => Err(
-            "Base URL must use https unless it targets localhost or a private development host".to_string(),
-        ),
-        _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
-    }
+    crate::services::ai_chat::validate_provider_base_url(base_url)
 }
 
 fn sanitize_display_base_url(base_url: &str) -> String {

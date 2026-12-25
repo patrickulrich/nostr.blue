@@ -65,7 +65,7 @@ fn shown(violations: &[Violation]) -> BTreeSet<String> {
 fn source(root: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     collect_files(root, &mut files);
-    files
+    let mut out: Vec<(String, String)> = files
         .iter()
         .filter_map(|file| {
             let rel = file
@@ -81,7 +81,40 @@ fn source(root: &Path) -> Vec<(String, String)> {
             let text = std::fs::read_to_string(file).unwrap_or_default();
             Some((path, text))
         })
-        .collect()
+        .collect();
+    // When scanning the real `src/` root, also include workspace member crates
+    // under sibling `crates/*/src/` so rules cannot be bypassed by moving code
+    // into a workspace subcrate.
+    if root.file_name().and_then(|n| n.to_str()) == Some("src")
+        && let Some(workspace_root) = root.parent() {
+            let crates_dir = workspace_root.join("crates");
+            if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+                let mut crate_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                crate_dirs.sort();
+                for crate_dir in crate_dirs {
+                    let member_src = crate_dir.join("src");
+                    if !member_src.is_dir() {
+                        continue;
+                    }
+                    let mut member_files = Vec::new();
+                    collect_rust_files(&member_src, &mut member_files);
+                    for file in member_files {
+                        let rel = file
+                            .strip_prefix(workspace_root)
+                            .unwrap_or(&file)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let text = std::fs::read_to_string(&file).unwrap_or_default();
+                        out.push((rel, text));
+                    }
+                }
+            }
+        }
+    out
 }
 
 /// Every file under `dir`, in a stable order.
@@ -349,7 +382,7 @@ fn platform_imports_upward(root: &Path) -> Vec<Violation> {
     const LATERAL: &str = "src/platform imports a utils module that is not a sanctioned lateral leaf (text, format, nips::nip101e, workout_merger)";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
-        if !path.starts_with("platform/") {
+        if !path.starts_with("platform/") && !path.starts_with("crates/platform/src/") {
             continue;
         }
         let lines: Vec<&str> = text.lines().map(without_comment).collect();
@@ -396,28 +429,43 @@ fn platform_imports_upward(root: &Path) -> Vec<Violation> {
 // and in the aggregation service that wraps it. Anywhere else, a verified
 // receipt comes from `aggregation::verified_zap`.
 
-const ZAP_SANCTIONED: &[&str] = &["utils/nips/nip57_verify.rs", "services/aggregation/"];
+const ZAP_SANCTIONED: &[&str] = &[
+    "utils/nips/nip57_verify.rs",
+    "utils/nips/dip03.rs",
+    "services/aggregation/",
+    // Classifies legacy kind:9735 #bch-tip events strictly by ensuring NO bolt11 tag is present.
+    "crates/protocol/src/nips/bch_tips.rs",
+];
 
 fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "reads a zap receipt's bolt11/preimage tag outside the verifier: take amounts and identities from aggregation::verified_zap";
+    const REASON: &str = "reads a zap receipt's bolt11/preimage/description tag outside the verifier: take amounts and identities from aggregation::verified_zap";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         if ZAP_SANCTIONED.iter().any(|s| path.starts_with(s)) {
             continue;
         }
-        let lines: Vec<(usize, &str)> = text
-            .lines()
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let lines: Vec<(usize, &str, bool)> = raw_lines
+            .iter()
             .enumerate()
-            .map(|(i, line)| (i + 1, without_comment(line)))
+            .map(|(i, line)| (i + 1, without_comment(line), in_test[i]))
             .collect();
-        let names_receipt = lines.iter().any(|(_, code)| {
-            code.contains("Kind::ZapReceipt") || code.contains("9735")
+        let names_receipt = lines.iter().any(|(_, code, is_test)| {
+            !*is_test && (code.contains("Kind::ZapReceipt") || code.contains("9735"))
         });
         if !names_receipt {
             continue;
         }
-        for (line, code) in lines {
-            if code.contains("\"bolt11\"") || code.contains("\"preimage\"") {
+        for (line, code, is_test) in lines {
+            if is_test {
+                continue;
+            }
+            let reads_receipt_tag = code.contains("\"bolt11\"")
+                || code.contains("\"preimage\"")
+                || code.contains("== \"description\"")
+                || code.contains("== Some(\"description\")");
+            if reads_receipt_tag {
                 found.push(Violation::new(path, line, REASON));
             }
         }
@@ -437,69 +485,17 @@ fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
 const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/article_content.rs",
     "components/code/readme_viewer.rs",
-    "components/code/repo_action_bar.rs",
-    "components/code/repo_tab_nav.rs",
-    "components/downloads/download_button.rs",
-    "components/downloads/downloaded_section.rs",
-    "components/downloads/show_auto_download_button.rs",
-    "components/external_content_card.rs",
     "components/markdown_editor.rs",
-    "components/music/player/player_bar.rs",
-    "components/music/player/player_expanded.rs",
-    "components/music/player/player_floating.rs",
-    "components/music/radio_card.rs",
-    "components/music/track_card.rs",
-    "components/podcast/chapters.rs",
-    "components/podcast/discovery_rail.rs",
-    "components/podcast/episode_card.rs",
-    "components/podcast/persons.rs",
-    "components/podcast/show_card.rs",
-    "components/podcast/soundbites.rs",
-    "components/podcast/transcript.rs",
-    "components/podcast/v4v.rs",
     "components/publication/asciidoc_content.rs",
     "components/publish_confirm_dialog.rs",
     "components/rich_content/embeds.rs",
-    "components/rich_content/minicards.rs",
-    "components/rich_content/nostr_blue_renderers.rs",
-    "components/sidebar_customizer_modal.rs",
-    "components/viewers/calendar_event_viewer.rs",
-    "components/viewers/code_discussion_viewer.rs",
-    "components/viewers/code_pull_viewer.rs",
-    "components/viewers/music_track_viewer.rs",
+    "components/sanitized_markdown.rs",
+    "components/viewers/calendar_event_viewer/details.rs",
     "components/viewers/podcast_episode_viewer.rs",
-    "components/viewers/podcast_nostr_viewer.rs",
-    "components/viewers/radio_viewer.rs",
     "routes/ai_chat/mod.rs",
-    "routes/code/code_bounties.rs",
-    "routes/code/code_explore.rs",
-    "routes/code/code_import.rs",
-    "routes/code/code_new.rs",
-    "routes/code/code_notifications.rs",
-    "routes/code/code_repo_blame.rs",
-    "routes/code/code_repo_commit.rs",
-    "routes/code/code_repo_commits.rs",
-    "routes/code/code_repo_compare.rs",
-    "routes/code/code_repo_discussions.rs",
-    "routes/code/code_repo_insights.rs",
-    "routes/code/code_repo_releases.rs",
-    "routes/code/code_repo_settings.rs",
-    "routes/code/code_repo_upload.rs",
-    "routes/code/code_repositories.rs",
-    "routes/code/code_search.rs",
-    "routes/code/code_snippet_new.rs",
-    "routes/code/code_snippets.rs",
-    "routes/code/code_stars.rs",
-    "routes/code/home.rs",
-    "routes/nests/create.rs",
-    "routes/nests/home.rs",
-    "routes/nests/servers.rs",
-    "routes/podcast/home.rs",
+    "routes/music/rss_album.rs",
+    "routes/music/rss_artist.rs",
     "routes/podcast/podcast_rss_detail.rs",
-    "routes/podcast/podcast_trending.rs",
-    "routes/radio/radio_home.rs",
-    "routes/radio/radio_station_new.rs",
-    "routes/shop/shop_checkout.rs",
 ];
 
 fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {
@@ -523,13 +519,13 @@ fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {
 // download on Safari and Firefox, a preview that never paints). Both are
 // mistakes in the lifetime, so the lifetime has one owner.
 
-const OBJECT_URL_OWNER: &str = "platform/download.rs";
+const OBJECT_URL_OWNERS: &[&str] = &["platform/download.rs", "crates/platform/src/download.rs"];
 
 fn object_url_calls_outside_platform(root: &Path) -> Vec<Violation> {
     const REASON: &str = "a raw object-URL call: create and release object URLs through platform::download";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
-        if path == OBJECT_URL_OWNER {
+        if OBJECT_URL_OWNERS.contains(&path.as_str()) {
             continue;
         }
         for needle in ["web_sys::Url::create_object_url", "web_sys::Url::revoke_object_url"] {
@@ -602,13 +598,12 @@ fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
                 continue;
             };
             let args = delimited(text, open);
-            if let Some(literal) = first_string_literal(args) {
-                if has_placeholder(literal)
+            if let Some(literal) = first_string_literal(args)
+                && has_placeholder(literal)
                     && BROWSER_GLOBALS.iter().any(|g| literal.contains(g))
                 {
                     note(line_of(text, at));
                 }
-            }
         }
         if let Some(line) = first_hit {
             found.push(Violation::new(path, line, REASON));
@@ -621,7 +616,7 @@ fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
 
 /// The one module that names a signal like a stamp and is right to: it is
 /// the guard itself.
-const STALE_GUARD_OWNER: &str = "hooks/use_stale_guard.rs";
+const STALE_GUARD_OWNER: &str = "crates/ui/src/use_stale_guard.rs";
 
 /// The counters that stay signals, each with why it is not a stamp.
 const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
@@ -641,12 +636,12 @@ const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
         "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
     ),
     (
-        "routes/mod.rs",
+        "routes/layout.rs",
         "android_back_nonce",
         "is the back-button nonce the platform publishes",
     ),
     (
-        "routes/mod.rs",
+        "routes/layout.rs",
         "last_handled_android_back_nonce",
         "remembers the last back-button nonce it handled",
     ),
@@ -872,6 +867,116 @@ fn every_rule_fails_on_its_fixture() {
         "only the hand-rolled guard is flagged: {guards:?}"
     );
 
+    let overlays = shown(&raw_fixed_inset_overlays(&root));
+    flagged("raw fixed inset-0 overlay", &overlays, "other/raw_overlay.rs:2");
+    let paths: BTreeSet<&str> = overlays.iter().map(|v| v.split(':').next().unwrap_or("")).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/raw_overlay.rs"]),
+        "only the unsanctioned raw overlay fixture is flagged: {overlays:?}"
+    );
+
+    let self_borrows = shown(&same_statement_signal_self_borrows(&root));
+    flagged("self-borrow write", &self_borrows, "other/self_borrow_assign.rs:2");
+    flagged("multiline self-borrow write", &self_borrows, "other/self_borrow_assign.rs:3");
+    flagged("self-borrow set", &self_borrows, "other/self_borrow_assign.rs:5");
+    let paths: BTreeSet<&str> = self_borrows
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/self_borrow_assign.rs"]),
+        "only the self-overlapping signal write fixture is flagged: {self_borrows:?}"
+    );
+
+    let legacy_palette = shown(&legacy_surface_or_text_classes(&root));
+    flagged("legacy surface/text class", &legacy_palette, "other/legacy_palette.rs:2");
+    let paths: BTreeSet<&str> = legacy_palette
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/legacy_palette.rs"]),
+        "only the legacy palette fixture is flagged: {legacy_palette:?}"
+    );
+
+    let payment_uris = shown(&ungated_external_payment_uri_hrefs(&root));
+    flagged("ungated external payment URI href", &payment_uris, "other/ungated_payment_uri.rs:3");
+    flagged("ungated scruple URI href", &payment_uris, "other/ungated_payment_uri.rs:4");
+    flagged("ungated scash URI href", &payment_uris, "other/ungated_payment_uri.rs:5");
+    flagged("ungated bitcoincash URI href", &payment_uris, "other/ungated_payment_uri.rs:6");
+    let paths: BTreeSet<&str> = payment_uris
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/ungated_payment_uri.rs"]),
+        "only the ungated payment URI fixture is flagged: {payment_uris:?}"
+    );
+
+    let global_maps = shown(&maps_in_global_signals(&root));
+    flagged("GlobalSignal<HashMap>", &global_maps, "other/global_signal_map.rs:2");
+    flagged("GlobalSignal<BTreeMap>", &global_maps, "other/global_signal_map.rs:3");
+    flagged("GlobalSignal<LruCache>", &global_maps, "other/global_signal_map.rs:4");
+    let paths: BTreeSet<&str> = global_maps
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/global_signal_map.rs"]),
+        "only the GlobalSignal map fixture is flagged: {global_maps:?}"
+    );
+
+    let composer_routes = shown(&composer_shell_routes_missing_from_is_composer(&root));
+    flagged("unregistered ComposerShell route", &composer_routes, "routes/unregistered_new.rs:2");
+    let paths: BTreeSet<&str> = composer_routes
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["routes/unregistered_new.rs"]),
+        "only the unregistered composer route fixture is flagged: {composer_routes:?}"
+    );
+
+    let blankets = shown(&file_level_dead_code_or_unused_imports_allows(&root));
+    flagged("blanket dead_code allow", &blankets, "other/blanket_allow.rs:1");
+    flagged("blanket unused_imports allow", &blankets, "other/blanket_allow.rs:2");
+    assert_eq!(
+        blankets.len(),
+        2,
+        "only the two active blanket allows in other/blanket_allow.rs should be flagged: {blankets:?}"
+    );
+
+    let orphans = shown(&uncompiled_orphan_rs_files(&root.join("orphan_tree")));
+    flagged("uncompiled orphan .rs file", &orphans, "orphan.rs:1");
+    assert_eq!(
+        orphans.len(),
+        1,
+        "only orphan.rs should be flagged in orphan_tree: {orphans:?}"
+    );
+
+    let dead_comps = shown(&dead_components(&root));
+    flagged("dead #[component]", &dead_comps, "components/dead_widget.rs:9");
+    let paths: BTreeSet<&str> = dead_comps
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["components/dead_widget.rs"]),
+        "only DeadWidget in components/dead_widget.rs should be flagged: {dead_comps:?}"
+    );
+    assert_eq!(
+        dead_comps.len(),
+        1,
+        "LiveWidget must not be flagged alongside DeadWidget: {dead_comps:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -914,4 +1019,1409 @@ fn a_placeholder_is_not_an_escaped_brace() {
 fn a_bracketed_body_stops_at_its_own_close() {
     assert_eq!(delimited("f(a, (b)) + 1", 1), "a, (b)");
     assert_eq!(delimited("{ x: \"}\" }", 0), " x: \"}\" ");
+}
+
+// ─── rule 8: no std clock outside the sanctioned sites ──────────────────
+//
+// `std::time::Instant`/`SystemTime` panic on wasm32-unknown-unknown. Every
+// sanctioned site sits behind a cfg that excludes `wasm32`.
+
+const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
+    "crates/platform/src/timestamp.rs",
+    "src/stores/nostr_client/fetching/quorum.rs",
+];
+
+fn spells_std_clock(code: &str) -> Option<&'static str> {
+    if code.contains("std::time::Instant") || code.contains("std::time::SystemTime") {
+        return Some("std::time::Instant/SystemTime");
+    }
+    if let Some(rest) = code.trim_start().strip_prefix("use std::time::")
+        && (rest.contains("Instant") || rest.contains("SystemTime")) {
+            return Some("use std::time::…Instant/SystemTime");
+        }
+    None
+}
+
+fn test_module_lines(lines: &[&str]) -> Vec<bool> {
+    let mut in_test = vec![false; lines.len()];
+    let is_cfg_test = |line: &str| {
+        let t = line.trim_start();
+        t.starts_with("#[cfg(test") || t.starts_with("#[cfg(all(test")
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_cfg_test(lines[i]) {
+            i += 1;
+            continue;
+        }
+        in_test[i] = true;
+        let mut j = i;
+        let mut header = lines[i];
+        while !header.contains('{') && j + 1 < lines.len() && !is_cfg_test(lines[j + 1]) {
+            j += 1;
+            header = lines[j];
+            in_test[j] = true;
+        }
+        if !header.contains("mod ") {
+            i = j + 1;
+            continue;
+        }
+        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
+        let mut k = j + 1;
+        while depth > 0 && k < lines.len() {
+            in_test[k] = true;
+            depth += lines[k].matches('{').count() as i32 - lines[k].matches('}').count() as i32;
+            k += 1;
+        }
+        i = k;
+    }
+    in_test
+}
+
+#[test]
+fn no_std_clock_outside_the_sanctioned_sites() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+    let mut stack = vec![manifest.join("src")];
+    if let Ok(entries) = std::fs::read_dir(manifest.join("crates")) {
+        let mut crate_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        crate_dirs.sort();
+        for crate_dir in crate_dirs {
+            let member_src = crate_dir.join("src");
+            if member_src.is_dir() {
+                stack.push(member_src);
+            }
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read source dir")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(manifest)
+                .expect("source under workspace root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let sanctioned = STD_CLOCK_SANCTIONED_FILES.contains(&rel.as_str());
+            let text = std::fs::read_to_string(&path).expect("read source");
+            let lines: Vec<&str> = text.lines().collect();
+            let in_test = test_module_lines(&lines);
+            for (i, line) in lines.iter().enumerate() {
+                if in_test[i] {
+                    continue;
+                }
+                if let Some(what) = spells_std_clock(without_comment(line)) {
+                    offenders.push(format!(
+                        "{rel}:{}: {what}{}: {}",
+                        i + 1,
+                        if sanctioned { " (sanctioned)" } else { "" },
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    let unsanctioned: Vec<String> = offenders
+        .iter()
+        .filter(|o| !o.contains("(sanctioned)"))
+        .cloned()
+        .collect();
+    assert!(
+        unsanctioned.is_empty(),
+        "std clock spelled outside the sanctioned sites — it panics on wasm32-unknown-unknown; \
+         use `universal_time::Instant` (a monotonic clock) or `platform::timestamp` (wall clock):\n{}",
+        unsanctioned.join("\n")
+    );
+    let mut seen = BTreeSet::new();
+    for o in &offenders {
+        seen.insert(o.split(':').next().unwrap_or("").to_string());
+    }
+    for file in STD_CLOCK_SANCTIONED_FILES {
+        assert!(
+            seen.contains(*file),
+            "`{file}` is on STD_CLOCK_SANCTIONED_FILES but no longer spells a std clock — remove it"
+        );
+    }
+}
+
+// ─── rule 9: no raw `fixed inset-0` overlays outside crates/ui ──────────
+//
+// Dialogs, drawers, dropdown click-catchers, and loading overlays live in
+// `crates/ui` (`Modal`, `Sheet`, `ActionMenuPanel`, `PopoverBackdrop`,
+// `FullScreenLoading`) so focus trapping, Escape, overlay stacking, and
+// Android back-button dismissal stay consistent. Only full-viewport media /
+// map canvases and immersive fullscreen players belong on the allowlist.
+
+const RAW_OVERLAY_SANCTIONED: &[&str] = &[
+    "components/media/lightbox.rs",
+    "components/music/player/player_expanded.rs",
+    "components/stories/viewer.rs",
+];
+
+fn raw_fixed_inset_overlays(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "raw `fixed inset-0` overlay outside crates/ui: use Modal, Sheet, ActionMenuPanel, PopoverBackdrop, or FullScreenLoading";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if path.starts_with("crates/ui/") || RAW_OVERLAY_SANCTIONED.contains(&path.as_str()) {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            if without_comment(line).contains("fixed inset-0") {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_raw_fixed_inset_overlay() {
+    assert_eq!(
+        shown(&raw_fixed_inset_overlays(&src_root())),
+        BTreeSet::new(),
+        "dialogs, drawers, dropdowns, and loading screens must use crates/ui primitives"
+    );
+    for entry in RAW_OVERLAY_SANCTIONED {
+        let full = src_root().join(entry);
+        assert!(
+            full.is_file(),
+            "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer exists"
+        );
+        let text = std::fs::read_to_string(&full).unwrap();
+        assert!(
+            text.lines().any(|l| without_comment(l).contains("fixed inset-0")),
+            "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer contains `fixed inset-0`"
+        );
+    }
+}
+
+// ─── rule 10: no same-statement overlapping signal write + borrow ───────
+//
+// In Rust, `*SIG.write() = SIG.peek().saturating_add(1);` or
+// `SIG.set(*SIG.read() + 1);` evaluates the RHS / argument first and keeps its
+// temporary `ReadableRef` alive until the end of the statement — overlapping
+// with `SIG.write()` / `SIG.set()` and panicking at runtime with
+// `AlreadyBorrowed(AlreadyBorrowedError)`. Use `SIG.with_mut(|v| ...)` or bind
+// the read into a separate `let` statement before writing.
+
+/// Replace string literals and line comments with spaces while keeping byte
+/// offsets and newlines identical, so token scans never match text inside
+/// strings or comments.
+fn mask_strings_and_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let code = without_comment(line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        let mut raw_end: &str = "";
+        while i < bytes.len() {
+            if !raw_end.is_empty() {
+                if code[i..].starts_with(raw_end) {
+                    for _ in 0..raw_end.len() {
+                        out.push(' ');
+                    }
+                    i += raw_end.len();
+                    raw_end = "";
+                } else {
+                    let ch = code[i..].chars().next().unwrap();
+                    out.push(' ');
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if in_string {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push(' ');
+                    let next_len = code[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    out.push(' ');
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_string = false;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                out.push(' ');
+                i += ch.len_utf8();
+                continue;
+            }
+            let ch = code[i..].chars().next().unwrap();
+            let starts_raw = ch == 'r'
+                && code[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next == '"' || next == '#')
+                && (i == 0
+                    || !code[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| prev.is_alphanumeric() || prev == '_'));
+            if starts_raw {
+                let mut hashes = 0usize;
+                let mut after = &code[i + 1..];
+                while after.starts_with('#') {
+                    hashes += 1;
+                    after = &after[1..];
+                }
+                raw_end = match (hashes, after.starts_with('"')) {
+                    (0, true) => "\"",
+                    (1, true) => "\"#",
+                    (2, true) => "\"##",
+                    _ => "",
+                };
+                if !raw_end.is_empty() {
+                    let prefix_len = 1 + hashes + 1;
+                    for _ in 0..prefix_len {
+                        out.push(' ');
+                    }
+                    i += prefix_len;
+                    continue;
+                }
+            }
+            if ch == '"' {
+                in_string = true;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        // Pad stripped comment tail with spaces so byte offsets match original.
+        for _ in code.len()..line.len() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn preceding_ident(masked: &str, dot_pos: usize) -> Option<&str> {
+    let bytes = masked.as_bytes();
+    let mut end = dot_pos;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == end || bytes[start].is_ascii_digit() {
+        return None;
+    }
+    Some(&masked[start..end])
+}
+
+fn borrows_same_ident(expr: &str, ident: &str) -> bool {
+    const METHODS: &[&str] = &[
+        ".read(",
+        ".peek(",
+        ".write(",
+        ".with_mut(",
+        ".set(",
+        ".try_read(",
+        ".try_write(",
+        ".try_write_unchecked(",
+    ];
+    let bytes = expr.as_bytes();
+    for (idx, _) in expr.match_indices(ident) {
+        let starts_word = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        if !starts_word {
+            continue;
+        }
+        let after = expr[idx + ident.len()..].trim_start();
+        if METHODS.iter().any(|m| after.starts_with(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Slice from `start` to the end of the RHS expression of an assignment
+/// (stops at `;`, `{`, `}`, unmatched `)` / `]`, or top-level `,`).
+fn assignment_rhs(masked: &str, start: usize) -> &str {
+    let bytes = masked.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b';' | b'{' | b'}' if paren == 0 && bracket == 0 => break,
+            b',' if paren == 0 && bracket == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    &masked[start..i]
+}
+
+fn same_statement_signal_self_borrows(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "overlapping signal write and read/peek on the same signal in one statement panics with AlreadyBorrowed: use `with_mut` or bind the read in a separate `let` statement";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let masked = mask_strings_and_comments(text);
+        let bytes = masked.as_bytes();
+
+        // Case 1: `*SIG.write() = ... SIG.peek()/read()/write() ...`
+        for (dot, _) in masked.match_indices(".write()") {
+            let Some(ident) = preceding_ident(&masked, dot) else {
+                continue;
+            };
+            let mut i = dot + ".write()".len();
+            // Walk past optional `.field` / `[idx]` accessors before `=`.
+            let mut saw_assign = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                    b'.' => {
+                        i += 1;
+                        while i < bytes.len() && is_ident_char(bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'=' =>
+                    {
+                        i += 2;
+                        saw_assign = true;
+                        break;
+                    }
+                    b'=' if i + 1 < bytes.len() && bytes[i + 1] != b'=' && bytes[i + 1] != b'>' => {
+                        i += 1;
+                        saw_assign = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if saw_assign {
+                let rhs = assignment_rhs(&masked, i);
+                if borrows_same_ident(rhs, ident) {
+                    found.push(Violation::new(path, line_of(&masked, dot), REASON));
+                }
+            }
+        }
+
+        // Case 2: `SIG.set(... SIG.peek()/read()/write() ...)`
+        for (dot, _) in masked.match_indices(".set(") {
+            let Some(ident) = preceding_ident(&masked, dot) else {
+                continue;
+            };
+            let open = dot + ".set".len();
+            let args = delimited(&masked, open);
+            if borrows_same_ident(args, ident) {
+                found.push(Violation::new(path, line_of(&masked, dot), REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_same_statement_signal_self_borrow() {
+    assert_eq!(
+        shown(&same_statement_signal_self_borrows(&src_root())),
+        BTreeSet::new(),
+        "overlapping signal write and read/peek in the same statement panics with AlreadyBorrowed"
+    );
+}
+
+// ─── rule 11: no direct `feature = "mobile"` cfgs in Rust source ────────
+//
+// Shared Android code MUST gate on `feature = "mobile_platform"` so both
+// `mobile` (FOSS APK) and `playstore` (Google Play AAB) compile identically.
+// Store-divergent code MUST gate on capability flags (`play_services`,
+// `android_auto`, `cashu`, `mostro`, `direct_digital_payments`,
+// `external_payment_uris`), never on `feature = "mobile"`.
+
+fn direct_mobile_feature_cfgs(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "use `feature = \"mobile_platform\"` (shared Android) or a capability flag (`play_services`, `cashu`, `mostro`, `direct_digital_payments`, `external_payment_uris`) instead of `feature = \"mobile\"`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            if without_comment(line).contains("feature = \"mobile\"") {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_direct_mobile_feature_cfg() {
+    assert_eq!(
+        shown(&direct_mobile_feature_cfgs(&src_root())),
+        BTreeSet::new(),
+        "shared Android code must gate on `mobile_platform` or capability flags, never `feature = \"mobile\"`"
+    );
+}
+
+// ─── rule 12: Android variant feature & flavor boundary invariants ──────
+//
+// Keep `mobile` (FOSS APK, com.nostr.blue.foss) strictly free of Google Play
+// Services and `playstore` (Play AAB, com.nostr.blue) strictly free of Cashu,
+// Mostro, in-app digital credit top-ups, and crypto URI intents.
+
+#[test]
+fn android_variant_feature_boundaries() {
+    let repo_root = src_root()
+        .parent()
+        .expect("src/ has workspace parent")
+        .to_path_buf();
+    let cargo_toml =
+        std::fs::read_to_string(repo_root.join("Cargo.toml")).expect("read root Cargo.toml");
+
+    // Extract the `[features]` section lines cleanly.
+    let features_section = cargo_toml
+        .split("[features]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("[features] section in Cargo.toml");
+
+    let extract_feature_rhs = |name: &str| -> String {
+        let needle = format!("{name} =");
+        let start = features_section
+            .find(&needle)
+            .unwrap_or_else(|| panic!("feature `{name}` missing in Cargo.toml"));
+        let rest = &features_section[start + needle.len()..];
+        let open = rest.find('[').expect("feature list '['");
+        let close = rest[open..].find(']').expect("feature list ']'");
+        rest[open..=open + close].to_string()
+    };
+
+    let playstore_rhs = extract_feature_rhs("playstore");
+    for forbidden in [
+        "\"full\"",
+        "\"mostro\"",
+        "\"cashu\"",
+        "\"cashu_native\"",
+        "\"scruple\"",
+        "\"scruple_native\"",
+        "\"bch\"",
+        "\"bch_native\"",
+        "\"direct_digital_payments\"",
+        "\"external_payment_uris\"",
+    ] {
+        assert!(
+            !playstore_rhs.contains(forbidden),
+            "`playstore` feature in Cargo.toml must not enable {forbidden}: {playstore_rhs}"
+        );
+    }
+    for required in ["\"playstore_verticals\"", "\"play_services\"", "\"android_auto\""] {
+        assert!(
+            playstore_rhs.contains(required),
+            "`playstore` feature in Cargo.toml must enable {required}: {playstore_rhs}"
+        );
+    }
+
+    let playstore_verticals_rhs = extract_feature_rhs("playstore_verticals");
+    for forbidden in [
+        "\"mostro\"",
+        "\"cashu\"",
+        "\"scruple\"",
+        "\"bch\"",
+        "\"direct_digital_payments\"",
+        "\"external_payment_uris\"",
+    ] {
+        assert!(
+            !playstore_verticals_rhs.contains(forbidden),
+            "`playstore_verticals` must not enable {forbidden}"
+        );
+    }
+
+    let mobile_rhs = extract_feature_rhs("mobile");
+    for forbidden in ["\"play_services\"", "\"android_auto\""] {
+        assert!(
+            !mobile_rhs.contains(forbidden),
+            "`mobile` (FOSS APK) feature must not enable {forbidden}: {mobile_rhs}"
+        );
+    }
+    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\""] {
+        assert!(
+            mobile_rhs.contains(required),
+            "`mobile` (FOSS APK) feature must enable {required}: {mobile_rhs}"
+        );
+    }
+
+    // Verify Gradle dependency flavor isolation.
+    let mobile_deps = std::fs::read_to_string(
+        repo_root.join("android/flavors/mobile/gradle-deps.txt"),
+    )
+    .expect("read mobile gradle-deps.txt");
+    for forbidden in ["com.google.android.gms", "credentials-play-services", "googleid"] {
+        assert!(
+            !mobile_deps.contains(forbidden),
+            "android/flavors/mobile/gradle-deps.txt must not pull Play Services dep `{forbidden}`"
+        );
+    }
+
+    // Verify Play Store flavor manifest snippets omit crypto URI schemes.
+    let playstore_queries = repo_root.join("android/flavors/playstore/manifest-queries.xml");
+    if playstore_queries.is_file() {
+        let text = std::fs::read_to_string(&playstore_queries).unwrap();
+        for forbidden in ["cashu", "bitcoin", "lightning", "payto"] {
+            assert!(
+                !text.contains(forbidden),
+                "playstore manifest-queries.xml must not declare `{forbidden}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
+    let root = src_root();
+    let mut violations = Vec::new();
+    for (path, text) in &source(&root) {
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        let is_composer = (path.starts_with("routes/")
+            && (file_name.ends_with("_new.rs")
+                || file_name.starts_with("create_")
+                || file_name == "new.rs"
+                || file_name == "create.rs"
+                || file_name == "new_post.rs"))
+            || matches!(
+                path.as_str(),
+                "components/pin_board_form.rs"
+                    | "components/shop_product_form.rs"
+                    | "components/video_composer_form.rs"
+                    | "components/code/file_form.rs"
+                    | "components/composer/shell.rs"
+                    | "components/composer/primitives.rs"
+                    | "components/composer/media_tray.rs"
+                    | "components/composer/nostr_options.rs"
+            );
+        if !is_composer {
+            continue;
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let code = without_comment(line);
+            for forbidden_class in ["bg-gray-300", "bg-red-100", "bg-yellow-100"] {
+                if code.contains(forbidden_class) {
+                    violations.push(Violation::new(
+                        path,
+                        idx + 1,
+                        "composer uses non-semantic light-palette class (bg-gray-300 / bg-red-100 / bg-yellow-100); use semantic tokens",
+                    ));
+                }
+            }
+            if code.contains("auth_store::get_pubkey().is_some()") {
+                violations.push(Violation::new(
+                    path,
+                    idx + 1,
+                    "composer gates auth on `auth_store::get_pubkey().is_some()`; use ComposerShell's CLIENT_INITIALIZED + HAS_SIGNER gate",
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        shown(&violations),
+        BTreeSet::new(),
+        "composer routes must use theme-semantic tokens and unified HAS_SIGNER gates"
+    );
+}
+
+// ─── rule 13: no GlobalSignal borrow in `if let`/`while let` scrutinee across `.await` ───
+//
+// In Rust (including Edition 2024), temporaries created in an `if let` or
+// `while let` scrutinee (including let-chains) stay alive for the ENTIRE `then`
+// block — even when `.clone()` is called on the `ReadableRef`! Holding a
+// `GLOBAL.read()`/`peek()`/`write()` guard across `.await` panics deterministically
+// with `AlreadyBorrowedError` whenever anything awaited writes the same global.
+
+fn is_screaming_snake_global(ident: &str) -> bool {
+    ident.len() >= 3
+        && ident.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && ident.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn find_scrutinee_block_start(masked: &str, after_kw: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = after_kw;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' if paren == 0 && bracket == 0 => {
+                // Skip struct pattern / struct literal `{ ... }` only if immediately
+                // preceded by an identifier/path segment (`Foo { .. }`), whereas a
+                // block `{` after a scrutinee expression is our `then` body.
+                let prev_non_ws = masked[..i].trim_end();
+                let is_struct_pat = prev_non_ws
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c == ':');
+                if !is_struct_pat {
+                    return Some(i);
+                }
+            }
+            b';' if paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn global_signal_if_let_scrutinee_borrows_across_await(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "temporaries in `if let` / `while let` scrutinees outlive `.await` in the block and panic with AlreadyBorrowed; bind `let val = GLOBAL.read().clone();` in a separate statement first";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let masked = mask_strings_and_comments(text);
+        let bytes = masked.as_bytes();
+        for kw in ["if let ", "while let "] {
+            for (pos, _) in masked.match_indices(kw) {
+                let starts_word = pos == 0 || !is_ident_char(bytes[pos - 1]);
+                if !starts_word {
+                    continue;
+                }
+                let Some(block_open) = find_scrutinee_block_start(&masked, pos + kw.len()) else {
+                    continue;
+                };
+                let scrutinee = &masked[pos + kw.len()..block_open];
+                let mut borrows_global = false;
+                for method in [".read(", ".peek(", ".write(", ".try_read(", ".try_write("] {
+                    for (m_pos, _) in scrutinee.match_indices(method) {
+                        if let Some(ident) = preceding_ident(scrutinee, m_pos)
+                            && is_screaming_snake_global(ident)
+                        {
+                            borrows_global = true;
+                            break;
+                        }
+                    }
+                    if borrows_global {
+                        break;
+                    }
+                }
+                if !borrows_global {
+                    continue;
+                }
+                let block_body = delimited(&masked, block_open);
+                if block_body.contains(".await") {
+                    found.push(Violation::new(path, line_of(&masked, pos), REASON));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_global_signal_borrow_across_await_in_if_let() {
+    assert_eq!(
+        shown(&global_signal_if_let_scrutinee_borrows_across_await(&src_root())),
+        BTreeSet::new(),
+        "`if let` / `while let` scrutinee borrows a GlobalSignal across `.await` (AlreadyBorrowed panic risk)"
+    );
+}
+
+// ─── rule 14: no legacy concrete gray/slate/zinc surface or text classes ─
+//
+// Surfaces, borders, and body typography must use semantic Tailwind tokens
+// (`bg-background`, `bg-card`, `bg-muted`, `border-border`, `text-foreground`,
+// `text-muted-foreground`) so all 4 themes (Light, Dark, Dim, Midnight) stay
+// consistent. `bg-white` is intentionally NOT banned wholesale so toggle
+// thumbs, QR quiet zones, and `bg-white/XX` media overlays never false-positive.
+
+const LEGACY_SURFACE_CLASSES: &[&str] = &[
+    "dark:bg-gray-800",
+    "dark:bg-gray-900",
+    "bg-gray-50",
+    "bg-gray-100",
+    "text-gray-900",
+    "border-gray-200",
+    "border-gray-700",
+    "dark:bg-slate-800",
+    "dark:bg-zinc-800",
+];
+
+fn contains_class_token(code: &str, token: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices(token) {
+        let before_ok = idx == 0
+            || !matches!(bytes[idx - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        let end = idx + token.len();
+        let after_ok = end >= bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn legacy_surface_or_text_classes(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "legacy concrete gray/slate/zinc surface or text class: use semantic tokens (bg-card, bg-muted, border-border, text-foreground, text-muted-foreground)";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            let code = without_comment(line);
+            if LEGACY_SURFACE_CLASSES
+                .iter()
+                .any(|cls| contains_class_token(code, cls))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_legacy_surface_or_text_classes() {
+    assert_eq!(
+        shown(&legacy_surface_or_text_classes(&src_root())),
+        BTreeSet::new(),
+        "use semantic design-system tokens instead of hardcoded gray/slate/zinc surface or text classes"
+    );
+}
+
+// ─── rule 15: no ungated external payment URI hrefs (Play Store policy) ──
+//
+// `lightning:`, `bitcoin:`, `cashu:`, `payto:`, `scruple:`, `scash:`, and
+// `bitcoincash:` deep-link `href`s must be gated behind
+// `#[cfg(feature = "external_payment_uris")]` so Google Play builds stay
+// strictly NWC + QR/copy only.
+
+const PAYMENT_URI_SCHEMES: &[&str] = &[
+    "lightning:",
+    "bitcoin:",
+    "cashu:",
+    "payto:",
+    "scruple:",
+    "scash:",
+    "bitcoincash:",
+];
+
+fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
+    let mut guarded = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = without_comment(lines[i]).trim();
+        let is_positive_cfg = trimmed.starts_with("#[cfg(")
+            && trimmed.contains("feature = \"external_payment_uris\"")
+            && !trimmed.contains("not(feature = \"external_payment_uris\")");
+        if !is_positive_cfg {
+            i += 1;
+            continue;
+        }
+        guarded[i] = true;
+        // Walk forward until the opening `{` of the cfg-gated block/item.
+        let mut j = i + 1;
+        while j < lines.len() && !without_comment(lines[j]).contains('{') {
+            guarded[j] = true;
+            j += 1;
+        }
+        if j >= lines.len() {
+            break;
+        }
+        let header = without_comment(lines[j]);
+        guarded[j] = true;
+        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
+        let mut k = j + 1;
+        while depth > 0 && k < lines.len() {
+            guarded[k] = true;
+            let code = without_comment(lines[k]);
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            k += 1;
+        }
+        i = k;
+    }
+    guarded
+}
+
+fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`bitcoincash:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let in_cfg = external_payment_uri_cfg_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] || in_cfg[i] {
+                continue;
+            }
+            let code = without_comment(line);
+            if code.contains("href:")
+                && PAYMENT_URI_SCHEMES.iter().any(|scheme| code.contains(scheme))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_ungated_external_payment_uri_hrefs() {
+    assert_eq!(
+        shown(&ungated_external_payment_uri_hrefs(&src_root())),
+        BTreeSet::new(),
+        "external payment URI hrefs must be gated behind `#[cfg(feature = \"external_payment_uris\")]`"
+    );
+}
+
+// ─── rule 16: every ComposerShell route is registered in Route::is_composer ──
+//
+// `Layout` suppresses the mobile shell header for routes where
+// `Route::is_composer()` returns `true`. Any route component rendering
+// `ComposerShell` that is omitted from `Route::is_composer()` renders a double
+// mobile header.
+
+fn extract_is_composer_body(route_enum_text: &str) -> Option<&str> {
+    let fn_pos = route_enum_text.find("pub fn is_composer(")?;
+    let brace_rel = route_enum_text[fn_pos..].find('{')?;
+    Some(delimited(route_enum_text, fn_pos + brace_rel))
+}
+
+fn route_variant_mentioned(is_composer_body: &str, variant: &str) -> bool {
+    let needle = format!("Route::{variant}");
+    let bytes = is_composer_body.as_bytes();
+    for (idx, _) in is_composer_body.match_indices(&needle) {
+        let end = idx + needle.len();
+        if end >= bytes.len() || !is_ident_char(bytes[end]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn composer_shell_routes_missing_from_is_composer(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "route component renders `ComposerShell` but is missing from `Route::is_composer()` in `src/routes/route_enum.rs`";
+    let all = source(root);
+    let Some((_, route_enum_text)) = all.iter().find(|(p, _)| p == "routes/route_enum.rs") else {
+        return Vec::new();
+    };
+    let Some(is_composer_body) = extract_is_composer_body(route_enum_text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (path, text) in &all {
+        if !path.starts_with("routes/") || path == "routes/route_enum.rs" {
+            continue;
+        }
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find("#[component]") {
+            let attr_at = cursor + rel;
+            cursor = attr_at + "#[component]".len();
+            if !is_code(text, attr_at) {
+                continue;
+            }
+            let after_attr = &text[cursor..];
+            let trimmed = after_attr.trim_start();
+            let Some(after_pub_fn) = trimmed.strip_prefix("pub fn ") else {
+                continue;
+            };
+            let fn_name: String = after_pub_fn
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if fn_name.is_empty() {
+                continue;
+            }
+            let fn_name_offset = text.len() - after_pub_fn.len();
+            let Some(open_paren_rel) = after_pub_fn.find('(') else {
+                continue;
+            };
+            let paren_pos = fn_name_offset + open_paren_rel;
+            let params_len = delimited(text, paren_pos).len();
+            let after_params = paren_pos + 1 + params_len + 1;
+            let Some(open_brace_rel) = text[after_params..].find('{') else {
+                continue;
+            };
+            let body = delimited(text, after_params + open_brace_rel);
+            if code_occurrences(body, "ComposerShell").next().is_some()
+                && !route_variant_mentioned(is_composer_body, &fn_name)
+            {
+                found.push(Violation::new(path, line_of(text, fn_name_offset), REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn every_composer_shell_route_is_in_is_composer() {
+    assert_eq!(
+        shown(&composer_shell_routes_missing_from_is_composer(&src_root())),
+        BTreeSet::new(),
+        "every route component using ComposerShell must be listed in Route::is_composer()"
+    );
+}
+
+// ─── rule 17: no file-level `#![allow(dead_code)]` / `#![allow(unused_imports)]` ─
+//
+// Blanket crate- or module-level `#![allow(dead_code)]` and
+// `#![allow(unused_imports)]` directives silence rustc across entire subsystems
+// and hide abandoned code and stale re-exports. Use narrow item-level
+// `#[cfg(...)]` or reason-documented `#[cfg_attr(..., allow(dead_code))]`
+// instead.
+
+fn contains_ident_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let end = idx + token.len();
+        let after_ok = end >= bytes.len() || !is_ident_char(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_level_dead_code_or_unused_imports_allows(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "file-level `#![allow(dead_code)]` / `#![allow(unused_imports)]` blanket hides dead code; remove unused items or use narrow item-level cfg gates";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = without_comment(line).trim_start();
+            if trimmed.starts_with("#![allow(")
+                && (contains_ident_token(trimmed, "dead_code")
+                    || contains_ident_token(trimmed, "unused_imports"))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_file_level_allow_dead_code_or_unused_imports() {
+    assert_eq!(
+        shown(&file_level_dead_code_or_unused_imports_allows(&src_root())),
+        BTreeSet::new(),
+        "file-level `#![allow(dead_code)]` and `#![allow(unused_imports)]` blankets are forbidden in src/ and crates/"
+    );
+}
+
+// ─── rule 18: no uncompiled orphan `.rs` files ──────────────────────────
+//
+// A `.rs` file sitting on disk without a matching `mod` declaration from
+// `src/main.rs` or a workspace crate's `src/lib.rs` is invisible to rustc and
+// clippy. Walk `mod <ident>;` (and `#[path = "..."]`) declarations from each
+// crate root and ensure every `.rs` file in the tree is wired in.
+
+fn parse_mod_decl(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("pub") {
+        let r = r.trim_start();
+        if let Some(after_paren) = r.strip_prefix('(') {
+            let close = after_paren.find(')')?;
+            after_paren[close + 1..].trim_start()
+        } else if trimmed.starts_with("pub ") {
+            r
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    let after_mod = rest.strip_prefix("mod ")?.trim_start();
+    let name = after_mod.strip_suffix(';')?.trim_end();
+    if !name.is_empty() && name.bytes().all(is_ident_char) && !name.as_bytes()[0].is_ascii_digit() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn parse_path_attr(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    let rest = trimmed.strip_prefix("#[path")?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    first_string_literal(rest)
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn join_rel(dir: &str, child: &str) -> String {
+    if dir.is_empty() {
+        child.to_string()
+    } else {
+        format!("{dir}/{child}")
+    }
+}
+
+fn uncompiled_orphan_rs_files(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "uncompiled orphan `.rs` file not reachable via `mod` declarations from its crate root (`src/main.rs` or `crates/*/src/lib.rs`)";
+    let all = source(root);
+    let file_map: std::collections::HashMap<&str, &str> =
+        all.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+
+    // Identify crate roots: `main.rs` / `lib.rs` at the scan root plus every `crates/<name>/src/lib.rs`.
+    let mut entry_roots: Vec<(&str, &str)> = Vec::new();
+    for (path, _) in &all {
+        if path == "main.rs" || path == "lib.rs" {
+            entry_roots.push(("", path.as_str()));
+        } else if path.starts_with("crates/") && path.ends_with("/src/lib.rs") {
+            let prefix = dir_of(path);
+            entry_roots.push((prefix, path.as_str()));
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    for (_, entry) in &entry_roots {
+        let mut stack: Vec<String> = vec![(*entry).to_string()];
+        while let Some(cur) = stack.pop() {
+            if !reachable.insert(cur.clone()) {
+                continue;
+            }
+            let Some(&text) = file_map.get(cur.as_str()) else {
+                continue;
+            };
+            let is_mod_root = cur == *entry || cur == "mod.rs" || cur.ends_with("/mod.rs");
+            let cur_dir = dir_of(&cur);
+            let stem = cur
+                .rsplit('/')
+                .next()
+                .unwrap_or(&cur)
+                .strip_suffix(".rs")
+                .unwrap_or(&cur);
+            let child_dir = if is_mod_root {
+                cur_dir.to_string()
+            } else {
+                join_rel(cur_dir, stem)
+            };
+
+            let mut pending_path: Option<String> = None;
+            for line in text.lines() {
+                let code = without_comment(line).trim();
+                if let Some(p) = parse_path_attr(code) {
+                    pending_path = Some(p.to_string());
+                    continue;
+                }
+                if let Some(name) = parse_mod_decl(code) {
+                    if let Some(custom) = pending_path.take() {
+                        let cand = join_rel(cur_dir, &custom);
+                        if file_map.contains_key(cand.as_str()) {
+                            stack.push(cand);
+                        }
+                    } else {
+                        let file_cand = join_rel(&child_dir, &format!("{name}.rs"));
+                        let dir_cand = join_rel(&child_dir, &format!("{name}/mod.rs"));
+                        if file_map.contains_key(file_cand.as_str()) {
+                            stack.push(file_cand);
+                        }
+                        if file_map.contains_key(dir_cand.as_str()) {
+                            stack.push(dir_cand);
+                        }
+                    }
+                } else if !code.is_empty() && !code.starts_with("#[") {
+                    pending_path = None;
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (path, _) in &all {
+        let in_checked_tree = entry_roots.iter().any(|(prefix, _)| {
+            if prefix.is_empty() {
+                !path.starts_with("crates/")
+            } else {
+                path.starts_with(&format!("{prefix}/"))
+            }
+        });
+        if in_checked_tree && !reachable.contains(path) {
+            found.push(Violation::new(path, 1, REASON));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_uncompiled_orphan_rs_files() {
+    assert_eq!(
+        shown(&uncompiled_orphan_rs_files(&src_root())),
+        BTreeSet::new(),
+        "every `.rs` file under src/ and crates/*/src/ must be wired into its crate module tree"
+    );
+}
+
+// ─── rule 19: no dead Dioxus `#[component]` definitions ─────────────────
+//
+// Dioxus 0.7's `#[component]` proc-macro generates `completion_hints` /
+// `#[allow(dead_code)]` scaffolding that hides unused inline-prop components
+// from `rustc`'s `dead_code` lint. Verify every `#[component]` under
+// `src/components/`, `crates/icons/src/`, and `crates/ui/src/` is referenced
+// outside `use` statements and its own signature (accounting for `as Alias`
+// re-exports such as `CodeProfileViewer as CodeUserProfile`).
+
+fn extract_ident_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                return Some(&text[start..i]);
+            }
+            i += 1;
+        }
+        None
+    })
+}
+
+fn dead_components(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "dead `#[component]` with zero usages outside `use` statements and its own signature (Dioxus proc-macro hides these from rustc `dead_code`)";
+    let all = source(root);
+
+    // 1. Single linear scan: record every identifier occurrence outside `use`
+    //    statements as `(file_idx, 1-based line)`, plus `Orig as Alias` imports.
+    let mut refs: std::collections::HashMap<String, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut aliases: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for (file_idx, (_, text)) in all.iter().enumerate() {
+        let masked = mask_strings_and_comments(text);
+        let mut in_use = false;
+        let mut use_buf = String::new();
+        for (line_idx, line) in masked.split('\n').enumerate() {
+            let trimmed = line.trim();
+            let starts_use = !in_use
+                && (trimmed.starts_with("use ")
+                    || trimmed.starts_with("pub use ")
+                    || trimmed.starts_with("pub(crate) use ")
+                    || trimmed.starts_with("pub(super) use "));
+            if starts_use || in_use {
+                use_buf.push(' ');
+                use_buf.push_str(trimmed);
+                if trimmed.contains(';') {
+                    in_use = false;
+                    // Capture `OrigName as AliasName` inside use statements.
+                    let tokens: Vec<&str> = extract_ident_tokens(&use_buf).collect();
+                    for w in tokens.windows(3) {
+                        if w[1] == "as"
+                            && w[0].starts_with(|c: char| c.is_ascii_uppercase())
+                            && w[2].starts_with(|c: char| c.is_ascii_uppercase())
+                        {
+                            aliases
+                                .entry(w[0].to_string())
+                                .or_default()
+                                .push(w[2].to_string());
+                        }
+                    }
+                    use_buf.clear();
+                } else {
+                    in_use = true;
+                }
+                continue;
+            }
+            for tok in extract_ident_tokens(line) {
+                if tok.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    refs.entry(tok.to_string())
+                        .or_default()
+                        .push((file_idx, line_idx + 1));
+                }
+            }
+        }
+    }
+
+    // 2. Collect `#[component]` definitions under components/, crates/icons/src/, crates/ui/src/.
+    let mut found = Vec::new();
+    for (file_idx, (path, text)) in all.iter().enumerate() {
+        let in_scope = path.starts_with("components/")
+            || path.starts_with("crates/icons/src/")
+            || path.starts_with("crates/ui/src/");
+        if !in_scope {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let mut i = 0;
+        while i < raw_lines.len() {
+            if in_test[i] {
+                i += 1;
+                continue;
+            }
+            let code = without_comment(raw_lines[i]).trim_start();
+            if !code.starts_with("#[component]") {
+                i += 1;
+                continue;
+            }
+            // Look ahead past doc comments / cfg attributes for `fn Name`.
+            for (j, line) in raw_lines
+                .iter()
+                .enumerate()
+                .take((i + 12).min(raw_lines.len()))
+                .skip(i + 1)
+            {
+                if in_test[j] {
+                    break;
+                }
+                let fn_code = without_comment(line);
+                if let Some(pos) = fn_code.find("fn ") {
+                    let starts_word = pos == 0 || !is_ident_char(fn_code.as_bytes()[pos - 1]);
+                    if !starts_word {
+                        continue;
+                    }
+                    let name: String = fn_code[pos + 3..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        let def_line = j + 1;
+                        let direct_used = refs.get(&name).is_some_and(|occ| {
+                            occ.iter()
+                                .any(|&(f, ln)| f != file_idx || ln != def_line)
+                        });
+                        let alias_used = !direct_used
+                            && aliases.get(&name).is_some_and(|als| {
+                                als.iter().any(|al| {
+                                    refs.get(al).is_some_and(|occ| !occ.is_empty())
+                                })
+                            });
+                        if !direct_used && !alias_used {
+                            found.push(Violation::new(path, def_line, REASON));
+                        }
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_dead_components() {
+    assert_eq!(
+        shown(&dead_components(&src_root())),
+        BTreeSet::new(),
+        "every `#[component]` under src/components/, crates/icons/src/, and crates/ui/src/ must be referenced"
+    );
+}
+
+// ─── rule 17: no HashMap/BTreeMap/LruCache inside GlobalSignal ──────────
+//
+// Storing a map directly inside a `GlobalSignal` triggers O(N) reactive fan-out
+// on every key insertion/update and defeats per-key subscriptions. Use
+// `GlobalEntityStore<K, V>` for per-key reactive maps, `GlobalStore<T>` or
+// `GlobalSignal<Arc<Vec<...>>>` for whole-table UI state, or
+// `LazyLock<RwLock<...>>` for non-reactive internal caches.
+
+fn maps_in_global_signals(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "map/LRU inside GlobalSignal: use GlobalEntityStore, GlobalStore, GlobalSignal<Arc<Vec<...>>>, or LazyLock<RwLock<...>>";
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if in_test[idx] {
+                continue;
+            }
+            let code = without_comment(line);
+            if !code.contains("GlobalSignal<") {
+                continue;
+            }
+            // Look across the declaration line plus up to 2 continuation lines
+            // for multiline `GlobalSignal<\n    HashMap<...>,\n>` declarations.
+            let mut window = code.to_string();
+            for next_line in raw_lines.iter().skip(idx + 1).take(2) {
+                window.push(' ');
+                window.push_str(without_comment(next_line));
+            }
+            if let Some(after) = window.split_once("GlobalSignal<").map(|(_, rest)| rest) {
+                let type_slice = after.split('=').next().unwrap_or(after);
+                if type_slice.contains("HashMap<")
+                    || type_slice.contains("BTreeMap<")
+                    || type_slice.contains("LruCache<")
+                {
+                    found.push(Violation::new(&path, idx + 1, REASON));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_map_in_global_signal() {
+    assert_eq!(
+        shown(&maps_in_global_signals(&src_root())),
+        BTreeSet::new(),
+        "GlobalSignal must not wrap HashMap, BTreeMap, or LruCache directly"
+    );
 }

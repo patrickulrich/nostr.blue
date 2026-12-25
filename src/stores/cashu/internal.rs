@@ -8,7 +8,6 @@
 //! - Error detection helpers
 //! - Proof validation
 //! - P2PK key collection
-#![allow(dead_code)]
 use super::proofs::proof_data_to_cdk_proof;
 use super::signals::{SHARED_LOCALSTORE, WALLET_STATE, WALLET_TOKENS};
 use super::types::{ProofData, WalletTokensStoreStoreExt};
@@ -54,6 +53,15 @@ pub(crate) fn remember_wallet_seed(seed: &[u8; 64]) {
         log::info!("Using wallet seed persisted in the wallet event");
     }
     *guard = Some(ZeroizedSeed(*seed));
+}
+
+/// Return a copy of the cached 64-byte Cashu wallet seed (from `kind:17375`), if loaded.
+pub(crate) fn cached_wallet_seed() -> Option<zeroize::Zeroizing<[u8; 64]>> {
+    get_seed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cached| zeroize::Zeroizing::new(cached.0))
 }
 
 pub fn clear_seed_cache() {
@@ -187,20 +195,42 @@ where
     Ok(created)
 }
 
+/// Seed-scoping tag (8 lowercase hex chars) for v2/v3 unified-phrase wallets so
+/// a freshly converted wallet opens a clean DB (`counter = 0`) side-by-side
+/// without disturbing the pre-conversion legacy DB.
+///
+/// Decoupled from Scruple phrase init (`D3`): if a legacy `kind:17375` seed is
+/// loaded and does NOT match the unified Funds Recovery Phrase, return `None`
+/// so the legacy v1 DB stays mounted until explicit migration completes.
+pub(crate) fn active_seed_db_tag() -> Option<String> {
+    if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
+        < crate::stores::onboarding::FUNDS_SCHEMA_V2
+    {
+        return None;
+    }
+    let unified_seed = crate::stores::onboarding::load_funds_mnemonic()
+        .and_then(|m| crate::stores::onboarding::derive_cashu_nut13_seed(&m).ok())
+        .map(zeroize::Zeroizing::new);
+    {
+        let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if let Some(ref unified) = unified_seed
+                && cached.0 != **unified
+            {
+                return None;
+            }
+            return Some(crate::stores::onboarding::seed_fingerprint_8hex(&cached.0));
+        }
+    }
+    unified_seed.map(|seed| crate::stores::onboarding::seed_fingerprint_8hex(&seed))
+}
+
 /// Construct the platform localstore: IndexedDB on wasm; cdk-redb at
-/// `<data_dir>/wallet.redb` on native. The redb backend replaces the
-/// cdk-sqlite dependency (rusqlite `links = "sqlite3"` conflicts with
-/// nostr-sqlite); before this wiring the native path unconditionally built
+/// `<data_dir>/wallet_<pk16>[_<seed8>].redb` on native. The redb backend
+/// replaces the cdk-sqlite dependency (rusqlite `links = "sqlite3"` conflicts
+/// with nostr-sqlite); before this wiring the native path unconditionally built
 /// the IndexedDB stub, which always errors off-wasm.
 async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLocalstore, String> {
-    // Cashu enabled on a native target without `cashu_native` would fall
-    // through to the wasm-only IndexedDB stub below and fail at runtime on
-    // the first wallet op. No shipping config does that (web → cashu only,
-    // desktop/mobile → cashu_native; playstore ships no wallet at all per
-    // Play policy) — turn the mistake into a build error. The `not(web)`
-    // leg keeps host-side `cargo test` (default features = web) compiling:
-    // that harness intentionally builds the web graph on a native host,
-    // where this guard would otherwise fire spuriously.
     #[cfg(all(
         feature = "cashu",
         not(feature = "cashu_native"),
@@ -209,12 +239,19 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     ))]
     compile_error!("cashu on a native target requires the `cashu_native` feature (cdk-redb localstore); the IndexedDB backend is wasm32-only");
 
+    let seed_tag = active_seed_db_tag();
+
     #[cfg(not(feature = "cashu_native"))]
     {
-        let store = crate::stores::indexeddb_database::IndexedDbDatabase::new()
-            .await
-            .map_err(|e| format!("Failed to create IndexedDB: {}", e))?;
-        log::info!("Created shared IndexedDB localstore");
+        let store = crate::stores::indexeddb_database::IndexedDbDatabase::new_for_seed(
+            seed_tag.as_deref(),
+        )
+        .await
+        .map_err(|e| format!("Failed to create IndexedDB: {}", e))?;
+        log::info!(
+            "Created shared IndexedDB localstore (seed_scoped={})",
+            seed_tag.is_some()
+        );
         Ok(crate::stores::wallet_database::SharedLocalstore::from_indexeddb(
             std::sync::Arc::new(store),
         ))
@@ -222,50 +259,62 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     #[cfg(feature = "cashu_native")]
     {
         // `data_dir()` is Android-aware (JNI getFilesDir) and falls back to
-        // `dirs::data_dir()` on desktop. One database per account, so a
-        // shared device never opens one account's wallet under another.
+        // `dirs::data_dir()` on desktop. One database per account (and per seed
+        // for v2 unified-phrase wallets), so a shared device never opens one
+        // account's wallet under another and NUT-13 counters start at 0 on v2.
         let data_dir = crate::platform::storage::data_dir();
         let pubkey_hex = auth_store::get_pubkey()
             .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok());
-        let path = account_redb_path(&data_dir, pubkey_hex.as_deref());
-        migrate_legacy_redb(&data_dir, &path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Failed to create wallet data dir {}: {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-        }
-        // cdk-redb 0.18 migrates the database 5 -> 6 on open (rekeying saga
-        // transactions). One-time safety copy of the v5 file: a 0.17 binary
-        // cannot open a v6 database, so keep `wallet.redb.v5.bak` around for
-        // a manual downgrade (delete `wallet.redb` and rename the .bak back).
-        if path.exists() {
-            let bak = path.with_extension("redb.v5.bak");
-            if !bak.exists() {
-                match std::fs::copy(&path, &bak) {
-                    Ok(_) => log::info!(
-                        "Created pre-migration backup of wallet database at {}",
-                        bak.display()
-                    ),
-                    Err(e) => log::warn!(
-                        "Failed to back up wallet database {} to {}: {} (continuing — \
-                         NIP-60 nostr events remain the source of truth for recovery)",
-                        path.display(),
-                        bak.display(),
+        let path = account_redb_path(&data_dir, pubkey_hex.as_deref(), seed_tag.as_deref());
+        let should_migrate_legacy = seed_tag.is_none();
+        // Run filesystem migration, v5 backup copy, and Redb database open/migration
+        // off the async Tokio executor so wallet startup never blocks UI or relays.
+        let store = tokio::task::spawn_blocking(move || -> Result<cdk_redb::WalletRedbDatabase, String> {
+            if should_migrate_legacy {
+                migrate_legacy_redb(&data_dir, &path);
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create wallet data dir {}: {}",
+                        parent.display(),
                         e
-                    ),
+                    )
+                })?;
+            }
+            // cdk-redb 0.18 migrates the database 5 -> 6 on open (rekeying saga
+            // transactions). One-time safety copy of the v5 file: a 0.17 binary
+            // cannot open a v6 database, so keep `wallet.redb.v5.bak` around for
+            // a manual downgrade (delete `wallet.redb` and rename the .bak back).
+            if path.exists() {
+                let bak = path.with_extension("redb.v5.bak");
+                if !bak.exists() {
+                    match std::fs::copy(&path, &bak) {
+                        Ok(_) => log::info!(
+                            "Created pre-migration backup of wallet database at {}",
+                            bak.display()
+                        ),
+                        Err(e) => log::warn!(
+                            "Failed to back up wallet database {} to {}: {} (continuing — \
+                             NIP-60 nostr events remain the source of truth for recovery)",
+                            path.display(),
+                            bak.display(),
+                            e
+                        ),
+                    }
                 }
             }
-        }
-        let store = cdk_redb::WalletRedbDatabase::new(&path)
-            .map_err(|e| format!("Failed to create wallet database at {}: {}", path.display(), e))?;
-        log::info!(
-            "Created cdk-redb wallet localstore at {}",
-            path.display()
-        );
+            let store = cdk_redb::WalletRedbDatabase::new(&path).map_err(|e| {
+                format!("Failed to create wallet database at {}: {}", path.display(), e)
+            })?;
+            log::info!(
+                "Created cdk-redb wallet localstore at {}",
+                path.display()
+            );
+            Ok(store)
+        })
+        .await
+        .map_err(|e| format!("Wallet localstore open task failed: {e}"))??;
         Ok(crate::stores::wallet_database::SharedLocalstore::from_redb(
             std::sync::Arc::new(store),
         ))
@@ -387,13 +436,23 @@ pub(crate) async fn create_ephemeral_wallet(
     }
     Ok(wallet)
 }
-/// The redb file name for the signed-in account: `wallet_<first 16 hex chars
-/// of the pubkey>.redb`. Without a known pubkey the legacy shared name is
-/// kept (the wallet is only opened for a signed-in user).
+/// The redb file name for the signed-in account:
+/// - v2 seed-scoped: `wallet_<pk16>_<seed8>.redb`
+/// - legacy per-account: `wallet_<pk16>.redb`
+/// - fallback without known pubkey: `wallet.redb`
 #[cfg(feature = "cashu_native")]
-fn account_redb_path(data_dir: &std::path::Path, pubkey_hex: Option<&str>) -> std::path::PathBuf {
+fn account_redb_path(
+    data_dir: &std::path::Path,
+    pubkey_hex: Option<&str>,
+    seed_tag: Option<&str>,
+) -> std::path::PathBuf {
     match pubkey_hex.map(|hex| hex.get(..16).filter(|prefix| prefix.len() == 16)) {
-        Some(Some(prefix)) => data_dir.join(format!("wallet_{prefix}.redb")),
+        Some(Some(prefix)) => match seed_tag
+            .filter(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            Some(tag) => data_dir.join(format!("wallet_{prefix}_{tag}.redb")),
+            None => data_dir.join(format!("wallet_{prefix}.redb")),
+        },
         _ => data_dir.join(LEGACY_REDB_NAME),
     }
 }
@@ -404,21 +463,22 @@ const LEGACY_REDB_NAME: &str = "wallet.redb";
 /// Where the legacy shared database is set aside to.
 #[cfg(feature = "cashu_native")]
 const LEGACY_REDB_ASIDE_NAME: &str = "wallet_legacy.redb";
+#[cfg(feature = "cashu_native")]
+const LEGACY_REDB_CLAIMED_NAME: &str = "wallet_legacy.claimed";
 
 /// Bring a pre-scoping installation onto per-account wallet files.
 ///
 /// The legacy shared `wallet.redb` is renamed aside once (`wallet_legacy.redb`,
 /// retained — never deleted by this migration), and the first account to open
 /// its wallet on this device claims its contents by copying the aside file to
-/// the account's own path when that path does not exist yet. Later accounts
-/// start from an empty file and re-derive from mint-side proofs and their
-/// wallet seed, mirroring how the IndexedDB migration attributes legacy data.
-/// Every step is idempotent; a failure leaves the legacy file in place and is
-/// logged (NIP-60 events remain the recovery path).
+/// the account's own path when that path does not exist yet and writing a
+/// `wallet_legacy.claimed` sentinel. Later accounts see the sentinel and start
+/// from an empty file, preventing cross-account wallet DB leakage.
 #[cfg(feature = "cashu_native")]
 fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Path) {
     let legacy = data_dir.join(LEGACY_REDB_NAME);
     let aside = data_dir.join(LEGACY_REDB_ASIDE_NAME);
+    let claimed = data_dir.join(LEGACY_REDB_CLAIMED_NAME);
     if legacy.exists() && !aside.exists() {
         if let Err(e) = std::fs::rename(&legacy, &aside) {
             log::warn!(
@@ -433,18 +493,25 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
             aside.display()
         );
     }
-    if aside.exists() && !account_path.exists() && account_path != aside {
-        if let Some(parent) = account_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+    if aside.exists() && !claimed.exists() && !account_path.exists() && account_path != aside {
+        if let Some(parent) = account_path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent) {
                 log::warn!("Could not create wallet data dir {}: {e}", parent.display());
                 return;
             }
-        }
         match std::fs::copy(&aside, account_path) {
-            Ok(_) => log::info!(
-                "Claimed the legacy wallet database for this account at {}",
-                account_path.display()
-            ),
+            Ok(_) => {
+                if let Err(e) = std::fs::write(
+                    &claimed,
+                    account_path.to_string_lossy().as_bytes(),
+                ) {
+                    log::warn!("Could not write legacy claim sentinel {}: {e}", claimed.display());
+                }
+                log::info!(
+                    "Claimed the legacy wallet database for this account at {}",
+                    account_path.display()
+                );
+            }
             Err(e) => log::warn!(
                 "Could not copy the legacy wallet database to {}: {e}",
                 account_path.display()
@@ -453,11 +520,15 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
     }
 }
 
-/// Derive deterministic wallet seed from Nostr private key or signer
-///
-/// Works on every platform: the nsec branch is pure SHA-256 crypto, and the
-/// signer branch goes through the unified signer abstraction (NIP-07 browser
-/// extension, NIP-46 remote, NIP-55 Android) — no web-only APIs.
+/// Derive deterministic wallet seed:
+/// 1. Cached seed (hydrated from kind `17375` `seed` tag or unified Funds Key).
+/// 2. Unified BIP-39 Funds Recovery Phrase (`mnemonic.to_seed("")` per NUT-13).
+/// 3. Legacy `nsec` key derivation (backward compatibility for pre-v2 `nsec`
+///    wallets whose kind `17375` event predates explicit `seed` storage).
+/// 4. External signers without a kind-`17375` seed or unified Funds Phrase
+///    receive a deterministic `FUNDS_KEY_REQUIRED` error (and open the compact
+///    Funds Key setup sheet) instead of the broken non-deterministic BIP-340
+///    `sign_event` challenge.
 pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
     {
         let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -467,8 +538,11 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
         }
     }
     use sha2::{Digest, Sha256};
-    let mut seed = if let Some(keys) = auth_store::get_keys() {
-        log::info!("Deriving seed from private key (nsec login)");
+    let mut seed = if let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
+        log::info!("Deriving Cashu NUT-13 seed from unified BIP-39 Funds Recovery Phrase");
+        crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic)?
+    } else if let Some(keys) = auth_store::get_keys() {
+        log::info!("Deriving legacy Cashu seed from private key (nsec login)");
         let secret_key = keys.secret_key();
         let mut hasher = Sha256::new();
         hasher.update(secret_key.to_secret_bytes());
@@ -483,30 +557,11 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
         seed[32..].copy_from_slice(&hash2);
         seed
     } else {
-        log::info!("No local keys — deriving seed from a signer challenge (NIP-07/NIP-46/NIP-55)");
-        let signer = crate::stores::signer::get_signer()
-            .ok_or("No signer available for wallet seed derivation")?
-            .as_nostr_signer();
-        let challenge_content = "nostr.blue Cashu Wallet Seed Derivation - Sign this message to derive your wallet encryption key";
-        use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind};
-        use nostr::types::Timestamp;
-        let challenge_pubkey = signer
-            .get_public_key()
-            .await
-            .map_err(|e| format!("Failed to get public key for wallet derivation: {}", e))?;
-        let challenge_event = signer
-            .sign_event(
-                EventBuilder::new(Kind::TextNote, challenge_content)
-                    .custom_created_at(Timestamp::from(1700000000))
-                    .finalize_unsigned(challenge_pubkey),
-            )
-            .await
-            .map_err(|e| format!("Failed to sign challenge for wallet derivation: {}", e))?;
-        let sig_bytes = challenge_event.sig.to_bytes();
-        let mut seed = [0u8; 64];
-        seed.copy_from_slice(&sig_bytes);
-        log::info!("Wallet seed derived from signer challenge signature");
-        seed
+        *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+        return Err(
+            "FUNDS_KEY_REQUIRED: Set up your 24-word Funds Recovery Phrase to use your Cashu wallet with an external signer."
+                .to_string(),
+        );
     };
     let result = seed;
     {
@@ -540,9 +595,10 @@ pub(crate) async fn remove_melt_quote_from_db(quote_id: &str) -> Result<(), Stri
 /// (which could leave proofs in Reserved state).
 fn validate_proof_format(proof: &cdk::nuts::Proof) -> Result<(), String> {
     let keyset_str = proof.keyset_id.to_string();
-    if keyset_str.len() != 16 {
+    // NUT-02 v1 keysets are 16 hex chars ("00" + 14 hex); v2 keysets are 66 hex chars ("01" + 64 hex).
+    if keyset_str.len() != 16 && keyset_str.len() != 66 {
         return Err(format!(
-            "Invalid keyset_id length: expected 16, got {}",
+            "Invalid keyset_id length: expected 16 or 66, got {}",
             keyset_str.len()
         ));
     }
@@ -587,7 +643,7 @@ pub(crate) async fn validate_proofs_with_mint(
         );
         cleanup_spent_proofs_internal(mint_url).await?;
         let fresh_proofs = {
-            let store = WALLET_TOKENS.read();
+            let store = WALLET_TOKENS.resolve();
             let data = store.data();
             let tokens = data.read();
             let mut proofs = Vec::new();
@@ -610,6 +666,105 @@ pub(crate) async fn validate_proofs_with_mint(
 }
 /// Internal cleanup function for spent proofs
 ///
+/// Query ALL non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
+/// from the shared CDK localstore for `(mint_url, unit)`.
+///
+/// Unlike `wallet.get_unspent_proofs()` (which returns strictly `State::Unspent`
+/// and silently omits `Reserved`/`Pending`/`PendingSpent` proofs), this preserves
+/// every live proof and also returns the set of `Reserved`/`Pending`/`PendingSpent`
+/// secrets so callers never NIP-09 delete token events that still hold live
+/// in-flight proofs.
+pub(crate) async fn get_non_spent_proofs_for_mint(
+    mint_url: &str,
+    unit: CurrencyUnit,
+) -> Result<(Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+    let localstore = SHARED_LOCALSTORE
+        .read()
+        .clone()
+        .ok_or_else(|| "Cashu localstore not initialized".to_string())?;
+    let mint_url_parsed: cdk::mint_url::MintUrl = normalize_mint_url(mint_url)
+        .parse()
+        .map_err(|e| format!("Invalid mint URL '{mint_url}': {e}"))?;
+    let infos = localstore
+        .get_proofs(
+            Some(mint_url_parsed),
+            Some(unit),
+            Some(vec![
+                State::Unspent,
+                State::Reserved,
+                State::Pending,
+                State::PendingSpent,
+            ]),
+            None,
+        )
+        .await
+        .map_err(|e| format!("Failed to query non-spent proofs from localstore: {e}"))?;
+    let mut proofs = Vec::with_capacity(infos.len());
+    let mut seen_secrets = std::collections::HashSet::with_capacity(infos.len());
+    let mut protected_secrets = std::collections::HashSet::new();
+    for info in infos {
+        let secret = info.proof.secret.to_string();
+        if matches!(
+            info.state,
+            State::Reserved | State::Pending | State::PendingSpent
+        ) {
+            protected_secrets.insert(secret.clone());
+        }
+        if seen_secrets.insert(secret) {
+            proofs.push(info.proof);
+        }
+    }
+    Ok((proofs, protected_secrets))
+}
+
+/// Snapshot `(event_id, proof_secrets)` for all token events currently held in
+/// `WALLET_TOKENS` for `mint_url`.
+pub(crate) fn snapshot_mint_event_secrets(mint_url: &str) -> Vec<(String, Vec<String>)> {
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    tokens
+        .iter()
+        .filter(|t| mint_matches(&t.mint, mint_url))
+        .map(|t| {
+            (
+                t.event_id.clone(),
+                t.proofs.iter().map(|p| p.secret.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Filter original token events down to those safe to NIP-09 delete after a send/melt:
+/// - Never NIP-09 delete an event that still contains any `Reserved`/`Pending`/`PendingSpent`
+///   proof (even if copied into a replacement event).
+/// - When `replacement_published` is `false` (replacement event failed to publish or is still
+///   only a local `pending_*` placeholder), also refuse to NIP-09 delete any event that still
+///   holds ANY retained proof in `retained_secrets` so relays never lose the sole backup.
+pub(crate) fn safe_nip09_deletion_event_ids(
+    event_secrets: &[(String, Vec<String>)],
+    retained_secrets: &std::collections::HashSet<String>,
+    protected_secrets: &std::collections::HashSet<String>,
+    replacement_published: bool,
+) -> Vec<String> {
+    event_secrets
+        .iter()
+        .filter(|(_, secrets)| {
+            if secrets.is_empty() {
+                return false;
+            }
+            if secrets.iter().any(|s| protected_secrets.contains(s)) {
+                return false;
+            }
+            if !replacement_published && secrets.iter().any(|s| retained_secrets.contains(s)) {
+                return false;
+            }
+            true
+        })
+        .map(|(event_id, _)| event_id.clone())
+        .collect()
+}
+
 /// Checks proof states with mint and removes spent/reserved/pending proofs.
 /// Returns (count_cleaned, sats_cleaned).
 /// The original token events a cleanup may ask relays to delete (NIP-09):
@@ -633,7 +788,7 @@ fn fully_spent_event_ids(
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
     log::info!("Checking for spent proofs on {}", mint_url);
     let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -680,12 +835,12 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     // Secrets the mint has confirmed spent. Only these may cost a proof its
     // place in the wallet and its original event a NIP-09 deletion.
     let mut spent_secrets = std::collections::HashSet::new();
-    for ((state, proof), local_proof) in states
-        .iter()
-        .zip(cdk_proofs.iter())
-        .zip(all_mint_proofs.iter())
-    {
-        match state.state {
+    let aligned = super::utils::align_cdk_proof_states(&cdk_proofs, &states);
+    for ((proof, state_opt), local_proof) in aligned.into_iter().zip(all_mint_proofs.iter()) {
+        let Some(state) = state_opt else {
+            continue;
+        };
+        match state {
             State::Spent => {
                 spent_secrets.insert(proof.secret.to_string());
                 unavailable_secrets.insert(proof.secret.to_string());
@@ -829,8 +984,8 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
 /// Includes the wallet's private key and the Nostr identity key.
 pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
     let mut keys = Vec::new();
-    if let Some(state) = WALLET_STATE.read().as_ref() {
-        if let Some(ref privkey) = state.privkey {
+    if let Some(state) = WALLET_STATE.read().as_ref()
+        && let Some(ref privkey) = state.privkey {
             match cdk::nuts::SecretKey::from_hex(privkey) {
                 Ok(key) => {
                     log::debug!("Added wallet privkey to P2PK signing keys");
@@ -839,6 +994,18 @@ pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
                 Err(e) => {
                     log::warn!("Failed to parse wallet privkey for P2PK: {}", e);
                 }
+            }
+        }
+    // Include archived legacy Cashu P2PK private keys so late-arriving NIP-61
+    // nutzaps locked to pre-conversion P2PK pubkeys redeem transparently.
+    for legacy_privkey in crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys() {
+        match cdk::nuts::SecretKey::from_hex(&legacy_privkey.0) {
+            Ok(key) => {
+                log::debug!("Added archived legacy Cashu P2PK key to signing keys");
+                keys.push(key);
+            }
+            Err(e) => {
+                log::warn!("Failed to parse archived legacy P2PK privkey: {}", e);
             }
         }
     }
@@ -901,11 +1068,10 @@ pub(crate) async fn init_multi_mint_wallet(mints: &[nostr::types::url::Url]) -> 
     let multi_wallet = cashu_cdk_bridge::init_multi_wallet(localstore, seed).await?;
     for mint_url in mints {
         let mint_str = mint_url.to_string();
-        if !cashu_cdk_bridge::has_mint(&mint_str).await {
-            if let Err(e) = cashu_cdk_bridge::add_mint(&mint_str).await {
+        if !cashu_cdk_bridge::has_mint(&mint_str).await
+            && let Err(e) = cashu_cdk_bridge::add_mint(&mint_str).await {
                 log::warn!("Failed to add mint {}: {}", mint_str, e);
             }
-        }
     }
     log::info!(
         "WalletRepository initialized with {} wallets",
@@ -928,7 +1094,7 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
     use cdk::mint_url::MintUrl as CdkMintUrl;
     use cdk::types::ProofInfo;
     let localstore = get_shared_localstore().await?;
-    let tokens = WALLET_TOKENS.read().data().read().clone();
+    let tokens = WALLET_TOKENS.resolve().data().read().clone();
     if tokens.is_empty() {
         log::debug!("No NIP-60 proofs to inject into CDK");
         return Ok(());
@@ -944,17 +1110,41 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
                 continue;
             }
         };
+        let unit = <CurrencyUnit as std::str::FromStr>::from_str(&token.unit)
+            .unwrap_or(CurrencyUnit::Sat);
+        // Preserve any non-Unspent state already tracked in CDK (Pending,
+        // PendingSpent, Reserved, Spent) so NIP-60 injection cannot unlock
+        // in-flight or spent proofs.
+        let non_unspent_ys: std::collections::HashSet<cdk::nuts::PublicKey> = match localstore
+            .get_proofs(Some(mint_url.clone()), None, None, None)
+            .await
+        {
+            Ok(existing) => existing
+                .into_iter()
+                .filter(|info| info.state != State::Unspent)
+                .map(|info| info.y)
+                .collect(),
+            Err(e) => {
+                log::debug!(
+                    "Could not read existing CDK proof states for {}: {}",
+                    token.mint,
+                    e
+                );
+                std::collections::HashSet::new()
+            }
+        };
         let proof_infos: Vec<ProofInfo> = token
             .proofs
             .iter()
             .filter_map(|p| match proof_data_to_cdk_proof(p) {
-                Ok(cdk_proof) => ProofInfo::new(
-                    cdk_proof,
-                    mint_url.clone(),
-                    State::Unspent,
-                    CurrencyUnit::Sat,
-                )
-                .ok(),
+                Ok(cdk_proof) => {
+                    if let Ok(y) = cdk_proof.y()
+                        && non_unspent_ys.contains(&y)
+                    {
+                        return None;
+                    }
+                    ProofInfo::new(cdk_proof, mint_url.clone(), State::Unspent, unit.clone()).ok()
+                }
                 Err(e) => {
                     log::warn!("Failed to convert proof: {}", e);
                     None
@@ -981,7 +1171,7 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
     }
     Ok(())
 }
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::HashMap;
 /// Per-mint recovery state - combines lock flag and pending queue atomically
 /// CDK pattern: single lock per wallet, but we need per-mint for parallel recovery
@@ -994,8 +1184,8 @@ struct MintRecoveryState {
 }
 /// Per-mint recovery coordination - mutex ensures atomic check-and-enqueue
 /// Key is normalized mint URL
-static MINT_RECOVERY_STATE: Lazy<Mutex<HashMap<String, MintRecoveryState>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static MINT_RECOVERY_STATE: LazyLock<Mutex<HashMap<String, MintRecoveryState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// CDK pattern: batch proof syncs to avoid overwhelming mint API
 const BATCH_PROOF_SIZE: usize = 100;
 /// Execute an operation with automatic proof state recovery on failure
@@ -1103,8 +1293,11 @@ async fn sync_proofs_with_mint_after_failure(
         .map_err(|e| format!("Failed to check proof states: {}", e))?;
     let mut spent_count = 0;
     let mut pending_count = 0;
-    for (state, proof) in states.iter().zip(proofs.iter()) {
-        match state.state {
+    for (proof, state_opt) in super::utils::align_cdk_proof_states(proofs, &states) {
+        let Some(state) = state_opt else {
+            continue;
+        };
+        match state {
             State::Spent => {
                 spent_count += 1;
                 super::proofs::move_proofs_to_spent(&[proof.secret.to_string()]);
@@ -1133,82 +1326,6 @@ async fn sync_proofs_with_mint_after_failure(
         let _ = cashu_cdk_bridge::sync_wallet_state().await;
     }
     Ok(())
-}
-/// Execute a wallet swap operation with automatic recovery
-///
-/// Convenience wrapper for swap/send operations that handles proof recovery.
-/// Uses per-mint locking to allow recovery for different mints to proceed in parallel.
-pub(crate) async fn try_swap_or_recover(
-    _wallet: &Wallet,
-    mint_url: &str,
-    input_proofs: Vec<cdk::nuts::Proof>,
-    swap_fn: impl std::future::Future<Output = Result<Vec<cdk::nuts::Proof>, cdk::Error>>,
-) -> Result<Vec<cdk::nuts::Proof>, String> {
-    let proofs_clone = input_proofs.clone();
-    match swap_fn.await {
-        Ok(result) => Ok(result),
-        Err(err) => {
-            let err_str = err.to_string();
-            log::error!("Swap failed for {}: {}", mint_url, err_str);
-            let normalized_mint = normalize_mint_url(mint_url);
-            let proofs_to_recover = {
-                let mut states = MINT_RECOVERY_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                let state = states.entry(normalized_mint.clone()).or_default();
-                if state.in_recovery {
-                    log::debug!(
-                        "Recovery in progress for {}, queuing {} proofs",
-                        mint_url,
-                        proofs_clone.len()
-                    );
-                    state.pending_proofs.extend(proofs_clone);
-                    None
-                } else {
-                    state.in_recovery = true;
-                    Some(proofs_clone)
-                }
-            };
-            if let Some(proofs) = proofs_to_recover {
-                for chunk in proofs.chunks(BATCH_PROOF_SIZE) {
-                    match sync_proofs_with_mint_after_failure(mint_url, chunk).await {
-                        Ok(_) => {
-                            log::debug!("Recovery batch completed for mint {}", mint_url)
-                        }
-                        Err(e) => {
-                            log::error!("Recovery failed for mint {}: {}", mint_url, e)
-                        }
-                    }
-                }
-                loop {
-                    let (queued_proofs, should_exit) = {
-                        let mut states = MINT_RECOVERY_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        let state = states.entry(normalized_mint.clone()).or_default();
-                        let proofs = std::mem::take(&mut state.pending_proofs);
-                        if proofs.is_empty() {
-                            state.in_recovery = false;
-                            states.remove(&normalized_mint);
-                            (proofs, true)
-                        } else {
-                            (proofs, false)
-                        }
-                    };
-                    if should_exit {
-                        break;
-                    }
-                    log::info!(
-                        "Processing {} queued proofs for {}",
-                        queued_proofs.len(),
-                        mint_url
-                    );
-                    for chunk in queued_proofs.chunks(BATCH_PROOF_SIZE) {
-                        if let Err(e) = sync_proofs_with_mint_after_failure(mint_url, chunk).await {
-                            log::warn!("Failed to sync queued proofs for {}: {}", mint_url, e);
-                        }
-                    }
-                }
-            }
-            Err(err_str)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1252,12 +1369,16 @@ mod redb_scoping_tests {
         let dir = std::path::Path::new("/data");
         let hex = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
         assert_eq!(
-            account_redb_path(dir, Some(hex)),
+            account_redb_path(dir, Some(hex), None),
             dir.join("wallet_63fe6318dc5856c0.redb")
         );
+        assert_eq!(
+            account_redb_path(dir, Some(hex), Some("deadbeef")),
+            dir.join("wallet_63fe6318dc5856c0_deadbeef.redb")
+        );
         // No (or a too-short) pubkey keeps the legacy shared name.
-        assert_eq!(account_redb_path(dir, None), dir.join(LEGACY_REDB_NAME));
-        assert_eq!(account_redb_path(dir, Some("abc")), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, None, None), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, Some("abc"), None), dir.join(LEGACY_REDB_NAME));
     }
 
     #[test]

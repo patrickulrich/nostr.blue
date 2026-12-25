@@ -38,14 +38,15 @@ fn genre_opt(genre: &str) -> Option<&str> {
 
 /// Full Songs browse page (Wavlake + Nostr + Podcasting 2.0), newest first.
 /// Genre chips filter Wavlake + Nostr (RSS is unfiltered). Infinite scroll
-/// grows the Nostr slice via a `until` cursor; Wavlake/RSS seed page 1 only.
+/// advances both the Nostr `until` cursor and the Wavlake `nextCursor`.
 #[component]
 pub fn MusicTracks() -> Element {
     let mut tracks = use_signal(Vec::<MusicTrack>::new);
     let mut loading = use_signal(|| true);
     let mut has_more = use_signal(|| true);
-    let mut oldest_ts = use_signal(|| None::<u64>);
-    let mut req_id = use_signal(|| 0u32);
+    let mut oldest_nostr_ts = use_signal(|| None::<u64>);
+    let mut wavlake_cursor = use_signal(|| None::<String>);
+    let request_guard = use_stale_guard();
     let mut selected_genre = use_signal(|| String::from("all"));
     let feed_reset_generation = use_stale_guard();
 
@@ -56,23 +57,29 @@ pub fn MusicTracks() -> Element {
         // Unmounts the sentinel (skeleton renders): re-attach the
         // infinite-scroll observer to the node that mounts with fresh tracks.
         feed_reset_generation.bump();
-        oldest_ts.set(None);
+        oldest_nostr_ts.set(None);
+        wavlake_cursor.set(None);
         has_more.set(true);
         loading.set(true);
-        let id = {
-            let mut r = req_id.write();
-            *r += 1;
-            *r
-        };
+        let token = request_guard.bump();
         spawn(async move {
-            let result = music_explore::fetch_explore_songs(PAGE_SIZE, genre_opt(&genre)).await;
-            if *req_id.read() != id {
+            let (result, next_wavlake) =
+                music_explore::fetch_explore_songs_page(PAGE_SIZE, genre_opt(&genre)).await;
+            if request_guard.is_stale(token) {
                 return;
             }
-            let ts: Vec<u64> = result.iter().filter_map(|t| t.created_at).collect();
-            oldest_ts.set(safe_cursor_from_timestamps(&ts));
-            has_more.set(result.len() >= PAGE_SIZE);
+            let nostr_ts: Vec<u64> = result
+                .iter()
+                .filter(|t| matches!(t.source, crate::stores::nostr_music::TrackSource::Nostr { .. }))
+                .filter_map(|t| t.created_at)
+                .collect();
+            let next_nostr = safe_cursor_from_timestamps(&nostr_ts);
+            let more_available = next_wavlake.is_some() || next_nostr.is_some();
+            oldest_nostr_ts.set(next_nostr);
+            wavlake_cursor.set(next_wavlake);
+            has_more.set(more_available);
             tracks.set(result);
+            feed_reset_generation.bump();
             loading.set(false);
         });
     });
@@ -82,41 +89,55 @@ pub fn MusicTracks() -> Element {
             return;
         }
         let genre = selected_genre.read().clone();
-        let Some(until_secs) = *oldest_ts.read() else {
+        let until_secs = *oldest_nostr_ts.read();
+        let cur_wavlake = wavlake_cursor.read().clone();
+        if until_secs.is_none() && cur_wavlake.is_none() {
+            has_more.set(false);
             return;
-        };
+        }
         loading.set(true);
-        let id = {
-            let mut r = req_id.write();
-            *r += 1;
-            *r
-        };
+        let token = request_guard.bump();
         spawn(async move {
-            let more = music_explore::fetch_more_nostr_tracks(
+            let (more, next_wavlake, nostr_count) = music_explore::fetch_more_explore_songs(
                 PAGE_SIZE,
                 genre_opt(&genre),
-                Timestamp::from(until_secs),
+                until_secs.map(Timestamp::from),
+                cur_wavlake.as_deref(),
             )
             .await;
-            if *req_id.read() != id {
+            if request_guard.is_stale(token) {
                 return;
             }
             if more.is_empty() {
+                oldest_nostr_ts.set(None);
+                wavlake_cursor.set(None);
                 has_more.set(false);
             } else {
-                let ts: Vec<u64> = more.iter().filter_map(|t| t.created_at).collect();
-                if let Some(new_cursor) = safe_cursor_from_timestamps(&ts) {
-                    oldest_ts.set(Some(new_cursor));
-                }
-                has_more.set(more.len() >= PAGE_SIZE);
+                let nostr_ts: Vec<u64> = more
+                    .iter()
+                    .filter(|t| {
+                        matches!(t.source, crate::stores::nostr_music::TrackSource::Nostr { .. })
+                    })
+                    .filter_map(|t| t.created_at)
+                    .collect();
+                let next_nostr = if nostr_count > 0 {
+                    safe_cursor_from_timestamps(&nostr_ts)
+                } else {
+                    None
+                };
+                oldest_nostr_ts.set(next_nostr);
+                wavlake_cursor.set(next_wavlake.clone());
                 let mut current = tracks.read().clone();
                 let existing: HashSet<String> = current.iter().map(|t| t.id.clone()).collect();
+                let mut added = 0usize;
                 for t in more {
                     if !existing.contains(&t.id) {
                         current.push(t);
+                        added += 1;
                     }
                 }
                 tracks.set(current);
+                has_more.set(added > 0 && (next_wavlake.is_some() || next_nostr.is_some()));
             }
             loading.set(false);
         });

@@ -13,42 +13,102 @@
 //! `dispute_read_status_service.dart` patterns.
 
 use crate::platform::storage;
+use dioxus::prelude::*;
 
 const KEY_PREFIX: &str = "mostro/chat_read_state/";
+const READ_INDEX_PREFIX: &str = "mostro/chat_read_state_index";
 
-#[allow(dead_code)]
-const PEER: &str = "peer";
-#[allow(dead_code)]
-const DISPUTE: &str = "dispute";
+pub const PEER: &str = "peer";
+pub const DISPUTE: &str = "dispute";
+
+/// Reactive version counter bumped whenever chat messages are saved or a chat
+/// channel is marked read, so sidebar and trade-row unread badges update live.
+pub static CHAT_UNREAD_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+
+pub fn bump_unread_version() {
+    let next = CHAT_UNREAD_VERSION.peek().wrapping_add(1);
+    *CHAT_UNREAD_VERSION.write() = next;
+}
+
+pub fn clear_unread_version() {
+    *CHAT_UNREAD_VERSION.write() = 0;
+}
+
+fn active_account_scope() -> Option<String> {
+    dioxus_core::Runtime::try_current()?;
+    crate::stores::auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_index_key() -> String {
+    match active_account_scope() {
+        Some(acct) => format!("{READ_INDEX_PREFIX}/{acct}"),
+        None => READ_INDEX_PREFIX.to_string(),
+    }
+}
+
+fn record_read_key(key: &str) {
+    let idx_key = read_index_key();
+    let mut keys: Vec<String> = storage::get::<String>(&idx_key)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.to_string());
+        if let Ok(json) = serde_json::to_string(&keys) {
+            let _ = storage::set(&idx_key, &json);
+        }
+    }
+}
+
+fn legacy_storage_key(order_id: &str, channel: &str) -> String {
+    format!("{KEY_PREFIX}{channel}/{order_id}")
+}
 
 fn storage_key(order_id: &str, channel: &str) -> String {
-    format!("{KEY_PREFIX}{channel}/{order_id}")
+    match active_account_scope() {
+        Some(acct) => format!("{KEY_PREFIX}{acct}/{channel}/{order_id}"),
+        None => legacy_storage_key(order_id, channel),
+    }
 }
 
 /// Get the unix-secs timestamp of the last time the user opened the chat
 /// panel for this `(order_id, channel)`. `None` means "never opened".
-#[allow(dead_code)]
 pub fn get_last_read_at(order_id: &str, channel: &str) -> Option<i64> {
-    storage::get::<i64>(&storage_key(order_id, channel)).ok()
+    let scoped = storage_key(order_id, channel);
+    if let Ok(ts) = storage::get::<i64>(&scoped) {
+        return Some(ts);
+    }
+    let legacy = legacy_storage_key(order_id, channel);
+    if legacy != scoped {
+        return storage::get::<i64>(&legacy).ok();
+    }
+    None
 }
 
-/// Mark the chat panel as read up to "now". Called when the chat panel
-/// gains focus or receives a message while focused.
-#[allow(dead_code)]
+/// Mark `(order_id, channel)` as read at the current timestamp and notify
+/// reactive unread-count subscribers.
 pub fn mark_read(order_id: &str, channel: &str) {
+    if order_id.is_empty() {
+        return;
+    }
     let now = crate::platform::timestamp::now_secs() as i64;
-    let _ = storage::set(&storage_key(order_id, channel), &now);
+    let key = storage_key(order_id, channel);
+    let _ = storage::set(&key, &now);
+    record_read_key(&key);
+    bump_unread_version();
 }
 
 /// Count unread messages: messages in `messages` whose `timestamp` is
 /// strictly greater than `last_read_at` (or all messages if never read).
 /// Excludes messages sent by the local user (`is_me == true`).
-#[allow(dead_code)]
 pub fn unread_count(
     order_id: &str,
     channel: &str,
     messages: &[super::chat_log::ChatMsg],
 ) -> usize {
+    let _ = *CHAT_UNREAD_VERSION.read();
     let last_read_at = get_last_read_at(order_id, channel).unwrap_or(0);
     messages
         .iter()
@@ -58,48 +118,50 @@ pub fn unread_count(
 
 /// Total unread count across all known trade + dispute chats.
 ///
-/// Iterates `mostro_trades_v1` cache to enumerate orders, then reads
-/// each order's chat messages from storage. Cheap enough for sidebar
-/// rendering (typically <50 trades, <100 messages each).
-#[allow(dead_code)]
+/// Subscribes to `CHAT_UNREAD_VERSION` and `TRADES` so sidebar and badge UIs
+/// re-render automatically when messages arrive or chats are opened.
 pub fn total_unread_count() -> usize {
+    let _ = *CHAT_UNREAD_VERSION.read();
     let trades = crate::stores::mostro::trade_store::all_trades_for_daemon();
     let mut total = 0usize;
     for trade in &trades {
         let msgs = super::chat_log::load_chat_messages(&trade.order_id);
         total += unread_count(&trade.order_id, PEER, &msgs);
-        // Dispute chat messages are stored per dispute_id, but the
-        // trade record carries it. Skip if no dispute.
         if let Some(ref did) = trade.dispute_id {
-            let dmsgs = load_dispute_chat_messages(did);
+            let dmsgs: Vec<super::chat_log::ChatMsg> =
+                super::chat_log::load_dispute_chat_messages(did)
+                    .into_iter()
+                    .map(super::chat_log::DisputeChatMsg::into_chat_msg)
+                    .collect();
             total += unread_count(did, DISPUTE, &dmsgs);
         }
     }
     total
 }
 
-/// Load dispute chat messages by dispute id. Dispute chat storage uses
-/// the same `mostro/dispute-chat/{id}` pattern as trade chat.
-fn load_dispute_chat_messages(dispute_id: &str) -> Vec<super::chat_log::ChatMsg> {
-    let key = format!("mostro/dispute-chat/{dispute_id}");
-    crate::platform::storage::get::<String>(&key)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
-}
-
-/// Wipe all read state. Used on logout.
-#[allow(dead_code)]
+/// Wipe all read state. Used on logout BEFORE `trade_store::clear_all()`.
 pub fn reset_all() {
-    // platform::storage doesn't have a "delete by prefix" API, so we
-    // iterate the trades list and delete each known key. Best-effort.
-    let trades = crate::stores::mostro::trade_store::all_trades_for_daemon();
-    for trade in &trades {
-        let _ = storage::delete(&storage_key(&trade.order_id, PEER));
-        if let Some(ref did) = trade.dispute_id {
-            let _ = storage::delete(&storage_key(did, DISPUTE));
+    let idx_key = read_index_key();
+    if let Ok(json) = storage::get::<String>(&idx_key)
+        && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+    {
+        for key in keys {
+            let _ = storage::delete(&key);
         }
     }
+    let _ = storage::delete(&idx_key);
+    let _ = storage::delete(READ_INDEX_PREFIX);
+
+    let trades = crate::stores::mostro::trade_store::TRADES.read().clone();
+    for trade in &trades {
+        let _ = storage::delete(&storage_key(&trade.order_id, PEER));
+        let _ = storage::delete(&legacy_storage_key(&trade.order_id, PEER));
+        if let Some(ref did) = trade.dispute_id {
+            let _ = storage::delete(&storage_key(did, DISPUTE));
+            let _ = storage::delete(&legacy_storage_key(did, DISPUTE));
+        }
+    }
+    clear_unread_version();
 }
 
 #[cfg(test)]

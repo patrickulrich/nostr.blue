@@ -18,6 +18,7 @@
 //! Decoding is done in pure Rust via `rqrr`, which takes an
 //! `image::GrayImage` and finds+decodes QR codes in it. No JS QR
 //! dependency — works on WASM and native.
+#![cfg_attr(not(feature = "mostro"), allow(dead_code))]
 
 use dioxus::prelude::*;
 
@@ -75,15 +76,12 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                 {
                     let id = file_input_id.read().clone();
                     use wasm_bindgen::JsCast;
-                    if let Some(window) = web_sys::window() {
-                        if let Some(doc) = window.document() {
-                            if let Some(el) = doc.get_element_by_id(&id) {
-                                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    if let Some(window) = web_sys::window()
+                        && let Some(doc) = window.document()
+                            && let Some(el) = doc.get_element_by_id(&id)
+                                && let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
                                     input.click();
                                 }
-                            }
-                        }
-                    }
                 }
                 // Android: the rsx file input is dead on dioxus 0.7.9
                 // native (`__file_dialog` returns no files on android) —
@@ -95,7 +93,7 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                     let on_error = props.on_error;
                     scanning.set(true);
                     spawn(async move {
-                        match crate::platform::mobile::pick_file().await {
+                        match crate::platform::mobile::pick_image().await {
                             Ok((bytes, _mime)) => match decode_qr_from_bytes(&bytes) {
                                 Ok(decoded) => on_scan.call(decoded),
                                 Err(err) => {
@@ -127,13 +125,10 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                     let on_error = props.on_error;
                     scanning.set(true);
                     spawn(async move {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Select QR image")
-                            .add_filter(
-                                "images",
-                                &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-                            )
-                            .pick_file();
+                        let picked = crate::platform::download::pick_file_dialog(
+                            "Select QR image",
+                            Some(("images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])),
+                        );
                         let result = match picked {
                             Some(path) => std::fs::read(&path)
                                 .map_err(|e| format!("Failed to read file: {e}"))
@@ -225,11 +220,10 @@ fn decode_qr_from_bytes(file_bytes: &[u8]) -> Result<String, String> {
     // tolerates a blurred/unreadable first grid when a later grid is clean,
     // and handles multi-QR images by yielding the first valid code.
     for grid in &grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            if !content.trim().is_empty() {
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.trim().is_empty() {
                 return Ok(content);
             }
-        }
     }
     Err("Unable to decode any QR code in the image".to_string())
 }
@@ -297,11 +291,10 @@ impl LivePayloadTracker {
                     .resolved_fragment_count()
                     .unwrap_or_default();
                 let total = Some(self.ur_decoder.fragment_count());
-                if self.ur_decoder.complete() {
-                    if let Ok(Some(token)) = self.ur_decoder.token() {
+                if self.ur_decoder.complete()
+                    && let Ok(Some(token)) = self.ur_decoder.token() {
                         return LiveFeed::Complete(token.to_string());
                     }
-                }
                 return LiveFeed::Fragment { resolved, total };
             }
             return LiveFeed::Fragment { resolved: 0, total: None };
@@ -365,6 +358,7 @@ pub struct QrLiveScannerProps {
 
 #[component]
 pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
+    let open = use_signal(|| true);
     let mut status = use_signal(String::new);
     let mut progress = use_signal(|| Option::<(usize, Option<usize>)>::None);
     let mut live_error = use_signal(|| Option::<String>::None);
@@ -428,40 +422,45 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
         });
 
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm",
-                    video {
-                        id: "qr-live-video",
-                        class: "w-full rounded-lg bg-black",
-                        autoplay: true,
-                        playsinline: true,
-                        muted: true,
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4".to_string()),
+                on_close: move |_| {
+                    stop_camera();
+                    props.on_close.call(());
+                },
+                video {
+                    id: "qr-live-video",
+                    class: "w-full rounded-lg bg-black",
+                    autoplay: true,
+                    playsinline: true,
+                    muted: true,
+                }
+                div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
+                if !progress_label.is_empty() {
+                    div { class: "text-center text-xs text-muted-foreground",
+                        "animated QR: {progress_label}"
                     }
-                    div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
-                    if !progress_label.is_empty() {
-                        div { class: "text-center text-xs text-muted-foreground",
-                            "animated QR: {progress_label}"
-                        }
-                    }
-                    match (&status(), live_error().as_ref()) {
-                        (s, None) if !s.is_empty() => rsx! {
-                            div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
-                        },
-                        (_, Some(err)) => rsx! {
-                            div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
-                        },
-                        _ => rsx! {},
-                    }
-                    button {
-                        class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| {
-                            stop_camera();
-                            props.on_close.call(());
-                        },
-                        "Close"
-                    }
+                }
+                match (&status(), live_error().as_ref()) {
+                    (s, None) if !s.is_empty() => rsx! {
+                        div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
+                    },
+                    (_, Some(err)) => rsx! {
+                        div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
+                    },
+                    _ => rsx! {},
+                }
+                button {
+                    r#type: "button",
+                    class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| {
+                        stop_camera();
+                        props.on_close.call(());
+                    },
+                    "Close"
                 }
             }
         }
@@ -512,42 +511,49 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
             );
         });
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm",
-                    video {
-                        id: "qr-live-video",
-                        class: "w-full rounded-lg bg-black",
-                        autoplay: true,
-                        playsinline: true,
-                        muted: true,
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4".to_string()),
+                on_close: move |_| {
+                    if let Some(handle) = *close_handle.read() {
+                        let _ = handle.send("stop");
                     }
-                    div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
-                    if !progress_label.read().is_empty() {
-                        div { class: "text-center text-xs text-muted-foreground",
-                            "animated QR: {progress_label}"
+                    props.on_close.call(());
+                },
+                video {
+                    id: "qr-live-video",
+                    class: "w-full rounded-lg bg-black",
+                    autoplay: true,
+                    playsinline: true,
+                    muted: true,
+                }
+                div { class: "text-center text-sm text-muted-foreground mt-2", "{props.hint}" }
+                if !progress_label.read().is_empty() {
+                    div { class: "text-center text-xs text-muted-foreground",
+                        "animated QR: {progress_label}"
+                    }
+                }
+                match (&status(), live_error().as_ref()) {
+                    (s, None) if !s.is_empty() => rsx! {
+                        div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
+                    },
+                    (_, Some(err)) => rsx! {
+                        div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
+                    },
+                    _ => rsx! {},
+                }
+                button {
+                    r#type: "button",
+                    class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| {
+                        if let Some(handle) = *close_handle.read() {
+                            let _ = handle.send("stop");
                         }
-                    }
-                    match (&status(), live_error().as_ref()) {
-                        (s, None) if !s.is_empty() => rsx! {
-                            div { class: "text-center text-xs text-muted-foreground mt-1", "{s}" }
-                        },
-                        (_, Some(err)) => rsx! {
-                            div { class: "text-center text-xs text-red-500 mt-1", "{err}" }
-                        },
-                        _ => rsx! {},
-                    }
-                    button {
-                        class: "mt-3 w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| {
-                            if let Some(handle) = *close_handle.read() {
-                                let _ = handle.send("stop");
-                            }
-                            props.on_close.call(());
-                        },
-                        "Close"
-                    }
+                        props.on_close.call(());
+                    },
+                    "Close"
                 }
             }
         }
@@ -569,24 +575,26 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
             &progress_label,
         );
         rsx! {
-            div {
-                class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
-                div {
-                    class: "bg-card border border-border rounded-lg p-4 w-full max-w-sm text-center space-y-3",
-                    p { class: "text-sm text-muted-foreground",
-                        "Live camera scanning is available on web and Android. Pick an image file instead:"
-                    }
-                    QrScanner {
-                        label: "Pick QR image".to_string(),
-                        on_scan: move |decoded| {
-                            props.on_scan.call(decoded);
-                        },
-                    }
-                    button {
-                        class: "w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                        onclick: move |_| props.on_close.call(()),
-                        "Close"
-                    }
+            crate::components::Modal {
+                open,
+                label: Some("QR Code Scanner".to_string()),
+                size: Some(crate::components::modal::ModalSize::Sm),
+                class: Some("p-4 text-center space-y-3".to_string()),
+                on_close: move |_| props.on_close.call(()),
+                p { class: "text-sm text-muted-foreground",
+                    "Live camera scanning is available on web and Android. Pick an image file instead:"
+                }
+                QrScanner {
+                    label: "Pick QR image".to_string(),
+                    on_scan: move |decoded| {
+                        props.on_scan.call(decoded);
+                    },
+                }
+                button {
+                    r#type: "button",
+                    class: "w-full px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                    onclick: move |_| props.on_close.call(()),
+                    "Close"
                 }
             }
         }
@@ -766,24 +774,20 @@ fn stop_camera() {
     // the loop is bounded by the overlay's lifetime: clicking Close while a
     // camera runs stops the tracks through this helper as a belt-and-braces.
     use wasm_bindgen::JsCast;
-    if let Some(window) = web_sys::window() {
-        if let Some(doc) = window.document() {
-            if let Some(el) = doc.get_element_by_id("qr-live-video") {
-                if let Ok(video) = el.dyn_into::<web_sys::HtmlVideoElement>() {
-                    if let Some(stream) = video.src_object() {
-                        if let Ok(stream) = stream.dyn_into::<web_sys::MediaStream>() {
+    if let Some(window) = web_sys::window()
+        && let Some(doc) = window.document()
+            && let Some(el) = doc.get_element_by_id("qr-live-video")
+                && let Ok(video) = el.dyn_into::<web_sys::HtmlVideoElement>() {
+                    if let Some(stream) = video.src_object()
+                        && let Ok(stream) = stream.dyn_into::<web_sys::MediaStream>() {
                             for track in stream.get_tracks() {
                                 if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
                                     track.stop();
                                 }
                             }
                         }
-                    }
                     video.set_src_object(None);
                 }
-            }
-        }
-    }
 }
 
 /// JS camera-capture loop for the Android WebView live scanner (R2
@@ -932,11 +936,11 @@ async fn read_file_bytes_web(filename: &str) -> Result<Vec<u8>, String> {
         .query_selector_all("input[type='file']")
         .map_err(|e| format!("querySelectorAll failed: {e:?}"))?;
     for i in 0..inputs.length() {
-        if let Some(input) = inputs.get(i) {
-            if let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>() {
-                if let Some(files) = input.files() {
-                    if let Some(file) = files.get(0) {
-                        if file.name() == filename {
+        if let Some(input) = inputs.get(i)
+            && let Ok(input) = input.dyn_into::<web_sys::HtmlInputElement>()
+                && let Some(files) = input.files()
+                    && let Some(file) = files.get(0)
+                        && file.name() == filename {
                             let array_buffer = JsFuture::from(file.array_buffer())
                                 .await
                                 .map_err(|e| format!("arrayBuffer failed: {e:?}"))?;
@@ -945,10 +949,6 @@ async fn read_file_bytes_web(filename: &str) -> Result<Vec<u8>, String> {
                             uint8.copy_to(&mut bytes);
                             return Ok(bytes);
                         }
-                    }
-                }
-            }
-        }
     }
     Err(format!("Could not find file {filename:?} in any file input"))
 }

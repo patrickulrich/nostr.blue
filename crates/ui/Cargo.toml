@@ -1,0 +1,12 @@
+[package]
+name = "nostrblue-ui"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Shared accessible UI primitives (Modal, Sheet, Overlay, ActionMenu, Toast, PopoverBackdrop, FullScreenLoading, use_stale_guard) for nostr.blue"
+license = "MIT"
+
+[dependencies]
+dioxus = { workspace = true, features = ["lib"] }
+nostrblue-icons = { path = "../icons" }

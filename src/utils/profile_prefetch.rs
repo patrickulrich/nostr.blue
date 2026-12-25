@@ -11,13 +11,6 @@ impl HasAuthor for Event {
         self.pubkey
     }
 }
-/// Helper to extract pubkey from any event-containing type
-pub fn extract_pubkeys<T, F>(items: &[T], extractor: F) -> HashSet<PublicKey>
-where
-    F: Fn(&T) -> PublicKey,
-{
-    items.iter().map(extractor).collect()
-}
 
 /// Extract ALL pubkeys relevant to an event for metadata loading.
 ///

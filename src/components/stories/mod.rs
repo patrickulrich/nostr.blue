@@ -3,6 +3,8 @@
 //! sticker editor.
 
 pub use rail::StoriesRail;
+pub use ring::{RingSegment, StoryRing};
+pub use viewer::StoryViewer;
 
 pub mod avatar;
 pub mod media_measure;
@@ -10,5 +12,6 @@ pub mod ring;
 pub mod rail;
 pub mod text_overlay;
 pub mod viewer;
+pub mod viewers_sheet;
 
 

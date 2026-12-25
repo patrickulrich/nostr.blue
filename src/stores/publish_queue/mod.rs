@@ -6,12 +6,12 @@ pub mod types;
 
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
-use dioxus_stores::Store;
+use dioxus_stores::GlobalStore;
 use std::collections::{HashMap, HashSet};
 use types::{PublishQueueStore, PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent};
 
-pub static PUBLISH_QUEUE: GlobalSignal<Store<PublishQueueStore>> =
-    Signal::global(|| Store::new(PublishQueueStore::default()));
+pub static PUBLISH_QUEUE: GlobalStore<PublishQueueStore> =
+    Global::new(PublishQueueStore::default);
 
 /// Terminal publish outcomes that must reach the user as toasts.
 ///
@@ -89,6 +89,20 @@ fn replaces(existing: &QueuedEvent, incoming: &QueuedEvent, is_addressable: bool
         && (!is_addressable || existing.d_tag == incoming.d_tag)
 }
 
+/// Resolve the active account's lowercase hex pubkey, falling back to
+/// `SIGNER_INFO` when `set_signer()` triggers `load_from_storage()` before
+/// `write_auth_state()` completes on multi-threaded native runtimes.
+fn active_account_pubkey() -> Option<String> {
+    crate::stores::auth_store::get_pubkey()
+        .or_else(|| {
+            crate::stores::signer::SIGNER_INFO
+                .peek()
+                .as_ref()
+                .map(|i| i.public_key.clone())
+        })
+        .map(|pk| pk.to_ascii_lowercase())
+}
+
 async fn enqueue_inner(
     event: nostr::event::Event,
     event_type: QueueEventType,
@@ -97,6 +111,7 @@ async fn enqueue_inner(
 ) -> EnqueueOutcome {
     let event_id = event.id.to_hex();
     let pubkey = event.pubkey.to_hex();
+    let owner_pubkey = active_account_pubkey();
     let event_json = serde_json::to_string(&event).unwrap_or_default();
     let id = uuid::Uuid::new_v4().to_string();
     let created_at = event.created_at.as_secs();
@@ -118,6 +133,8 @@ async fn enqueue_inner(
         metadata,
         kind: Some(event.kind),
         d_tag: d_tag.clone(),
+        owner_pubkey,
+        relay_outcomes: HashMap::new(),
     };
 
     let _enqueue = ENQUEUE_LOCK.lock().await;
@@ -130,7 +147,7 @@ async fn enqueue_inner(
         Enqueued { stale_ids: Vec<String> },
     }
     let plan = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut guard = events.write();
         if let Some(existing) = guard.iter().find(|e| e.event_id == event_id) {
@@ -140,17 +157,24 @@ async fn enqueue_inner(
             let mut stale_ids = Vec::new();
             let mut superseded_by = None;
             for existing in guard.iter() {
+                // Only coalesce against Pending entries — never remove or
+                // supersede an entry that is already Publishing, Success, or Failed.
+                if !matches!(existing.status, QueueEventStatus::Pending) {
+                    continue;
+                }
                 if !replaces(existing, &queued, is_addressable) {
                     continue;
                 }
-                if existing.created_at > created_at {
-                    // A newer version is already on its way: the incoming
-                    // (older) event must not be published after it.
+                // NIP-01 tie-break: higher `created_at` wins; on equal
+                // timestamps the lexicographically lowest `event_id` wins.
+                if existing.created_at > created_at
+                    || (existing.created_at == created_at && existing.event_id < event_id)
+                {
+                    // A newer (or NIP-01 winning) version is already pending:
+                    // the incoming event must not replace it.
                     superseded_by = Some(existing.id.clone());
                     break;
                 }
-                // Older, or same second: the incoming event is the latest
-                // intent and replaces every queued version.
                 stale_ids.push(existing.id.clone());
             }
             match superseded_by {
@@ -159,6 +183,9 @@ async fn enqueue_inner(
                     let stale = stale_ids.clone();
                     guard.retain(|e| !stale.contains(&e.id));
                     guard.push(queued);
+                    if !stale.is_empty() {
+                        processor::notify_queue_state_changed();
+                    }
                     Plan::Enqueued { stale_ids }
                 }
             }
@@ -185,7 +212,7 @@ async fn enqueue_inner(
                 let _ = persistence::remove_queued_event(old_id).await;
             }
             let persisted = {
-                let binding = PUBLISH_QUEUE.read().events();
+                let binding = PUBLISH_QUEUE.resolve().events();
                 let queue_events = binding.read();
                 queue_events.iter().find(|e| e.id == id).cloned()
             };
@@ -193,13 +220,14 @@ async fn enqueue_inner(
                 let _ = persistence::add_queued_event(&entry).await;
             }
             log::debug!("Enqueued event {} (queue id: {})", event_id, id);
+            processor::notify_queue();
             EnqueueOutcome::Queued(id)
         }
     }
 }
 
 fn kick_processor() {
-    spawn(async {
+    crate::platform::spawn::spawn_forever_catch_unwind("publish_queue_kick", async {
         if let Err(e) = processor::process_once_guarded().await {
             log::error!("Immediate publish queue processing failed: {}", e);
         }
@@ -227,8 +255,134 @@ pub async fn enqueue_builder(
     builder: nostr::event::EventBuilder,
     event_type: QueueEventType,
 ) -> StdResult<nostr::event::Event, String> {
-    let event = signing::sign_event_builder(builder).await?;
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
     enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    Ok(event)
+}
+
+/// Collect `extra_relays ∪ current_user_write_relays` (deduplicated, trimmed,
+/// valid `ws://`/`wss://` URLs). Returns `None` when `extra_relays` contributes
+/// zero valid URLs so callers fall back cleanly to normal pool WRITE routing.
+async fn merge_extra_relays_with_write_outbox(extra_relays: &[String]) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    let mut added_extra = false;
+
+    for raw in extra_relays {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || nostr::types::url::RelayUrl::parse(trimmed).is_err() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            merged.push(trimmed.to_string());
+            added_extra = true;
+        }
+    }
+
+    if !added_extra {
+        return None;
+    }
+
+    if let Some(client) = crate::stores::nostr_client::get_client() {
+        let write_relays = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::WRITE)
+            .await;
+        for url in write_relays.keys() {
+            let normalized = url.as_str().trim().trim_end_matches('/');
+            if seen.insert(normalized.to_ascii_lowercase()) {
+                merged.push(normalized.to_string());
+            }
+        }
+    }
+
+    Some(merged)
+}
+
+/// Enqueue a pre-signed public event for delivery to `extra_relays` **and** the
+/// user's current NIP-65 WRITE outbox relays, with `ALLOW_WRITE_FALLBACK = "1"`
+/// so unreachable room/community relays never silently drop the publish.
+pub async fn enqueue_to_relays_and_outbox(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> String {
+    match merge_extra_relays_with_write_outbox(extra_relays).await {
+        Some(targets) => {
+            let mut metadata = HashMap::new();
+            metadata.insert(processor::ALLOW_WRITE_FALLBACK.to_string(), "1".to_string());
+            enqueue(event, event_type, Some(targets), metadata).await
+        }
+        None => enqueue(event, event_type, None, HashMap::new()).await,
+    }
+}
+
+/// Sign `builder` with the attached signer (session-generation guarded) and
+/// enqueue it to `extra_relays ∪ user_write_relays` with `ALLOW_WRITE_FALLBACK`.
+///
+/// Use for room-scoped or community-scoped public events (NIP-53 Nests
+/// 30312/10312/1311/4312/7, NIP-72 Communities 34550..34554/4550..4554/1111/1984)
+/// that must reach both the room/community relays and the author's outbox.
+pub async fn enqueue_builder_to_relays_and_outbox(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_to_relays_and_outbox(event.clone(), event_type, extra_relays).await;
+    Ok(event)
+}
+
+/// Enqueue a best-effort silent event (e.g., optional legacy interop receipt) to
+/// `extra_relays ∪ user_write_relays`. Permanent relay rejections abort quietly
+/// instead of pinning red failure indicators in the UI.
+#[cfg_attr(not(feature = "bch"), allow(dead_code))]
+pub async fn enqueue_best_effort_silent_to_relays_and_outbox(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> String {
+    let mut metadata = HashMap::new();
+    metadata.insert(processor::BEST_EFFORT_SILENT.to_string(), "1".to_string());
+    match merge_extra_relays_with_write_outbox(extra_relays).await {
+        Some(targets) => {
+            metadata.insert(processor::ALLOW_WRITE_FALLBACK.to_string(), "1".to_string());
+            enqueue(event, event_type, Some(targets), metadata).await
+        }
+        None => enqueue(event, event_type, None, metadata).await,
+    }
+}
+
+/// Sign `builder` (session-generation guarded) and enqueue as best-effort silent.
+#[cfg_attr(not(feature = "bch"), allow(dead_code))]
+pub async fn enqueue_builder_best_effort_silent_to_relays_and_outbox(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_best_effort_silent_to_relays_and_outbox(event.clone(), event_type, extra_relays).await;
     Ok(event)
 }
 
@@ -238,7 +392,14 @@ pub async fn enqueue_builder_tracked(
     builder: nostr::event::EventBuilder,
     event_type: QueueEventType,
 ) -> StdResult<(String, nostr::event::Event), String> {
-    let event = signing::sign_event_builder(builder).await?;
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
     let queue_id = enqueue(event.clone(), event_type, None, HashMap::new()).await;
     Ok((queue_id, event))
 }
@@ -280,6 +441,26 @@ pub async fn enqueue_targeted(
     Ok(queue_id)
 }
 
+/// Sign `builder` with the attached signer (session-generation guarded) and
+/// enqueue it strictly to `relays` (`STRICT_TARGET = "1"`), never widening to
+/// public broadcast relays. Ideal for `kind 10013` Private Outbox storage.
+pub async fn enqueue_builder_targeted(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    relays: Vec<String>,
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_targeted(event.clone(), event_type, relays, HashMap::new()).await?;
+    Ok(event)
+}
+
 /// Enqueue `event` and return the `EventId` that will be published: the
 /// event's own id, or — when a newer version of the same replaceable event
 /// is already queued — that version's id.
@@ -301,7 +482,7 @@ pub async fn enqueue_and_return_id(
     let published_id = match outcome {
         EnqueueOutcome::Queued(_) => own_id,
         EnqueueOutcome::Superseded(newer_queue_id) => {
-            let binding = PUBLISH_QUEUE.read().events();
+            let binding = PUBLISH_QUEUE.resolve().events();
             let queue_events = binding.read();
             queue_events
                 .iter()
@@ -316,7 +497,7 @@ pub async fn enqueue_and_return_id(
 
 pub async fn retry(id: &str) {
     let updated = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -330,12 +511,14 @@ pub async fn retry(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue_state_changed();
+        processor::notify_queue();
     }
 }
 
 pub async fn retry_all_failed() {
     let ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
@@ -345,6 +528,7 @@ pub async fn retry_all_failed() {
                     e.status,
                     QueueEventStatus::Failed { .. }
                         | QueueEventStatus::MaxRetriesExceeded { .. }
+                        | QueueEventStatus::PartialFailure
                 )
             })
             .map(|e| e.id.clone())
@@ -357,7 +541,7 @@ pub async fn retry_all_failed() {
 
 pub async fn abort(id: &str) {
     let updated = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -369,12 +553,14 @@ pub async fn abort(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue_state_changed();
+        processor::notify_queue();
     }
 }
 
 pub async fn clear_completed() {
     let ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
@@ -382,7 +568,9 @@ pub async fn clear_completed() {
             .filter(|e| {
                 matches!(
                     e.status,
-                    QueueEventStatus::Success | QueueEventStatus::Aborted
+                    QueueEventStatus::Success
+                        | QueueEventStatus::PartialFailure
+                        | QueueEventStatus::Aborted
                 )
             })
             .map(|e| e.id.clone())
@@ -393,13 +581,25 @@ pub async fn clear_completed() {
     }
 }
 
+/// Count of queued events requiring attention or still in flight.
+/// Intentionally excludes `Success`, `PartialFailure` (already accepted by at
+/// least one relay), and `Aborted` so partial relay rejections never pin an
+/// infinite header badge.
 pub fn get_pending_count() -> usize {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
         .iter()
         .filter(|e| {
+            let silent = e
+                .metadata
+                .get(processor::BEST_EFFORT_SILENT)
+                .map(String::as_str)
+                == Some("1");
+            if silent {
+                return false;
+            }
             matches!(
                 e.status,
                 QueueEventStatus::Pending
@@ -413,7 +613,7 @@ pub fn get_pending_count() -> usize {
 
 /// Events still waiting for a terminal outcome.
 pub fn pending_count() -> usize {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
@@ -432,26 +632,53 @@ pub fn pending_count() -> usize {
 /// race; whatever remains queued stays persisted for that account and is
 /// surfaced to the user. Returns the number of events still pending.
 pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
+    use futures::FutureExt;
     processor::stop_processor();
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
+    let notify = processor::queue_state_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let pending = pending_count();
-        if pending == 0 || started.elapsed() >= deadline {
+        if pending == 0 || processor::due_pending_count() == 0 || started.elapsed() >= deadline {
+            persistence::flush_pending_writes().await;
             return pending;
         }
-        // No-ops while another processing pass holds the guard; that pass is
-        // making progress, so just keep polling until the deadline.
+        // No-ops while another processing pass holds the guard; that pass
+        // signals `QUEUE_STATE_NOTIFY` on drop, waking us immediately.
         if let Err(e) = processor::process_once_guarded().await {
             log::warn!("Drain pass failed: {e}");
         }
-        crate::platform::timer::sleep_ms(150).await;
+        let elapsed = started.elapsed();
+        if elapsed >= deadline || pending_count() == 0 || processor::due_pending_count() == 0 {
+            persistence::flush_pending_writes().await;
+            return pending_count();
+        }
+        let step_ms = deadline
+            .saturating_sub(elapsed)
+            .min(std::time::Duration::from_millis(500))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 
-/// Whether `event` was signed by `account` (a hex pubkey, any case). Signed
-/// out (`None`): by nobody.
-fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
-    account.is_some_and(|account| account.eq_ignore_ascii_case(&event.pubkey))
+/// Whether `event` belongs to `account` (a hex pubkey, any case). Checks
+/// `owner_pubkey` when present (preserving ephemeral-signed NIP-17 wraps,
+/// Marmot MLS events, and Mostro trade-key events) and falls back to the
+/// NIP-01 signing `pubkey` for pre-upgrade persisted entries. Signed out
+/// (`None`): owned by nobody.
+fn owned_by(account: Option<&str>, event: &QueuedEvent) -> bool {
+    let owner = event.owner_pubkey.as_deref().unwrap_or(&event.pubkey);
+    account.is_some_and(|account| account.eq_ignore_ascii_case(owner))
 }
 
 /// Empty the in-memory queue: the session that owned it has ended.
@@ -463,7 +690,7 @@ fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
 /// whatever is there, and the processor publishes every pending event
 /// without asking who signed it.
 pub fn forget_in_memory() {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     *queue.events().write() = Vec::new();
 }
 
@@ -475,12 +702,12 @@ pub fn forget_in_memory() {
 /// undelivered events are never published from this session. They stay in
 /// the store for that account's next login. Signed out, nothing is loaded.
 pub async fn load_from_storage() {
-    let account = crate::stores::auth_store::get_pubkey()
-        .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.read());
+    let account = active_account_pubkey()
+        .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.peek());
     let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
-            let queue = PUBLISH_QUEUE.write();
+            let queue = PUBLISH_QUEUE.resolve();
             // Only this account's events may be in memory, whichever side they
             // arrive from. Logout empties the queue ([`forget_in_memory`]); a
             // login that did not follow a logout must not carry the previous
@@ -489,13 +716,13 @@ pub async fn load_from_storage() {
                 .events()
                 .read()
                 .iter()
-                .filter(|event| signed_by(account, event))
+                .filter(|event| owned_by(account, event))
                 .cloned()
                 .collect();
 
             let mut loaded: Vec<QueuedEvent> = loaded
                 .into_iter()
-                .filter(|event| signed_by(account, event))
+                .filter(|event| owned_by(account, event))
                 .collect();
             for event in &mut loaded {
                 if matches!(event.status, QueueEventStatus::Publishing) {
@@ -528,7 +755,7 @@ pub async fn load_from_storage() {
 }
 
 pub fn get_status(queue_id: &str) -> Option<QueueEventStatus> {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
@@ -543,7 +770,7 @@ pub fn get_status(queue_id: &str) -> Option<QueueEventStatus> {
 fn superseding_entry(event: &nostr::event::Event) -> Option<(String, String)> {
     let is_addressable = event.kind.is_addressable();
     let d_tag = event.tags.identifier().map(|s| s.to_string());
-    let binding = PUBLISH_QUEUE.read().events();
+    let binding = PUBLISH_QUEUE.resolve().events();
     let queue_events = binding.read();
     queue_events
         .iter()
@@ -578,8 +805,14 @@ pub async fn enqueue_and_await(
         return Err(format!("Publish queue processing failed: {}", e));
     }
 
-    let mut attempts = 0u32;
+    use futures::FutureExt;
+    let deadline = std::time::Duration::from_secs(20);
+    let started = universal_time::Instant::now();
+    let notify = processor::queue_state_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let status = get_status(&queue_id);
         match status {
             Some(QueueEventStatus::Success | QueueEventStatus::PartialFailure) => {
@@ -598,17 +831,30 @@ pub async fn enqueue_and_await(
                     );
                     queue_id = newer_queue_id;
                     published_event_id = newer_event_id;
+                    continue;
                 }
                 None => {
                     return Err("Event left the publish queue before delivery".to_string());
                 }
             },
         }
-        attempts += 1;
-        if attempts >= 100 {
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
             return Err("Timed out waiting for event to be published to relays".to_string());
         }
-        crate::platform::timer::sleep_ms(200).await;
+        let remaining_ms = deadline
+            .saturating_sub(elapsed)
+            .min(std::time::Duration::from_secs(1))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(remaining_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 
@@ -639,7 +885,24 @@ mod tests {
             metadata: HashMap::new(),
             kind: None,
             d_tag: None,
+            owner_pubkey: None,
+            relay_outcomes: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn owned_by_preserves_ephemeral_signed_events_for_account() {
+        let mut ephemeral = queued("ephemeral_key_hex");
+        ephemeral.owner_pubkey = Some("account_a_hex".to_string());
+        assert!(owned_by(Some("account_a_hex"), &ephemeral));
+        assert!(owned_by(Some("ACCOUNT_A_HEX"), &ephemeral));
+        assert!(!owned_by(Some("account_b_hex"), &ephemeral));
+        assert!(!owned_by(None, &ephemeral));
+
+        // Legacy persisted entries without `owner_pubkey` fall back to `pubkey`.
+        let legacy = queued("account_a_hex");
+        assert!(owned_by(Some("account_a_hex"), &legacy));
+        assert!(!owned_by(Some("account_b_hex"), &legacy));
     }
 
     /// The in-memory queue is one account's. It used to survive logout, and
@@ -651,21 +914,21 @@ mod tests {
         let runtime = vdom.runtime();
         let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
-            *PUBLISH_QUEUE.write().events().write() = vec![queued("aa"), queued("bb")];
+            *PUBLISH_QUEUE.resolve().events().write() = vec![queued("aa"), queued("bb")];
             assert_eq!(pending_count(), 2);
 
             forget_in_memory();
 
-            assert!(PUBLISH_QUEUE.read().events().read().is_empty());
+            assert!(PUBLISH_QUEUE.resolve().events().read().is_empty());
         });
     }
 
     #[test]
-    fn signed_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
+    fn owned_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
         let event = queued(&"AA".repeat(32));
-        assert!(signed_by(Some(&"aa".repeat(32)), &event));
-        assert!(signed_by(Some(&"AA".repeat(32)), &event));
-        assert!(!signed_by(Some(&"bb".repeat(32)), &event));
-        assert!(!signed_by(None, &event));
+        assert!(owned_by(Some(&"aa".repeat(32)), &event));
+        assert!(owned_by(Some(&"AA".repeat(32)), &event));
+        assert!(!owned_by(Some(&"bb".repeat(32)), &event));
+        assert!(!owned_by(None, &event));
     }
 }

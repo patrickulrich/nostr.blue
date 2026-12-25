@@ -99,9 +99,185 @@ pub async fn ensure_relays_ready(client: &Client) {
     handle_connect_output(&output, "");
 }
 
+/// Wait until at least one READ|WRITE relay in `client` is connected, driven
+/// reactively by `nostr_sdk::monitor::Monitor` (zero 200ms polling).
+pub async fn wait_for_any_relay_connected(client: &Client, timeout: Duration) -> bool {
+    use futures::FutureExt;
+    use nostr_sdk::monitor::MonitorNotification;
+
+    // Subscribe to Monitor BEFORE checking current state so no transition
+    // between the snapshot and the await can be missed.
+    let mut monitor_rx = crate::stores::nostr_client::subscribe_monitor();
+
+    let relays = client.relays().await;
+    if relays.values().any(|r| r.status().is_connected()) {
+        if !*RELAY_CONNECTED.peek() {
+            *RELAY_CONNECTED.write() = true;
+        }
+        return true;
+    }
+
+    let start = universal_time::Instant::now();
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        let remaining_ms = timeout
+            .saturating_sub(elapsed)
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+
+        if monitor_rx.is_some() {
+            let event = {
+                let rx = monitor_rx.as_mut().expect("checked is_some");
+                let recv_fut = rx.recv().fuse();
+                let timer_fut = crate::platform::timer::sleep_ms(remaining_ms).fuse();
+                futures::pin_mut!(recv_fut, timer_fut);
+                futures::select! {
+                    ev = recv_fut => Some(ev),
+                    _ = timer_fut => None,
+                }
+            };
+            match event {
+                Some(Ok(MonitorNotification::StatusChanged {
+                    status: PoolRelayStatus::Connected,
+                    ..
+                }))
+                | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if client
+                        .relays()
+                        .await
+                        .values()
+                        .any(|r| r.status().is_connected())
+                    {
+                        if !*RELAY_CONNECTED.peek() {
+                            *RELAY_CONNECTED.write() = true;
+                        }
+                        return true;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    monitor_rx = None;
+                }
+                None => return false,
+            }
+        } else {
+            // Fallback when Monitor is unavailable (e.g. unit tests with a standalone client).
+            let output = client
+                .try_connect()
+                .timeout(timeout.saturating_sub(elapsed))
+                .await;
+            return handle_connect_output(&output, "[wait_for_any_relay_connected] ");
+        }
+    }
+}
+
 /// Silence window after which a relay the client still considers
 /// `Connected` is treated as a zombie socket (see [`revive_stale_pool`]).
 pub const ZOMBIE_RELAY_SILENCE_SECS: u64 = 600;
+
+/// Determine whether `url` matches a configured NIP-50 search relay (which
+/// uses `verify_subscriptions(false)` so WoT context-expanded hits are not
+/// rejected by SDK `received_events > limit` checks).
+fn is_configured_search_relay(url: &RelayUrl) -> bool {
+    let target = crate::utils::relay::normalize_known_relay_url(url.as_str());
+    if dioxus::core::Runtime::try_current().is_some() {
+        let configured = super::nip65::SEARCH_RELAYS.peek();
+        if !configured.is_empty() {
+            return configured
+                .iter()
+                .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target);
+        }
+    }
+    super::nip65::DEFAULT_SEARCH_RELAYS
+        .iter()
+        .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target)
+}
+
+/// Determine whether `url` matches a configured P2P/Mostro daemon relay (which
+/// disables `sleep_when_idle` so persistent GiftWrap subscriptions remain live).
+fn is_configured_p2p_relay(url: &RelayUrl) -> bool {
+    #[cfg(feature = "mostro")]
+    {
+        let target = crate::utils::relay::normalize_known_relay_url(url.as_str());
+        super::specialty::resolve_p2p_relay_urls()
+            .iter()
+            .any(|u| crate::utils::relay::normalize_known_relay_url(u) == target)
+    }
+    #[cfg(not(feature = "mostro"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+/// Tear down and rebuild a relay's pool entry while preserving its exact
+/// capabilities and active long-lived subscriptions.
+///
+/// In `nostr-sdk 0.45`, `disconnect_relay` / `relay.disconnect()` marks the
+/// relay `Terminated`, after which `connect_relay` / `relay.connect()` is a
+/// permanent no-op. Removing with `.force()`, re-adding via granular `AddRelay`
+/// builders (preserving client-level proxy/limits/idle config without calling
+/// `.opts(...)`), and replaying every saved long-lived subscription is the only
+/// way to recover zombie sockets or trigger a fresh NIP-42 `AUTH` challenge.
+pub async fn force_reconnect_relay(client: &Client, url: &RelayUrl) -> Result<(), String> {
+    let Some(old_relay) = client
+        .relay(url.clone())
+        .await
+        .map_err(|e| format!("lookup relay {url}: {e}"))?
+    else {
+        return Err(format!("relay {url} is not in pool"));
+    };
+
+    let caps = old_relay.capabilities().load();
+    let saved_subs: Vec<(nostr::message::SubscriptionId, Vec<Filter>)> = old_relay
+        .subscriptions()
+        .await
+        .into_iter()
+        .filter(|(_, filters)| !filters.is_empty())
+        .collect();
+
+    client
+        .remove_relay(url.clone())
+        .force()
+        .await
+        .map_err(|e| format!("force-remove relay {url}: {e}"))?;
+
+    let mut add = client
+        .add_relay(url.clone())
+        .capabilities(caps)
+        .and_connect();
+    if is_configured_search_relay(url)
+        || crate::services::admission_policy::relay_key(url.as_str())
+            == crate::services::admission_policy::relay_key(super::specialty::urls::RADIO)
+    {
+        add = add.verify_subscriptions(false);
+    }
+    if is_configured_p2p_relay(url) {
+        add = add.sleep_when_idle(nostr_sdk::relay::SleepWhenIdle::Disabled);
+    }
+    add.await.map_err(|e| format!("re-add relay {url}: {e}"))?;
+
+    if caps.can_read()
+        && !saved_subs.is_empty()
+        && let Ok(Some(new_relay)) = client.relay(url.clone()).await
+    {
+        for (sub_id, filters) in saved_subs {
+            if let Err(e) = new_relay.subscribe(filters).with_id(sub_id.clone()).await {
+                log::debug!(
+                    "force_reconnect_relay: failed to replay sub {:?} on {}: {}",
+                    sub_id,
+                    url,
+                    e
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Revive the relay pool after a long-idle page wakes up.
 ///
@@ -111,35 +287,35 @@ pub const ZOMBIE_RELAY_SILENCE_SECS: u64 = 600;
 ///   WASM (`PingTracker` is a stub on wasm32), so a socket dropped without
 ///   a close frame — OS sleep, NAT timeout, relay-side idle cull — looks
 ///   `Connected` forever. `client.connect()` deliberately no-ops for relays
-///   it believes are connected, so these need an explicit
-///   `disconnect_relay` + `connect_relay` cycle. Zombies are detected via
-///   the EOSE tracker: `Connected` but no EOSE/event heard for
-///   [`ZOMBIE_RELAY_SILENCE_SECS`].
+///   it believes are connected, and `disconnect_relay` permanently terminates
+///   the relay so `connect_relay` no-ops afterward; instead each zombie is
+///   rebuilt via [`force_reconnect_relay`], which preserves capabilities and
+///   replays active long-lived REQs.
 /// - **Inactive members** (`Idle`/`Sleeping`/`Disconnected`): the SDK's
 ///   auto-retry may be deep in its backoff (capped at 60s) or — for `Idle`
 ///   — not scheduled at all. One `client.connect()` wakes every inactive
 ///   member.
-///
-/// On reconnect the SDK replays the relay's saved REQs
-/// (`relay::inner::post_connection → resubscribe`), so both the feed's
-/// realtime subscriptions and anything opened later recover their backlog
-/// automatically.
 pub async fn revive_stale_pool(client: &Client) {
     let now_secs = Timestamp::now().as_secs();
-    let mut zombie_urls: Vec<String> = Vec::new();
+    let mut zombie_urls: Vec<RelayUrl> = Vec::new();
     {
-        // Owned snapshot (HashMap<RelayUrl, Relay>): default `relays()` is
-        // READ|WRITE members only — the right scope, since DISCOVERY-only
-        // indexers never serve feed REQs.
-        let relays = client.relays().await;
+        // Inspect READ|WRITE members plus any GOSSIP member (DM inbox, Mostro,
+        // NIP-29 group) holding live subscriptions; quiet DISCOVERY indexers
+        // with no open subs are left untouched.
+        let relays = client.relays().all().await;
         for (url, relay) in relays.iter() {
             if relay.status() != PoolRelayStatus::Connected {
+                continue;
+            }
+            let caps = relay.capabilities().load();
+            let is_primary = caps.has_any(RelayCapabilities::READ | RelayCapabilities::WRITE);
+            if !is_primary && relay.subscriptions().await.is_empty() {
                 continue;
             }
             match crate::stores::eose_tracker::EoseTracker::get_last_activity(url.as_str()) {
                 Some(last_heard) => {
                     if now_secs.saturating_sub(last_heard) >= ZOMBIE_RELAY_SILENCE_SECS {
-                        zombie_urls.push(url.as_str().to_string());
+                        zombie_urls.push(url.clone());
                     }
                 }
                 None => {
@@ -150,13 +326,13 @@ pub async fn revive_stale_pool(client: &Client) {
             }
         }
     }
+    let mut reconnected = 0usize;
     for url in &zombie_urls {
-        if let Err(e) = client.disconnect_relay(url.as_str()).await {
-            log::warn!("Wake revival: failed to disconnect zombie relay {url}: {e}");
-            continue;
-        }
-        if let Err(e) = client.connect_relay(url.as_str()).await {
-            log::warn!("Wake revival: failed to reconnect relay {url}: {e}");
+        match force_reconnect_relay(client, url).await {
+            Ok(()) => reconnected += 1,
+            Err(e) => {
+                log::warn!("Wake revival: failed to force-reconnect zombie relay {url}: {e}");
+            }
         }
     }
     // Wake Idle/Sleeping/Disconnected members (no-op for connected ones).
@@ -165,14 +341,16 @@ pub async fn revive_stale_pool(client: &Client) {
         log::debug!("Wake revival: pool looked healthy (no zombie sockets)");
     } else {
         log::info!(
-            "Wake revival: forced reconnect of {} zombie relay(s), woke inactive members",
+            "Wake revival: force-reconnected {}/{} zombie relay(s), woke inactive members",
+            reconnected,
             zombie_urls.len()
         );
     }
 }
 
-/// Poll interval of the user-relays readiness gate.
-const USER_RELAYS_POLL_MS: u64 = 50;
+/// Safety-net fallback cadence (ms) for [`wait_for_user_relays`]. Production
+/// state transitions wake immediately via `nostr_client::notify_readiness_gates()`.
+const USER_RELAYS_FALLBACK_MS: u64 = 1_000;
 
 /// One poll's view of the readiness signals — the pure input of
 /// [`gate_decision`].
@@ -232,20 +410,14 @@ pub(crate) fn gate_decision(entry_had_signer: bool, signals: GateSignals) -> Gat
     }
 }
 
-/// Wait for `USER_RELAYS_APPLIED`, re-evaluating the gate every 50ms (R7).
-/// Returns `true` when the gate is satisfied (or did not apply), `false` when
-/// it timed out or the signer detached mid-wait (logout).
-///
-/// The gate (see [`gate_decision`]) is a no-op for logged-out users outside
-/// the boot-time session restore. Inside the loop both `HAS_SIGNER` and
-/// `USER_RELAYS_APPLIED` are re-read: a logout during the wait aborts it
-/// instead of polling until the timeout, and a signer that attaches after
-/// entry is held for its relays instead of being waved through.
-///
-/// Delegates the decision to a pure function so the loop itself is a thin
-/// shell; the shared `nostr_client::wait_for_gate` helper is deliberately not
-/// used because it cannot express the abort.
+/// Wait for `USER_RELAYS_APPLIED`, woken immediately by
+/// `nostr_client::notify_readiness_gates()` (with a bounded safety-net fallback
+/// timer for any direct signal mutation). Returns `true` when the gate is
+/// satisfied (or did not apply), `false` when it timed out or the signer
+/// detached mid-wait (logout).
 pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
+    use futures::FutureExt;
+
     let read_signals = || {
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.peek();
         GateSignals {
@@ -258,9 +430,13 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
         }
     };
     let entry_had_signer = read_signals().has_signer;
-    let max_polls = (timeout.as_millis() as u64 / USER_RELAYS_POLL_MS).max(1);
-    let mut polls: u64 = 0;
+    let start = universal_time::Instant::now();
+    let notify = crate::stores::nostr_client::readiness_notify();
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Arm before evaluating `gate_decision` so no transition is missed.
+        notified.as_mut().enable();
         match gate_decision(entry_had_signer, read_signals()) {
             GateOutcome::Proceed => return true,
             GateOutcome::Aborted => {
@@ -271,12 +447,24 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
             }
             GateOutcome::Wait => {}
         }
-        if polls >= max_polls {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             log::warn!("{context}: proceeding without user relay lists after timeout");
             return false;
         }
-        polls += 1;
-        crate::platform::timer::sleep_ms(USER_RELAYS_POLL_MS as u32).await;
+        let remaining = timeout.saturating_sub(elapsed);
+        let step_ms = remaining
+            .min(Duration::from_millis(USER_RELAYS_FALLBACK_MS))
+            .as_millis()
+            .max(1)
+            .min(u32::MAX as u128) as u32;
+        let wait_fut = notified.fuse();
+        let timer_fut = crate::platform::timer::sleep_ms(step_ms).fuse();
+        futures::pin_mut!(wait_fut, timer_fut);
+        futures::select! {
+            _ = wait_fut => {}
+            _ = timer_fut => {}
+        }
     }
 }
 
@@ -400,7 +588,7 @@ async fn wait_user_read_relays(
     }
 
     use futures::StreamExt;
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let mut waits: futures::stream::FuturesUnordered<_> = handles
         .into_iter()
         .map(|relay| async move {
@@ -465,104 +653,6 @@ pub async fn wait_for_user_read_relays_quorum(
         .1
 }
 
-/// Reset the RELAY_CONNECTED signal to false
-///
-/// Call this when disconnecting from relays to ensure components
-/// that depend on relay connectivity state are notified.
-#[allow(dead_code)]
-pub fn reset_relay_connected() {
-    *RELAY_CONNECTED.write() = false;
-}
-/// Disconnect from all relays
-///
-/// Resets RELAY_CONNECTED signal to false so components can react
-/// to the disconnection and retry when relays reconnect.
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-#[allow(dead_code)]
-pub async fn disconnect(client: &Client) {
-    client.disconnect().await;
-    *RELAY_CONNECTED.write() = false;
-    log::info!("Disconnected from all relays");
-}
-/// Reconnect to all relays
-///
-/// Initiates connection and polls for at least one connected relay.
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-///
-/// # Returns
-/// true if at least one relay connected, false otherwise
-#[allow(dead_code)]
-pub async fn reconnect(client: &Client) -> bool {
-    client.connect().await;
-    const TIMEOUT_MS: u64 = 3000;
-    const POLL_INTERVAL_MS: u64 = 100;
-    #[cfg(feature = "web")]
-    {
-        let start = instant::Instant::now();
-        loop {
-            let relays = client.relays().await;
-            let connected = relays
-                .values()
-                .any(|r| r.status() == PoolRelayStatus::Connected);
-            if connected {
-                log::info!(
-                    "Reconnected to relays successfully after {}ms",
-                    start.elapsed().as_millis()
-                );
-                if !*RELAY_CONNECTED.peek() {
-                    *RELAY_CONNECTED.write() = true;
-                }
-                return true;
-            }
-            if start.elapsed().as_millis() > TIMEOUT_MS as u128 {
-                break;
-            }
-            crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
-        }
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        let start = instant::Instant::now();
-        let timeout = Duration::from_millis(TIMEOUT_MS);
-        loop {
-            let relays = client.relays().await;
-            let connected = relays
-                .values()
-                .any(|r| r.status() == PoolRelayStatus::Connected);
-            if connected {
-                log::info!(
-                    "Reconnected to relays successfully after {:?}",
-                    start.elapsed()
-                );
-                if !*RELAY_CONNECTED.peek() {
-                    *RELAY_CONNECTED.write() = true;
-                }
-                return true;
-            }
-            if start.elapsed() > timeout {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-        }
-    }
-    let relays = client.relays().await;
-    let connected = relays
-        .values()
-        .any(|r| r.status() == PoolRelayStatus::Connected);
-    if connected {
-        log::info!("Reconnected to relays successfully");
-        if !*RELAY_CONNECTED.peek() {
-            *RELAY_CONNECTED.write() = true;
-        }
-    } else {
-        log::warn!("Reconnect attempt: no relays connected after timeout");
-    }
-    connected
-}
 /// Fetch events from specific relays (for privacy-sensitive queries like DMs)
 /// Uses the SDK's targeted fetch (`fetch_events` with per-URL filter targets)
 ///
@@ -603,45 +693,49 @@ pub async fn fetch_events_from_relays(
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
         .collect();
-    client
-        .fetch_events(targets)
-        .timeout(timeout)
-        .await
-        .map(|events| {
-            let events: Vec<_> = events.into_iter().collect();
-            log::info!("Received {} events from targeted relay fetch", events.len());
-            events
-        })
-        .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
-}
-#[allow(dead_code)]
-pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
-    super::specialty::ensure_p2p_relays_connected(client).await
-}
-/// Ensure the video relay is connected
-/// Delegates to specialty::ensure_video_relay
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-pub async fn ensure_video_relay_connected(client: &Client) {
-    super::specialty::ensure_video_relay(client).await;
-}
-pub async fn ensure_radio_relay_connected(client: &Client) -> bool {
-    super::specialty::ensure_radio_relay(client).await
+    crate::stores::nostr_client::fetching::fetch_events_quorum_targeted(
+        client,
+        targets,
+        timeout,
+        10_000,
+        Duration::ZERO,
+    )
+    .await
+    .map(|events| {
+        let validated = crate::stores::nostr_client::facade::validate_against_filters(
+            std::slice::from_ref(&filter),
+            events,
+        );
+        log::info!(
+            "Received {} events from targeted relay fetch",
+            validated.len()
+        );
+        validated
+    })
+    .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
 }
 /// Ensure chess relays are in the pool and connecting.
 ///
 /// Non-blocking: adds relays to pool (idempotent) and initiates connections.
 /// Actual connection status is handled by `fetch_events_from` which will
 /// wait for connections as needed.
+#[cfg(feature = "chess")]
 pub async fn ensure_chess_relays_connected(client: &Client) {
+    if crate::stores::relay::e2e_override::active_e2e_relay().is_some() {
+        log::debug!("E2E mode: skipping external chess relays");
+        return;
+    }
     let urls = crate::stores::chess::chess_config::chess_relay_urls();
     for url in &urls {
         let Ok(relay_url) = nostr::types::url::RelayUrl::parse(url) else {
             log::warn!("Invalid chess relay URL: {}", url);
             continue;
         };
-        match client.add_relay(relay_url).await {
+        match client
+            .add_relay(relay_url)
+            .capabilities(RelayCapabilities::GOSSIP)
+            .await
+        {
             Ok(_) => log::info!("Added chess relay to pool: {}", url),
             Err(e) if !e.to_string().contains("already") => {
                 log::warn!("Failed to add chess relay {}: {}", url, e);
@@ -651,13 +745,50 @@ pub async fn ensure_chess_relays_connected(client: &Client) {
     }
     let _ = client.connect().await;
 }
-/// Fetch addressable event by coordinate with relay hints using 5-phase targeted strategy.
+/// Pick the newest matching replaceable/addressable event using NIP-01
+/// tie-breaking (highest `created_at`, then lexicographically lowest `id`),
+/// rejecting any event whose kind, author, or `d`-tag does not match.
+fn pick_newest_coordinate_event(
+    events: impl IntoIterator<Item = nostr::event::Event>,
+    parsed_kind: nostr::event::Kind,
+    author: nostr::key::PublicKey,
+    identifier: &str,
+) -> Option<nostr::event::Event> {
+    let mut best: Option<nostr::event::Event> = None;
+    for ev in events {
+        if ev.kind != parsed_kind || ev.pubkey != author {
+            continue;
+        }
+        if parsed_kind.is_addressable()
+            && ev.tags.identifier().as_deref().unwrap_or("") != identifier
+        {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                ev.created_at > cur.created_at
+                    || (ev.created_at == cur.created_at && ev.id < cur.id)
+            }
+        };
+        if replace {
+            best = Some(ev);
+        }
+    }
+    best
+}
+
+/// Fetch addressable event by coordinate with relay hints using a targeted
+/// multi-phase strategy with `event_cache::ADDRESSABLES`, `hint_index`,
+/// NIP-01 newest-wins selection, and non-blocking SWR background refresh.
 ///
-/// 1. DB check (instant)
-/// 2. Broadcast to connected relays (fast, 3s)
-/// 3. Relay hints from naddr (ephemeral connections, cleaned up)
-/// 4. Author relays via NIP-65 resolution (ephemeral connections, cleaned up)
-/// 5. Gossip/outbox fallback (last resort)
+/// - Phase 0: Reactive `event_cache::ADDRESSABLES` hit (0 ms, spawns SWR refresh)
+/// - Phase 1: DB check (instant, newest-wins, warms `event_cache`, spawns SWR refresh)
+/// - Phase 1.5: Dedicated specialty relay for kind-31237 radio stations
+/// - Phase 2: Broadcast to connected READ relays (quorum, fast 3s)
+/// - Phase 3: Relay hints from naddr + `hint_index::hints_for_coordinate` (ephemeral, cleaned up)
+/// - Phase 4: Author write relays via NIP-65 resolution (ephemeral, cleaned up)
+/// - Phase 5: Gossip/outbox fallback (last resort)
 pub async fn fetch_event_by_coordinate_with_relays(
     client: &std::sync::Arc<Client>,
     kind: u16,
@@ -665,53 +796,238 @@ pub async fn fetch_event_by_coordinate_with_relays(
     identifier: &str,
     relay_hints: Vec<String>,
 ) -> Result<Option<nostr::event::Event>, String> {
-    use nostr::event::{Kind};
-    use nostr::filter::{Filter};
-    use nostr::key::{PublicKey};
+    use nostr::event::Kind;
+    use nostr::filter::Filter;
+    use nostr::key::PublicKey;
     let author = PublicKey::from_hex(pubkey)
         .or_else(|_| PublicKey::parse(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::from(kind))
-        .author(author)
-        .identifier(identifier.to_string())
-        .limit(1);
-
-    // Phase 1: DB check (instant)
-    if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().next() {
-            log::debug!(
-                "fetch_event_by_coordinate: found kind {} in DB: {}:{}",
-                kind, pubkey, identifier
-            );
-            return Ok(Some(event));
-        }
+    let parsed_kind = Kind::from(kind);
+    let mut filter = Filter::new().kind(parsed_kind).author(author).limit(5);
+    if parsed_kind.is_addressable() {
+        filter = filter.identifier(identifier.to_string());
     }
-
-    log::info!(
-        "fetch_event_by_coordinate: fetching kind {} {}:{}",
-        kind, pubkey, identifier
+    let author_hex = author.to_hex();
+    let coord_str = format!("{kind}:{author_hex}:{identifier}");
+    let coord_key = crate::stores::event_cache::CoordinateKey::new(
+        kind,
+        author,
+        if parsed_kind.is_addressable() {
+            identifier
+        } else {
+            ""
+        },
     );
 
-    // Phase 2: Broadcast to connected relays (fast, 3s)
-    match crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_with_client(
-        client,
-        filter.clone(),
-        Duration::from_secs(3),
-    )
-    .await
-    {
-        Ok(events) if !events.is_empty() => {
-            log::debug!("fetch_event_by_coordinate: found via broadcast");
-            return Ok(events.into_iter().next());
+    // Combine explicit `naddr` hints with `hint_index::hints_for_coordinate`.
+    let mut combined_hints = relay_hints;
+    for indexed_hint in super::hint_index::hints_for_coordinate(&coord_str) {
+        if !combined_hints.contains(&indexed_hint) {
+            combined_hints.push(indexed_hint);
         }
-        _ => {}
+    }
+    if kind == 30311
+        && !super::is_relay_blocked(super::specialty::urls::LIVELIER)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+        && !combined_hints
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(super::specialty::urls::LIVELIER))
+    {
+        combined_hints.push(super::specialty::urls::LIVELIER.to_string());
+    }
+    if matches!(kind, 34235 | 34236)
+        && !super::is_relay_blocked(super::specialty::urls::VIDEO)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+        && !combined_hints
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(super::specialty::urls::VIDEO))
+    {
+        combined_hints.push(super::specialty::urls::VIDEO.to_string());
+    }
+    if matches!(kind, 30040 | 30041 | 30045 | 30817)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+    {
+        for &url in super::specialty::urls::KNOWLEDGE_BASE {
+            if !super::is_relay_blocked(url)
+                && !combined_hints.iter().any(|u| u.eq_ignore_ascii_case(url))
+            {
+                combined_hints.push(url.to_string());
+            }
+        }
+    }
+    if kind == 30818 && crate::stores::relay::e2e_override::active_e2e_relay().is_none() {
+        for &url in super::specialty::urls::WIKI_DISCOVERY
+            .iter()
+            .chain(super::specialty::urls::KNOWLEDGE_BASE.iter())
+        {
+            if !super::is_relay_blocked(url)
+                && !combined_hints.iter().any(|u| u.eq_ignore_ascii_case(url))
+            {
+                combined_hints.push(url.to_string());
+            }
+        }
     }
 
-    // Phase 3: Relay hints from naddr (ephemeral)
-    if !relay_hints.is_empty() {
+    // Spawn a lightweight background SWR refresh when returning a cached
+    // replaceable/addressable edition so reactive subscribers (`get_addressable`)
+    // automatically observe newer editions without delaying initial paint.
+    let spawn_swr_refresh = |client: std::sync::Arc<Client>,
+                             filter: Filter,
+                             hints: Vec<String>,
+                             author_hex: String,
+                             identifier: String| {
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "coord_swr_refresh",
+            async move {
+                let mut candidates: Vec<nostr::event::Event> = Vec::new();
+                if let Ok(events) =
+                    crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_background_with_client(
+                        &client,
+                        filter.clone(),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                {
+                    candidates.extend(events);
+                }
+                let mut extra_urls = hints;
+                for u in super::coverage::resolve_user_relays(
+                    &author_hex,
+                    super::coverage::RelayPurpose::Write,
+                )
+                .await
+                {
+                    if !extra_urls.contains(&u) {
+                        extra_urls.push(u);
+                    }
+                }
+                if !extra_urls.is_empty() {
+                    let ephemeral =
+                        super::coverage::connect_ephemeral_relays_guarded(&client, &extra_urls)
+                            .await;
+                    if !ephemeral.connected.is_empty()
+                        && let Ok(events) = fetch_events_from_relays(
+                            &client,
+                            filter.clone(),
+                            ephemeral.connected.clone(),
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    {
+                        candidates.extend(events);
+                    }
+                    ephemeral.cleanup().await;
+                }
+                if let Some(newest) =
+                    pick_newest_coordinate_event(candidates, parsed_kind, author, &identifier)
+                {
+                    let _ = client.database().save_event(&newest).await;
+                    crate::stores::event_cache::enqueue_ingested_event(newest);
+                }
+            },
+        );
+    };
+
+    // Phase 0: Reactive memory cache (0 ms) + non-blocking SWR refresh
+    if let Some(entity) = crate::stores::event_cache::peek_addressable(&coord_key) {
+        log::debug!("fetch_event_by_coordinate: Phase 0 ADDRESSABLES hit for {coord_str}");
+        spawn_swr_refresh(
+            client.clone(),
+            filter,
+            combined_hints,
+            author_hex,
+            identifier.to_string(),
+        );
+        return Ok(Some((*entity.event).clone()));
+    }
+
+    // Phase 1: DB check (instant, newest-wins) + non-blocking SWR refresh
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && let Some(event) =
+            pick_newest_coordinate_event(db_events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind {kind} in DB: {coord_str}");
+        crate::stores::event_cache::ingest_event(&event);
+        spawn_swr_refresh(
+            client.clone(),
+            filter,
+            combined_hints,
+            author_hex,
+            identifier.to_string(),
+        );
+        return Ok(Some(event));
+    }
+
+    log::info!("fetch_event_by_coordinate: fetching kind {kind} {coord_str}");
+
+    // Phase 1.5: Dedicated specialty relays (GOSSIP-only, so Phase 2 broadcast
+    // over READ relays does not query them): kind-31237 radio & kind-30311 livestreams.
+    if kind == 31237
+        && let Some(radio_url) = super::specialty::ensure_radio_relay_connected(client).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![radio_url],
+            Duration::from_secs(5),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind 31237 on radio specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+    if kind == 30311
+        && let Some(live_url) = super::specialty::ensure_livestream_relays_connected(client).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![live_url],
+            Duration::from_secs(4),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind 30311 on livestream specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+    if matches!(kind, 34235 | 34236)
+        && let Some(video_url) =
+            super::specialty::ensure_video_relay_url(client, Duration::from_secs(3)).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![video_url],
+            Duration::from_secs(4),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind {kind} on video specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+
+    // Phase 2: Broadcast to connected READ relays (fast, 3s)
+    if let Ok(events) =
+        crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_with_client(
+            client,
+            filter.clone(),
+            Duration::from_secs(3),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found via broadcast");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+
+    // Phase 3: Relay hints from naddr + HintIndex (ephemeral, RAII-guarded)
+    if !combined_hints.is_empty() {
         let ephemeral =
-            super::coverage::connect_ephemeral_relays(client, &relay_hints).await;
+            super::coverage::connect_ephemeral_relays_guarded(client, &combined_hints).await;
         if !ephemeral.connected.is_empty() {
             let result = fetch_events_from_relays(
                 client,
@@ -720,24 +1036,28 @@ pub async fn fetch_event_by_coordinate_with_relays(
                 Duration::from_secs(10),
             )
             .await;
-            super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
-            if let Ok(events) = result {
-                if let Some(event) = events.into_iter().next() {
-                    log::debug!("fetch_event_by_coordinate: found via relay hints");
-                    return Ok(Some(event));
-                }
+            ephemeral.cleanup().await;
+            if let Ok(events) = result
+                && let Some(event) =
+                    pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+            {
+                log::debug!("fetch_event_by_coordinate: found via relay hints");
+                crate::stores::event_cache::ingest_event(&event);
+                return Ok(Some(event));
             }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 
-    // Phase 4: Author relays via NIP-65 (ephemeral)
+    // Phase 4: Author relays via NIP-65 (ephemeral, RAII-guarded)
     let author_relay_urls = super::coverage::resolve_user_relays(
-        pubkey,
+        &author_hex,
         super::coverage::RelayPurpose::Write,
     )
     .await;
     let ephemeral =
-        super::coverage::connect_ephemeral_relays(client, &author_relay_urls).await;
+        super::coverage::connect_ephemeral_relays_guarded(client, &author_relay_urls).await;
     if !ephemeral.connected.is_empty() {
         let result = fetch_events_from_relays(
             client,
@@ -746,13 +1066,17 @@ pub async fn fetch_event_by_coordinate_with_relays(
             Duration::from_secs(10),
         )
         .await;
-        super::coverage::cleanup_ephemeral_relays(client, &ephemeral.newly_added).await;
-        if let Ok(events) = result {
-            if let Some(event) = events.into_iter().next() {
-                log::debug!("fetch_event_by_coordinate: found via author relays");
-                return Ok(Some(event));
-            }
+        ephemeral.cleanup().await;
+        if let Ok(events) = result
+            && let Some(event) =
+                pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+        {
+            log::debug!("fetch_event_by_coordinate: found via author relays");
+            crate::stores::event_cache::ingest_event(&event);
+            return Ok(Some(event));
         }
+    } else {
+        ephemeral.cleanup().await;
     }
 
     // Phase 5: Gossip/outbox fallback
@@ -764,12 +1088,14 @@ pub async fn fetch_event_by_coordinate_with_relays(
     .await
     {
         Ok(events) => {
-            if events.is_empty() {
-                log::debug!("fetch_event_by_coordinate: not found (all phases exhausted)");
-            } else {
+            let winner = pick_newest_coordinate_event(events, parsed_kind, author, identifier);
+            if let Some(ref ev) = winner {
                 log::debug!("fetch_event_by_coordinate: found via gossip fallback");
+                crate::stores::event_cache::ingest_event(ev);
+            } else {
+                log::debug!("fetch_event_by_coordinate: not found (all phases exhausted)");
             }
-            Ok(events.into_iter().next())
+            Ok(winner)
         }
         Err(e) => {
             log::error!("fetch_event_by_coordinate: gossip fallback failed: {}", e);

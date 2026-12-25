@@ -1,7 +1,8 @@
+use super::ViewerShell;
 use crate::components::confirm_modal::ConfirmModal;
 use crate::components::{TrackCard, TrackCardSkeleton};
 use crate::routes::Route;
-use crate::stores::{auth_store, music_player, nostr_music, profiles};
+use crate::stores::{auth_store, music_player, nostr_client, nostr_music, profiles};
 use dioxus::prelude::*;
 
 /// Fetch a playlist (any supported kind) by naddr, then render it.
@@ -11,6 +12,9 @@ pub fn PlaylistViewer(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
     use_effect(use_reactive!(|naddr| {
+        if !*nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
         let naddr_clone = naddr.clone();
         loading.set(true);
         error_msg.set(None);
@@ -35,7 +39,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
                     playlist.set(Some(pl));
                 }
                 Ok(None) => {
-                    error_msg.set(Some("Playlist not found".to_string()));
+                    playlist.set(None);
                 }
                 Err(e) => {
                     error_msg.set(Some(e));
@@ -44,45 +48,29 @@ pub fn PlaylistViewer(naddr: String) -> Element {
             loading.set(false);
         });
     }));
-    rsx! {
-        div { class: "max-w-4xl mx-auto p-4",
-            Link {
-                to: Route::MusicHome {},
-                class: "inline-flex items-center gap-2 text-muted-foreground hover:text-foreground mb-6 transition",
-                crate::components::icons::ArrowLeftLineIcon { class: "w-4 h-4".to_string() }
-                "Back to Music"
-            }
-            if *loading.read() {
-                div { class: "space-y-6",
-                    div { class: "flex items-start gap-6 animate-pulse",
-                        div { class: "w-48 h-48 bg-muted rounded-lg shrink-0" }
-                        div { class: "flex-1 space-y-4",
-                            div { class: "h-8 bg-muted rounded w-3/4" }
-                            div { class: "h-4 bg-muted rounded w-1/2" }
-                            div { class: "h-4 bg-muted rounded w-1/3" }
-                        }
-                    }
-                    div { class: "space-y-2 mt-8",
-                        for i in 0..5 {
-                            TrackCardSkeleton { key: "{i}" }
-                        }
-                    }
-                }
-            } else if let Some(err) = error_msg.read().clone() {
-                div { class: "text-center py-16",
-                    div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                        crate::components::icons::WarningTriangleAltIcon { class: "w-8 h-8 text-destructive".to_string() }
-                    }
-                    p { class: "text-muted-foreground font-medium", "{err}" }
-                    Link {
-                        to: Route::MusicHome {},
-                        class: "inline-flex items-center gap-2 mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition text-sm font-medium",
-                        "Back to Music"
-                    }
-                }
-            } else if let Some(pl) = playlist.read().clone() {
+    let pl_opt = playlist.read().clone();
+    let header_title = pl_opt
+        .as_ref()
+        .map(|pl| pl.title.clone())
+        .unwrap_or_else(|| "Playlist".to_string());
+    let content = pl_opt.map(|pl| {
+        rsx! {
+            div { class: "p-4",
                 PlaylistBody { playlist: pl }
             }
+        }
+    });
+    rsx! {
+        ViewerShell {
+            back_to: Route::MusicHome {},
+            back_label: "Back to Music".to_string(),
+            title: header_title,
+            max_width: "max-w-4xl",
+            what: "playlist".to_string(),
+            not_found_picture: "🎵".to_string(),
+            loading,
+            error: error_msg,
+            content,
         }
     }
 }
@@ -133,6 +121,20 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                 Ok(nostr_tracks) => {
                     let music_tracks: Vec<music_player::MusicTrack> =
                         nostr_tracks.into_iter().map(|t| t.into()).collect();
+                    #[cfg(feature = "android_auto")]
+                    if !music_tracks.is_empty() {
+                        let mut offline_tracks = music_tracks.clone();
+                        crate::stores::downloads::resolver::rewrite_playlist(&mut offline_tracks);
+                        let id_key = pl.naddr.as_deref().unwrap_or(&pl.coordinate);
+                        let key = format!("playlist:{id_key}");
+                        if let Ok(json) = serde_json::to_string(&offline_tracks) {
+                            std::mem::drop(tokio::task::spawn_blocking(move || {
+                                let _ = crate::platform::android_media::save_browse_cache(
+                                    &key, &json,
+                                );
+                            }));
+                        }
+                    }
                     tracks.set(music_tracks);
                 }
                 Err(e) => {
@@ -178,10 +180,6 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
         if let Some(first_track) = playlist_tracks.first().cloned() {
             music_player::play_track(first_track, Some(playlist_tracks), Some(0));
         }
-    };
-    let play_track = move |track: music_player::MusicTrack, index: usize| {
-        let playlist_tracks = tracks.read().clone();
-        music_player::play_track(track, Some(playlist_tracks), Some(index));
     };
 
     let share = move |_| {
@@ -251,9 +249,9 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
     };
 
     // NIP-09 coordinate deletion is destructive and irreversible: for
-    // Plume-shaped playlists (kind 30003 bookmark sets) it deletes the
-    // ENTIRE set — including any non-track bookmarks it carries — not just
-    // the track list. Confirm before firing.
+    // bookmark-set playlists (kind 30003) it deletes the ENTIRE set —
+    // including any non-track bookmarks it carries — not just the track list.
+    // Confirm before firing.
     let delete_playlist = move |_| {
         show_delete_confirm.set(true);
     };
@@ -533,11 +531,24 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                         }
                         div { class: "flex flex-wrap items-center gap-3 mt-6",
                             button {
+                                r#type: "button",
                                 class: "px-6 py-3 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition flex items-center gap-2 disabled:opacity-50",
                                 disabled: tracks.read().is_empty(),
                                 onclick: play_playlist,
                                 crate::components::icons::PlayTriangleAltIcon { class: "w-5 h-5".to_string() }
                                 "Play"
+                            }
+                            if !tracks.read().is_empty() {
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-3 border border-border rounded-full text-sm hover:bg-muted transition inline-flex items-center gap-1.5",
+                                    onclick: move |_| {
+                                        let list = tracks.read().clone();
+                                        crate::stores::downloads::store::enqueue_many_manual(&list);
+                                    },
+                                    crate::components::icons::DownloadIcon { class: "w-4 h-4".to_string() }
+                                    "Download Playlist"
+                                }
                             }
                             button {
                                 class: "px-4 py-3 border border-border rounded-full text-sm hover:bg-muted transition",
@@ -567,28 +578,35 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                             p { "No tracks in this playlist yet." }
                         }
                     } else {
-                        div { class: "divide-y divide-border/50",
-                            for (index , track) in tracks.read().iter().enumerate() {
-                                {
-                                    let track_clone = track.clone();
-                                    let show_remove = is_own && nostr_client_has_signer();
-                                    let remove_index = index;
-                                    rsx! {
-                                        div {
-                                            key: "{track.id}",
-                                            class: "flex items-center gap-1",
-                                            div {
-                                                class: "flex-1 min-w-0 cursor-pointer",
-                                                onclick: move |_| play_track(track_clone.clone(), index),
-                                                TrackCard { track: track.clone(), show_album: false, show_sats: true }
-                                            }
-                                            if show_remove {
-                                                button {
-                                                    class: "p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-full transition shrink-0 disabled:opacity-50",
-                                                    title: "Remove from playlist",
-                                                    disabled: *working.read(),
-                                                    onclick: move |_| remove_track(remove_index),
-                                                    "✕"
+                        {
+                            let playlist_arc = std::sync::Arc::new(tracks.read().clone());
+                            rsx! {
+                                div { class: "divide-y divide-border/50",
+                                    for (index , track) in playlist_arc.iter().enumerate() {
+                                        {
+                                            let show_remove = is_own && nostr_client_has_signer();
+                                            let remove_index = index;
+                                            rsx! {
+                                                div {
+                                                    key: "{track.id}",
+                                                    class: "flex items-center gap-1",
+                                                    div { class: "flex-1 min-w-0",
+                                                        TrackCard {
+                                                            track: track.clone(),
+                                                            show_album: false,
+                                                            show_sats: true,
+                                                            playlist: Some(playlist_arc.clone()),
+                                                        }
+                                                    }
+                                                    if show_remove {
+                                                        button {
+                                                            class: "p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-full transition shrink-0 disabled:opacity-50",
+                                                            title: "Remove from playlist",
+                                                            disabled: *working.read(),
+                                                            onclick: move |_| remove_track(remove_index),
+                                                            crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4".to_string() }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

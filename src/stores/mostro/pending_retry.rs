@@ -1,0 +1,321 @@
+//! Stashed order command for 1-click retry after `CantDo::InvalidTradeIndex`
+//! triggers an automatic `LastTradeIndex` sync (`mostrix` parity).
+
+use crate::stores::mostro::take::{take_order, TakeRequest};
+use crate::utils::nip69::P2POrder;
+use dioxus::prelude::*;
+use mostro_core::order::{Kind as MostroKind, SmallOrder, Status as MostroStatus};
+
+/// Maximum lifetime (seconds) for a stashed retry intent before it expires.
+const RETRY_TTL_SECS: i64 = 300;
+
+/// What the user attempted right before the daemon returned `InvalidTradeIndex`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingRetryIntent {
+    NewOrder {
+        kind: String,
+        fiat_code: String,
+        fiat_amount: i64,
+        min_amount: Option<i64>,
+        max_amount: Option<i64>,
+        sats_amount: i64,
+        premium: i64,
+        payment_method: String,
+        buyer_invoice: Option<String>,
+        expires_at: Option<i64>,
+    },
+    TakeOrder {
+        order: Box<P2POrder>,
+        fiat_amount_override: Option<f64>,
+        buyer_invoice: Option<String>,
+    },
+}
+
+impl PendingRetryIntent {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::NewOrder {
+                kind,
+                fiat_code,
+                fiat_amount,
+                min_amount,
+                max_amount,
+                ..
+            } => {
+                let amt = match (min_amount, max_amount) {
+                    (Some(mn), Some(mx)) => format!("{mn}–{mx} {fiat_code}"),
+                    _ => format!("{fiat_amount} {fiat_code}"),
+                };
+                format!("New {kind} order ({amt})")
+            }
+            Self::TakeOrder {
+                order,
+                fiat_amount_override,
+                ..
+            } => {
+                let amt = fiat_amount_override
+                    .map(|v| format!("{v:.0} {}", order.currency))
+                    .unwrap_or_else(|| order.fiat_amount.display(&order.currency));
+                format!("Take {} order ({amt})", order.order_type)
+            }
+        }
+    }
+}
+
+/// Active stashed retry state surfaced in a 1-click banner once `InvalidTradeIndex`
+/// fires and `LastTradeIndex` arrives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRetryState {
+    pub intent: PendingRetryIntent,
+    pub daemon_pubkey: String,
+    /// Becomes `true` only once the daemon returns `CantDo::InvalidTradeIndex`.
+    pub active: bool,
+    pub synced: bool,
+    pub created_at: i64,
+}
+
+/// Reactive stashed intent waiting for (or ready after) a `LastTradeIndex` sync.
+pub static PENDING_TRADE_RETRY: GlobalSignal<Option<PendingRetryState>> = Signal::global(|| None);
+
+/// Record an outgoing order/take attempt passively (hidden until `InvalidTradeIndex`).
+pub fn record_attempt(intent: PendingRetryIntent, daemon_pubkey: String) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs() as i64;
+    *PENDING_TRADE_RETRY.write() = Some(PendingRetryState {
+        intent,
+        daemon_pubkey,
+        active: false,
+        synced: false,
+        created_at: now,
+    });
+}
+
+/// Stash an order command that already failed with `InvalidTradeIndex` (immediately visible).
+pub fn stash(intent: PendingRetryIntent, daemon_pubkey: String) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs() as i64;
+    *PENDING_TRADE_RETRY.write() = Some(PendingRetryState {
+        intent,
+        daemon_pubkey,
+        active: true,
+        synced: false,
+        created_at: now,
+    });
+}
+
+/// Promote a passively recorded attempt to an active retry prompt when
+/// `CantDo::InvalidTradeIndex` arrives from the daemon.
+pub fn activate() {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs() as i64;
+    let mut guard = PENDING_TRADE_RETRY.write();
+    if let Some(ref mut state) = *guard {
+        if now - state.created_at > RETRY_TTL_SECS {
+            *guard = None;
+        } else {
+            state.active = true;
+        }
+    }
+}
+
+/// Mark a stashed retry intent as ready to execute once `LastTradeIndex` sync completes.
+pub fn mark_synced() {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let now = crate::platform::timestamp::now_secs() as i64;
+    let mut guard = PENDING_TRADE_RETRY.write();
+    if let Some(ref mut state) = *guard {
+        if now - state.created_at > RETRY_TTL_SECS {
+            *guard = None;
+        } else if state.active {
+            state.synced = true;
+        }
+    }
+}
+
+/// Read the active retry state for the current daemon (dropping expired or inactive entries).
+pub fn current_for_daemon(daemon_pubkey: &str) -> Option<PendingRetryState> {
+    let now = crate::platform::timestamp::now_secs() as i64;
+    let state = PENDING_TRADE_RETRY.read().clone()?;
+    if !state.active
+        || now - state.created_at > RETRY_TTL_SECS
+        || !state.daemon_pubkey.eq_ignore_ascii_case(daemon_pubkey)
+    {
+        return None;
+    }
+    Some(state)
+}
+
+/// Clear any stashed retry state (called on dismiss, completion, daemon switch, or logout).
+pub fn clear() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *PENDING_TRADE_RETRY.write() = None;
+    }
+}
+
+/// Re-execute the stashed `TakeOrder` or `NewOrder` intent using the freshly
+/// synced trade index, returning the resulting `order_id` for navigation.
+pub async fn execute_retry() -> Result<String, String> {
+    let state = PENDING_TRADE_RETRY
+        .write()
+        .take()
+        .ok_or_else(|| "No pending order retry available.".to_string())?;
+
+    match state.intent {
+        PendingRetryIntent::TakeOrder {
+            order,
+            fiat_amount_override,
+            buyer_invoice,
+        } => {
+            let res = take_order(TakeRequest {
+                order: *order,
+                buyer_invoice,
+                fiat_amount_override,
+            })
+            .await?;
+            Ok(res.order_id)
+        }
+        PendingRetryIntent::NewOrder {
+            kind,
+            fiat_code,
+            fiat_amount,
+            min_amount,
+            max_amount,
+            sats_amount,
+            premium,
+            payment_method,
+            buyer_invoice,
+            expires_at,
+        } => {
+            let node = super::node_config::try_get()
+                .ok_or_else(|| "Mostro node not configured.".to_string())?;
+            let node_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
+            let (trade_keys, trade_index_used, is_privacy_trade) =
+                super::keys::allocate_next_protocol_trade_keys_with_mode()?;
+            let k = super::keys::try_get().ok_or("Mostro keys not initialized.")?;
+            let identity_keys = k
+                .signing_identity_keys(&trade_keys, is_privacy_trade)
+                .clone();
+            drop(k);
+
+            let mostro_kind = if kind.eq_ignore_ascii_case("buy") {
+                MostroKind::Buy
+            } else {
+                MostroKind::Sell
+            };
+            let order = SmallOrder::new(
+                None,
+                Some(mostro_kind),
+                Some(MostroStatus::Pending),
+                sats_amount,
+                fiat_code.clone(),
+                min_amount,
+                max_amount,
+                fiat_amount,
+                payment_method.clone(),
+                premium,
+                None,
+                None,
+                buyer_invoice,
+                Some(0),
+                expires_at,
+            );
+            let message = super::flow::new_order(is_privacy_trade, order, trade_index_used);
+            let req_id = message.get_inner_message_kind().request_id;
+            let placeholder_id = if is_privacy_trade {
+                format!("maker-priv-{}", req_id.unwrap_or(0))
+            } else {
+                format!("maker-{trade_index_used}")
+            };
+            let fiat_display = match (min_amount, max_amount) {
+                (Some(mn), Some(mx)) => format!("{mn}-{mx}"),
+                _ => fiat_amount.to_string(),
+            };
+            let methods: Vec<String> = payment_method
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut trade = super::trade_store::Trade::new_pending(
+                placeholder_id.clone(),
+                String::new(),
+                String::new(),
+                super::trade_store::TradeRole::Maker,
+                format!("{mostro_kind}"),
+                fiat_display,
+                fiat_code,
+                if sats_amount > 0 { Some(sats_amount) } else { None },
+                premium as f64,
+                methods,
+                Some(trade_index_used),
+            );
+            trade.my_trade_pubkey = Some(trade_keys.public_key().to_hex());
+            trade.last_request_id = req_id;
+            trade.privacy_mode = is_privacy_trade;
+            trade.min_fiat = min_amount.map(|v| v as f64);
+            trade.max_fiat = max_amount.map(|v| v as f64);
+            trade.expires_at = expires_at;
+            trade.daemon_pubkey = node.pubkey.clone();
+            super::trade_store::upsert(trade);
+
+            super::client::ensure_node_relays_connected().await;
+            let pow = super::client::resolve_effective_pow(&node, node_pk).await;
+            if let Err(e) = super::client::send_mostro_message(
+                &message,
+                &identity_keys,
+                &trade_keys,
+                node_pk,
+                &node.relays,
+                pow,
+            )
+            .await
+            {
+                super::trade_store::remove(&placeholder_id);
+                return Err(format!("Retry send failed: {e}"));
+            }
+            let _ = super::trade_store::publish().await;
+            Ok(placeholder_id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stash_and_mark_synced_roundtrip() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+
+        stash(
+            PendingRetryIntent::NewOrder {
+                kind: "sell".to_string(),
+                fiat_code: "USD".to_string(),
+                fiat_amount: 100,
+                min_amount: None,
+                max_amount: None,
+                sats_amount: 0,
+                premium: 0,
+                payment_method: "Zelle".to_string(),
+                buyer_invoice: None,
+                expires_at: None,
+            },
+            "aa".repeat(32),
+        );
+        let cur = current_for_daemon(&"aa".repeat(32)).expect("stashed");
+        assert!(!cur.synced);
+        assert!(cur.intent.summary().contains("100 USD"));
+        mark_synced();
+        assert!(current_for_daemon(&"aa".repeat(32)).unwrap().synced);
+        clear();
+        assert!(current_for_daemon(&"aa".repeat(32)).is_none());
+    }
+}

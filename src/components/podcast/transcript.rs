@@ -5,7 +5,7 @@
 //! - Current line highlighting during playback
 //! - Click-to-seek functionality
 //! - Language selection when multiple transcripts available
-//! - Auto-scroll to current cue (podverse-inspired)
+//! - Auto-scroll to current cue
 //! - Search/filter functionality
 use crate::components::icons;
 use crate::services::podcast_index::fetch_transcript_proxied;
@@ -80,6 +80,7 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
             }
             if let Some(transcript) = transcripts.get(*selected_lang.read()) {
                 TranscriptContent {
+                    key: "{transcript.url}",
                     transcript: transcript.clone(),
                     current_time: props.current_time,
                     on_seek: props.on_seek,
@@ -101,13 +102,41 @@ struct TranscriptContentProps {
 }
 #[component]
 fn TranscriptContent(props: TranscriptContentProps) -> Element {
-    let transcript_url = props.transcript.url.clone();
-    let transcript_type = props.transcript.transcript_type.clone();
-    let transcript_type_for_parse = transcript_type.clone();
+    let mut url_sig = use_signal(|| props.transcript.url.clone());
+    if *url_sig.peek() != props.transcript.url {
+        url_sig.set(props.transcript.url.clone());
+    }
+    let transcript_type_for_parse = props.transcript.transcript_type.clone();
     let content = use_resource(move || {
-        let url = transcript_url.clone();
-        let _ttype = transcript_type.clone();
-        async move { fetch_transcript_proxied(&url).await }
+        let url = url_sig();
+        async move {
+            #[cfg(feature = "native")]
+            {
+                let cached_id = {
+                    let state = crate::stores::downloads::store::DOWNLOADS.peek();
+                    state.items.iter().find_map(|item| {
+                        if item
+                            .track
+                            .transcripts
+                            .iter()
+                            .any(|t| t.url == url)
+                        {
+                            Some(item.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(tid) = cached_id
+                    && let Ok(Some(bundle)) =
+                        crate::stores::downloads::db::get_offline_bundle(&tid).await
+                    && let Some(text) = bundle.transcript_text
+                {
+                    return Ok(text);
+                }
+            }
+            fetch_transcript_proxied(&url).await
+        }
     });
     let content_read = content.read();
     match &*content_read {
@@ -230,7 +259,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
                                 search_query.set(String::new());
                             }
                         },
-                        dangerous_inner_html: icons::SEARCH,
+                        icons::SearchIcon { class: "w-4 h-4" }
                     }
                     if *show_search.read() {
                         div { class: "flex-1 flex items-center gap-2",
@@ -398,7 +427,7 @@ fn TranscriptCueItem(props: TranscriptCueItemProps) -> Element {
             if props.is_current {
                 div {
                     class: "text-primary shrink-0",
-                    dangerous_inner_html: icons::VOLUME_2,
+                    icons::VolumeIcon { class: "w-5 h-5" }
                 }
             }
         }
@@ -453,21 +482,19 @@ fn HighlightedText(props: HighlightedTextProps) -> Element {
             .get(lower_end.saturating_sub(1))
             .copied()
             .unwrap_or(props.text.len());
-        if orig_start > last_orig_end {
-            if let Some(slice) = props.text.get(last_orig_end..orig_start) {
+        if orig_start > last_orig_end
+            && let Some(slice) = props.text.get(last_orig_end..orig_start) {
                 parts.push((slice.to_string(), false));
             }
-        }
         if let Some(slice) = props.text.get(orig_start..orig_end) {
             parts.push((slice.to_string(), true));
         }
         last_orig_end = orig_end;
     }
-    if last_orig_end < props.text.len() {
-        if let Some(slice) = props.text.get(last_orig_end..) {
+    if last_orig_end < props.text.len()
+        && let Some(slice) = props.text.get(last_orig_end..) {
             parts.push((slice.to_string(), false));
         }
-    }
     if parts.is_empty() {
         parts.push((props.text.clone(), false));
     }
@@ -581,8 +608,8 @@ fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
     struct JsonTranscript {
         segments: Option<Vec<JsonSegment>>,
     }
-    if let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content) {
-        if let Some(segments) = transcript.segments {
+    if let Ok(transcript) = serde_json::from_str::<JsonTranscript>(content)
+        && let Some(segments) = transcript.segments {
             return segments
                 .into_iter()
                 .filter_map(|s| {
@@ -595,7 +622,6 @@ fn parse_json_transcript(content: &str) -> Vec<TranscriptCue> {
                 })
                 .collect();
         }
-    }
     Vec::new()
 }
 /// Parse plain text (one line = one cue, no timing)
@@ -614,14 +640,13 @@ fn parse_plain_text(content: &str) -> Vec<TranscriptCue> {
 }
 /// Extract speaker name from VTT voice tag or "Speaker: " prefix
 fn extract_speaker(text: &str) -> (Option<String>, String) {
-    if text.starts_with("<v ") {
-        if let Some(end_tag) = text.find('>') {
+    if text.starts_with("<v ")
+        && let Some(end_tag) = text.find('>') {
             let speaker = text[3..end_tag].to_string();
             let rest = &text[end_tag + 1..];
             let clean = rest.replace("</v>", "").trim().to_string();
             return (Some(speaker), clean);
         }
-    }
     if let Some(colon_pos) = text.find(": ") {
         let potential_speaker = &text[..colon_pos];
         let word_count = potential_speaker.split_whitespace().count();

@@ -4,7 +4,7 @@ use crate::routes::Route;
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::topic_store::{subscribe_to_topic, unsubscribe_from_topic, TopicInfo};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 /// Discovery card for browsing topics
 #[component]

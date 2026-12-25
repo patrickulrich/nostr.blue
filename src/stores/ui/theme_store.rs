@@ -81,14 +81,12 @@ pub fn apply_theme() {
     #[cfg(feature = "web")]
     {
         use web_sys::window;
-        if let Some(win) = window() {
-            if let Some(document) = win.document() {
-                if let Some(root) = document.document_element() {
+        if let Some(win) = window()
+            && let Some(document) = win.document()
+                && let Some(root) = document.document_element() {
                     let class = if is_dark_mode() { "dark" } else { "" };
                     root.set_attribute("class", class).ok();
                 }
-            }
-        }
     }
     #[cfg(feature = "native")]
     {
@@ -107,24 +105,7 @@ pub fn apply_theme() {
         });
     }
 }
-/// Get current theme
-#[allow(dead_code)]
-pub fn get_theme() -> Theme {
-    *THEME.read()
-}
-/// Toggle between light and dark themes
-#[allow(dead_code)]
-pub fn toggle_theme() {
-    let current = *THEME.read();
-    let new_theme = match current {
-        Theme::Light => Theme::Dark,
-        Theme::Dark => Theme::Light,
-        Theme::System => Theme::Dark,
-    };
-    set_theme(new_theme);
-}
 /// Check if dark mode is active
-#[allow(dead_code)]
 pub fn is_dark_mode() -> bool {
     match *THEME.read() {
         Theme::Dark => true,

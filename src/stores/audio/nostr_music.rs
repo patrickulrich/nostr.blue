@@ -1,6 +1,5 @@
 use crate::utils::event::{tag_value, build_naddr};
 use crate::stores::{auth_store, nostr_client, profiles};
-use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
@@ -41,6 +40,7 @@ pub enum PodcastAddr {
 
 impl PodcastAddr {
     /// Whether this is a NIP-F4 (kind 54) episode.
+    #[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
     pub fn is_f4(&self) -> bool {
         matches!(self, PodcastAddr::F4 { .. })
     }
@@ -115,6 +115,8 @@ pub enum TrackSource {
     Quran {
         reciter: String,
         surah: u32,
+        #[serde(default)]
+        ayah: Option<u32>,
     },
 }
 impl Default for TrackSource {
@@ -154,21 +156,11 @@ pub struct NostrTrack {
     pub created_at: u64,
 }
 impl NostrTrack {
-    /// Get the track source for this nostr track
-    #[allow(dead_code)]
-    pub fn get_source(&self) -> TrackSource {
-        TrackSource::Nostr {
-            coordinate: self.coordinate.clone(),
-            pubkey: self.pubkey.clone(),
-            d_tag: self.d_tag.clone(),
-        }
-    }
 }
 /// Parsed music playlist event — kind 34139 (NIP-WW), or a playlist-shaped
 /// NIP-51 bookmark set (kind 30003 with `t: playlist` and `a` tags resolving
-/// to kind-36787 tracks, the pattern used by Plume and nostr.blue's own
-/// music library).
-#[derive(Clone, Debug, PartialEq)]
+/// to kind-36787 tracks).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NostrPlaylist {
     /// Event ID
     pub event_id: String,
@@ -205,32 +197,48 @@ pub struct NostrPlaylist {
     /// Created timestamp
     pub created_at: u64,
 }
-/// Cached track with fetch timestamp
+/// Cached track with fetch timestamp (Unix seconds)
 #[derive(Clone, Debug)]
 pub struct CachedTrack {
     pub track: NostrTrack,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at_secs: u64,
 }
 /// Cache TTL in seconds (5 minutes, same as profiles)
-const CACHE_TTL_SECONDS: i64 = 300;
+const CACHE_TTL_SECONDS: u64 = 300;
 /// Maximum tracks in cache
 const TRACK_CACHE_CAPACITY: usize = 2000;
 /// Maximum playlists in cache
 const PLAYLIST_CACHE_CAPACITY: usize = 500;
 /// Global LRU cache for nostr tracks (coordinate -> CachedTrack)
-pub static NOSTR_TRACK_CACHE: GlobalSignal<LruCache<String, CachedTrack>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(TRACK_CACHE_CAPACITY).unwrap()));
+pub static NOSTR_TRACK_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedTrack>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(TRACK_CACHE_CAPACITY).unwrap())));
 /// Global LRU cache for nostr playlists (coordinate -> NostrPlaylist)
-pub static NOSTR_PLAYLIST_CACHE: GlobalSignal<LruCache<String, NostrPlaylist>> =
-    Signal::global(|| LruCache::new(NonZeroUsize::new(PLAYLIST_CACHE_CAPACITY).unwrap()));
+pub static NOSTR_PLAYLIST_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, NostrPlaylist>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PLAYLIST_CACHE_CAPACITY).unwrap())));
+
+/// Clear all in-memory Nostr music caches (logout / account switch).
+pub fn clear_caches() {
+    NOSTR_TRACK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    NOSTR_PLAYLIST_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if let Some(map) = ZAP_TOTALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        map.clear();
+    }
+}
 /// Filter for music feed source selection
 #[derive(Clone, Debug, PartialEq, Default)]
-#[allow(dead_code)]
 pub enum MusicFeedFilter {
     #[default]
     All,
-    Wavlake,
-    Nostr,
     Following,
 }
 /// Parse a Kind 36787 event into a NostrTrack
@@ -275,9 +283,8 @@ pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
         created_at: event.created_at.as_secs(),
     })
 }
-/// Does a NIP-51 bookmark-set event carry a music playlist? (Plume pattern:
-/// a `t: playlist` tag plus at least one `a` tag resolving to a kind-36787
-/// track.)
+/// Does a NIP-51 bookmark-set event carry a music playlist? (A `t: playlist`
+/// tag plus at least one `a` tag resolving to a kind-36787 track.)
 pub fn is_playlist_shaped_event(event: &Event) -> bool {
     let kind = event.kind.as_u16();
     if kind != crate::utils::list_kinds::NAMED_BOOKMARKS {
@@ -377,8 +384,8 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         if slice.first().map(|s| s.as_str()) != Some("a") {
             continue;
         }
-        if let Some(coord) = slice.get(1).map(|s| s.as_str()) {
-            if coord.starts_with(&format!("{}:", KIND_MUSIC_TRACK)) {
+        if let Some(coord) = slice.get(1).map(|s| s.as_str())
+            && coord.starts_with(&format!("{}:", KIND_MUSIC_TRACK)) {
                 track_refs.push(coord.to_string());
                 if let Some(hint) = slice.get(2).map(|s| s.to_string()) {
                     track_hints
@@ -387,7 +394,6 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
                         .push(hint);
                 }
             }
-        }
     }
     let categories: Vec<String> = event
         .tags
@@ -424,10 +430,6 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
     })
 }
 
-/// Backwards-compatible wrapper for kind-34139 playlists.
-#[allow(dead_code)]
-pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr(KIND_PLAYLIST, pubkey, d_tag)
-}
 
 /// Build a bech32 share id for a Nostr podcast EPISODE.
 ///
@@ -459,6 +461,7 @@ pub fn episode_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> 
 ///
 /// Returns an `naddr` for kind 30078 (legacy, d="podcast-metadata") or kind
 /// 10154 (NIP-F4, replaceable with empty d-tag), depending on the episode's scheme.
+#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
 pub fn show_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> {
     let pk = PublicKey::from_hex(pubkey).ok()?;
     let coord = if addr.is_f4() {
@@ -477,9 +480,9 @@ pub fn show_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> {
     Nip19Coordinate::new(coord, vec![]).to_bech32().ok()
 }
 
-/// Ensure music specialty relays (Basspistol/nostria — the primary hosts of
-/// kind-36787 events) and, for signed-in users, the user's NIP-65 read relays
-/// are connected before a music fetch. Idempotent; no-op-safe when logged out.
+/// Ensure music specialty relays (the primary hosts of kind-36787 events)
+/// and, for signed-in users, the user's NIP-65 read relays are connected
+/// before a music fetch. Idempotent; no-op-safe when logged out.
 ///
 /// The NIP-65 wait is short (1s): the primary gating is reactive at call
 /// sites (read `HAS_SIGNER` + `USER_RELAYS_APPLIED` in the effect — see
@@ -528,24 +531,24 @@ pub async fn fetch_nostr_tracks(
             .collect();
         nostr_filter = nostr_filter.authors(authors);
     }
-    // DB-first fast path: if the local database has tracks for this filter,
-    // return them immediately (relay sync continues in the background via
-    // fetch_events_aggregated's spawned refresh). This mirrors the home
-    // feed's nostrdb pre-step and avoids blocking on relay connects.
+    // DB-first fast path: only used for page 1 (`until.is_none()`) or when
+    // the local DB already holds a full page (`tracks.len() >= limit`), so
+    // infinite-scroll pages past the warm local set always query relays.
+    let now_secs = crate::platform::timestamp::now_secs();
     if let Ok(db_events) = client.database().query(nostr_filter.clone()).await {
         let mut tracks: Vec<NostrTrack> = db_events
             .iter()
             .filter_map(|e| parse_track_event(e).ok())
             .collect();
-        if !tracks.is_empty() {
+        if !tracks.is_empty() && (until.is_none() || tracks.len() >= limit) {
             tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
             tracks.truncate(limit);
             for track in &tracks {
-                NOSTR_TRACK_CACHE.write().put(
+                NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
                     track.coordinate.clone(),
                     CachedTrack {
                         track: track.clone(),
-                        fetched_at: Utc::now(),
+                        fetched_at_secs: now_secs,
                     },
                 );
             }
@@ -554,9 +557,9 @@ pub async fn fetch_nostr_tracks(
             return Ok(tracks);
         }
     }
-    // Cold path: DB empty — ensure music relays + user relays, then fetch.
+    // Cold path: DB empty or sparse pagination page — ensure music relays + user relays, then fetch.
     ensure_music_ready().await;
-    let events = nostr_client::fetch_events_aggregated(nostr_filter, Duration::from_secs(6))
+    let events = nostr_client::fetch_events_db_merge(nostr_filter, Duration::from_secs(6))
         .await
         .map_err(|e| format!("Failed to fetch tracks: {}", e))?;
     let mut tracks: Vec<NostrTrack> = events
@@ -564,12 +567,13 @@ pub async fn fetch_nostr_tracks(
         .filter_map(|e| parse_track_event(e).ok())
         .collect();
     tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let fetched_secs = crate::platform::timestamp::now_secs();
     for track in &tracks {
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
-                fetched_at: Utc::now(),
+                fetched_at_secs: fetched_secs,
             },
         );
     }
@@ -592,6 +596,74 @@ fn spawn_db_refresh(client: std::sync::Arc<Client>, filter: Filter) {
         }
     });
 }
+/// Batch-fetch multiple Nostr tracks (`kind 36787`) by `(pubkey_hex, d_tag)`
+/// using grouped filters rather than N+1 individual queries.
+pub async fn fetch_nostr_tracks_batch(
+    coords: &[(String, String)],
+) -> HashMap<String, NostrTrack> {
+    let mut out = HashMap::new();
+    let mut missing_by_author: HashMap<String, Vec<String>> = HashMap::new();
+    let now = crate::platform::timestamp::now_secs();
+    {
+        let mut cache = NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (pk, d_tag) in coords {
+            let coord = format!("{KIND_MUSIC_TRACK}:{pk}:{d_tag}");
+            if let Some(cached) = cache.get(&coord)
+                && now.saturating_sub(cached.fetched_at_secs) < CACHE_TTL_SECONDS
+            {
+                out.insert(coord, cached.track.clone());
+                continue;
+            }
+            missing_by_author
+                .entry(pk.clone())
+                .or_default()
+                .push(d_tag.clone());
+        }
+    }
+    if missing_by_author.is_empty() {
+        return out;
+    }
+    ensure_music_ready().await;
+    let mut filters = Vec::new();
+    for (pk_hex, mut d_tags) in missing_by_author {
+        d_tags.sort();
+        d_tags.dedup();
+        if let Ok(pk) = PublicKey::from_hex(&pk_hex).or_else(|_| PublicKey::from_bech32(&pk_hex)) {
+            filters.push(
+                Filter::new()
+                    .kind(Kind::from(KIND_MUSIC_TRACK))
+                    .author(pk)
+                    .identifiers(d_tags),
+            );
+        }
+    }
+    if filters.is_empty() {
+        return out;
+    }
+    if let Ok(events) = nostr_client::fetch(
+        nostr_client::FetchTarget::Auto(filters),
+        nostr_client::FetchProfile::Std,
+    )
+    .await
+    {
+        let fetched_secs = crate::platform::timestamp::now_secs();
+        let mut cache = NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            if let Ok(track) = parse_track_event(&ev) {
+                cache.put(
+                    track.coordinate.clone(),
+                    CachedTrack {
+                        track: track.clone(),
+                        fetched_at_secs: fetched_secs,
+                    },
+                );
+                out.insert(track.coordinate.clone(), track);
+            }
+        }
+    }
+    out
+}
+
 /// Fetch a single track by coordinate
 pub async fn fetch_nostr_track_by_coordinate(
     pubkey: &str,
@@ -599,11 +671,14 @@ pub async fn fetch_nostr_track_by_coordinate(
     relay_hints: Vec<String>,
 ) -> Result<Option<NostrTrack>, String> {
     let cache_key = format!("{}:{}:{}", KIND_MUSIC_TRACK, pubkey, d_tag);
-    if let Some(cached) = NOSTR_TRACK_CACHE.read().peek(&cache_key) {
-        let age = Utc::now().signed_duration_since(cached.fetched_at);
-        if age.num_seconds() < CACHE_TTL_SECONDS {
-            return Ok(Some(cached.track.clone()));
-        }
+    let now_secs = crate::platform::timestamp::now_secs();
+    if let Some(cached) = NOSTR_TRACK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&cache_key)
+        && now_secs.saturating_sub(cached.fetched_at_secs) < CACHE_TTL_SECONDS
+    {
+        return Ok(Some(cached.track.clone()));
     }
     let event = nostr_client::fetch_event_by_coordinate_with_relays(
         KIND_MUSIC_TRACK,
@@ -615,11 +690,11 @@ pub async fn fetch_nostr_track_by_coordinate(
     .map_err(|e| format!("Failed to fetch track: {}", e))?;
     if let Some(event) = event {
         let track = parse_track_event(&event)?;
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
-                fetched_at: Utc::now(),
+                fetched_at_secs: crate::platform::timestamp::now_secs(),
             },
         );
         Ok(Some(track))
@@ -630,7 +705,7 @@ pub async fn fetch_nostr_track_by_coordinate(
 /// Zap totals for the same track set + window are re-requested on every
 /// filter toggle of /music; a 60s TTL collapses that into one relay round
 /// trip per distinct (coords, days) pair.
-type ZapTotalsCacheMap = HashMap<String, (instant::Instant, HashMap<String, u64>)>;
+type ZapTotalsCacheMap = HashMap<String, (universal_time::Instant, HashMap<String, u64>)>;
 static ZAP_TOTALS_CACHE: std::sync::Mutex<Option<ZapTotalsCacheMap>> =
     std::sync::Mutex::new(None);
 const ZAP_TOTALS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -656,16 +731,17 @@ pub async fn fetch_track_zap_totals(
         if let Some((at, totals)) = cache
             .as_ref()
             .and_then(|map| map.get(&cache_key))
-        {
-            if at.elapsed() < ZAP_TOTALS_TTL {
+            && at.elapsed() < ZAP_TOTALS_TTL {
                 return Ok(totals.clone());
             }
-        }
     }
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filter = Filter::new().kind(Kind::ZapReceipt);
     if let Some(days) = since_days {
-        let since = nostr::types::time::Timestamp::now() - Duration::from_secs(days as u64 * 24 * 60 * 60);
+        let since = Timestamp::from(
+            crate::platform::timestamp::now_secs()
+                .saturating_sub(days as u64 * 24 * 60 * 60),
+        );
         filter = filter.since(since);
     }
     for coord in &track_coordinates {
@@ -675,21 +751,29 @@ pub async fn fetch_track_zap_totals(
     // this only caps the worst case when relays are flaky. Zap totals now
     // merge asynchronously into the rendered list, so this fetch no longer
     // gates first paint either.
-    let zap_events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(6))
+    let zap_events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6))
         .await
         .map_err(|e| format!("Failed to fetch zap receipts: {}", e))?;
-    // Resolve the recipients' LNURL provider keys first, so the receipts can
-    // be verified in this pass (see `aggregation::verified_zap`).
-    let receipts: Vec<_> = zap_events.to_vec();
-    crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
-    // A receipt is remote input: only a verified one counts, and it credits
-    // the track its (verified) zap request names — not whatever `a` tag the
-    // receipt itself carries.
+    // Resolve allowed recipients (`{ track_author } ∪ zap splits`) per requested
+    // track coordinate and prime only those provider keys before verifying.
+    let mut allowed_by_coord: HashMap<String, Vec<nostr::key::PublicKey>> = HashMap::new();
+    let mut prime_keys: Vec<nostr::key::PublicKey> = Vec::new();
+    for coord in &track_coordinates {
+        let allowed = crate::services::aggregation::resolve_coordinate_zap_recipients(
+            Some(&client),
+            coord,
+        )
+        .await;
+        prime_keys.extend(allowed.iter().copied());
+        allowed_by_coord.insert(coord.clone(), allowed);
+    }
+    crate::services::aggregation::prime_zap_recipient_pubkeys(&prime_keys).await;
+    // A receipt is remote input: only a verified one bound to BOTH the track
+    // coordinate named in its zap request AND that track's legitimate recipients counts.
     let mut totals: HashMap<String, u64> = HashMap::new();
-    for (zap, coordinate) in zap_events
-        .iter()
-        .filter_map(crate::services::aggregation::verified_zap_for_coordinate)
-    {
+    for (zap, coordinate) in zap_events.iter().filter_map(|receipt| {
+        crate::services::aggregation::verified_zap_for_coordinate_map(receipt, &allowed_by_coord)
+    }) {
         *totals.entry(coordinate).or_default() += zap.amount_msats;
     }
     {
@@ -701,7 +785,7 @@ pub async fn fetch_track_zap_totals(
             .retain(|_, (at, _)| at.elapsed() < ZAP_TOTALS_TTL);
         cache
             .get_or_insert_with(HashMap::new)
-            .insert(cache_key, (instant::Instant::now(), totals.clone()));
+            .insert(cache_key, (universal_time::Instant::now(), totals.clone()));
     }
     Ok(totals)
 }
@@ -716,7 +800,7 @@ pub async fn search_nostr_tracks(query: &str, limit: usize) -> Result<Vec<NostrT
     let filter = Filter::new()
         .kind(Kind::from(KIND_MUSIC_TRACK))
         .limit(limit);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch tracks: {}", e))?;
     let mut tracks: Vec<NostrTrack> = events
@@ -749,16 +833,14 @@ pub async fn search_nostr_tracks(query: &str, limit: usize) -> Result<Vec<NostrT
             return true;
         }
         if let Some(profile) = profiles_map.get(&track.pubkey) {
-            if let Some(name) = &profile.display_name {
-                if name.to_lowercase().contains(&query_lower) {
+            if let Some(name) = &profile.display_name
+                && name.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
-            if let Some(name) = &profile.name {
-                if name.to_lowercase().contains(&query_lower) {
+            if let Some(name) = &profile.name
+                && name.to_lowercase().contains(&query_lower) {
                     return true;
                 }
-            }
         }
         false
     });
@@ -773,7 +855,7 @@ pub async fn search_nostr_artists(
 ) -> Result<Vec<(String, profiles::Profile)>, String> {
     ensure_music_ready().await;
     let filter = Filter::new().kind(Kind::from(KIND_MUSIC_TRACK)).limit(200);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch tracks: {}", e))?;
     let pubkeys: Vec<String> = events
@@ -818,7 +900,7 @@ pub async fn fetch_artist_tracks(pubkey: &str, limit: usize) -> Result<Vec<Nostr
         .kind(Kind::from(KIND_MUSIC_TRACK))
         .author(public_key)
         .limit(limit);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch artist tracks: {}", e))?;
     let mut tracks: Vec<NostrTrack> = events
@@ -826,12 +908,13 @@ pub async fn fetch_artist_tracks(pubkey: &str, limit: usize) -> Result<Vec<Nostr
         .filter_map(|e| parse_track_event(e).ok())
         .collect();
     tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let fetched_secs = crate::platform::timestamp::now_secs();
     for track in &tracks {
-        NOSTR_TRACK_CACHE.write().put(
+        NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
             track.coordinate.clone(),
             CachedTrack {
                 track: track.clone(),
-                fetched_at: Utc::now(),
+                fetched_at_secs: fetched_secs,
             },
         );
     }
@@ -853,7 +936,7 @@ pub async fn fetch_playlists(
     if let Some(ts) = until {
         filter = filter.until(ts);
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch playlists: {}", e))?;
     let mut playlists: Vec<NostrPlaylist> = events
@@ -863,19 +946,10 @@ pub async fn fetch_playlists(
     playlists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     for playlist in &playlists {
         NOSTR_PLAYLIST_CACHE
-            .write()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .put(playlist.coordinate.clone(), playlist.clone());
     }
     Ok(playlists)
-}
-/// Fetch a single playlist by author pubkey and d-tag (more efficient than fetching all and filtering)
-#[allow(dead_code)]
-pub async fn fetch_playlist_by_coordinate(
-    author: &str,
-    d_tag: &str,
-    relay_hints: Vec<String>,
-) -> Result<Option<NostrPlaylist>, String> {
-    fetch_playlist_by_coordinate_with_kind(KIND_PLAYLIST, author, d_tag, relay_hints).await
 }
 
 /// Fetch a playlist of any supported kind (34139 or playlist-shaped 30003)
@@ -898,7 +972,7 @@ pub async fn fetch_playlist_by_coordinate_with_kind(
     if let Some(event) = event {
         let playlist = parse_playlist_event(&event)?;
         NOSTR_PLAYLIST_CACHE
-            .write()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .put(playlist.coordinate.clone(), playlist.clone());
         Ok(Some(playlist))
     } else {
@@ -909,21 +983,23 @@ pub async fn fetch_playlist_by_coordinate_with_kind(
 ///
 /// Cache-first, then fetches every missing coordinate **in parallel**
 /// (hints from the playlist's per-`a`-tag relay URLs are passed through so
-/// tracks that live only on niche relays — e.g. Plume sets pointing at
-/// theforest.nostr1.com — are reachable).
+/// tracks hosted on specialty relays remain reachable).
 pub async fn resolve_playlist_tracks(playlist: &NostrPlaylist) -> Result<Vec<NostrTrack>, String> {
     if playlist.track_refs.is_empty() {
         return Ok(Vec::new());
     }
     let mut tracks: Vec<(String, Option<NostrTrack>)> = Vec::new();
     let mut missing_refs: Vec<String> = Vec::new();
+    let now_secs = crate::platform::timestamp::now_secs();
     for track_ref in &playlist.track_refs {
-        if let Some(cached) = NOSTR_TRACK_CACHE.read().peek(track_ref) {
-            let age = Utc::now().signed_duration_since(cached.fetched_at);
-            if age.num_seconds() < CACHE_TTL_SECONDS {
-                tracks.push((track_ref.clone(), Some(cached.track.clone())));
-                continue;
-            }
+        if let Some(cached) = NOSTR_TRACK_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(track_ref)
+            && now_secs.saturating_sub(cached.fetched_at_secs) < CACHE_TTL_SECONDS
+        {
+            tracks.push((track_ref.clone(), Some(cached.track.clone())));
+            continue;
         }
         missing_refs.push(track_ref.clone());
         tracks.push((track_ref.clone(), None));
@@ -960,11 +1036,10 @@ pub async fn resolve_playlist_tracks(playlist: &NostrPlaylist) -> Result<Vec<Nos
                 .collect()
                 .await;
         for (ref_key, track_opt) in &mut tracks {
-            if track_opt.is_none() {
-                if let Some(resolved) = fetched.get(ref_key) {
+            if track_opt.is_none()
+                && let Some(resolved) = fetched.get(ref_key) {
                     *track_opt = resolved.clone();
                 }
-            }
         }
     }
     Ok(tracks
@@ -1260,10 +1335,79 @@ pub fn playlist_tags_ensure_conventions(tags: &[Tag], title: &str) -> Vec<Tag> {
     out
 }
 
-/// Fetch the user's own playlists (kind 34139, newest first).
+/// Fetch the user's own playlists: both Kind 34139 music playlists and
+/// playlist-shaped Kind 30003 bookmark sets (excluding reserved library/sub lists).
 pub async fn fetch_own_playlists() -> Result<Vec<NostrPlaylist>, String> {
-    let pubkey = auth_store::get_pubkey().ok_or("Not logged in")?;
-    fetch_playlists(Some(&pubkey), 100, None).await
+    let pubkey_str = auth_store::get_pubkey().ok_or("Not logged in")?;
+    let public_key = PublicKey::from_hex(&pubkey_str)
+        .or_else(|_| PublicKey::from_bech32(&pubkey_str))
+        .map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let f_34139 = Filter::new()
+        .kind(Kind::from(KIND_PLAYLIST))
+        .author(public_key)
+        .limit(100);
+    let f_30003 = Filter::new()
+        .kind(Kind::from(crate::utils::list_kinds::NAMED_BOOKMARKS))
+        .author(public_key)
+        .limit(100);
+    let events = nostr_client::fetch(
+        nostr_client::FetchTarget::Auto(vec![f_34139, f_30003]),
+        nostr_client::FetchProfile::Std,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch own playlists: {}", e))?;
+
+    let mut newest_by_coord: HashMap<String, NostrPlaylist> = HashMap::new();
+    for ev in &events {
+        if ev.kind.as_u16() == crate::utils::list_kinds::NAMED_BOOKMARKS {
+            let d = ev.tags.identifier().unwrap_or_default();
+            if d.is_empty() || d == "music-library" || d == "podcast-subscriptions" {
+                continue;
+            }
+            let has_tracks = ev.tags.iter().any(|t| {
+                t.kind() == "a"
+                    && t.content()
+                        .is_some_and(|c| c.starts_with("36787:"))
+            });
+            let is_tagged_playlist = ev.tags.iter().any(|t| {
+                t.kind() == "t"
+                    && t.content()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("playlist"))
+            });
+            if !has_tracks && !is_tagged_playlist {
+                continue;
+            }
+        }
+        if let Ok(pl) = parse_playlist_event(ev) {
+            newest_by_coord
+                .entry(pl.coordinate.clone())
+                .and_modify(|existing| {
+                    if pl.created_at > existing.created_at {
+                        *existing = pl.clone();
+                    }
+                })
+                .or_insert(pl);
+        }
+    }
+    let mut playlists: Vec<NostrPlaylist> = newest_by_coord.into_values().collect();
+    playlists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    {
+        let mut cache = NOSTR_PLAYLIST_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for pl in &playlists {
+            cache.put(pl.coordinate.clone(), pl.clone());
+        }
+    }
+    #[cfg(feature = "android_auto")]
+    {
+        if let Ok(json) = serde_json::to_string(&playlists) {
+            std::mem::drop(tokio::task::spawn_blocking(move || {
+                let _ = crate::platform::android_media::save_browse_cache("playlists", &json);
+            }));
+        }
+    }
+    Ok(playlists)
 }
 
 /// Re-fetch the latest version of a playlist event by coordinate. Mutations
@@ -1391,32 +1535,6 @@ pub async fn delete_playlist(playlist: &NostrPlaylist) -> Result<String, String>
     Ok(event_id)
 }
 
-/// Get a cached track if available and not expired
-#[allow(dead_code)]
-pub fn get_cached_track(coordinate: &str) -> Option<NostrTrack> {
-    NOSTR_TRACK_CACHE
-        .read()
-        .peek(coordinate)
-        .and_then(|cached| {
-            let age = Utc::now().signed_duration_since(cached.fetched_at);
-            if age.num_seconds() < CACHE_TTL_SECONDS {
-                Some(cached.track.clone())
-            } else {
-                None
-            }
-        })
-}
-/// Get a cached playlist if available
-#[allow(dead_code)]
-pub fn get_cached_playlist(coordinate: &str) -> Option<NostrPlaylist> {
-    NOSTR_PLAYLIST_CACHE.read().peek(coordinate).cloned()
-}
-/// Clear all caches (useful for logout)
-#[allow(dead_code)]
-pub fn clear_caches() {
-    NOSTR_TRACK_CACHE.write().clear();
-    NOSTR_PLAYLIST_CACHE.write().clear();
-}
 
 #[cfg(test)]
 mod tests {
@@ -1502,12 +1620,12 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Playlist-shaped NIP-51 bookmark sets (real Plume event shape)
+    // Playlist-shaped NIP-51 bookmark sets (kind 30003)
     // ------------------------------------------------------------------
 
-    /// Mirrors the real kind-30003 playlist published by a Plume user
+    /// Mirrors a kind-30003 playlist-shaped bookmark set
     /// (title + t:playlist + a-tags with relay hints + encrypted content).
-    fn plume_shaped_bookmark_set() -> Event {
+    fn playlist_shaped_bookmark_set() -> Event {
         let track = format!("{}:{}", KIND_MUSIC_TRACK, "aaaa1111aaaa");
         let track2 = format!("{}:{}", KIND_MUSIC_TRACK, "bbbb2222bbbb");
         signed_event(
@@ -1526,7 +1644,7 @@ mod tests {
 
     #[test]
     fn playlist_shaped_bookmark_set_parses() {
-        let ev = plume_shaped_bookmark_set();
+        let ev = playlist_shaped_bookmark_set();
         assert!(is_playlist_shaped_event(&ev));
         let pl = parse_playlist_event(&ev).unwrap();
         assert_eq!(pl.kind, 30003);

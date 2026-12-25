@@ -1,402 +1,719 @@
-//! Communities List Page
-//! Displays NIP-72 moderated communities with:
-//! - Pinned communities at top
-//! - User's communities sorted by role (Owner > Moderator > Member > Pending)
-//! - Discover section for other communities
-//! - Real relay search
-//! - Infinite scroll pagination
-use crate::components::{
-    ClientInitializing, CommunityCard, CommunityCardData, CommunityCardSkeleton, CommunityCardWithMembership,
+//! Communities Directory Hub (`/communities`)
+//!
+//! Modernized NIP-72 Moderated Communities hub following `docs/ui-design-system.md`:
+//! - Single frosted 2-row sticky header (`52px` primary row + tabs & horizontal category rail)
+//! - Zero top-header `+ Create` button (creation via global `+` launcher & empty-state orb CTA)
+//! - Tabs: `Discover` | `My Communities` | `Pinned` | `Moderating`
+//! - Pinned tab fetches ALL NIP-51 `10004` (+ `34555` interop) communities directly by coordinate
+//! - Inline search (NIP-50 + client-side), `WotTogglePill`, live `34550` `NewItemsNotice`,
+//!   and infinite scroll pagination.
+
+use crate::components::icons::{
+    AlertTriangleIcon, CloseIcon, PlusIcon, RefreshIcon, SearchIcon, UsersIcon,
 };
-use crate::hooks::{use_infinite_scroll_with_generation, use_nostr_resource, use_stale_guard, NostrResourceState};
+use crate::components::wot::WotTogglePill;
+use crate::components::{
+    CommunityCardSkeleton, CommunityCardWithMembership, LoadMoreNotice, NewItemsNotice,
+    PublishQueueIndicator,
+};
+use crate::hooks::{
+    use_infinite_scroll_with_generation, use_new_feed_items_for_list, use_stale_guard,
+    LiveSubscriptionFilter,
+};
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::stores::auth_store;
-use crate::stores::community_store::{self, Community, CommunityWithMembership, MembershipStatus};
-use crate::stores::nostr_client::{self, HAS_SIGNER};
+use crate::stores::community_store::{self, Community, CommunityWithMembership};
+use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::pinned_communities::{self, get_pinned_communities_set};
+use crate::stores::social::wot_store;
 use dioxus::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, PartialEq)]
-struct UserCommunitiesData {
-    pinned: Vec<CommunityWithMembership>,
-    user: Vec<CommunityWithMembership>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommunitiesTab {
+    Discover,
+    MyCommunities,
+    Pinned,
+    Moderating,
 }
+
 #[component]
 pub fn Communities() -> Element {
-    let mut communities = use_signal(Vec::<Community>::new);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    let mut pinned_communities = use_signal(Vec::<CommunityWithMembership>::new);
-    let mut user_communities_with_membership = use_signal(Vec::<CommunityWithMembership>::new);
-    let mut user_data_loading = use_signal(|| true);
+    let mut active_tab = use_signal(|| CommunitiesTab::Discover);
+    let mut selected_category = use_signal(|| Option::<String>::None);
+    let mut wot_only = use_signal(|| false);
+
+    let mut discover_communities = use_signal(Vec::<Community>::new);
+    let mut user_communities = use_signal(Vec::<Community>::new);
+    let mut pinned_fetched = use_signal(Vec::<Community>::new);
+
+    let mut loading_discover = use_signal(|| true);
+    let mut loading_user = use_signal(|| false);
+    let mut refreshing = use_signal(|| false);
+    let mut error = use_signal(|| Option::<String>::None);
+
     let mut search_query = use_signal(String::new);
-    let mut search_results = use_signal(|| None::<Vec<Community>>);
+    let mut search_results = use_signal(|| Option::<Vec<Community>>::None);
+    let mut search_loading = use_signal(|| false);
+
+    let mut has_more = use_signal(|| true);
+    let mut oldest_timestamp = use_signal(|| Option::<u64>::None);
+    let mut pagination_loading = use_signal(|| false);
+    let mut pagination_error = use_signal(|| false);
+    let mut settled = use_signal(|| false);
+    let refresh_nonce = use_stale_guard();
+
+    let discover_guard = use_stale_guard();
+    let user_guard = use_stale_guard();
+    let search_guard = use_stale_guard();
+    let list_generation = use_stale_guard();
     let feed_reset_generation = use_stale_guard();
-    // Entering/leaving search mode (search_results Some/None) unmounts the
-    // sentinel while `has_more` stays true; bump the generation to re-attach
-    // the observer.
+
+    let client_ready = *CLIENT_INITIALIZED.read();
+    let has_signer = *HAS_SIGNER.read();
+    let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+    let relays_ready = !has_signer || relays_applied;
+    let current_pubkey = auth_store::get_pubkey();
+
+    // Reset infinite scroll sentinel when switching search mode or tab
     use_effect(move || {
         let _ = search_results.read();
+        let _ = active_tab.read();
         feed_reset_generation.bump();
     });
-    let mut search_loading = use_signal(|| false);
-    let search_version = use_stale_guard();
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut pagination_loading = use_signal(|| false);
-    let stale_global = use_stale_guard();
 
-    let user_resource = use_nostr_resource(move || {
-        let pubkey = auth_store::get_pubkey();
-        async move {
-            let pubkey = match pubkey {
-                Some(pk) => pk,
-                None => return Err("Not authenticated".to_string()),
-            };
-            let (pinned_result, join_result) = futures::join!(
-                pinned_communities::init_pinned_communities(),
-                community_store::fetch_user_join_requests(&pubkey),
-            );
-            if let Err(e) = pinned_result {
-                log::warn!("Failed to initialize pinned communities: {}", e);
-            }
-            if let Err(e) = join_result {
-                log::warn!("Failed to fetch user join requests: {}", e);
-            }
-            let comms = community_store::fetch_user_communities(&pubkey)
-                .await
-                .map_err(|e| e.to_string())?;
-            let pinned_set = get_pinned_communities_set();
-            let mut seen = HashSet::new();
-            let deduped: Vec<_> = comms
-                .into_iter()
-                .filter(|c| seen.insert(c.a_tag.clone()))
-                .collect();
-            let sorted = community_store::sort_communities_by_membership(
-                deduped,
-                Some(pubkey.as_str()),
-                &pinned_set,
-            );
-            let (pinned, user): (Vec<_>, Vec<_>) =
-                sorted.into_iter().partition(|c| c.is_pinned);
-            let user_with_roles: Vec<_> = user
-                .into_iter()
-                .filter(|c| !matches!(c.membership_status, MembershipStatus::None))
-                .collect();
-            Ok(UserCommunitiesData {
-                pinned,
-                user: user_with_roles,
-            })
-        }
-    });
-    {
-        let user_state = user_resource.state();
-        use_effect(move || match &*user_state.read() {
-            NostrResourceState::Loaded(data) => {
-                pinned_communities.set(data.pinned.clone());
-                user_communities_with_membership.set(data.user.clone());
-                user_data_loading.set(false);
-            }
-            NostrResourceState::Loading => {
-                user_data_loading.set(true);
-            }
-            NostrResourceState::AuthRequired | NostrResourceState::Initializing => {
-                user_data_loading.set(false);
-                pinned_communities.set(Vec::new());
-                user_communities_with_membership.set(Vec::new());
-            }
-            NostrResourceState::Error(_) => {
-                user_data_loading.set(false);
-            }
-        });
-    }
-
-    use_effect(move || {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        let token = stale_global.bump();
-        loading.set(true);
-        error.set(None);
-        spawn(async move {
-            if stale_global.is_stale(token) {
+    // Load global Discover page (readiness-gated + stale-guarded)
+    let nonce_val = refresh_nonce.track();
+    use_effect(use_reactive(
+        (&client_ready, &relays_ready, &nonce_val),
+        move |(c_ready, r_ready, _nonce)| {
+            if !c_ready || !r_ready {
                 return;
             }
-            match community_store::fetch_communities_page(50, None).await {
-                Ok(comms) => {
-                    if stale_global.is_stale(token) {
-                        return;
-                    }
-                    if let Some(last) = comms.last() {
-                        oldest_timestamp.set(Some(last.created_at));
-                    }
-                    communities.set(comms);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
+            let stamp = discover_guard.bump();
+            let first_load = discover_communities.peek().is_empty();
+            if first_load {
+                loading_discover.set(true);
             }
-        });
+            error.set(None);
+            spawn(async move {
+                match community_store::fetch_communities_page(60, None).await {
+                    Ok(fetched) => {
+                        if discover_guard.is_stale(stamp) {
+                            return;
+                        }
+                        let oldest = fetched.iter().map(|c| c.created_at).min();
+                        let more = fetched.len() >= 20;
+                        oldest_timestamp.set(oldest);
+                        has_more.set(more);
+                        discover_communities.set(fetched);
+                        settled.set(true);
+                        list_generation.bump();
+                    }
+                    Err(e) => {
+                        if discover_guard.is_stale(stamp) {
+                            return;
+                        }
+                        if discover_communities.peek().is_empty() {
+                            error.set(Some(e));
+                        }
+                    }
+                }
+                if !discover_guard.is_stale(stamp) {
+                    loading_discover.set(false);
+                    refreshing.set(false);
+                }
+            });
+        },
+    ));
+
+    // Load authenticated user's communities, join requests, and ALL pinned coordinates (10004 + 34555)
+    let pk_for_user = current_pubkey.clone();
+    use_effect(use_reactive(
+        (&client_ready, &relays_ready, &pk_for_user, &nonce_val),
+        move |(c_ready, r_ready, pk_opt, _nonce)| {
+            if !c_ready || !r_ready {
+                return;
+            }
+            let Some(pk) = pk_opt else {
+                user_communities.set(Vec::new());
+                pinned_fetched.set(Vec::new());
+                loading_user.set(false);
+                return;
+            };
+            let stamp = user_guard.bump();
+            loading_user.set(true);
+            spawn(async move {
+                let (pin_res, groups_34555_res, join_res, user_res) = futures::join!(
+                    pinned_communities::init_pinned_communities(),
+                    community_store::fetch_user_pinned_groups_34555(&pk),
+                    community_store::fetch_user_join_requests(&pk),
+                    community_store::fetch_user_communities(&pk),
+                );
+                if user_guard.is_stale(stamp) {
+                    return;
+                }
+                if let Err(e) = pin_res {
+                    log::warn!("Pinned communities load warning: {e}");
+                }
+                if let Err(e) = join_res {
+                    log::warn!("Join requests load warning: {e}");
+                }
+                let user_list = user_res.unwrap_or_default();
+
+                // Collect ALL pinned coordinates from NIP-51 10004 + read-side 34555 interop
+                let mut pin_coords: Vec<String> = get_pinned_communities_set().into_iter().collect();
+                if let Ok(extra_pins) = groups_34555_res {
+                    for p in extra_pins {
+                        if !pin_coords.contains(&p.a_tag) {
+                            pin_coords.push(p.a_tag);
+                        }
+                    }
+                }
+                let resolved_pins = if pin_coords.is_empty() {
+                    Vec::new()
+                } else {
+                    community_store::fetch_communities_by_a_tags(&pin_coords).await
+                };
+                if user_guard.is_stale(stamp) {
+                    return;
+                }
+
+                // Preload pending join request counts for communities the user moderates
+                let mod_comms: Vec<Community> = user_list
+                    .iter()
+                    .filter(|c| community_store::can_moderate(&pk, c))
+                    .take(10)
+                    .cloned()
+                    .collect();
+                if !mod_comms.is_empty() {
+                    let mod_comms_bg = mod_comms.clone();
+                    spawn(async move {
+                        for comm in mod_comms_bg {
+                            let _ = community_store::fetch_community_join_requests(&comm).await;
+                        }
+                    });
+                }
+
+                user_communities.set(user_list);
+                pinned_fetched.set(resolved_pins);
+                loading_user.set(false);
+            });
+        },
+    ));
+
+    // Real-time subscription for new kind 34550 communities
+    let live_filter = Some(LiveSubscriptionFilter::Global(
+        nostr::filter::Filter::new()
+            .kind(nostr::event::Kind::Custom(
+                community_store::KIND_COMMUNITY_DEFINITION,
+            ))
+            .limit(20),
+    ));
+    let refresh_cb = use_callback(move |_: ()| {
+        refresh_nonce.bump();
     });
-    use_effect(move || {
-        let query = search_query.read().clone();
-        if query.len() < 2 {
+    let new_items = use_new_feed_items_for_list(
+        ReadSignal::from(discover_communities),
+        ReadSignal::from(settled),
+        list_generation,
+        refresh_cb,
+        live_filter,
+        (),
+        |c: &Community| c.a_tag.clone(),
+        |ev: &nostr::event::Event| {
+            let d = ev.tags.identifier().unwrap_or_default();
+            format!(
+                "{}:{}:{}",
+                community_store::KIND_COMMUNITY_DEFINITION,
+                ev.pubkey.to_hex(),
+                d
+            )
+        },
+        move |ev: &nostr::event::Event| {
+            ev.kind
+                == nostr::event::Kind::Custom(community_store::KIND_COMMUNITY_DEFINITION)
+        },
+    );
+
+    // Debounced search
+    let handle_search_input = use_callback(move |query: String| {
+        search_query.set(query.clone());
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            search_guard.bump();
             search_results.set(None);
             search_loading.set(false);
             return;
         }
-        let version = search_version.bump();
+        let stamp = search_guard.bump();
         search_loading.set(true);
         spawn(async move {
             crate::platform::timer::sleep_ms(300).await;
-            if search_version.current() != version {
+            if search_guard.is_stale(stamp) {
                 return;
             }
-            match community_store::search_communities(&query, 50).await {
-                Ok(results) => {
-                    if search_version.current() == version {
-                        search_results.set(Some(results));
+            match community_store::search_communities(&trimmed, 60).await {
+                Ok(res) => {
+                    if !search_guard.is_stale(stamp) {
+                        search_results.set(Some(res));
                         search_loading.set(false);
                     }
                 }
                 Err(e) => {
-                    log::error!("Search failed: {}", e);
-                    if search_version.current() == version {
+                    log::warn!("Community search failed: {e}");
+                    if !search_guard.is_stale(stamp) {
+                        search_results.set(Some(Vec::new()));
                         search_loading.set(false);
                     }
                 }
             }
         });
     });
-    let load_more = move || {
-        if *pagination_loading.peek() || !*has_more.peek() {
-            return;
-        }
-        if search_results.peek().is_some() {
+
+    // Infinite scroll pagination on Discover tab
+    let load_more_cb = use_callback(move |_: ()| {
+        if *pagination_loading.peek()
+            || !*has_more.peek()
+            || search_results.peek().is_some()
+            || *active_tab.peek() != CommunitiesTab::Discover
+        {
             return;
         }
         pagination_loading.set(true);
-        let until = *oldest_timestamp.peek();
+        pagination_error.set(false);
+        let until = (*oldest_timestamp.peek()).map(|ts| ts.saturating_sub(1));
         spawn(async move {
-            match community_store::fetch_communities_page(50, until).await {
-                Ok(new_communities) => {
-                    if new_communities.is_empty() {
+            match community_store::fetch_communities_page(60, until).await {
+                Ok(new_comms) => {
+                    if new_comms.is_empty() {
                         has_more.set(false);
                     } else {
-                        if let Some(last) = new_communities.last() {
-                            oldest_timestamp.set(Some(last.created_at));
+                        let min_ts = new_comms.iter().map(|c| c.created_at).min();
+                        let existing_tags: HashSet<String> = discover_communities
+                            .peek()
+                            .iter()
+                            .map(|c| c.a_tag.clone())
+                            .collect();
+                        let unique: Vec<Community> = new_comms
+                            .into_iter()
+                            .filter(|c| !existing_tags.contains(&c.a_tag))
+                            .collect();
+                        if unique.is_empty() {
+                            has_more.set(false);
+                        } else {
+                            discover_communities.write().extend(unique);
                         }
-                        communities.write().extend(new_communities);
+                        if let Some(ts) = min_ts {
+                            oldest_timestamp.set(Some(ts));
+                        }
                     }
-                    pagination_loading.set(false);
                 }
                 Err(e) => {
-                    log::error!("Failed to load more communities: {}", e);
-                    pagination_loading.set(false);
+                    log::warn!("Load more communities failed: {e}");
+                    pagination_error.set(true);
                 }
             }
+            pagination_loading.set(false);
         });
-    };
+    });
+
     let sentinel_id = use_infinite_scroll_with_generation(
-        load_more,
+        move || load_more_cb.call(()),
         has_more,
         pagination_loading,
         feed_reset_generation,
     );
-    let excluded_a_tags = use_memo(move || {
-        let mut s = HashSet::new();
-        for c in pinned_communities.read().iter() {
-            s.insert(c.community.a_tag.clone());
-        }
-        for c in user_communities_with_membership.read().iter() {
-            s.insert(c.community.a_tag.clone());
-        }
-        s
-    });
-    let display_communities = use_memo(move || {
-        if let Some(results) = search_results.read().as_ref() {
-            let mut seen = HashSet::new();
-            return results
-                .iter()
-                .filter(|c| seen.insert(c.a_tag.clone()))
-                .cloned()
-                .collect();
-        }
-        let excluded = excluded_a_tags.read();
-        let all_communities = communities.read();
-        let mut seen = HashSet::new();
-        let filtered: Vec<_> = all_communities
+
+    // Reactive pinned set from store (updates live on every pin/unpin toggle)
+    let pinned_set = get_pinned_communities_set();
+    let is_wot_filtered = *wot_only.read();
+    let current_tab = *active_tab.read();
+    let active_cat = selected_category.read().clone();
+    let is_searching = search_results.read().is_some();
+
+    // Build category pill rail from loaded communities
+    let top_categories: Vec<(String, usize)> = {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for c in discover_communities
+            .read()
             .iter()
-            .filter(|c| !excluded.contains(&c.a_tag))
-            .filter(|c| seen.insert(c.a_tag.clone()))
-            .cloned()
+            .chain(user_communities.read().iter())
+        {
+            for cat in &c.categories {
+                *counts.entry(cat.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.truncate(14);
+        list
+    };
+
+    // Derive the visible list of CommunityWithMembership based on active tab / search / category / WoT
+    let visible_items: Vec<CommunityWithMembership> = {
+        let pk_ref = current_pubkey.as_deref();
+        let raw_list: Vec<Community> = if let Some(ref results) = *search_results.read() {
+            results.clone()
+        } else {
+            match current_tab {
+                CommunitiesTab::Discover => discover_communities.read().clone(),
+                CommunitiesTab::MyCommunities => user_communities.read().clone(),
+                CommunitiesTab::Pinned => {
+                    let mut by_tag: HashMap<String, Community> = HashMap::new();
+                    for c in pinned_fetched
+                        .read()
+                        .iter()
+                        .chain(user_communities.read().iter())
+                        .chain(discover_communities.read().iter())
+                    {
+                        if pinned_set.contains(&c.a_tag) {
+                            by_tag.entry(c.a_tag.clone()).or_insert_with(|| c.clone());
+                        }
+                    }
+                    by_tag.into_values().collect()
+                }
+                CommunitiesTab::Moderating => match pk_ref {
+                    Some(pk) => {
+                        let mut by_tag: HashMap<String, Community> = HashMap::new();
+                        for c in user_communities
+                            .read()
+                            .iter()
+                            .chain(discover_communities.read().iter())
+                        {
+                            if community_store::can_moderate(pk, c) {
+                                by_tag.entry(c.a_tag.clone()).or_insert_with(|| c.clone());
+                            }
+                        }
+                        by_tag.into_values().collect()
+                    }
+                    None => Vec::new(),
+                },
+            }
+        };
+
+        let filtered: Vec<Community> = raw_list
+            .into_iter()
+            .filter(|c| {
+                if let Some(ref cat) = active_cat {
+                    let cat_hit = c
+                        .categories
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(cat));
+                    if !cat_hit {
+                        return false;
+                    }
+                }
+                !(is_wot_filtered
+                    && current_tab == CommunitiesTab::Discover
+                    && !is_searching
+                    && wot_store::is_wot_active()
+                    && !wot_store::is_known_or_trusted(&c.pubkey))
+            })
             .collect();
-        log::debug!(
-            "display_communities: total={}, excluded={}, filtered={}",
-            all_communities.len(),
-            excluded.len(),
-            filtered.len()
-        );
-        filtered
-    });
-    let is_searching = search_query.read().len() >= 2;
+
+        community_store::sort_communities_by_membership(filtered, pk_ref, &pinned_set)
+    };
+
+    let pinned_count = pinned_set.len();
+    let mod_count = current_pubkey
+        .as_deref()
+        .map(|pk| {
+            user_communities
+                .read()
+                .iter()
+                .filter(|c| community_store::can_moderate(pk, c))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let is_loading_active_tab = if is_searching {
+        *search_loading.read()
+    } else {
+        match current_tab {
+            CommunitiesTab::Discover => *loading_discover.read() && visible_items.is_empty(),
+            CommunitiesTab::MyCommunities
+            | CommunitiesTab::Pinned
+            | CommunitiesTab::Moderating => *loading_user.read() && visible_items.is_empty(),
+        }
+    };
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3",
-                    div { class: "flex items-center justify-between mb-3",
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::UsersIcon { class: "w-6 h-6".to_string() }
+        div { class: "min-h-screen w-full",
+            // Unified 2-row sticky frosted header (52px primary row + tabs/category rail)
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border",
+                div { class: "max-w-[1160px] mx-auto px-4",
+                    // Row 1 (52px): Avatar drawer trigger, editorial title, search, WoT, queue, refresh
+                    div { class: "h-[52px] flex items-center gap-2.5",
+                        MobileMenuAvatarTrigger {}
+                        h1 { class: "nb-font-editorial text-xl font-bold tracking-tight shrink-0",
                             "Communities"
                         }
-                        if *HAS_SIGNER.read() {
-                            Link {
-                                to: Route::CommunityNew {},
-                                class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
-                                "+ Create"
+                        div { class: "relative flex-1 max-w-sm ml-1",
+                            SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                            input {
+                                r#type: "text",
+                                class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/60 border border-transparent focus:border-primary/40 focus:bg-background text-sm focus:outline-hidden transition",
+                                placeholder: "Search communities…",
+                                value: "{search_query}",
+                                oninput: move |e| handle_search_input.call(e.value()),
+                            }
+                            if !search_query.read().is_empty() {
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Clear search",
+                                    class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded-full hover:bg-accent text-muted-foreground cursor-pointer",
+                                    onclick: move |_| handle_search_input.call(String::new()),
+                                    CloseIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                        }
+                        div { class: "flex items-center gap-1.5 ml-auto shrink-0",
+                            WotTogglePill {
+                                active: is_wot_filtered,
+                                compact: true,
+                                on_toggle: move |_| {
+                                    let cur = *wot_only.peek();
+                                    wot_only.set(!cur);
+                                },
+                            }
+                            PublishQueueIndicator {}
+                            button {
+                                r#type: "button",
+                                aria_label: "Refresh communities",
+                                title: "Refresh communities",
+                                class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                                disabled: *refreshing.read(),
+                                onclick: move |_| {
+                                    refreshing.set(true);
+                                    refresh_nonce.bump();
+                                },
+                                RefreshIcon {
+                                    class: if *refreshing.read() {
+                                        "w-4 h-4 animate-spin".to_string()
+                                    } else {
+                                        "w-4 h-4".to_string()
+                                    },
+                                }
                             }
                         }
                     }
-                    p { class: "text-sm text-muted-foreground mb-3",
-                        "Discover NIP-72 moderated communities and join the conversation"
-                    }
-                    div { class: "relative",
-                        crate::components::icons::MagnifierAltIcon { class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground".to_string() }
-                        input {
-                            class: "w-full pl-10 pr-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                            r#type: "text",
-                            placeholder: "Search communities...",
-                            value: "{search_query}",
-                            oninput: move |evt| search_query.set(evt.value()),
+
+                    // Row 2: Tabs + horizontal category pill rail
+                    div { class: "flex items-center gap-2 pb-2 overflow-x-auto scrollbar-hide",
+                        for (tab, label, badge) in [
+                            (CommunitiesTab::Discover, "Discover", None),
+                            (
+                                CommunitiesTab::MyCommunities,
+                                "My Communities",
+                                current_pubkey.as_ref().map(|_| user_communities.read().len()).filter(|&n| n > 0),
+                            ),
+                            (
+                                CommunitiesTab::Pinned,
+                                "Pinned",
+                                (pinned_count > 0).then_some(pinned_count),
+                            ),
+                            (
+                                CommunitiesTab::Moderating,
+                                "Moderating",
+                                (mod_count > 0).then_some(mod_count),
+                            ),
+                        ] {
+                            {
+                                let is_active = current_tab == tab && !is_searching;
+                                rsx! {
+                                    button {
+                                        key: "{label}",
+                                        r#type: "button",
+                                        class: if is_active {
+                                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-foreground text-background transition shrink-0 cursor-pointer"
+                                        } else {
+                                            "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0 cursor-pointer"
+                                        },
+                                        onclick: move |_| {
+                                            active_tab.set(tab);
+                                            if search_results.peek().is_some() {
+                                                handle_search_input.call(String::new());
+                                            }
+                                        },
+                                        "{label}"
+                                        if let Some(count) = badge {
+                                            span { class: "px-1.5 py-0.2 rounded-full bg-background/20 text-[10px]",
+                                                "{count}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if *search_loading.read() {
-                            div { class: "absolute right-3 top-1/2 -translate-y-1/2",
-                                span { class: "inline-block w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" }
+
+                        if !top_categories.is_empty() {
+                            div { class: "w-px h-4 bg-border shrink-0 mx-0.5" }
+                            if active_cat.is_some() {
+                                button {
+                                    r#type: "button",
+                                    class: "px-2.5 py-1 rounded-full text-xs font-medium bg-primary/15 text-primary hover:bg-primary/20 transition shrink-0 cursor-pointer",
+                                    onclick: move |_| selected_category.set(None),
+                                    "All topics"
+                                }
+                            }
+                            for (cat, _cnt) in top_categories.iter() {
+                                {
+                                    let is_selected = active_cat
+                                        .as_deref()
+                                        .is_some_and(|c| c.eq_ignore_ascii_case(cat));
+                                    let cat_val = cat.clone();
+                                    rsx! {
+                                        button {
+                                            key: "cat-{cat}",
+                                            r#type: "button",
+                                            class: if is_selected {
+                                                "px-2.5 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground transition shrink-0 cursor-pointer"
+                                            } else {
+                                                "px-2.5 py-1 rounded-full text-xs font-medium bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0 cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                if is_selected {
+                                                    selected_category.set(None);
+                                                } else {
+                                                    selected_category.set(Some(cat_val.clone()));
+                                                }
+                                            },
+                                            "#{cat}"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            if !*nostr_client::CLIENT_INITIALIZED.read()
-                || (*loading.read() && communities.read().is_empty())
-            {
-                ClientInitializing {}
-            } else if let Some(err) = error.read().as_ref() {
-                div { class: "p-4",
-                    div { class: "p-4 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg",
-                        "{err}"
+
+            // Main content grid
+            div { class: "max-w-[1160px] mx-auto px-4 py-5 space-y-5",
+                if !is_searching && current_tab == CommunitiesTab::Discover {
+                    NewItemsNotice {
+                        count: *new_items.count.read(),
+                        singular: "community",
+                        plural: "communities",
+                        on_show: move |_| new_items.show.call(()),
                     }
                 }
-            } else {
-                div { class: "p-4 space-y-6",
-                    if !is_searching && !pinned_communities.read().is_empty() {
-                        div {
-                            h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                crate::components::icons::StarFilledIcon { class: "w-5 h-5 text-yellow-500".to_string() }
-                                "Pinned Communities"
-                            }
-                            div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
-                                for cwm in pinned_communities.read().iter() {
-                                    CommunityCardWithMembership {
-                                        key: "{cwm.community.a_tag}",
-                                        data: cwm.clone(),
+
+                if let Some(ref err) = *error.read() {
+                    div { class: "rounded-2xl border border-destructive/30 bg-destructive/8 p-4 flex items-center justify-between gap-3",
+                        div { class: "flex items-center gap-2.5 text-sm text-destructive",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{err}" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-1.5 rounded-lg bg-background border border-border text-xs font-medium hover:bg-accent cursor-pointer",
+                            onclick: move |_| {
+                                refresh_nonce.bump();
+                            },
+                            "Retry"
+                        }
+                    }
+                }
+
+                if is_loading_active_tab {
+                    div { class: "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4",
+                        for idx in 0..6 {
+                            CommunityCardSkeleton { key: "skel-{idx}" }
+                        }
+                    }
+                } else if visible_items.is_empty() {
+                    div { class: "nb-orb-surface rounded-2xl border border-border/80 p-10 text-center max-w-lg mx-auto my-8 space-y-4",
+                        div { class: "w-14 h-14 rounded-2xl bg-primary/15 text-primary flex items-center justify-center mx-auto",
+                            UsersIcon { class: "w-7 h-7".to_string() }
+                        }
+                        div { class: "space-y-1.5",
+                            h2 { class: "text-lg font-bold",
+                                if is_searching {
+                                    "No matching communities"
+                                } else {
+                                    match current_tab {
+                                        CommunitiesTab::Discover => "No communities found",
+                                        CommunitiesTab::MyCommunities => "You haven't joined any communities yet",
+                                        CommunitiesTab::Pinned => "No pinned communities yet",
+                                        CommunitiesTab::Moderating => "You aren't moderating any communities",
                                     }
+                                }
+                            }
+                            p { class: "text-sm text-muted-foreground",
+                                if is_searching {
+                                    "Try another keyword or clear your topic filter."
+                                } else {
+                                    match current_tab {
+                                        CommunitiesTab::Discover => {
+                                            if is_wot_filtered {
+                                                "No communities from your Web of Trust matched this view. Try toggling WoT off."
+                                            } else {
+                                                "Start a moderated NIP-72 community around your favorite topic."
+                                            }
+                                        }
+                                        CommunitiesTab::MyCommunities => {
+                                            "Explore Discover to request membership or launch your own community."
+                                        }
+                                        CommunitiesTab::Pinned => {
+                                            "Tap the pin icon on any community card to keep it handy here."
+                                        }
+                                        CommunitiesTab::Moderating => {
+                                            "Create a community or get added as a moderator to manage queues here."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "flex items-center justify-center gap-2 pt-1",
+                            if active_cat.is_some() || is_wot_filtered || is_searching {
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 rounded-xl border border-border hover:bg-accent text-sm font-medium transition cursor-pointer",
+                                    onclick: move |_| {
+                                        selected_category.set(None);
+                                        wot_only.set(false);
+                                        handle_search_input.call(String::new());
+                                    },
+                                    "Clear filters"
+                                }
+                            }
+                            if has_signer {
+                                Link {
+                                    to: Route::CommunityNew { naddr: None },
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-semibold transition",
+                                    PlusIcon { class: "w-4 h-4".to_string() }
+                                    "Create Community"
                                 }
                             }
                         }
                     }
-                    if !is_searching && *user_data_loading.read()
-                        && pinned_communities.read().is_empty()
-                    {
-                        div {
-                            h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                crate::components::icons::StarFilledIcon { class: "w-5 h-5 text-yellow-500".to_string() }
-                                "Pinned Communities"
-                            }
-                            div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
-                                for _ in 0..2 {
-                                    CommunityCardSkeleton {}
-                                }
+                } else {
+                    div { class: "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4",
+                        for item in visible_items.iter() {
+                            CommunityCardWithMembership {
+                                key: "{item.community.a_tag}",
+                                data: item.clone(),
                             }
                         }
                     }
-                    if !is_searching
-                        && !user_communities_with_membership.read().is_empty()
-                    {
-                        div {
-                            h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                crate::components::icons::ShieldIcon { class: "w-5 h-5 text-blue-500".to_string() }
-                                "Your Communities"
-                            }
-                            div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
-                                for cwm in user_communities_with_membership.read().iter() {
-                                    CommunityCardWithMembership {
-                                        key: "{cwm.community.a_tag}",
-                                        data: cwm.clone(),
-                                    }
+
+                    if current_tab == CommunitiesTab::Discover && !is_searching {
+                        if *pagination_loading.read() {
+                            div { class: "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-2",
+                                for idx in 0..3 {
+                                    CommunityCardSkeleton { key: "more-skel-{idx}" }
                                 }
+                            }
+                        } else if *pagination_error.read() {
+                            LoadMoreNotice {
+                                on_retry: move |_| load_more_cb.call(()),
                             }
                         }
-                    }
-                    if !is_searching && *user_data_loading.read()
-                        && user_communities_with_membership.read().is_empty()
-                    {
-                        div {
-                            h2 { class: "text-lg font-semibold mb-3", "Your Communities" }
-                            div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
-                                for _ in 0..3 {
-                                    CommunityCardSkeleton {}
-                                }
-                            }
-                        }
-                    }
-                    div {
-                        h2 { class: "text-lg font-semibold mb-3",
-                            if is_searching {
-                                "Search Results"
-                            } else {
-                                "Discover Communities"
-                            }
-                        }
-                        if display_communities.read().is_empty() {
-                            div { class: "flex flex-col items-center justify-center py-12 px-4 text-center",
-                                crate::components::icons::UsersIcon { class: "w-12 h-12 mb-4 text-muted-foreground".to_string() }
-                                h3 { class: "text-lg font-medium mb-1",
-                                    if is_searching {
-                                        "No communities found"
-                                    } else {
-                                        "No communities available"
-                                    }
-                                }
-                                p { class: "text-muted-foreground text-sm",
-                                    if is_searching {
-                                        "Try a different search term"
-                                    } else {
-                                        "Connect to more relays to discover communities"
-                                    }
-                                }
-                            }
-                        } else {
-                            div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
-                                for community in display_communities.read().iter() {
-                                    CommunityCard {
-                                        key: "{community.a_tag}",
-                                        community: CommunityCardData::from(community),
-                                    }
-                                }
-                            }
-                            if !is_searching && *has_more.read() {
-                                div { id: "{sentinel_id}", class: "h-4" }
-                            }
-                            if *pagination_loading.read() {
-                                div { class: "flex justify-center py-4",
-                                    span { class: "inline-block w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" }
-                                }
-                            }
+                        if *has_more.read() {
+                            div { id: "{sentinel_id}", class: "h-12" }
                         }
                     }
                 }

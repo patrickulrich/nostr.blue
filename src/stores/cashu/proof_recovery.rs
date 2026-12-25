@@ -22,19 +22,13 @@ pub const RESERVED_TIMEOUT_SECS: u64 = RESERVED_PROOF_TIMEOUT_SECS;
 pub const PENDING_SPENT_TIMEOUT_DEFAULT: u64 = PENDING_SPENT_TIMEOUT_SECS;
 /// Short timeout for transactions (5 minutes) - for UI urgency display
 pub const TRANSACTION_TIMEOUT_SECS: u64 = IN_FLIGHT_MELT_TIMEOUT_SECS;
-/// Tracked proof state with timestamp
+/// Tracked proof state
 #[derive(Debug, Clone)]
 pub struct TrackedProofState {
     /// Proof secret (unique identifier)
     pub secret: String,
     /// Current state
     pub state: ProofState,
-    /// Timestamp when state was set (available for debugging/external use)
-    #[allow(dead_code)]
-    pub state_set_at: u64,
-    /// Associated transaction ID (if any, available for debugging/external use)
-    #[allow(dead_code)]
-    pub transaction_id: Option<u64>,
     /// Mint URL
     pub mint_url: String,
 }
@@ -42,7 +36,7 @@ pub struct TrackedProofState {
 pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     let now = now_secs();
     let mut stuck_proofs = Vec::new();
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     for token in tokens.iter() {
@@ -56,8 +50,6 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
                     stuck_proofs.push(TrackedProofState {
                         secret: proof.secret.clone(),
                         state: proof.state,
-                        state_set_at: proof.state_set_at.unwrap_or(0),
-                        transaction_id: proof.transaction_id,
                         mint_url: token.mint.clone(),
                     });
                 }
@@ -66,25 +58,9 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     }
     stuck_proofs
 }
-/// Find proofs in Reserved state (available for debugging/external use)
-#[allow(dead_code)]
-pub fn find_reserved_proofs() -> Vec<(String, ProofData)> {
-    let store = WALLET_TOKENS();
-    let data = store.data();
-    let tokens = data.read();
-    let mut reserved = Vec::new();
-    for token in tokens.iter() {
-        for proof in &token.proofs {
-            if matches!(proof.state, ProofState::Reserved) {
-                reserved.push((token.mint.clone(), proof.clone()));
-            }
-        }
-    }
-    reserved
-}
 /// Find proofs in PendingSpent state
 pub fn find_pending_spent_proofs() -> Vec<(String, ProofData)> {
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut pending_spent = Vec::new();
@@ -143,7 +119,7 @@ fn hash_proof_id(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
+    hex::encode(hasher.finalize())[..16].to_string()
 }
 /// Health stats for UI display
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -174,12 +150,15 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     if reserved_stuck.is_empty() {
         return ProofRecoveryResult::default();
     }
-    let pending_secrets = PENDING_BY_MINT_SECRETS.read();
-    let mut safe_to_recover: Vec<_> = reserved_stuck
-        .into_iter()
-        .filter(|p| !pending_secrets.contains_key(&p.secret))
-        .collect();
-    drop(pending_secrets);
+    let mut safe_to_recover: Vec<_> = {
+        let pending_secrets = PENDING_BY_MINT_SECRETS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        reserved_stuck
+            .into_iter()
+            .filter(|p| !pending_secrets.contains_key(&p.secret))
+            .collect()
+    };
     {
         let in_flight = IN_FLIGHT_MELT_REQUESTS.read();
         let in_flight_secrets: std::collections::HashSet<&str> = in_flight
@@ -219,7 +198,7 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     );
     let mut result = ProofRecoveryResult::default();
     let proof_data_by_mint: std::collections::HashMap<String, Vec<ProofData>> = {
-        let store = WALLET_TOKENS();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mut by_mint: std::collections::HashMap<String, Vec<ProofData>> =
@@ -330,10 +309,13 @@ async fn check_and_recover_proofs(
     let mut spent_secrets = Vec::new();
     let mut recovered_value = 0u64;
     let mut spent_value = 0u64;
-    for (proof, proof_state) in cdk_proofs.iter().zip(states.iter()) {
+    for (proof, state_opt) in super::utils::align_cdk_proof_states(&cdk_proofs, &states) {
+        let Some(proof_state) = state_opt else {
+            continue;
+        };
         let secret_str = proof.secret.to_string();
         let amount = u64::from(proof.amount);
-        match proof_state.state {
+        match proof_state {
             cdk::nuts::State::Unspent => {
                 recovered_secrets.push(secret_str);
                 recovered_value += amount;
@@ -348,16 +330,16 @@ async fn check_and_recover_proofs(
                 // tab in some setups and get attached to bug reports — a
                 // full proof secret is a spendable credential for whoever
                 // holds it (recovery.rs already truncates the same way).
-                let secret_str = proof.secret.to_string();
+                let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
                 log::warn!(
                     "Proof {}… is reserved at mint",
-                    &secret_str[..secret_str.len().min(8)]
+                    secret_prefix
                 );
             }
         }
     }
     {
-        let store = WALLET_TOKENS();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         for token in tokens.iter_mut() {
@@ -418,26 +400,6 @@ pub async fn run_full_recovery() -> ProofRecoveryResult {
         errors: [reserved_result.errors, pending_result.errors].concat(),
     }
 }
-/// Get recovery stats without performing recovery (available for debugging/external use)
-#[allow(dead_code)]
-pub fn get_recovery_stats() -> (usize, u64, usize, u64) {
-    let reserved = find_reserved_proofs();
-    let pending_spent = find_pending_spent_proofs();
-    let reserved_value: u64 = reserved
-        .iter()
-        .map(|(_, p)| p.amount)
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    let pending_value: u64 = pending_spent
-        .iter()
-        .map(|(_, p)| p.amount)
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    (
-        reserved.len(),
-        reserved_value,
-        pending_spent.len(),
-        pending_value,
-    )
-}
 /// Recalculate and update wallet balance
 pub(crate) fn recalculate_balance() {
     super::signals::update_wallet_balances();
@@ -476,7 +438,7 @@ pub fn get_wallet_health_stats() -> WalletHealthStats {
     let spendable = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
         .read()
         .available;
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut pending_balance = 0u64;

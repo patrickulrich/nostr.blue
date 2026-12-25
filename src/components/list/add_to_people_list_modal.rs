@@ -58,8 +58,7 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
     let mut person_metadata = use_signal(move || profiles::get_profile(&person_pubkey));
     let profile_fetch_version = use_stale_guard();
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
-        let _ = profiles::PROFILE_CACHE.read();
-        person_metadata.set(profiles::get_profile(&pk));
+        person_metadata.set(profiles::get_profile_tracked(&pk));
     }));
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
         let version = profile_fetch_version.bump();
@@ -188,7 +187,7 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
         Modal {
             open: modal_shown,
             size: ModalSize::Md,
-            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 if !*loading.read() {
                 props.on_close.call(());

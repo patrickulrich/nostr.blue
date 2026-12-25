@@ -4,7 +4,7 @@ use crate::stores::nostr_client;
 use crate::stores::topic_store::{pin_post, unpin_post, MAX_PINS};
 use crate::stores::topic_store::TopicPost;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[component]
 pub fn TopicPostMenu(

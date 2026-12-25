@@ -1,13 +1,6 @@
-use super::commands::{NoteData, ProfileData};
+use super::commands::NoteData;
 use super::worker::send_request;
 use super::commands::NdbRequest;
-
-pub fn sdk_filter_to_ndb(
-    filter: &nostr::filter::Filter,
-) -> Result<nostrdb::Filter, String> {
-    let json = serde_json::to_string(filter).map_err(|e| format!("Filter JSON: {}", e))?;
-    nostrdb::Filter::from_json(&json).map_err(|e| format!("Filter conversion: {}", e))
-}
 
 pub fn sdk_filters_to_ndb_jsons(
     filters: &[nostr::filter::Filter],
@@ -18,37 +11,15 @@ pub fn sdk_filters_to_ndb_jsons(
         .collect()
 }
 
-pub async fn query_note_keys(
-    filter_jsons: Vec<String>,
-    limit: i32,
-) -> Result<Vec<(nostrdb::NoteKey, u64)>, String> {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    send_request(NdbRequest::QueryNoteKeys {
-        filter_jsons,
-        limit,
-        reply: reply_tx,
-    })?;
-    reply_rx.await.map_err(|e| e.to_string())?
-}
-
-pub async fn get_note_data(key: nostrdb::NoteKey) -> Result<NoteData, String> {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    send_request(NdbRequest::GetNoteData {
-        key,
-        reply: reply_tx,
-    })?;
-    reply_rx.await.map_err(|e| e.to_string())?
-}
-
 pub async fn get_note_data_by_id(id: [u8; 32]) -> Result<Option<NoteData>, String> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     send_request(NdbRequest::GetNoteDataById { id, reply: reply_tx })?;
     reply_rx.await.map_err(|e| e.to_string())?
 }
 
-pub async fn get_profile(pubkey: [u8; 32]) -> Result<Option<ProfileData>, String> {
+pub async fn has_profile(pubkey: [u8; 32]) -> Result<bool, String> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    send_request(NdbRequest::GetProfile { pubkey, reply: reply_tx })?;
+    send_request(NdbRequest::HasProfile { pubkey, reply: reply_tx })?;
     reply_rx.await.map_err(|e| e.to_string())?
 }
 

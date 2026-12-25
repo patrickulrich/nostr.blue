@@ -16,6 +16,7 @@ use crate::utils::nip98 as nip98_utils;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use nostr::nips::nip98;
+#[cfg(feature = "web")]
 use serde::Deserialize;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
@@ -24,9 +25,8 @@ use wasm_bindgen_futures::JsFuture;
 #[cfg(feature = "web")]
 use web_sys::{FormData, Request, RequestInit, Response};
 type Result<T, E> = std::result::Result<T, E>;
-/// Default NIP-96 server (nostr.build)
-#[allow(dead_code)]
-pub const DEFAULT_NIP96_SERVER: &str = "https://nostr.build";
+/// Default NIP-96 upload API URL (nostr.build)
+#[cfg(feature = "web")]
 pub const NOSTR_BUILD_API_URL: &str = "https://nostr.build/api/v2/nip96/upload";
 /// Global signal for NIP-96 upload progress (0-100)
 pub static NIP96_UPLOAD_PROGRESS: GlobalSignal<Option<f32>> = Signal::global(|| None);
@@ -34,20 +34,6 @@ pub static NIP96_UPLOAD_PROGRESS: GlobalSignal<Option<f32>> = Signal::global(|| 
 /// Each upload gets a unique ID; timer only clears progress if ID matches
 #[cfg(feature = "web")]
 pub static CURRENT_UPLOAD_ID: GlobalSignal<Option<uuid::Uuid>> = Signal::global(|| None);
-/// NIP-96 server configuration (from /.well-known/nostr/nip96.json)
-#[allow(dead_code)]
-#[derive(Clone, Debug, Deserialize)]
-pub struct Nip96ServerConfig {
-    pub api_url: String,
-    #[serde(default)]
-    pub download_url: Option<String>,
-    #[serde(default)]
-    pub supported_nips: Vec<u32>,
-    #[serde(default)]
-    pub tos_url: Option<String>,
-    #[serde(default)]
-    pub content_types: Vec<String>,
-}
 /// NIP-96 upload response
 #[cfg(feature = "web")]
 #[derive(Clone, Debug, Deserialize)]
@@ -56,9 +42,6 @@ pub struct Nip96UploadResponse {
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub processing_url: Option<String>,
-    #[serde(default)]
     pub nip94_event: Option<Nip94EventData>,
 }
 /// NIP-94 event data from upload response
@@ -66,26 +49,19 @@ pub struct Nip96UploadResponse {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Nip94EventData {
     pub tags: Vec<Vec<String>>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub content: String,
 }
 /// Extracted file metadata from NIP-94 tags
-#[allow(dead_code)]
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct UploadedFileMetadata {
     pub url: String,
     pub original_hash: Option<String>,
     pub transformed_hash: Option<String>,
-    pub mime_type: Option<String>,
-    pub size: Option<usize>,
     pub dimensions: Option<(u32, u32)>,
-    pub blurhash: Option<String>,
-    pub thumbnail: Option<String>,
 }
-#[allow(dead_code)]
 impl UploadedFileMetadata {
     /// Parse metadata from NIP-94 event tags
+    #[cfg(feature = "web")]
     pub fn from_tags(tags: &[Vec<String>]) -> Option<Self> {
         let mut metadata = UploadedFileMetadata::default();
         for tag in tags {
@@ -96,17 +72,12 @@ impl UploadedFileMetadata {
                 "url" => metadata.url = tag[1].clone(),
                 "ox" => metadata.original_hash = Some(tag[1].clone()),
                 "x" => metadata.transformed_hash = Some(tag[1].clone()),
-                "m" => metadata.mime_type = Some(tag[1].clone()),
-                "size" => metadata.size = tag[1].parse().ok(),
                 "dim" => {
-                    if let Some((w, h)) = tag[1].split_once('x') {
-                        if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
+                    if let Some((w, h)) = tag[1].split_once('x')
+                        && let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
                             metadata.dimensions = Some((width, height));
                         }
-                    }
                 }
-                "blurhash" => metadata.blurhash = Some(tag[1].clone()),
-                "thumb" => metadata.thumbnail = Some(tag[1].clone()),
                 _ => {}
             }
         }
@@ -140,6 +111,8 @@ pub async fn upload_to_nip96(
         mime_type
     );
     *NIP96_UPLOAD_PROGRESS.write() = Some(0.0);
+    // Scrub EXIF/XMP/MP4-udta/ID3 metadata prior to hashing and uploading.
+    let file_data = nostrblue_protocol::media_strip::strip_media_metadata(&file_data, &mime_type);
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(&file_data);
@@ -262,17 +235,15 @@ async fn upload_with_fetch(
     if !response.ok() {
         let status = response.status();
         let status_text = response.status_text();
-        if let Ok(text_promise) = response.text() {
-            if let Ok(body_js) = JsFuture::from(text_promise).await {
-                if let Some(body) = body_js.as_string() {
+        if let Ok(text_promise) = response.text()
+            && let Ok(body_js) = JsFuture::from(text_promise).await
+                && let Some(body) = body_js.as_string() {
                     log::error!("Upload failed: {} {} - body: {}", status, status_text, body);
                     return Err(format!(
                         "Upload failed: {} {} - {}",
                         status, status_text, body
                     ));
                 }
-            }
-        }
         return Err(format!("Upload failed: {} {}", status, status_text));
     }
     let json_value = JsFuture::from(
@@ -309,28 +280,25 @@ async fn upload_with_fetch(
     Ok(metadata)
 }
 
-/// Whether a NIP-96 upload response names the file that was uploaded: its
-/// `ox` (original) hash, or failing that its `x` hash, equals `local_sha256`
-/// (case-insensitive). A response with neither hash cannot be verified.
+/// Whether a NIP-96 upload response matches the exact uploaded file (`no_transform=true`):
+/// requires at least one hash (`x` or `ox`) to be present, AND every hash the server
+/// reports (`x` transformed/stored hash and `ox` original hash) must match `local_sha256`
+/// case-insensitively. Rejects responses where `ox` echoes our hash while `x` differs.
 #[cfg(any(feature = "web", test))]
 fn nip96_response_hash_matches(metadata: &UploadedFileMetadata, local_sha256: &str) -> bool {
-    metadata
+    let has_any = metadata.original_hash.is_some() || metadata.transformed_hash.is_some();
+    if !has_any {
+        return false;
+    }
+    let orig_ok = metadata
         .original_hash
         .as_deref()
-        .or(metadata.transformed_hash.as_deref())
-        .is_some_and(|hash| hash.eq_ignore_ascii_case(local_sha256))
-}
-/// Get the list of available upload servers
-#[allow(dead_code)]
-pub fn get_upload_servers() -> Vec<(String, String)> {
-    let mut servers = vec![("nostr.build".to_string(), NOSTR_BUILD_API_URL.to_string())];
-    let blossom_server = crate::stores::blossom_store::get_primary_server();
-    if blossom_server != crate::stores::blossom_store::DEFAULT_SERVER {
-        servers.push(("Custom Blossom".to_string(), blossom_server));
-    } else {
-        servers.push(("Default Blossom".to_string(), blossom_server));
-    }
-    servers
+        .is_none_or(|h| h.eq_ignore_ascii_case(local_sha256));
+    let stored_ok = metadata
+        .transformed_hash
+        .as_deref()
+        .is_none_or(|h| h.eq_ignore_ascii_case(local_sha256));
+    orig_ok && stored_ok
 }
 
 #[cfg(test)]
@@ -342,11 +310,7 @@ mod response_hash_tests {
             url: String::new(),
             original_hash: original.map(str::to_string),
             transformed_hash: transformed.map(str::to_string),
-            mime_type: None,
-            size: None,
             dimensions: None,
-            blurhash: None,
-            thumbnail: None,
         }
     }
 

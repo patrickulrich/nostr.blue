@@ -1,6 +1,22 @@
 // nostr.blue Service Worker
-const CACHE_NAME = 'nostr-blue-v2';
-const DEFAULT_NOTIFICATION_PATH = '/#/p2p/my-trades';
+const CACHE_NAME = 'nostr-blue-v5';
+const NSITE_CACHE_NAME = 'nostr-blue-nsite-v2';
+const DEFAULT_NOTIFICATION_PATH = '/notifications';
+const MAX_CACHED_NAV_ENTRIES = 20;
+const ROOT_NETWORK_FIRST = new Set([
+  '/disable-create-task.js',
+  '/git-worker.js',
+  '/scruple-prover-worker.js',
+  '/moq-nest.js',
+  '/hls-manager.js',
+  '/google-drive.js',
+  '/voice-recorder.js',
+  '/spa-redirect.js',
+  '/sw-register.js',
+  '/nsite-shim.js',
+  '/nsite-host-bridge.js',
+  '/tailwind.css',
+]);
 
 // True only when `url` parses and has exactly this origin. Comparing origins
 // (not string prefixes or substrings) is what keeps look-alike hosts such as
@@ -30,6 +46,7 @@ function resolveNotificationUrl(raw) {
     return DEFAULT_NOTIFICATION_PATH;
   }
   if (parsed.origin !== self.location.origin) return DEFAULT_NOTIFICATION_PATH;
+  if (parsed.pathname.toLowerCase().startsWith('/__nsite__/')) return DEFAULT_NOTIFICATION_PATH;
   // Return a root-relative path so `openWindow` can only ever target us.
   return parsed.pathname + parsed.search + parsed.hash;
 }
@@ -37,7 +54,7 @@ function resolveNotificationUrl(raw) {
 const STATIC_ASSETS = [
   '/',
   '/index.html',  // Required for SPA offline fallback routing
-  '/voice-recorder.js',
+  '/disable-create-task.js',
   '/manifest.json'
   // Note: Hashed CSS (/assets/tailwind-[hash].css) is cached on first fetch via
   // stale-while-revalidate strategy in the fetch handler. The hash changes on each
@@ -76,26 +93,102 @@ self.addEventListener('install', (event) => {
       } catch (err) {
         console.warn('[SW] Failed to discover hashed assets:', err);
       }
-    }).then(() => {
-      // skipWaiting must be inside waitUntil to ensure caching completes first
-      self.skipWaiting();
     })
+    // Wait for explicit `skipWaiting` message from PwaUpdateBanner instead of
+    // force-reloading active tabs mid-session.
   );
 });
 
-// Activate - clean old caches
+// Discover currently active hashed `/assets/*` paths referenced by index.html
+// (plus WASM/JS assets imported by those entry JS bundles) so `activate` can
+// safely prune orphaned ~50 MB WASM revisions from prior deploys.
+async function discoverActiveAssets(cache) {
+  const active = new Set();
+  const assetRegex = /\/assets\/[^"'\s)]+\.(css|js|mjs|wasm)/g;
+  const relWasmRegex = /["'`]\.?\/?([^"'`\s/)]+\.wasm)["'`]/g;
+  try {
+    let htmlResp = await fetch('/index.html', { cache: 'no-cache' }).catch(() => null);
+    if (!htmlResp || !htmlResp.ok) {
+      htmlResp = await cache.match('/index.html');
+    }
+    if (!htmlResp) return active;
+    const html = await htmlResp.text();
+    for (const m of html.match(assetRegex) || []) {
+      active.add(m);
+    }
+    // Scan discovered `/assets/*.js` bundles for sibling `.wasm` / `.js` imports
+    // (Dioxus HTML imports `/assets/<app>-<hash>.js`, which loads `/assets/<app>_bg-<hash>.wasm`).
+    const entryJs = [...active].filter((p) => p.endsWith('.js') || p.endsWith('.mjs'));
+    for (const jsPath of entryJs) {
+      try {
+        let jsResp = await cache.match(jsPath);
+        if (!jsResp) {
+          jsResp = await fetch(jsPath).catch(() => null);
+        }
+        if (!jsResp || !jsResp.ok) continue;
+        const jsText = await jsResp.text();
+        for (const m of jsText.match(assetRegex) || []) {
+          active.add(m);
+        }
+        let relMatch;
+        relWasmRegex.lastIndex = 0;
+        while ((relMatch = relWasmRegex.exec(jsText)) !== null) {
+          active.add('/assets/' + relMatch[1]);
+        }
+      } catch (_) {}
+    }
+  } catch (err) {
+    console.warn('[SW] Active asset discovery skipped:', err);
+  }
+  return active;
+}
+
+// Activate - clean old caches and prune stale hashed assets
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME)
+          .filter((k) => k !== CACHE_NAME && k !== NSITE_CACHE_NAME)
           .map((k) => {
             console.log('[SW] Removing old cache:', k);
             return caches.delete(k);
           })
       )
-    ).then(() => self.clients.claim())
+    ).then(async () => {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const cachedKeys = await cache.keys();
+        const activeAssets = await discoverActiveAssets(cache);
+        // Keep navigation cache bounded and prune orphaned /assets/ revisions.
+        const navKeys = [];
+        const orphanDeletes = [];
+        for (const req of cachedKeys) {
+          const p = new URL(req.url).pathname;
+          if (p.startsWith('/assets/')) {
+            // Only prune `/assets/` when active manifest discovery succeeded,
+            // so offline activation never drops the currently needed WASM bundle.
+            if (activeAssets.size > 0 && !activeAssets.has(p)) {
+              console.log('[SW] Pruning orphaned asset:', p);
+              orphanDeletes.push(cache.delete(req));
+            }
+          } else if (!p.startsWith('/icons/') && !p.includes('.')) {
+            navKeys.push(req);
+          }
+        }
+        if (orphanDeletes.length > 0) {
+          await Promise.all(orphanDeletes);
+        }
+        if (navKeys.length > MAX_CACHED_NAV_ENTRIES) {
+          await Promise.all(
+            navKeys.slice(0, navKeys.length - MAX_CACHED_NAV_ENTRIES).map((req) => cache.delete(req))
+          );
+        }
+      } catch (err) {
+        console.warn('[SW] Cache prune skipped:', err);
+      }
+      return self.clients.claim();
+    })
   );
 });
 
@@ -107,13 +200,87 @@ self.addEventListener('fetch', (event) => {
   // Skip cross-origin requests (relay connections, APIs, etc.)
   if (!isSameOriginUrl(event.request.url)) return;
 
-  // For build artifacts (CSS/JS/WASM in /assets/ or /wasm/), use network-first
-  // with cache fallback. The WASM bundles are not hash-named — serving them
-  // cache-first would run the previous build's app until a second reload
-  // (and would poison local dev across `dx serve` restarts).
-  const url = event.request.url;
-  const isBuildArtifact = (url.includes('/assets/') || url.includes('/wasm/')) &&
-      (url.endsWith('.css') || url.endsWith('.js') || url.endsWith('.wasm'));
+  // Serve verified NIP-5A / NIP-5D nsite files from dedicated CacheStorage.
+  const pathname = new URL(event.request.url).pathname;
+  if (pathname.startsWith('/__nsite__/')) {
+    // Reject top-level document navigations to `/__nsite__/` so untrusted
+    // nsite HTML can never execute in the main nostr.blue browsing context.
+    if (event.request.destination === 'document') {
+      event.respondWith(
+        new Response('Direct top-level navigation to sandboxed nsite assets is forbidden', {
+          status: 403,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox;",
+          },
+        })
+      );
+      return;
+    }
+    event.respondWith(
+      (async () => {
+        if (pathname.endsWith('/__nb_shim__.js')) {
+          const shimResp = await fetch('/nsite-shim.js').catch(() => caches.match('/nsite-shim.js'));
+          if (shimResp && shimResp.ok) {
+            return new Response(await shimResp.text(), {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cache-Control': 'no-store',
+              },
+            });
+          }
+        }
+        const nsiteCache = await caches.open(NSITE_CACHE_NAME);
+        const exact = await nsiteCache.match(pathname);
+        if (exact) return exact;
+        // SPA / directory index fallback within the same site_key prefix
+        const match = pathname.match(/^\/__nsite__\/(s-[a-f0-9]{32})(\/.*)?$/);
+        if (match) {
+          const sitePrefix = '/__nsite__/' + match[1];
+          const subPath = match[2] || '/';
+          const trimmed = subPath.replace(/\/+$/, '');
+          if (trimmed) {
+            const dirIndex = await nsiteCache.match(sitePrefix + trimmed + '/index.html');
+            if (dirIndex) return dirIndex;
+          }
+          const lastSeg = trimmed.split('/').pop() || '';
+          if (!lastSeg.includes('.')) {
+            const rootIndex = await nsiteCache.match(sitePrefix + '/index.html');
+            if (rootIndex) return rootIndex;
+          }
+          const notFound = await nsiteCache.match(sitePrefix + '/404.html');
+          if (notFound) {
+            return new Response(await notFound.arrayBuffer(), {
+              status: 404,
+              headers: notFound.headers,
+            });
+          }
+        }
+        return new Response('Nsite asset not cached yet', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })()
+    );
+    return;
+  }
+
+  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, /scruple-prover/,
+  // or root JS workers and compiled stylesheets), use network-first with cache fallback so
+  // deploys never pair fresh WASM with stale workers/bundles (and local dev is
+  // never poisoned across rebuilds).
+  const isBuildArtifact =
+    ROOT_NETWORK_FIRST.has(pathname) ||
+    ((pathname.startsWith('/assets/') ||
+      pathname.startsWith('/wasm/') ||
+      pathname.startsWith('/vendor/') ||
+      pathname.startsWith('/scruple-prover/')) &&
+      (pathname.endsWith('.css') ||
+        pathname.endsWith('.js') ||
+        pathname.endsWith('.mjs') ||
+        pathname.endsWith('.wasm')));
   if (isBuildArtifact) {
     event.respondWith(
       fetch(event.request)
@@ -145,11 +312,12 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(event.request)
         .then((response) => {
-          // Cache successful navigation responses
+          // Cache navigation responses under canonical '/index.html' (SPA shell)
+          // instead of duplicating every visited route URL in CacheStorage.
           if (response.ok) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, clone);
+              cache.put('/index.html', clone);
             });
           }
           return response;
@@ -220,11 +388,16 @@ self.addEventListener('message', (event) => {
   // When received, trigger a backfill of active trades so the toast drainer
   // picks up any events that arrived while the tab was backgrounded.
   if (event.data && event.data.type === 'mostro-wake') {
-    console.log('[SW] Received mostro-wake, forwarding to clients');
-    // The actual backfill is handled by the app listening for this event
-    // via navigator.serviceWorker.addEventListener('message', ...). We just
-    // rebroadcast to ensure all open tabs pick it up.
-    event.source && event.source.postMessage({ type: 'mostro-wake' });
+    console.log('[SW] Received mostro-wake, broadcasting to all open clients');
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: 'window', includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            client.postMessage({ type: 'mostro-wake' });
+          }
+        })
+    );
   }
 });
 
@@ -234,7 +407,12 @@ self.addEventListener('message', (event) => {
 // the user knows to open the app, and postMessage any controlled clients
 // to trigger a background backfill.
 self.addEventListener('push', (event) => {
-  let payload = { title: 'Mostro', body: 'New trade update', tag: 'mostro' };
+  let payload = {
+    title: 'nostr.blue',
+    body: 'New notification',
+    tag: 'nostr-general',
+    data: { url: '/notifications' },
+  };
   try {
     if (event.data) {
       const json = event.data.json();
@@ -244,26 +422,29 @@ self.addEventListener('push', (event) => {
     try { payload.body = event.data.text(); } catch {}
   }
 
-  // Wake any open tabs to trigger backfill.
-  clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-    for (const client of clientList) {
-      client.postMessage({ type: 'mostro-wake' });
-    }
+  // Wake any open tabs to trigger backfill and show the notification inside
+  // the same waitUntil lifecycle so the worker is not terminated mid-wake.
+  const wakeClients = clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((clientList) => {
+      for (const client of clientList) {
+        client.postMessage({ type: 'mostro-wake' });
+      }
+    });
+
+  const showNotice = self.registration.showNotification(payload.title, {
+    body: payload.body,
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    tag: payload.tag || 'nostr-general',
+    data: payload.data || { url: DEFAULT_NOTIFICATION_PATH },
+    requireInteraction: false,
   });
 
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: '/icons/192.png',
-      badge: '/icons/badge-72.png',
-      tag: payload.tag || 'mostro',
-      data: payload.data || {},
-      requireInteraction: false,
-    })
-  );
+  event.waitUntil(Promise.all([wakeClients, showNotice]));
 });
 
-// Notification click — focus or open the app to the trades page.
+// Notification click — focus or open the app and route to `targetUrl`.
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   // Same-origin paths only: see `resolveNotificationUrl`.
@@ -271,12 +452,28 @@ self.addEventListener('notificationclick', (event) => {
     event.notification.data && event.notification.data.url
   );
   event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      let fallbackClient = null;
       for (const client of clientList) {
         // Origin comparison, not a substring match on the full client URL.
-        if (isSameOriginUrl(client.url) && 'focus' in client) {
-          return client.focus();
+        if (!isSameOriginUrl(client.url) || !('focus' in client)) continue;
+        try {
+          const parsed = new URL(client.url);
+          if (parsed.pathname + parsed.search + parsed.hash === targetUrl) {
+            return client.focus();
+          }
+        } catch (_) {}
+        if (!fallbackClient) fallbackClient = client;
+      }
+      if (fallbackClient) {
+        await fallbackClient.focus();
+        try {
+          fallbackClient.postMessage({ type: 'notification-navigate', url: targetUrl });
+        } catch (_) {}
+        if (typeof fallbackClient.navigate === 'function') {
+          await fallbackClient.navigate(targetUrl).catch(() => {});
         }
+        return fallbackClient;
       }
       if (clients.openWindow) return clients.openWindow(targetUrl);
     })

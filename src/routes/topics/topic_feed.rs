@@ -1,5 +1,7 @@
+use crate::components::topic::{
+    BoardViewMode, TopicCatalogCard, TopicInfoCard, TopicTrustFilter, TopicsHeader,
+};
 use crate::components::{TopicPostCard, TopicPostComposer};
-use crate::components::topic::TopicInfoCard;
 use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED, HAS_SIGNER};
@@ -8,8 +10,8 @@ use crate::stores::subscription_manager;
 use crate::stores::topic_store::{
     compute_hot_score, fetch_topic_metadata, fetch_topic_pins, fetch_topic_posts,
     fetch_votes_batch, is_topic_post, is_topic_subscribed, parse_topic_post,
-    query_topic_posts_from_db, query_votes_from_db, subscribe_to_topic, topic_posts_filter,
-    unsubscribe_from_topic, TopicMetadata, TopicPost, VoteCounts,
+    query_topic_posts_from_db, query_votes_from_db, subscribe_to_topic, summarize_threads,
+    topic_posts_filter, unsubscribe_from_topic, TopicMetadata, TopicPost, VoteCounts,
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -22,7 +24,9 @@ pub fn TopicFeed(topic: String) -> Element {
         topic_sig.set(topic);
     }));
 
-    let mut sort_mode = use_signal(|| "new".to_string());
+    let mut sort_mode = use_signal(|| "bump".to_string());
+    let view_mode = use_signal(|| BoardViewMode::Board);
+    let trust_filter = use_signal(|| TopicTrustFilter::All);
     let mut posts = use_signal(Vec::<TopicPost>::new);
     let mut vote_counts = use_signal(HashMap::<String, VoteCounts>::new);
     let mut has_more = use_signal(|| true);
@@ -41,6 +45,22 @@ pub fn TopicFeed(topic: String) -> Element {
     let mut pinned_ids = use_signal(Vec::<String>::new);
     let pin_refresh = use_signal(|| 0u32);
     let _ = pin_refresh;
+
+    use_drop(move || {
+        stale.bump();
+        let ids: Vec<subscription_manager::SpawnedSubscription> =
+            subscription_ids.write().drain(..).collect();
+        if !ids.is_empty() {
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "topic_feed_unmount",
+                async move {
+                    for sub in ids {
+                        sub.shutdown().await;
+                    }
+                },
+            );
+        }
+    });
 
     use_effect(move || {
         let client_initialized = *CLIENT_INITIALIZED.read();
@@ -110,7 +130,13 @@ pub fn TopicFeed(topic: String) -> Element {
                 let user_pk =
                     auth_store::get_pubkey().and_then(|pk| PublicKey::from_hex(&pk).ok());
                 if let Ok(votes) = fetch_votes_batch(event_ids, user_pk).await {
+                    if is_stale() {
+                        return;
+                    }
                     vote_counts.write().extend(votes);
+                }
+                if is_stale() {
+                    return;
                 }
                 has_more.set(fetched.len() >= 30);
                 posts.set(fetched);
@@ -121,9 +147,15 @@ pub fn TopicFeed(topic: String) -> Element {
 
             // Fetch topic metadata and pins
             if let Some(meta) = fetch_topic_metadata(&current_topic).await {
+                if is_stale() {
+                    return;
+                }
                 let creator_pk = meta.creator_pubkey.clone();
                 topic_metadata.set(Some(meta));
                 let pins = fetch_topic_pins(&current_topic, &creator_pk).await;
+                if is_stale() {
+                    return;
+                }
                 pinned_ids.set(pins);
             }
 
@@ -136,7 +168,7 @@ pub fn TopicFeed(topic: String) -> Element {
                     .kind(Kind::Comment)
                     .custom_tags(SingleLetterTag::from_char('I').unwrap(), [topic_hashtag])
                     .custom_tag(SingleLetterTag::from_char('K').unwrap(), "#".to_string())
-                    .since(Timestamp::now());
+                    .since(Timestamp::from_secs(crate::platform::timestamp::now_secs()));
 
                 let mut pending = pending_posts;
                 let current_posts = posts;
@@ -173,20 +205,20 @@ pub fn TopicFeed(topic: String) -> Element {
                     std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
                         stale_check.is_stale(stale_token)
                     })));
-                let close_opts = nostr_sdk::relay::SubscribeAutoCloseOptions::default()
-                    .exit_policy(nostr_sdk::relay::ReqExitPolicy::WaitDurationAfterEOSE(
-                        std::time::Duration::from_secs(300),
-                    ));
                 match subscription_manager::spawn_subscription(
                     client,
                     subscription_manager::SubTarget::Auto(sub_filter),
-                    Some(close_opts),
+                    None,
                     cb_is_stale,
                     on_event,
                 )
                 .await
                 {
                     Ok(sub) => {
+                        if is_stale() {
+                            sub.shutdown().await;
+                            return;
+                        }
                         subscription_ids.write().push(sub);
                     }
                     Err(e) => {
@@ -197,19 +229,40 @@ pub fn TopicFeed(topic: String) -> Element {
         });
     });
 
+    let _wot_v = *crate::stores::social::wot_store::WOT_VERSION.read();
+    let tf = *trust_filter.read();
+    let vm = *view_mode.read();
+    let all_posts_snapshot = posts.read().clone();
+    let summaries = summarize_threads(&all_posts_snapshot);
+
     let sorted_posts: Vec<TopicPost> = {
-        let current_posts = posts.read().clone();
+        let current_posts: Vec<TopicPost> = all_posts_snapshot
+            .into_iter()
+            .filter(|p| p.is_root && tf.allows(&p.pubkey, p.pow_bits))
+            .collect();
         let votes = vote_counts.read().clone();
         let mode = sort_mode.read().clone();
         match mode.as_str() {
+            "bump" => {
+                let mut bumped = current_posts;
+                bumped.sort_by_key(|p| {
+                    let bump = summaries
+                        .get(&p.id)
+                        .map(|s| s.last_bump_at)
+                        .unwrap_or(p.created_at)
+                        .max(p.created_at);
+                    std::cmp::Reverse(bump)
+                });
+                bumped
+            }
             "hot" => {
-                let now = Timestamp::now().as_secs();
+                let now = crate::platform::timestamp::now_secs();
                 let mut scored: Vec<(TopicPost, f64)> = current_posts
                     .into_iter()
-                    .filter(|p| p.is_root)
                     .map(|p| {
                         let vc = votes.get(&p.id).cloned().unwrap_or_default();
-                        let score = compute_hot_score(&vc, 0, 0, p.created_at, now);
+                        let rc = summaries.get(&p.id).map(|s| s.reply_count).unwrap_or(0);
+                        let score = compute_hot_score(&vc, rc, 0, p.created_at, now);
                         (p, score)
                     })
                     .collect();
@@ -219,7 +272,6 @@ pub fn TopicFeed(topic: String) -> Element {
             "top" => {
                 let mut top: Vec<(TopicPost, i64)> = current_posts
                     .into_iter()
-                    .filter(|p| p.is_root)
                     .map(|p| {
                         let vc = votes.get(&p.id).cloned().unwrap_or_default();
                         let score = vc.score();
@@ -229,9 +281,7 @@ pub fn TopicFeed(topic: String) -> Element {
                 top.sort_by_key(|b| std::cmp::Reverse(b.1));
                 top.into_iter().map(|(p, _)| p).collect()
             }
-            _ => {
-                current_posts.into_iter().filter(|p| p.is_root).collect()
-            }
+            _ => current_posts,
         }
     };
 
@@ -241,13 +291,27 @@ pub fn TopicFeed(topic: String) -> Element {
     };
 
     let load_more = move || {
+        if *pagination_loading.peek() || !*has_more.peek() {
+            return;
+        }
         let topic = topic_sig.read().clone();
         let current_posts = posts.read().clone();
+        let token = stale.current();
         pagination_loading.set(true);
         spawn(async move {
-            let until = current_posts.last().map(|p| p.created_at);
+            let until = current_posts.last().map(|p| p.created_at.saturating_sub(1));
+            if until == Some(0) {
+                if !stale.is_stale(token) {
+                    has_more.set(false);
+                    pagination_loading.set(false);
+                }
+                return;
+            }
             if let Ok(new_posts) = fetch_topic_posts(&topic, 30, until).await {
-                has_more.set(new_posts.len() >= 30);
+                if stale.is_stale(token) {
+                    return;
+                }
+                let raw_len = new_posts.len();
 
                 let new_unique: Vec<TopicPost> = {
                     let mut guard = posts.write();
@@ -260,6 +324,7 @@ pub fn TopicFeed(topic: String) -> Element {
                     guard.extend(unique.iter().cloned());
                     unique
                 };
+                has_more.set(raw_len >= 30 && !new_unique.is_empty());
 
                 let pubkeys: Vec<String> =
                     new_unique.iter().map(|p| p.pubkey.clone()).collect();
@@ -271,11 +336,15 @@ pub fn TopicFeed(topic: String) -> Element {
                     .collect();
                 let user_pk =
                     auth_store::get_pubkey().and_then(|pk| PublicKey::from_hex(&pk).ok());
-                if let Ok(votes) = fetch_votes_batch(event_ids, user_pk).await {
+                if let Ok(votes) = fetch_votes_batch(event_ids, user_pk).await
+                    && !stale.is_stale(token)
+                {
                     vote_counts.write().extend(votes);
                 }
             }
-            pagination_loading.set(false);
+            if !stale.is_stale(token) {
+                pagination_loading.set(false);
+            }
         });
     };
 
@@ -294,222 +363,247 @@ pub fn TopicFeed(topic: String) -> Element {
         .map(|m| m.creator_pubkey.clone());
 
     rsx! {
-        div {
-            class: "w-full max-w-6xl mx-auto px-4 py-4",
+        div { class: "min-h-screen",
+            TopicsHeader {
+                active_topic: Some(topic_val.clone()),
+                view_mode: Some(view_mode),
+                trust_filter: Some(trust_filter),
+            }
             div {
-                class: "flex items-center justify-between mb-4",
-                h1 { class: "text-2xl font-bold text-foreground", "#{topic_val}" }
+                class: "w-full max-w-6xl mx-auto px-3 sm:px-5 py-4",
                 div {
-                    class: "flex items-center gap-2",
-                    if has_signer {
-                        button {
-                            class: if *subscribed.read() {
-                                "px-4 py-1.5 text-sm font-medium rounded-md border border-border text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition"
-                            } else {
-                                "px-4 py-1.5 text-sm font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition"
-                            },
-                            disabled: *subscribing.read(),
-                            onclick: move |_| {
-                                let topic = topic_sig.read().clone();
-                                let currently = *subscribed.read();
-                                subscribing.set(true);
-                                spawn(async move {
-                                    let result = if currently {
-                                        unsubscribe_from_topic(&topic).await
-                                    } else {
-                                        subscribe_to_topic(&topic).await
-                                    };
-                                    if result.is_ok() {
-                                        subscribed.set(!currently);
-                                    }
-                                    subscribing.set(false);
-                                });
-                            },
-                            if *subscribing.read() { "..." }
-                            else if *subscribed.read() { "Subscribed" }
-                            else { "Subscribe" }
+                    class: "flex items-center justify-between mb-4",
+                    h1 { class: "text-2xl font-bold text-foreground", "#{topic_val}" }
+                    div {
+                        class: "flex items-center gap-2",
+                        if has_signer {
+                            button {
+                                class: if *subscribed.read() {
+                                    "px-4 py-1.5 text-xs font-semibold rounded-full border border-border text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition cursor-pointer"
+                                } else {
+                                    "px-4 py-1.5 text-xs font-semibold rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer"
+                                },
+                                disabled: *subscribing.read(),
+                                onclick: move |_| {
+                                    let topic = topic_sig.read().clone();
+                                    let currently = *subscribed.read();
+                                    subscribing.set(true);
+                                    spawn(async move {
+                                        let result = if currently {
+                                            unsubscribe_from_topic(&topic).await
+                                        } else {
+                                            subscribe_to_topic(&topic).await
+                                        };
+                                        if result.is_ok() {
+                                            subscribed.set(!currently);
+                                        }
+                                        subscribing.set(false);
+                                    });
+                                },
+                                if *subscribing.read() { "…" }
+                                else if *subscribed.read() { "Subscribed" }
+                                else { "Subscribe" }
+                            }
                         }
                     }
                 }
-            }
-            // Topic info card (metadata)
-            if let Some(meta) = &*topic_metadata.read() {
-                TopicInfoCard {
-                    metadata: meta.clone(),
-                    is_creator,
-                }
-            } else {
-                div {
-                    class: "mb-4",
-                    Link {
-                        to: crate::routes::Route::TopicCreate {},
-                        class: "text-sm text-primary hover:underline",
-                        "+ Add topic info"
+                // Topic info card (metadata)
+                if let Some(meta) = &*topic_metadata.read() {
+                    TopicInfoCard {
+                        metadata: meta.clone(),
+                        is_creator,
+                    }
+                } else {
+                    div { class: "mb-4",
+                        Link {
+                            to: crate::routes::Route::TopicCreate {},
+                            class: "text-xs text-primary hover:underline",
+                            "+ Add board description & rules"
+                        }
                     }
                 }
-            }
-            if has_signer {
+                // Composer always available (supports signed-in Identity OR Session Anon / Fresh Burner)
                 TopicPostComposer {
                     topic: Some(topic_val.clone()),
-                    on_success: move |_: String| {
+                    on_success: move |new_id: String| {
+                        if let Some(cached) = crate::stores::topic_store::get_cached_topic_post(&new_id) {
+                            posts.write().insert(0, cached);
+                        }
                     },
                 }
                 div { class: "h-4" }
-            }
-            div {
-                class: "flex gap-1 mb-4 border-b border-border",
-                for (mode, label) in [("new", "New"), ("hot", "Hot"), ("top", "Top")] {
+                div {
+                    class: "flex gap-1 mb-4 border-b border-border overflow-x-auto scrollbar-none",
+                    for (mode, label) in [("bump", "Bump Order"), ("new", "New"), ("hot", "Hot"), ("top", "Top")] {
+                        {
+                            let tab_class = if *sort_mode.read() == mode {
+                                "px-4 py-2 text-sm font-semibold transition border-b-2 border-primary text-primary whitespace-nowrap cursor-pointer"
+                            } else {
+                                "px-4 py-2 text-sm font-medium transition text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer"
+                            };
+                            rsx! {
+                                button {
+                                    key: "{mode}",
+                                    r#type: "button",
+                                    class: "{tab_class}",
+                                    onclick: move |_| sort_mode.set(mode.to_string()),
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+                if *pending_count.read() > 0 {
                     {
-                        let tab_class = if *sort_mode.read() == mode {
-                            "px-4 py-2 text-sm font-medium transition border-b-2 border-primary text-primary"
-                        } else {
-                            "px-4 py-2 text-sm font-medium transition text-muted-foreground hover:text-foreground"
-                        };
+                        let count = *pending_count.read();
+                        let post_text = if count == 1 { "post" } else { "posts" };
                         rsx! {
-                            button {
-                                key: "{mode}",
-                                class: "{tab_class}",
-                                onclick: move |_| sort_mode.set(mode.to_string()),
-                                "{label}"
-                            }
-                        }
-                    }
-                }
-            }
-            if *pending_count.read() > 0 {
-                {
-                    let count = *pending_count.read();
-                    let post_text = if count == 1 { "post" } else { "posts" };
-                    rsx! {
-                        div {
-                            class: "sticky top-[57px] z-10 border-b border-border bg-blue-500 hover:bg-blue-600 transition-colors cursor-pointer",
-                            onclick: move |_| accept_pending_posts(),
-                            div { class: "px-4 py-3 text-center",
-                                span { class: "text-white font-medium", "Show {count} new {post_text}" }
-                            }
-                        }
-                    }
-                }
-            }
-            if *loading_new.read() && !posts.read().is_empty() {
-                div {
-                    class: "sticky top-[57px] z-10 border-b border-border bg-muted/80 backdrop-blur-sm",
-                    div { class: "px-4 py-2 text-center",
-                        span { class: "inline-flex items-center gap-2 text-sm text-muted-foreground",
-                            span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                            "Loading new posts..."
-                        }
-                    }
-                }
-            }
-            if *loading.read() && posts.read().is_empty() {
-                div {
-                    class: "flex justify-center py-12",
-                    span { class: "inline-block w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                }
-            } else if sorted_posts.is_empty() {
-                div {
-                    class: "text-center py-12 text-muted-foreground",
-                    "No posts in this topic yet. Be the first to post!"
-                }
-            } else {
-                {
-                    let pins = pinned_ids.read().clone();
-                    let pinned_posts: Vec<TopicPost> = sorted_posts.iter()
-                        .filter(|p| pins.contains(&p.id))
-                        .cloned()
-                        .collect();
-                    let regular_posts: Vec<TopicPost> = sorted_posts.iter()
-                        .filter(|p| !pins.contains(&p.id))
-                        .cloned()
-                        .collect();
-                    let pins_for_pin = pins.clone();
-                    let pins_for_regular = pins.clone();
-                    let cp_pin = creator_pk.clone();
-                    let cp_regular = creator_pk.clone();
-                    let pinned_cards: Vec<Element> = pinned_posts.iter().map(|post| {
-                        let post_id = post.id.clone();
-                        let post = post.clone();
-                        let vc = vote_counts.read().get(&post_id).cloned();
-                        let cp = cp_pin.clone();
-                        let pins = pins_for_pin.clone();
-                        let topic = topic_sig.read().clone();
-                        rsx! {
-                            TopicPostCard {
-                                key: "{post_id}",
-                                post,
-                                vote_counts: vc,
-                                is_pinned: true,
-                                creator_pubkey: cp.clone(),
-                                current_pins: pins,
-                                on_pin_toggle: move |_| {
-                                    let t = topic.clone();
-                                    let cp2 = cp.clone().unwrap_or_default();
-                                    spawn(async move {
-                                        let p = fetch_topic_pins(&t, &cp2).await;
-                                        pinned_ids.set(p);
-                                    });
-                                },
-                            }
-                        }
-                    }).collect();
-                    let regular_cards: Vec<Element> = regular_posts.iter().map(|post| {
-                        let post_id = post.id.clone();
-                        let post = post.clone();
-                        let vc = vote_counts.read().get(&post_id).cloned();
-                        let cp = cp_regular.clone();
-                        let pins = pins_for_regular.clone();
-                        let topic = topic_sig.read().clone();
-                        rsx! {
-                            TopicPostCard {
-                                key: "{post_id}",
-                                post,
-                                vote_counts: vc,
-                                creator_pubkey: cp.clone(),
-                                current_pins: pins,
-                                on_pin_toggle: move |_| {
-                                    let t = topic.clone();
-                                    let cp2 = cp.clone().unwrap_or_default();
-                                    spawn(async move {
-                                        let p = fetch_topic_pins(&t, &cp2).await;
-                                        pinned_ids.set(p);
-                                    });
-                                },
-                            }
-                        }
-                    }).collect();
-                    rsx! {
-                        // Pinned posts
-                        if !pinned_cards.is_empty() {
                             div {
-                                class: "mb-2",
-                                p { class: "text-xs font-medium text-muted-foreground mb-1 uppercase tracking-wider", "Pinned" }
-                                div {
-                                    class: "flex flex-col gap-2",
-                                    for card in pinned_cards {
-                                        {card}
+                                class: "sticky top-[53px] z-10 mb-3 rounded-xl bg-primary hover:bg-primary/90 transition-colors cursor-pointer",
+                                onclick: move |_| accept_pending_posts(),
+                                div { class: "px-4 py-2 text-center",
+                                    span { class: "text-primary-foreground text-xs font-semibold",
+                                        "Show {count} new {post_text}"
                                     }
                                 }
                             }
                         }
-                        // Regular posts
-                        div {
-                            class: "flex flex-col gap-2",
-                            for card in regular_cards {
-                                {card}
+                    }
+                }
+                if *loading_new.read() && !posts.read().is_empty() {
+                    div { class: "mb-3 rounded-xl bg-muted/80 px-4 py-2 text-center",
+                        span { class: "inline-flex items-center gap-2 text-xs text-muted-foreground",
+                            span { class: "inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                            "Refreshing board…"
+                        }
+                    }
+                }
+                if *loading.read() && posts.read().is_empty() {
+                    div { class: "flex justify-center py-12",
+                        span { class: "inline-block w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" }
+                    }
+                } else if sorted_posts.is_empty() {
+                    div { class: "text-center py-12 text-muted-foreground border border-dashed border-border rounded-2xl",
+                        "No threads on #{topic_val} yet. Start the conversation!"
+                    }
+                } else if vm == BoardViewMode::Catalog {
+                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5",
+                        for post in sorted_posts.iter() {
+                            TopicCatalogCard {
+                                key: "tcat-{post.id}",
+                                post: post.clone(),
+                                summary: summaries.get(&post.id).cloned(),
+                            }
+                        }
+                    }
+                } else {
+                    {
+                        let pins = pinned_ids.read().clone();
+                        let pinned_posts: Vec<TopicPost> = sorted_posts
+                            .iter()
+                            .filter(|p| pins.contains(&p.id))
+                            .cloned()
+                            .collect();
+                        let regular_posts: Vec<TopicPost> = sorted_posts
+                            .iter()
+                            .filter(|p| !pins.contains(&p.id))
+                            .cloned()
+                            .collect();
+                        let pins_for_pin = pins.clone();
+                        let pins_for_regular = pins.clone();
+                        let cp_pin = creator_pk.clone();
+                        let cp_regular = creator_pk.clone();
+                        let pinned_cards: Vec<Element> = pinned_posts
+                            .iter()
+                            .map(|post| {
+                                let post_id = post.id.clone();
+                                let sum = summaries.get(&post_id).cloned();
+                                let post = post.clone();
+                                let vc = vote_counts.read().get(&post_id).cloned();
+                                let cp = cp_pin.clone();
+                                let pins = pins_for_pin.clone();
+                                let topic = topic_sig.read().clone();
+                                rsx! {
+                                    TopicPostCard {
+                                        key: "{post_id}",
+                                        post,
+                                        vote_counts: vc,
+                                        summary: sum,
+                                        is_pinned: true,
+                                        creator_pubkey: cp.clone(),
+                                        current_pins: pins,
+                                        on_pin_toggle: move |_| {
+                                            let t = topic.clone();
+                                            let cp2 = cp.clone().unwrap_or_default();
+                                            spawn(async move {
+                                                let p = fetch_topic_pins(&t, &cp2).await;
+                                                pinned_ids.set(p);
+                                            });
+                                        },
+                                    }
+                                }
+                            })
+                            .collect();
+                        let regular_cards: Vec<Element> = regular_posts
+                            .iter()
+                            .map(|post| {
+                                let post_id = post.id.clone();
+                                let sum = summaries.get(&post_id).cloned();
+                                let post = post.clone();
+                                let vc = vote_counts.read().get(&post_id).cloned();
+                                let cp = cp_regular.clone();
+                                let pins = pins_for_regular.clone();
+                                let topic = topic_sig.read().clone();
+                                rsx! {
+                                    TopicPostCard {
+                                        key: "{post_id}",
+                                        post,
+                                        vote_counts: vc,
+                                        summary: sum,
+                                        creator_pubkey: cp.clone(),
+                                        current_pins: pins,
+                                        on_pin_toggle: move |_| {
+                                            let t = topic.clone();
+                                            let cp2 = cp.clone().unwrap_or_default();
+                                            spawn(async move {
+                                                let p = fetch_topic_pins(&t, &cp2).await;
+                                                pinned_ids.set(p);
+                                            });
+                                        },
+                                    }
+                                }
+                            })
+                            .collect();
+                        rsx! {
+                            if !pinned_cards.is_empty() {
+                                div { class: "mb-3",
+                                    p { class: "text-xs font-semibold text-muted-foreground mb-1.5 uppercase tracking-wider",
+                                        "Pinned"
+                                    }
+                                    div { class: "flex flex-col gap-2.5",
+                                        for card in pinned_cards {
+                                            {card}
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "flex flex-col gap-2.5",
+                                for card in regular_cards {
+                                    {card}
+                                }
                             }
                         }
                     }
                 }
-            }
-            if *has_more.read() {
-                div {
-                    id: "{sentinel_id}",
-                    class: "p-8 flex justify-center",
-                    if *pagination_loading.read() {
-                        span { class: "flex items-center gap-2 text-muted-foreground",
-                            span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                            "Loading more..."
+                if *has_more.read() {
+                    div {
+                        id: "{sentinel_id}",
+                        class: "p-8 flex justify-center",
+                        if *pagination_loading.read() {
+                            span { class: "flex items-center gap-2 text-muted-foreground text-xs",
+                                span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                "Loading more…"
+                            }
                         }
                     }
                 }

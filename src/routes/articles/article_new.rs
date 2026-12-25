@@ -2,17 +2,22 @@
 //!
 //! Full-featured article editor with NIP-37 draft support, auto-save,
 //! image upload, publish confirmation, and formatting toolbar.
-use crate::components::icons::ArrowLeftIcon;
+use crate::components::icons::{ChevronRightAltIcon, PlusIcon, SpinnerIcon};
 use crate::components::{
-    ArticleCoverUploader, ImageInsertData, ImageUploadDialog, MarkdownEditor, MentionSelection,
-    NostrMentionDialog, PublishConfig, PublishConfirmDialog,
+    ArticleCoverUploader, ComposerCard, ComposerDraftBadge, ComposerField, ComposerShell,
+    ComposerTagChips, ComposerWidth, ImageInsertData, ImageUploadDialog, MarkdownEditor,
+    MentionSelection, NostrMentionDialog, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar, PublishConfig, PublishConfirmDialog,
 };
+use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client::HAS_SIGNER;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::auth_store;
 use crate::stores::draft_store::{
     delete_draft, load_drafts, save_draft, ArticleDraft, DraftStatus, LoadedDraft,
 };
-use crate::stores::feed_cache;
+use crate::feeds::cache as feed_cache;
 use crate::utils::FeedItem;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
@@ -28,16 +33,22 @@ enum EditorState {
     Editing,
 }
 #[component]
-pub fn ArticleNew() -> Element {
+pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     let navigator = navigator();
+    let edit_naddr = edit.filter(|s| !s.trim().is_empty());
+    let is_editing_published = edit_naddr.is_some();
+    let mut original_published_at = use_signal(|| None::<u64>);
+    let edit_load_guard = use_stale_guard();
     let mut editor_state = use_signal(|| EditorState::Loading);
     let mut available_drafts = use_signal(Vec::<LoadedDraft>::new);
     let mut title = use_signal(String::new);
     let mut summary = use_signal(String::new);
     let mut content = use_signal(String::new);
     let mut identifier = use_signal(String::new);
+    let mut auto_identifier = use_signal(|| !is_editing_published);
     let mut cover_image = use_signal(String::new);
-    let mut hashtags = use_signal(String::new);
+    let mut hashtags = use_signal(Vec::<String>::new);
+    let nostr_opts = use_signal(NostrOptionsState::default);
     let mut draft_status = use_signal(|| DraftStatus::Clean);
     let mut loaded_draft_id = use_signal(|| Option::<String>::None);
     let mut last_auto_save = use_signal(|| 0u64);
@@ -48,13 +59,14 @@ pub fn ArticleNew() -> Element {
     let mut show_mention_dialog = use_signal(|| false);
     let mut show_inline_image_upload = use_signal(|| false);
     let content_hash = use_memo(move || {
+        let tags_str = hashtags.read().join(",");
         calculate_multi_hash(&[
             &title.read(),
             &summary.read(),
             &content.read(),
             &identifier.read(),
             &cover_image.read(),
-            &hashtags.read(),
+            &tags_str,
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
@@ -73,42 +85,135 @@ pub fn ArticleNew() -> Element {
     let can_publish = title_chars > 0
         && content_chars > 0
         && !identifier.read().is_empty()
-        && !*is_publishing.read();
+        && !*is_publishing.read()
+        && *HAS_SIGNER.read();
+    let edit_naddr_for_load = edit_naddr.clone();
     use_effect(move || {
-        if *is_authenticated.read() {
+        if !*is_authenticated.read()
+            || !*crate::stores::nostr_client::CLIENT_INITIALIZED.read()
+        {
+            return;
+        }
+        if let Some(ref naddr_str) = edit_naddr_for_load {
+            let naddr_owned = naddr_str.clone();
+            let stamp = edit_load_guard.bump();
             spawn(async move {
-                match load_drafts().await {
-                    Ok(drafts) => {
-                        if drafts.is_empty() {
-                            editor_state.set(EditorState::Editing);
-                        } else {
-                            available_drafts.set(drafts);
-                            editor_state.set(EditorState::SelectingDraft);
+                match crate::utils::nips::nip19::parse_naddr(&naddr_owned) {
+                    Ok(parsed) => {
+                        match crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
+                            parsed.kind,
+                            parsed.pubkey,
+                            parsed.identifier,
+                            parsed.relay_hints,
+                        )
+                        .await
+                        {
+                            Ok(Some(event)) => {
+                                if edit_load_guard.is_stale(stamp) {
+                                    return;
+                                }
+                                let t = crate::utils::article_meta::get_title(&event);
+                                let sum = crate::utils::article_meta::get_summary(&event)
+                                    .unwrap_or_default();
+                                let img = crate::utils::article_meta::get_image(&event)
+                                    .unwrap_or_default();
+                                let id_slug = crate::utils::article_meta::get_identifier(&event)
+                                    .unwrap_or_default();
+                                let tags = crate::utils::article_meta::get_hashtags(&event);
+                                let body = event.content.clone();
+                                let pub_at = crate::utils::article_meta::get_published_at(&event);
+                                let tags_joined = tags.join(",");
+                                let hash = calculate_multi_hash(&[
+                                    &t,
+                                    &sum,
+                                    &body,
+                                    &id_slug,
+                                    &img,
+                                    &tags_joined,
+                                ]);
+                                title.set(t);
+                                summary.set(sum);
+                                content.set(body);
+                                auto_identifier.set(false);
+                                identifier.set(id_slug);
+                                cover_image.set(img);
+                                hashtags.set(tags);
+                                original_published_at.set(Some(pub_at));
+                                last_saved_hash.set(Some(hash));
+                                is_dirty.set(false);
+                                editor_state.set(EditorState::Editing);
+                            }
+                            Ok(None) => {
+                                if !edit_load_guard.is_stale(stamp) {
+                                    error_message
+                                        .set(Some("Article to edit could not be found.".to_string()));
+                                    editor_state.set(EditorState::Editing);
+                                }
+                            }
+                            Err(e) => {
+                                if !edit_load_guard.is_stale(stamp) {
+                                    error_message
+                                        .set(Some(format!("Failed to load article for editing: {e}")));
+                                    editor_state.set(EditorState::Editing);
+                                }
+                            }
                         }
                     }
                     Err(e) => {
-                        log::warn!("Failed to load drafts: {}", e);
-                        editor_state.set(EditorState::Editing);
+                        if !edit_load_guard.is_stale(stamp) {
+                            error_message.set(Some(format!("Invalid article address: {e}")));
+                            editor_state.set(EditorState::Editing);
+                        }
                     }
                 }
             });
+            return;
         }
+        // Gate NIP-37 encrypted draft loading on signer + user relays readiness so
+        // cold page loads never skip cloud drafts before the signer attaches.
+        if !*HAS_SIGNER.read() || !*crate::stores::relay::USER_RELAYS_APPLIED.read() {
+            return;
+        }
+        let stamp = edit_load_guard.bump();
+        spawn(async move {
+            match load_drafts().await {
+                Ok(drafts) => {
+                    if edit_load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if drafts.is_empty() {
+                        editor_state.set(EditorState::Editing);
+                    } else {
+                        available_drafts.set(drafts);
+                        editor_state.set(EditorState::SelectingDraft);
+                    }
+                }
+                Err(e) => {
+                    if edit_load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    log::warn!("Failed to load drafts: {}", e);
+                    editor_state.set(EditorState::Editing);
+                }
+            }
+        });
     });
     use_effect(move || {
-        if identifier.read().is_empty() && !title.read().is_empty() {
-            let slug = title
-                .read()
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .split('-')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("-");
-            if !slug.is_empty() {
-                identifier.set(slug);
-            }
+        if !*auto_identifier.read() {
+            return;
+        }
+        let slug = title
+            .read()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if *identifier.peek() != slug {
+            identifier.set(slug);
         }
     });
     use_effect(move || {
@@ -133,12 +238,7 @@ pub fn ArticleNew() -> Element {
             content: content.read().clone(),
             identifier: identifier.read().clone(),
             cover_image: cover_image.read().clone(),
-            hashtags: hashtags
-                .read()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            hashtags: hashtags.read().clone(),
             created_at: 0,
             updated_at: 0,
         };
@@ -188,12 +288,7 @@ pub fn ArticleNew() -> Element {
             content: content.read().clone(),
             identifier: identifier.read().clone(),
             cover_image: cover_image.read().clone(),
-            hashtags: hashtags
-                .read()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            hashtags: hashtags.read().clone(),
             created_at: 0,
             updated_at: 0,
         };
@@ -239,39 +334,38 @@ pub fn ArticleNew() -> Element {
         let content_val = content.read().clone();
         let identifier_val = identifier.read().clone();
         let cover_image_val = cover_image.read().clone();
-        let hashtags_val = hashtags.read().clone();
+        let tags_vec = hashtags.read().clone();
+        let publish_opts = nostr_opts.read().to_publish_options();
         let draft_id = loaded_draft_id.read().clone();
         is_publishing.set(true);
         error_message.set(None);
         show_publish_dialog.set(false);
+        let preserved_published_at = *original_published_at.read();
         spawn(async move {
-            let tags_vec: Vec<String> = hashtags_val
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match crate::stores::nostr_client::publish_article_tracked(
+            match crate::stores::nostr_client::publish_article_with_options_and_published_at(
                 title_val.clone(),
                 summary_val.clone(),
                 content_val.clone(),
                 identifier_val.clone(),
                 cover_image_val,
-                tags_vec,
+                tags_vec.clone(),
+                publish_opts.clone(),
+                preserved_published_at,
             )
             .await
             {
                 Ok(result) => {
                     let event_id = result.event_id.clone();
                     log::info!("Article published successfully: {}", event_id);
+                    unsaved.mark_saved(*content_hash.peek());
                     if let Some(event) = result.event {
-                        feed_cache::push_optimistic_feed_item(FeedItem::OriginalPost(event));
+                        feed_cache::push_optimistic_feed_item(FeedItem::original(event));
                     }
-                    if let Some(ref id) = draft_id {
-                        if let Err(e) = delete_draft(id).await {
+                    if let Some(ref id) = draft_id
+                        && let Err(e) = delete_draft(id).await {
                             log::warn!("Failed to delete draft after publish: {}", e);
                         }
-                    }
-                    if config.promote_to_feed {
+                    if config.promote_to_feed || publish_opts.promote_to_feed {
                         let naddr_str = {
                             use nostr::prelude::*;
                             match crate::stores::nostr_client::get_cached_pubkey() {
@@ -284,16 +378,19 @@ pub fn ArticleNew() -> Element {
                                 Err(_) => event_id.clone(),
                             }
                         };
-                        let promo_content =
-                            format!("New article: {}\n\nnostr:{}", title_val, naddr_str,);
-                        if let Err(e) =
-                            crate::stores::nostr_client::publish_note(promo_content, vec![]).await
+                        if let Err(e) = crate::stores::nostr_client::promote_event_to_feed(
+                            &format!("New article: {title_val}"),
+                            &naddr_str,
+                            &tags_vec,
+                            publish_opts.content_warning.clone(),
+                        )
+                        .await
                         {
                             log::warn!("Failed to create promotion note: {}", e);
                         }
                     }
                     is_publishing.set(false);
-                    navigator.push(crate::routes::Route::Articles {});
+                    navigator.push(Route::Articles {});
                 }
                 Err(e) => {
                     log::error!("Failed to publish article: {}", e);
@@ -304,27 +401,29 @@ pub fn ArticleNew() -> Element {
         });
     };
     let mut handle_load_draft = move |draft: LoadedDraft| {
-        let hashtags_str = draft.draft.hashtags.join(", ");
+        let tags_joined = draft.draft.hashtags.join(",");
         let hash = calculate_multi_hash(&[
             &draft.draft.title,
             &draft.draft.summary,
             &draft.draft.content,
             &draft.draft.identifier,
             &draft.draft.cover_image,
-            &hashtags_str,
+            &tags_joined,
         ]);
         title.set(draft.draft.title);
         summary.set(draft.draft.summary);
         content.set(draft.draft.content);
+        auto_identifier.set(false);
         identifier.set(draft.draft.identifier.clone());
         cover_image.set(draft.draft.cover_image);
-        hashtags.set(hashtags_str);
+        hashtags.set(draft.draft.hashtags);
         loaded_draft_id.set(Some(draft.draft.identifier));
         last_saved_hash.set(Some(hash));
         is_dirty.set(false);
         editor_state.set(EditorState::Editing);
     };
     let handle_new_article = move |_| {
+        auto_identifier.set(true);
         editor_state.set(EditorState::Editing);
     };
     let handle_mention_select = move |selection: MentionSelection| {
@@ -342,102 +441,68 @@ pub fn ArticleNew() -> Element {
             &data.to_markdown(),
         );
     };
-    if !*is_authenticated.read() {
+    if *editor_state.read() == EditorState::Loading && *HAS_SIGNER.read() {
         return rsx! {
-            div { class: "flex items-center justify-center h-screen", "Redirecting..." }
-        };
-    }
-    if *editor_state.read() == EditorState::Loading {
-        return rsx! {
-            div { class: "flex items-center justify-center h-screen",
-                div { class: "flex flex-col items-center gap-4",
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-8 h-8 animate-spin text-primary",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        circle {
-                            class: "opacity-25",
-                            cx: "12",
-                            cy: "12",
-                            r: "10",
-                            stroke: "currentColor",
-                            stroke_width: "4",
-                        }
-                        path {
-                            class: "opacity-75",
-                            fill: "currentColor",
-                            d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                        }
-                    }
-                    p { class: "text-muted-foreground", "Loading drafts..." }
+            ComposerShell {
+                action: Some(CreateAction::Article),
+                title: "Write Article".to_string(),
+                subtitle: Some("NIP-23 · Kind 30023 · Encrypted NIP-37 drafts".to_string()),
+                width: ComposerWidth::Compact,
+                back_route: Some(Route::Articles {}),
+                div { class: "flex flex-col items-center justify-center py-20 gap-3",
+                    SpinnerIcon { class: "w-7 h-7 animate-spin text-blue-500".to_string() }
+                    p { class: "text-sm text-muted-foreground", "Loading encrypted NIP-37 drafts…" }
                 }
             }
         };
     }
-    if *editor_state.read() == EditorState::SelectingDraft {
+    if *editor_state.read() == EditorState::SelectingDraft && *HAS_SIGNER.read() {
         return rsx! {
-            div { class: "min-h-screen bg-background",
-                div { class: "max-w-2xl mx-auto px-4 py-12",
-                    h1 { class: "text-2xl font-bold mb-8", "Continue editing or start fresh?" }
-                    div { class: "space-y-4",
-                        button {
-                            class: "w-full p-4 border border-border rounded-lg hover:bg-accent transition text-left",
-                            onclick: handle_new_article,
-                            div { class: "flex items-center gap-3",
-                                svg {
-                                    "aria-hidden": "true",
-                                    class: "w-6 h-6 text-primary",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M12 4v16m8-8H4",
-                                    }
-                                }
-                                div {
-                                    p { class: "font-medium", "Start new article" }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "Create a fresh article"
-                                    }
-                                }
+            ComposerShell {
+                action: Some(CreateAction::Article),
+                title: "Write Article".to_string(),
+                subtitle: Some("NIP-23 · Encrypted NIP-37 drafts".to_string()),
+                width: ComposerWidth::Compact,
+                back_route: Some(Route::Articles {}),
+                ComposerCard {
+                    title: Some("Continue editing or start fresh?".to_string()),
+                    button {
+                        r#type: "button",
+                        class: "w-full p-4 border border-border rounded-2xl bg-background hover:border-blue-500/50 hover:bg-blue-500/5 transition text-left cursor-pointer",
+                        onclick: handle_new_article,
+                        div { class: "flex items-center gap-3",
+                            span { class: "w-10 h-10 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center shrink-0",
+                                PlusIcon { class: "w-5 h-5".to_string() }
+                            }
+                            div {
+                                p { class: "font-semibold text-sm text-foreground", "Start new article" }
+                                p { class: "text-xs text-muted-foreground", "Begin with a blank Markdown studio" }
                             }
                         }
-                        div { class: "flex items-center gap-4 py-4",
-                            div { class: "flex-1 border-t border-border" }
-                            span { class: "text-sm text-muted-foreground", "or continue a draft" }
-                            div { class: "flex-1 border-t border-border" }
-                        }
+                    }
+                    div { class: "flex items-center gap-3 py-1",
+                        div { class: "flex-1 border-t border-border" }
+                        span { class: "text-xs text-muted-foreground", "or resume a NIP-37 draft" }
+                        div { class: "flex-1 border-t border-border" }
+                    }
+                    div { class: "space-y-2.5",
                         for draft in available_drafts.read().iter() {
                             {
                                 let draft_clone = draft.clone();
                                 rsx! {
                                     button {
-                                        class: "w-full p-4 border border-border rounded-lg hover:bg-accent transition text-left",
+                                        key: "art-draft-{draft.draft.identifier}",
+                                        r#type: "button",
+                                        class: "w-full p-3.5 border border-border rounded-2xl bg-background hover:bg-accent transition text-left cursor-pointer",
                                         onclick: move |_| handle_load_draft(draft_clone.clone()),
-                                        div { class: "flex items-center justify-between",
-                                            div {
-                                                p { class: "font-medium truncate", "{draft.draft.title}" }
-                                                p { class: "text-sm text-muted-foreground",
-                                                    "Last edited: {format_time_ago(draft.draft.updated_at)}"
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "min-w-0",
+                                                p { class: "font-semibold text-sm text-foreground truncate", "{draft.draft.title}" }
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Last edited {format_time_ago(draft.draft.updated_at)}"
                                                 }
                                             }
-                                            svg {
-                                                "aria-hidden": "true",
-                                                class: "w-5 h-5 text-muted-foreground",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M9 5l7 7-7 7",
-                                                }
-                                            }
+                                            ChevronRightAltIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                         }
                                     }
                                 }
@@ -448,195 +513,192 @@ pub fn ArticleNew() -> Element {
             }
         };
     }
+
+    let shell_draft_badge = match &*draft_status.read() {
+        DraftStatus::Clean => None,
+        DraftStatus::Dirty => Some(ComposerDraftBadge::Dirty),
+        DraftStatus::Saving => Some(ComposerDraftBadge::Saving),
+        DraftStatus::Saved { saved_at, .. } => Some(ComposerDraftBadge::Saved(format!(
+            "Saved {}",
+            format_time_ago(*saved_at)
+        ))),
+        DraftStatus::Error(_) => Some(ComposerDraftBadge::Dirty),
+    };
+    let is_saving_draft = matches!(*draft_status.read(), DraftStatus::Saving);
+    let has_unsaved_draft = matches!(*draft_status.read(), DraftStatus::Dirty);
+    let can_save_draft = !title.read().is_empty() && !identifier.read().is_empty();
+    let preview_tags: Vec<Vec<String>> = {
+        let mut t = Vec::new();
+        if !identifier.read().trim().is_empty() {
+            t.push(vec!["d".to_string(), identifier.read().trim().to_string()]);
+        }
+        if !title.read().trim().is_empty() {
+            t.push(vec!["title".to_string(), title.read().trim().to_string()]);
+        }
+        for tag in hashtags.read().iter() {
+            t.push(vec!["t".to_string(), tag.clone()]);
+        }
+        t
+    };
+
     rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "border-b border-border bg-background sticky top-0 z-10",
-                div { class: "max-w-6xl mx-auto px-4 py-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-4",
-                        button {
-                            class: "text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_close,
-                            ArrowLeftIcon { class: "w-6 h-6".to_string() }
-                        }
-                        div {
-                            h1 { class: "text-xl font-bold", "Write Article" }
-                            match &*draft_status.read() {
-                                DraftStatus::Clean => rsx! {
-                                    span { class: "text-xs text-muted-foreground", "" }
-                                },
-                                DraftStatus::Dirty => rsx! {
-                                    span { class: "text-xs text-amber-500", "Unsaved changes" }
-                                },
-                                DraftStatus::Saving => rsx! {
-                                    span { class: "text-xs text-blue-500 flex items-center gap-1",
-                                        svg { class: "w-3 h-3 animate-spin", fill: "none", view_box: "0 0 24 24",
-                                            "aria-hidden": "true",
-                                            circle {
-                                                class: "opacity-25",
-                                                cx: "12",
-                                                cy: "12",
-                                                r: "10",
-                                                stroke: "currentColor",
-                                                stroke_width: "4",
-                                            }
-                                            path {
-                                                class: "opacity-75",
-                                                fill: "currentColor",
-                                                d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z",
-                                            }
-                                        }
-                                        "Saving..."
-                                    }
-                                },
-                                DraftStatus::Saved { saved_at, .. } => rsx! {
-                                    span { class: "text-xs text-green-500", "Saved {format_time_ago(*saved_at)}" }
-                                },
-                                DraftStatus::Error(e) => rsx! {
-                                    span { class: "text-xs text-red-500", "Save failed: {e}" }
-                                },
-                            }
-                        }
-                    }
-                    div { class: "flex items-center gap-3",
-                        {
-                            let is_saving = matches!(*draft_status.read(), DraftStatus::Saving);
-                            let has_unsaved = matches!(*draft_status.read(), DraftStatus::Dirty);
-                            let can_save = !title.read().is_empty() && !identifier.read().is_empty();
-                            rsx! {
-                                button {
-                                    class: if has_unsaved && can_save { "px-4 py-2 text-sm font-medium rounded-lg bg-amber-500 hover:bg-amber-600 text-white transition flex items-center gap-2" } else if is_saving { "px-4 py-2 text-sm font-medium rounded-lg border border-border bg-muted text-muted-foreground cursor-wait flex items-center gap-2" } else { "px-4 py-2 text-sm font-medium rounded-lg border border-border hover:bg-accent transition disabled:opacity-50 disabled:cursor-not-allowed" },
-                                    disabled: is_saving || !can_save,
-                                    onclick: handle_save_draft,
-                                    if is_saving {
-                                        svg {
-                                            "aria-hidden": "true",
-                                            class: "w-4 h-4 animate-spin",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            view_box: "0 0 24 24",
-                                            circle {
-                                                class: "opacity-25",
-                                                cx: "12",
-                                                cy: "12",
-                                                r: "10",
-                                                stroke: "currentColor",
-                                                stroke_width: "4",
-                                            }
-                                            path {
-                                                class: "opacity-75",
-                                                fill: "currentColor",
-                                                d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z",
-                                            }
-                                        }
-                                        "Saving..."
-                                    } else if has_unsaved {
-                                        "Save Draft"
-                                    } else {
-                                        "Save Draft"
-                                    }
-                                }
-                            }
-                        }
-                        button {
-                            class: if can_publish { "px-6 py-2 bg-primary hover:bg-primary/90 text-primary-foreground font-bold rounded-full transition" } else { "px-6 py-2 bg-muted text-muted-foreground font-bold rounded-full cursor-not-allowed" },
-                            disabled: !can_publish,
-                            onclick: move |_| show_publish_dialog.set(true),
-                            if *is_publishing.read() {
-                                "Publishing..."
-                            } else {
-                                "Publish"
-                            }
-                        }
+        ComposerShell {
+            action: Some(CreateAction::Article),
+            title: if is_editing_published {
+                "Edit Article".to_string()
+            } else {
+                "Write Article".to_string()
+            },
+            subtitle: Some(if is_editing_published {
+                "Updating published NIP-23 essay · original published_at date preserved".to_string()
+            } else {
+                "NIP-23 · Kind 30023 · Encrypted NIP-37 auto-drafts".to_string()
+            }),
+            width: ComposerWidth::Studio,
+            back_route: Some(Route::Articles {}),
+            on_back: handle_close,
+            submit_label: if is_editing_published {
+                "Save Changes".to_string()
+            } else {
+                "Publish".to_string()
+            },
+            submitting_label: if is_editing_published {
+                "Saving…".to_string()
+            } else {
+                "Publishing…".to_string()
+            },
+            can_submit: can_publish,
+            is_submitting: *is_publishing.read(),
+            on_submit: move |_| show_publish_dialog.set(true),
+            draft_badge: shell_draft_badge,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            header_actions: Some(rsx! {
+                button {
+                    r#type: "button",
+                    class: if has_unsaved_draft && can_save_draft {
+                        "px-3.5 py-1.5 text-xs font-semibold rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 hover:bg-amber-500/25 transition flex items-center gap-1.5 cursor-pointer"
+                    } else {
+                        "px-3.5 py-1.5 text-xs font-medium rounded-full border border-border text-foreground hover:bg-accent transition disabled:opacity-45 disabled:cursor-not-allowed flex items-center gap-1.5 cursor-pointer"
+                    },
+                    disabled: is_saving_draft || !can_save_draft,
+                    onclick: handle_save_draft,
+                    if is_saving_draft {
+                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                        "Saving…"
+                    } else {
+                        "Save Draft"
                     }
                 }
-            }
-            div { class: "max-w-6xl mx-auto px-4 py-8",
-                if let Some(err) = error_message.read().as_ref() {
-                    div { class: "mb-4 p-4 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive",
-                        "{err}"
+            }),
+
+            ComposerCard {
+                title: Some("Article Metadata".to_string()),
+                ComposerField {
+                    label: "Title".to_string(),
+                    required: true,
+                    counter: Some(format!("{title_chars} chars")),
+                    input {
+                        r#type: "text",
+                        class: "w-full px-4 py-3 bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 text-xl sm:text-2xl font-bold transition",
+                        placeholder: "Enter article title",
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
                     }
                 }
-                div { class: "space-y-6",
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Title *" }
+                div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
+                    ComposerField {
+                        label: "Identifier (URL slug)".to_string(),
+                        required: true,
+                        helper: Some(if is_editing_published {
+                            "Locked while editing so your existing naddr links and bookmarks stay intact.".to_string()
+                        } else {
+                            "Auto-generated d-tag for addressable NIP-23 updates.".to_string()
+                        }),
                         input {
                             r#type: "text",
-                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring text-2xl font-bold",
-                            placeholder: "Enter article title",
-                            value: "{title}",
-                            oninput: move |e| title.set(e.value()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Identifier (URL slug) *" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring",
+                            disabled: is_editing_published,
+                            class: "w-full px-3.5 py-2 text-sm font-mono bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition disabled:opacity-60 disabled:cursor-not-allowed",
                             placeholder: "unique-article-identifier",
                             value: "{identifier}",
-                            oninput: move |e| identifier.set(e.value()),
-                        }
-                        p { class: "mt-1 text-xs text-muted-foreground",
-                            "Unique identifier for this article. Auto-generated from title."
+                            oninput: move |e| {
+                                auto_identifier.set(false);
+                                identifier.set(e.value());
+                            },
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Summary (optional)" }
-                        textarea {
-                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring resize-none",
-                            rows: 3,
-                            placeholder: "Brief description of your article",
+                    ComposerField {
+                        label: "Summary".to_string(),
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3.5 py-2 text-sm bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                            placeholder: "Brief description for article cards (optional)",
                             value: "{summary}",
                             oninput: move |e| summary.set(e.value()),
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Cover Image" }
-                        ArticleCoverUploader {
-                            cover_url: cover_image,
-                            label: "Upload Cover Image".to_string(),
-                            show_url_input: true,
-                        }
+                }
+                ComposerField {
+                    label: "Cover Image".to_string(),
+                    ArticleCoverUploader {
+                        cover_url: cover_image,
+                        label: "Upload Cover Image".to_string(),
+                        show_url_input: true,
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Hashtags (optional)" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring",
-                            placeholder: "nostr, bitcoin, technology (comma separated)",
-                            value: "{hashtags}",
-                            oninput: move |e| hashtags.set(e.value()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Content *" }
-                        div { style: "height: 600px;",
-                            MarkdownEditor {
-                                content,
-                                min_height: 600,
-                                placeholder: "Write your article content here... Markdown is supported.".to_string(),
-                                show_toolbar: true,
-                                textarea_id: Some("md-editor-article-content".to_string()),
-                                on_image_upload_request: Some(
-                                    EventHandler::new(move |_| {
-                                        show_inline_image_upload.set(true);
-                                    }),
-                                ),
-                                on_mention_request: Some(
-                                    EventHandler::new(move |_| {
-                                        show_mention_dialog.set(true);
-                                    }),
-                                ),
-                            }
-                        }
-                    }
-                    div { class: "flex justify-between text-sm text-muted-foreground",
-                        span { "Title: {title_chars} characters" }
-                        span { "Content: {content_chars} characters" }
+                }
+                ComposerField {
+                    label: "Hashtags".to_string(),
+                    ComposerTagChips {
+                        tags: hashtags,
+                        placeholder: "Add article topics (e.g. nostr, bitcoin)…".to_string(),
+                        suggestions: vec![
+                            "nostr".to_string(),
+                            "bitcoin".to_string(),
+                            "technology".to_string(),
+                            "writing".to_string(),
+                        ],
+                        disabled: *is_publishing.read(),
                     }
                 }
             }
+
+            ComposerCard {
+                title: Some("Body (Markdown)".to_string()),
+                header_right: Some(rsx! {
+                    span { class: "text-xs text-muted-foreground tabular-nums", "{content_chars} chars" }
+                }),
+                div { style: "height: 600px;",
+                    MarkdownEditor {
+                        content,
+                        min_height: 600,
+                        placeholder: "Write your article content here… Markdown is supported.".to_string(),
+                        show_toolbar: true,
+                        textarea_id: Some("md-editor-article-content".to_string()),
+                        on_image_upload_request: Some(
+                            EventHandler::new(move |_| {
+                                show_inline_image_upload.set(true);
+                            }),
+                        ),
+                        on_mention_request: Some(
+                            EventHandler::new(move |_| {
+                                show_mention_dialog.set(true);
+                            }),
+                        ),
+                    }
+                }
+            }
+
+            ComposerCard {
+                title: Some("Nostr Publishing Options".to_string()),
+                NostrPublishOptionsBar {
+                    state: nostr_opts,
+                    caps: NostrOptionsCaps::LONGFORM,
+                    event_kind: 30023,
+                    preview_tags,
+                    disabled: *is_publishing.read(),
+                }
+            }
+
             PublishConfirmDialog {
                 open: show_publish_dialog,
                 title: title.read().clone(),
