@@ -2,10 +2,13 @@
 //! 24-word post-quantum BIP-39 Funds Recovery Phrase (triggered when an account
 //! accesses built-in wallets or upgrades from a legacy 12-word phrase).
 
+use crate::components::icons::{AlertTriangleIcon, RefreshIcon, SpinnerIcon};
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::onboarding::{self, FUNDS_KEY_MODAL_OPEN};
+use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use zeroize::Zeroize;
 
 #[component]
@@ -21,9 +24,15 @@ pub fn FundsKeyModal() -> Element {
 #[component]
 fn FundsKeyModalInner() -> Element {
     let open_sig = use_signal(|| true);
+    let toast = consume_toast();
     let existing_word_count = onboarding::funds_mnemonic_word_count();
     let is_legacy_12_upgrade = existing_word_count == Some(12);
-    let mut mode = use_signal(|| "generate"); // "generate" | "import"
+    let initial_prefs_unverified = !is_legacy_12_upgrade
+        && !matches!(
+            *crate::stores::user_prefs::USER_PREFS_STATE.peek(),
+            Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults
+        );
+    let mut mode = use_signal(move || if initial_prefs_unverified { "import" } else { "generate" }); // "generate" | "import"
     let mut generated_phrase = use_signal(|| {
         onboarding::generate_funds_mnemonic()
             .map(|m| m.0.clone())
@@ -31,16 +40,46 @@ fn FundsKeyModalInner() -> Element {
     });
     let mut import_input = use_signal(String::new);
     let mut backup_confirmed = use_signal(|| false);
+    let mut unverified_generate_override = use_signal(|| false);
+    let mut retrying_backup = use_signal(|| false);
     let mut rotate_mostro = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
     let mut copied = use_signal(|| false);
 
+    // Reactively close if a synced Funding Key finishes decrypting from `UserPrefsBlob`
+    // while a first-time setup modal is open (never overwrite an existing synced key).
+    use_effect(move || {
+        let ready = *onboarding::FUNDS_KEY_READY.read();
+        if !is_legacy_12_upgrade && ready {
+            if let Ok(mut g) = generated_phrase.try_write() {
+                g.zeroize();
+            }
+            if let Ok(mut imp) = import_input.try_write() {
+                imp.zeroize();
+            }
+            *FUNDS_KEY_MODAL_OPEN.write() = false;
+            toast.success(
+                "Existing Funding Key restored from your encrypted Nostr backup".to_string(),
+                ToastOptions::new(),
+            );
+        }
+    });
+
     // Zeroize mnemonic strings held in modal signals on unmount (`D12`).
     use_drop(move || {
-        generated_phrase.write().zeroize();
-        import_input.write().zeroize();
+        if let Ok(mut g) = generated_phrase.try_write() {
+            g.zeroize();
+        }
+        if let Ok(mut imp) = import_input.try_write() {
+            imp.zeroize();
+        }
     });
+
+    let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+    let prefs_checking = !is_legacy_12_upgrade
+        && matches!(prefs_state, Nip78LoadState::Pending | Nip78LoadState::Loading);
+    let prefs_failed = !is_legacy_12_upgrade && matches!(prefs_state, Nip78LoadState::Failed(_));
 
     #[cfg(feature = "mostro")]
     let has_mostro_blockers = {
@@ -71,6 +110,17 @@ fn FundsKeyModalInner() -> Element {
             return;
         }
         let phrase = ZeroizeString(if *mode.read() == "generate" {
+            let cur_prefs = crate::stores::user_prefs::USER_PREFS_STATE.peek().clone();
+            if !is_legacy_12_upgrade
+                && !matches!(cur_prefs, Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults)
+                && !*unverified_generate_override.read()
+            {
+                error.set(Some(
+                    "Wait for or retry your encrypted backup check, import your existing words, or confirm generating a new phrase."
+                        .to_string(),
+                ));
+                return;
+            }
             if !*backup_confirmed.read() {
                 error.set(Some(
                     "Please confirm you have written down your 24-word recovery phrase."
@@ -87,6 +137,21 @@ fn FundsKeyModalInner() -> Element {
         busy.set(true);
         error.set(None);
         spawn(async move {
+            // Re-check secure storage in case `UserPrefsBlob` restored an existing
+            // Funding Key in the same tick for a first-time setup modal.
+            if !is_legacy_12_upgrade
+                && matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_)))
+            {
+                if let Ok(mut g) = generated_phrase.try_write() {
+                    g.zeroize();
+                }
+                if let Ok(mut imp) = import_input.try_write() {
+                    imp.zeroize();
+                }
+                *FUNDS_KEY_MODAL_OPEN.write() = false;
+                busy.set(false);
+                return;
+            }
             let valid = match onboarding::validate_funds_mnemonic(&phrase) {
                 Ok(v) => v,
                 Err(e) => {
@@ -106,8 +171,12 @@ fn FundsKeyModalInner() -> Element {
                         log::warn!("FundsKeyModal: web vault flush failed: {e}");
                     }
                     let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
-                    generated_phrase.write().zeroize();
-                    import_input.write().zeroize();
+                    if let Ok(mut g) = generated_phrase.try_write() {
+                        g.zeroize();
+                    }
+                    if let Ok(mut imp) = import_input.try_write() {
+                        imp.zeroize();
+                    }
                     *FUNDS_KEY_MODAL_OPEN.write() = false;
                     busy.set(false);
                 }
@@ -141,6 +210,39 @@ fn FundsKeyModalInner() -> Element {
                     "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Cashu ecash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Cashu & Mostro)."
                 }
             }
+            if prefs_checking || *retrying_backup.read() {
+                div { class: "p-4 rounded-xl bg-muted/40 border border-border flex items-center gap-3 text-xs text-muted-foreground",
+                    SpinnerIcon { class: "w-4 h-4 animate-spin text-primary shrink-0".to_string() }
+                    span {
+                        "Checking your encrypted Nostr backup for an existing Funding Key so we don't create a duplicate..."
+                    }
+                }
+            } else if prefs_failed {
+                div { class: "p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2.5 text-xs",
+                    div { class: "flex items-start gap-2 text-amber-700 dark:text-amber-300",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "Could not verify your encrypted Nostr backup yet. Retry the check or import your existing 12/24 words before generating a new phrase."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold transition cursor-pointer",
+                        onclick: move |_| {
+                            retrying_backup.set(true);
+                            error.set(None);
+                            spawn(async move {
+                                crate::stores::user_prefs::migration::load_preferences().await;
+                                onboarding::init_for_active_account();
+                                retrying_backup.set(false);
+                            });
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { "Retry Backup Check" }
+                    }
+                }
+            }
+
             div { class: "flex gap-2 p-1 bg-muted rounded-lg",
                 button {
                     r#type: "button",
@@ -171,6 +273,19 @@ fn FundsKeyModalInner() -> Element {
             }
 
             if *mode.read() == "generate" {
+                if (prefs_checking || prefs_failed) && !*unverified_generate_override.read() {
+                    label { class: "flex items-start gap-2 p-3 rounded-lg bg-muted/40 border border-border text-xs text-foreground cursor-pointer",
+                        input {
+                            r#type: "checkbox",
+                            class: "mt-0.5 rounded border-border",
+                            checked: *unverified_generate_override.read(),
+                            onchange: move |evt| unverified_generate_override.set(evt.checked()),
+                        }
+                        span {
+                            "I'm sure this account doesn't already have a Funding Key on another device and want to generate a brand-new 24-word phrase."
+                        }
+                    }
+                } else {
                 div { class: "space-y-3",
                     div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-lg bg-accent/40 border border-border font-mono text-xs",
                         for (idx, word) in words.iter().enumerate() {
@@ -221,6 +336,7 @@ fn FundsKeyModalInner() -> Element {
                             "I have written down these 24 words safely. They recover my built-in wallets independently of my Nostr signer."
                         }
                     }
+                }
                 }
             } else {
                 div { class: "space-y-2",

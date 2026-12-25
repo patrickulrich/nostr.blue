@@ -28,8 +28,8 @@ async fn ensure_nest_audio_js() -> Result<(), String> {
     #[cfg(feature = "mobile_platform")]
     {
         let script = r#"
-            return (async () => {
-                if (typeof window.nestAudioManager !== 'undefined') return true;
+            try {
+                if (typeof window.nestAudioManager !== 'undefined') return { ok: true };
                 window.__nbScripts = window.__nbScripts || new Map();
                 let p = window.__nbScripts.get('/moq-nest.js');
                 if (!p) {
@@ -41,21 +41,30 @@ async fn ensure_nest_audio_js() -> Result<(), String> {
                         s.onerror = () => {
                             window.__nbScripts.delete('/moq-nest.js');
                             s.remove();
-                            reject(new Error('Failed to load /moq-nest.js'));
+                            reject(new Error('Failed to load /moq-nest.js from WebView assets'));
                         };
                         (document.head || document.documentElement).appendChild(s);
                     });
                     window.__nbScripts.set('/moq-nest.js', p);
                 }
                 await p;
-                return typeof window.nestAudioManager !== 'undefined';
-            })();
+                if (typeof window.nestAudioManager === 'undefined') {
+                    return { ok: false, error: 'moq-nest.js loaded but window.nestAudioManager is unavailable' };
+                }
+                return { ok: true };
+            } catch (e) {
+                return { ok: false, error: String((e && e.message) || e) };
+            }
         "#;
         let ready = document::eval(script)
             .await
-            .map_err(|e| format!("Failed to load moq-nest.js: {}", e))?;
-        if !ready.as_bool().unwrap_or(false) {
-            return Err("moq-nest.js loaded but window.nestAudioManager is unavailable".to_string());
+            .map_err(|e| format!("Failed to load moq-nest.js: {e:?}"))?;
+        if !ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let msg = ready
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("moq-nest.js loaded but window.nestAudioManager is unavailable");
+            return Err(msg.to_string());
         }
     }
     Ok(())

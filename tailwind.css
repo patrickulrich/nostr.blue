@@ -90,6 +90,10 @@
   bottom: calc(var(--safe-area-bottom) + var(--persistent-player-offset, 0px) + 1rem);
 }
 
+@utility bottom-verts-chrome {
+  bottom: var(--mobile-bottom-chrome-height, calc(3.5rem + var(--safe-area-bottom)));
+}
+
 /* Structural wrapper marker for `use_windowed_list` height sampling.
    Do NOT set `content-visibility: auto` or `contain: layout/paint` here:
    layout/paint containment turns every feed card into a containing block for

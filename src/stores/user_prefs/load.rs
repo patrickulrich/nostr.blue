@@ -21,7 +21,9 @@ use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
 /// How long the loader waits for the user's NIP-65 relays to join the pool.
-const RELAY_GATE: Duration = Duration::from_secs(5);
+/// Returns immediately once `USER_RELAYS_APPLIED` flips; 12 s avoids premature
+/// cold-start failures on mobile before outbox relays finish handshaking.
+const RELAY_GATE: Duration = Duration::from_secs(12);
 /// How long the fetch may run before it answers with what it has.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -97,7 +99,7 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     // Step 3: fetch via quorum-EOSE.
     let filter = nostr::filter::Filter::new()
         .author(pubkey)
-        .kind(Kind::from(30078))
+        .kind(Kind::ApplicationSpecificData)
         .identifier(slot.d_tag)
         .limit(1);
     let fetched = fetch_newest_with_quorum(&client, filter, FETCH_TIMEOUT).await;

@@ -176,8 +176,10 @@ window.nestAudioManager = window.nestAudioManager || {
             try {
                 // Vendored `@moq/net` (public/vendor/moq-net.esm.js, built by
                 // `npm run moq:build`) rather than a CDN import, so the page
-                // loads scripts from this origin only.
-                this._moqModule = await import('./vendor/moq-net.esm.js');
+                // loads scripts from this origin only. Root-absolute path works
+                // on both Web and Android WebView (no `<base href="/">`) from
+                // nested routes like `/nests/<naddr>`.
+                this._moqModule = await import('/vendor/moq-net.esm.js');
                 return this._moqModule;
             } catch (e) {
                 this._moqLoading = null;

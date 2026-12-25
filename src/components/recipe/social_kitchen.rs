@@ -17,6 +17,9 @@ use crate::stores::music_player::{self, MusicTrack};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::nostr_music;
 use crate::stores::recipe_store::{self, CachedRecipe};
+use crate::stores::video_store::{
+    set_verts_playlist_handoff, VertsPlaylistHandoff, VertsSessionSource,
+};
 use crate::utils::format::{format_npub_short, format_relative_time_or};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
@@ -25,6 +28,7 @@ use nostr::event::Event as NostrEvent;
 use nostr::nips::nip01::Coordinate;
 use nostrblue_protocol::recipes::cookbook_export::{
     extract_dinner_party_recipes, extract_potluck_slots, extract_rsvp_potluck_claim,
+    RECIPE_BITE_HASHTAGS,
 };
 use std::time::Duration;
 
@@ -966,6 +970,7 @@ pub fn DinnerPartyMenuSection(
 /// Horizontal short-form cooking video **Bites** shelf (`kind 22` / `34236`).
 #[component]
 pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
+    let nav = navigator();
     let mut bites = use_signal(Vec::<NostrEvent>::new);
     let mut loading = use_signal(|| true);
     let guard = use_stale_guard();
@@ -993,6 +998,29 @@ pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
         return rsx! {};
     }
 
+    let open_bites_at = move |initial_index: usize| {
+        let all_bites = bites.peek().clone();
+        if !all_bites.is_empty() {
+            let oldest = all_bites
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .map(|ts| ts.saturating_sub(1));
+            set_verts_playlist_handoff(VertsPlaylistHandoff {
+                source: VertsSessionSource::Hashtags {
+                    label: "Recipe Bites".to_string(),
+                    tags: RECIPE_BITE_HASHTAGS.iter().map(|t| (*t).to_string()).collect(),
+                },
+                events: all_bites,
+                initial_index,
+                has_more: true,
+                oldest_timestamp: oldest,
+                back_route: Some(Route::RecipesHome {}),
+            });
+        }
+        nav.push(Route::VideosVerts {});
+    };
+
     rsx! {
         section { class: "space-y-3",
             div { class: "flex items-center justify-between gap-2",
@@ -1001,10 +1029,11 @@ pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
                     "Recipe Bites"
                     span { class: "text-xs font-normal text-muted-foreground", "Short cooking clips" }
                 }
-                Link {
-                    to: Route::VideosVerts {},
-                    class: "text-xs font-medium text-primary hover:underline",
-                    "Watch Verts →"
+                button {
+                    r#type: "button",
+                    class: "text-xs font-medium text-primary hover:underline cursor-pointer",
+                    onclick: move |_| open_bites_at(0),
+                    "Watch Bites →"
                 }
             }
             if *loading.read() {
@@ -1015,7 +1044,7 @@ pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
                 }
             } else {
                 div { class: "flex gap-3 overflow-x-auto pb-2 scrollbar-none",
-                    for ev in items.iter() {
+                    for (idx, ev) in items.iter().enumerate() {
                         {
                             let title = ev
                                 .tags
@@ -1039,26 +1068,12 @@ pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
                                     None
                                 }
                             });
-                            let addr = ev
-                                .tags
-                                .identifier()
-                                .and_then(|d| {
-                                    nostr::nips::nip19::ToBech32::to_bech32(
-                                        &Coordinate::new(ev.kind, ev.pubkey).identifier(d),
-                                    )
-                                    .ok()
-                                })
-                                .unwrap_or_else(|| ev.id.to_hex());
-                            let target = if addr.starts_with("naddr1") {
-                                Route::AddressViewer { address: addr }
-                            } else {
-                                Route::VideoDetail { video_id: addr }
-                            };
                             rsx! {
-                                Link {
+                                button {
                                     key: "{ev.id}",
-                                    to: target,
-                                    class: "group relative w-36 h-56 shrink-0 rounded-2xl overflow-hidden border border-border/70 bg-muted hover:border-primary/50 transition",
+                                    r#type: "button",
+                                    class: "group relative w-36 h-56 shrink-0 rounded-2xl overflow-hidden border border-border/70 bg-muted hover:border-primary/50 transition text-left cursor-pointer",
+                                    onclick: move |_| open_bites_at(idx),
                                     if let Some(ref img) = thumb {
                                         img {
                                             src: "{img}",

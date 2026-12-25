@@ -707,6 +707,7 @@ pub struct OnboardingDiscovery {
     pub has_funds_key: bool,
     pub has_legacy_mostro_mnemonic: bool,
     pub has_cashu_wallet_event: bool,
+    pub has_scruple_tip_config: bool,
     pub follow_count: usize,
     pub has_nip65_relays: bool,
     pub has_dm_relays: bool,
@@ -716,11 +717,13 @@ pub struct OnboardingDiscovery {
     pub dm_relays_status: DiscoveryStatus,
     pub blossom_servers_status: DiscoveryStatus,
     pub contacts_status: DiscoveryStatus,
+    pub prefs_status: DiscoveryStatus,
+    pub funds_key_status: DiscoveryStatus,
 }
 
 impl OnboardingDiscovery {
     /// Discovery snapshot for a brand-new keypair generated in Step 1: all
-    /// remote replaceable lists are genuinely absent by construction.
+    /// remote replaceable lists and encrypted backups are genuinely absent by construction.
     pub fn for_new_signup() -> Self {
         Self {
             profile_status: DiscoveryStatus::ConfirmedAbsent,
@@ -728,22 +731,30 @@ impl OnboardingDiscovery {
             dm_relays_status: DiscoveryStatus::ConfirmedAbsent,
             blossom_servers_status: DiscoveryStatus::ConfirmedAbsent,
             contacts_status: DiscoveryStatus::ConfirmedAbsent,
+            prefs_status: DiscoveryStatus::ConfirmedAbsent,
+            funds_key_status: DiscoveryStatus::ConfirmedAbsent,
             ..Self::default()
         }
     }
 
+    /// True when the returning user already has an existing built-in wallet or
+    /// synced/local Funding Key.
+    pub fn has_existing_funds_or_wallet(&self) -> bool {
+        self.has_funds_key
+            || self.has_cashu_wallet_event
+            || self.has_scruple_tip_config
+            || self.has_legacy_mostro_mnemonic
+    }
+
     /// True when the returning user already has follows AND (when built-in
-    /// wallet features are enabled) either a unified Funds Key or an existing
-    /// Cashu/Mostro wallet (so Steps 3 & 4 can skip).
+    /// wallet features are enabled) either an existing Funding Key/wallet or an
+    /// unverified backup check (fail-closed: never push a duplicate generator).
     pub fn is_fully_set_up(&self) -> bool {
-        #[cfg(any(feature = "cashu", feature = "mostro"))]
+        #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
         {
-            self.follow_count > 0
-                && (self.has_funds_key
-                    || self.has_cashu_wallet_event
-                    || self.has_legacy_mostro_mnemonic)
+            self.follow_count > 0 && !self.funds_key_status.is_confirmed_absent()
         }
-        #[cfg(not(any(feature = "cashu", feature = "mostro")))]
+        #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple")))]
         {
             self.follow_count > 0
         }
@@ -760,11 +771,35 @@ impl OnboardingDiscovery {
     }
 }
 
-/// Step 2 silent discovery: waits boundedly for NIP-65 relays, queries
-/// DISCOVERY-only indexers for `0`/`10002`/`10050` (`AGENTS.md` #2), and checks
-/// `UserPrefsBlob`, `kind 3`, `kind 17375`, and `kind 10063` without ever
-/// overwriting unverified remote state (`D7`).
+/// Classify `funds_key_status` fail-closed from local/remote wallet presence,
+/// `UserPrefsBlob` settlement, and relay fetch outcome.
+pub(crate) fn classify_funds_key_status(
+    has_existing: bool,
+    prefs_status: DiscoveryStatus,
+    relay_fetch_ok: bool,
+    user_relays_applied: bool,
+) -> DiscoveryStatus {
+    if has_existing {
+        return DiscoveryStatus::Present;
+    }
+    let prefs_settled = matches!(
+        prefs_status,
+        DiscoveryStatus::Present | DiscoveryStatus::ConfirmedAbsent
+    );
+    if prefs_settled && relay_fetch_ok && user_relays_applied {
+        DiscoveryStatus::ConfirmedAbsent
+    } else {
+        DiscoveryStatus::FetchFailed
+    }
+}
+
+/// Step 2 silent discovery: waits boundedly for NIP-65 relays and
+/// `UserPrefsBlob` settlement (`MAIN_SLOT`), queries DISCOVERY-only indexers
+/// for `0`/`10002`/`10050` (`AGENTS.md` #2), and checks `kind 3`, `kind 17375`,
+/// `kind 10022`, and `kind 10063` without ever overwriting unverified remote state (`D7`).
 pub async fn discover_returning_user_state() -> OnboardingDiscovery {
+    use crate::stores::ui::sidebar_store::Nip78LoadState;
+
     let mut result = OnboardingDiscovery::default();
     let generation = auth_store::session_generation();
     let Some(pubkey_str) = auth_store::get_pubkey() else {
@@ -774,9 +809,10 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         return result;
     };
 
-    // Bounded wait for user's NIP-65 relays to apply before querying their lists.
+    // Bounded wait for user's NIP-65 relays to apply before querying their lists
+    // (returns immediately once `USER_RELAYS_APPLIED` flips).
     crate::stores::relay::wait_for_user_relays(
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         "onboarding::discover_returning_user_state",
     )
     .await;
@@ -784,17 +820,27 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         return result;
     }
 
-    // Wait briefly for UserPrefsBlob if it's currently loading.
-    let mut waited = 0u32;
-    while waited < 1500
-        && crate::stores::user_prefs::USER_PREFS_STATE.peek().is_loading()
-    {
-        crate::platform::timer::sleep_ms(100).await;
-        if !auth_store::session_current(generation) {
-            return result;
-        }
-        waited += 100;
+    // Wait for `UserPrefsBlob` (`kind 30078`, `d = "nostr.blue/prefs"`) to settle
+    // so any synced `funds_mnemonic` is restored before deciding whether Step 3
+    // should run (returns immediately on settlement; bounded for slow relays or
+    // Android NIP-55/NIP-46 decryption prompts).
+    crate::stores::user_prefs::migration::wait_for_slot(
+        crate::stores::user_prefs::MAIN_SLOT,
+        Duration::from_secs(15),
+        "onboarding::discover_returning_user_state",
+    )
+    .await;
+    if !auth_store::session_current(generation) {
+        return result;
     }
+
+    result.prefs_status = match &*crate::stores::user_prefs::USER_PREFS_STATE.peek() {
+        Nip78LoadState::Loaded => DiscoveryStatus::Present,
+        Nip78LoadState::LoadedDefaults => DiscoveryStatus::ConfirmedAbsent,
+        Nip78LoadState::Pending | Nip78LoadState::Loading | Nip78LoadState::Failed(_) => {
+            DiscoveryStatus::FetchFailed
+        }
+    };
 
     init_for_active_account();
     result.has_funds_key = *FUNDS_KEY_READY.peek() || load_funds_mnemonic().is_some();
@@ -840,6 +886,12 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             result.blossom_servers_status = DiscoveryStatus::FetchFailed;
         }
         result.contacts_status = DiscoveryStatus::FetchFailed;
+        result.funds_key_status = classify_funds_key_status(
+            result.has_existing_funds_or_wallet(),
+            result.prefs_status,
+            false,
+            false,
+        );
         return result;
     };
 
@@ -897,19 +949,21 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         return result;
     }
 
-    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375.
+    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375 / 10022.
     let blossom_kind = nostr::event::Kind::Custom(
         crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
     );
+    let scruple_tip_config_kind = nostr::event::Kind::Custom(10022);
     let combined_filter = nostr_sdk::prelude::Filter::new()
         .author(pk)
         .kinds([
             nostr::event::Kind::Metadata,
             nostr::event::Kind::ContactList,
             blossom_kind,
-            nostr::event::Kind::from(17375),
+            nostr::event::Kind::CashuWallet,
+            scruple_tip_config_kind,
         ])
-        .limit(12);
+        .limit(20);
     let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
     let relay_fetch_ok = match nostr_client::fetch_with_client(
         &client,
@@ -949,7 +1003,10 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             }
             result.has_cashu_wallet_event = events
                 .iter()
-                .any(|e| e.kind == nostr::event::Kind::from(17375));
+                .any(|e| e.kind == nostr::event::Kind::CashuWallet);
+            result.has_scruple_tip_config = events
+                .iter()
+                .any(|e| e.kind == scruple_tip_config_kind);
             true
         }
         Err(e) => {
@@ -957,6 +1014,27 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             false
         }
     };
+
+    // Re-check `UserPrefsBlob` + `FUNDS_KEY_READY` in case NIP-78 decryption
+    // settled while the relay list query above was in flight.
+    if matches!(result.prefs_status, DiscoveryStatus::FetchFailed | DiscoveryStatus::Unknown) {
+        result.prefs_status = match &*crate::stores::user_prefs::USER_PREFS_STATE.peek() {
+            Nip78LoadState::Loaded => DiscoveryStatus::Present,
+            Nip78LoadState::LoadedDefaults => DiscoveryStatus::ConfirmedAbsent,
+            Nip78LoadState::Pending | Nip78LoadState::Loading | Nip78LoadState::Failed(_) => {
+                DiscoveryStatus::FetchFailed
+            }
+        };
+    }
+    if !result.has_funds_key {
+        result.has_funds_key = *FUNDS_KEY_READY.peek() || load_funds_mnemonic().is_some();
+    }
+    result.funds_key_status = classify_funds_key_status(
+        result.has_existing_funds_or_wallet(),
+        result.prefs_status,
+        relay_fetch_ok,
+        user_relays_applied,
+    );
 
     // Only mark lists `ConfirmedAbsent` when authoritative sources answered cleanly.
     if !result.has_nip65_relays {
@@ -1066,5 +1144,42 @@ mod tests {
             let decoded: ConversionStage = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, stage);
         }
+    }
+
+    #[test]
+    fn funds_key_discovery_fails_closed_when_prefs_or_relays_unverified() {
+        let signup = OnboardingDiscovery::for_new_signup();
+        assert_eq!(signup.prefs_status, DiscoveryStatus::ConfirmedAbsent);
+        assert_eq!(signup.funds_key_status, DiscoveryStatus::ConfirmedAbsent);
+
+        // Unsettled or failed NIP-78 prefs must NEVER report ConfirmedAbsent.
+        assert_eq!(
+            classify_funds_key_status(false, DiscoveryStatus::FetchFailed, true, true),
+            DiscoveryStatus::FetchFailed
+        );
+        // Relays not applied yet must fail closed even if prefs loaded defaults.
+        assert_eq!(
+            classify_funds_key_status(false, DiscoveryStatus::ConfirmedAbsent, true, false),
+            DiscoveryStatus::FetchFailed
+        );
+        // Only when both prefs settled cleanly and user relays answered cleanly is it ConfirmedAbsent.
+        assert_eq!(
+            classify_funds_key_status(false, DiscoveryStatus::Present, true, true),
+            DiscoveryStatus::ConfirmedAbsent
+        );
+        assert_eq!(
+            classify_funds_key_status(false, DiscoveryStatus::ConfirmedAbsent, true, true),
+            DiscoveryStatus::ConfirmedAbsent
+        );
+        // Any existing wallet indicator (including Scruple kind 10022) marks Present.
+        assert_eq!(
+            classify_funds_key_status(true, DiscoveryStatus::FetchFailed, false, false),
+            DiscoveryStatus::Present
+        );
+        let with_scruple = OnboardingDiscovery {
+            has_scruple_tip_config: true,
+            ..OnboardingDiscovery::default()
+        };
+        assert!(with_scruple.has_existing_funds_or_wallet());
     }
 }

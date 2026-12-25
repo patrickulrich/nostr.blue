@@ -218,9 +218,43 @@ pub fn Welcome() -> Element {
     });
     let mut import_funds_input = use_signal(crate::utils::zeroize_string::ZeroizeString::default);
     let mut funds_backup_checked = use_signal(|| false);
+    let mut funds_unverified_override = use_signal(|| false);
+    let mut funds_backup_retrying = use_signal(|| false);
     let mut funds_copied = use_signal(|| false);
     let mut funds_busy = use_signal(|| false);
     let mut funds_error = use_signal(|| Option::<String>::None);
+
+    // Top-level reactive guard watching `FUNDS_KEY_READY` & `USER_PREFS_STATE`:
+    // if a returning user's synced Funding Key finishes decrypting while they are
+    // on Step 3, zeroize the unused generated phrase and keep the restored key.
+    use_effect(move || {
+        let on_funds_step = *step.read() == WelcomeStep::FundsKey;
+        let is_signup = *was_new_signup.read();
+        let key_ready = *onboarding::FUNDS_KEY_READY.read();
+        let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+        if !on_funds_step {
+            return;
+        }
+        if key_ready {
+            if let Ok(mut g) = generated_funds_phrase.try_write() {
+                *g = crate::utils::zeroize_string::ZeroizeString::default();
+            }
+            if let Ok(mut imp) = import_funds_input.try_write() {
+                *imp = crate::utils::zeroize_string::ZeroizeString::default();
+            }
+            funds_error.set(None);
+        } else if !is_signup
+            && !matches!(
+                prefs_state,
+                crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+                    | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+            )
+            && !*funds_unverified_override.peek()
+            && *funds_mode.peek() == "generate"
+        {
+            funds_mode.set("import");
+        }
+    });
 
     use_drop(move || {
         if let Ok(mut g) = generated_funds_phrase.try_write() {
@@ -293,13 +327,13 @@ pub fn Welcome() -> Element {
         let is_signup = *was_new_signup.peek();
         let stamp = discovery_guard.bump();
         spawn(async move {
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "welcome_accept_terms",
-                async move {
-                    let _ = onboarding::accept_app_terms_and_sync().await;
-                },
-            );
             if is_signup {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "welcome_accept_terms",
+                    async move {
+                        let _ = onboarding::accept_app_terms_and_sync().await;
+                    },
+                );
                 discovery.set(OnboardingDiscovery::for_new_signup());
                 step.set(WelcomeStep::FundsKey);
                 return;
@@ -308,15 +342,32 @@ pub fn Welcome() -> Element {
             if discovery_guard.is_stale(stamp) {
                 return;
             }
+            // Only publish terms to `kind 30078` when the returning user's synced
+            // blob didn't already carry them (avoids unsolicited NIP-55/NIP-46
+            // signing prompts on every returning login).
+            if onboarding::has_accepted_app_terms() {
+                onboarding::accept_app_terms_local(None);
+            } else {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "welcome_accept_terms",
+                    async move {
+                        let _ = onboarding::accept_app_terms_and_sync().await;
+                    },
+                );
+            }
             discovery.set(info.clone());
             if info.is_fully_set_up() {
                 step.set(WelcomeStep::WelcomeBack);
-            } else if cfg!(any(feature = "cashu", feature = "mostro"))
-                && !info.has_funds_key
-                && !info.has_cashu_wallet_event
-                && !info.has_legacy_mostro_mnemonic
+            } else if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple"))
+                && info.funds_key_status.is_confirmed_absent()
             {
                 step.set(WelcomeStep::FundsKey);
+            } else if info.funds_key_status == onboarding::DiscoveryStatus::FetchFailed
+                && (info.has_profile || info.has_nip65_relays || info.follow_count > 0)
+            {
+                // Fail closed: do not push a duplicate 24-word generator when
+                // encrypted backup verification timed out or failed.
+                step.set(WelcomeStep::WelcomeBack);
             } else if info.follow_count == 0 {
                 step.set(WelcomeStep::FollowPacks);
             } else {
@@ -478,7 +529,7 @@ pub fn Welcome() -> Element {
                             }
                             h2 { class: "text-lg font-bold", "Checking your Nostr relays & encrypted backups..." }
                             p { class: "text-sm text-muted-foreground",
-                                "We're checking for existing profile, relays, Blossom media servers, contacts, and wallet backups so we never overwrite anything."
+                                "We're checking for existing profile, relays, Blossom media servers, contacts, and your encrypted Funding Key backup (approve any signer decryption prompt if shown) so we never overwrite anything."
                             }
                         }
                     },
@@ -554,6 +605,55 @@ pub fn Welcome() -> Element {
                                             "Unverified".to_string()
                                         },
                                     }
+                                    if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple")) {
+                                        HealthTile {
+                                            title: "Funding Key Backup",
+                                            ready: *onboarding::FUNDS_KEY_READY.read()
+                                                || d.funds_key_status == onboarding::DiscoveryStatus::Present,
+                                            status: if *onboarding::FUNDS_KEY_READY.read() {
+                                                format!(
+                                                    "{}-word key synced",
+                                                    onboarding::funds_mnemonic_word_count().unwrap_or(24)
+                                                )
+                                            } else if d.funds_key_status == onboarding::DiscoveryStatus::Present {
+                                                "Existing wallet detected".to_string()
+                                            } else if d.funds_key_status.is_confirmed_absent() {
+                                                "Not configured yet".to_string()
+                                            } else {
+                                                "Encrypted backup not yet verified".to_string()
+                                            },
+                                        }
+                                    }
+                                }
+
+                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple"))
+                                    && !*onboarding::FUNDS_KEY_READY.read()
+                                    && d.funds_key_status == onboarding::DiscoveryStatus::FetchFailed
+                                {
+                                    div { class: "p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3",
+                                        div { class: "flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300",
+                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                            span {
+                                                "Your encrypted Nostr backup couldn't be verified yet. Retry syncing before creating a new Funding Key so you don't end up with a duplicate."
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: *funds_backup_retrying.read(),
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 transition cursor-pointer shrink-0",
+                                            onclick: move |_| {
+                                                funds_backup_retrying.set(true);
+                                                spawn(async move {
+                                                    crate::stores::user_prefs::migration::load_preferences().await;
+                                                    let refreshed = onboarding::discover_returning_user_state().await;
+                                                    discovery.set(refreshed);
+                                                    funds_backup_retrying.set(false);
+                                                });
+                                            },
+                                            RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                            if *funds_backup_retrying.read() { "Checking..." } else { "Retry Backup Sync" }
+                                        }
+                                    }
                                 }
 
                                 if missing_health {
@@ -618,6 +718,20 @@ pub fn Welcome() -> Element {
                         // Strictly tied to selected rails (never forces a dead BIP-39 phrase on playstore/non-cashu builds)
                         let needs_funding_key =
                             payments_on && any_rail_requires_funding_key(&selected_rails_snap);
+                        let funds_key_already_ready = *onboarding::FUNDS_KEY_READY.read();
+                        let existing_word_count = if funds_key_already_ready {
+                            onboarding::funds_mnemonic_word_count().unwrap_or(24)
+                        } else {
+                            24
+                        };
+                        let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                        let returning_prefs_unverified = !*was_new_signup.read()
+                            && !funds_key_already_ready
+                            && !matches!(
+                                prefs_state,
+                                crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+                                    | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+                            );
                         let nwc_connected = crate::stores::nwc_store::is_connected();
                         let toggle_welcome_rail = move |rail: &'static str| {
                             let mut sig = welcome_selected_rails;
@@ -842,92 +956,146 @@ pub fn Welcome() -> Element {
                                 }
 
                                 if needs_funding_key {
-                                    div { class: "flex gap-2 p-1 rounded-lg bg-muted",
-                                        button {
-                                            r#type: "button",
-                                            class: if *funds_mode.read() == "generate" {
-                                                "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
-                                            } else {
-                                                "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
-                                            },
-                                            onclick: move |_| {
-                                                funds_mode.set("generate");
-                                                funds_error.set(None);
-                                            },
-                                            "Generate New 24 Words"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: if *funds_mode.read() == "import" {
-                                                "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
-                                            } else {
-                                                "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
-                                            },
-                                            onclick: move |_| {
-                                                funds_mode.set("import");
-                                                funds_error.set(None);
-                                            },
-                                            "Import 12 / 24 Words"
-                                        }
-                                    }
-
-                                    if *funds_mode.read() == "generate" {
-                                        div { class: "space-y-3",
-                                            div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
-                                                for (idx, word) in words.iter().enumerate() {
-                                                    div {
-                                                        key: "{idx}",
-                                                        class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
-                                                        span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
-                                                        span { class: "font-semibold", "{word}" }
-                                                    }
+                                    if funds_key_already_ready {
+                                        div { class: "p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-2.5 text-xs text-emerald-700 dark:text-emerald-300",
+                                            CheckCircleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                            div { class: "space-y-0.5",
+                                                p { class: "font-semibold",
+                                                    "Existing {existing_word_count}-word Funding Key synced from your account"
                                                 }
-                                            }
-                                            div { class: "flex items-center gap-2",
-                                                button {
-                                                    r#type: "button",
-                                                    class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
-                                                    onclick: move |_| {
-                                                        let p = generated_funds_phrase.read().clone();
-                                                        spawn(async move {
-                                                            if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
-                                                                funds_copied.set(true);
-                                                                crate::platform::timer::sleep_ms(2000).await;
-                                                                funds_copied.set(false);
-                                                            }
-                                                        });
-                                                    },
-                                                    if *funds_copied.read() { "Copied!" } else { "Copy 24 Words" }
+                                                p { class: "text-emerald-700/85 dark:text-emerald-300/85",
+                                                    "Your existing recovery phrase was found and preserved — no new phrase needs to be generated."
                                                 }
-                                                button {
-                                                    r#type: "button",
-                                                    class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
-                                                    onclick: move |_| {
-                                                        if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
-                                                            generated_funds_phrase.set(fresh);
-                                                            funds_backup_checked.set(false);
-                                                        }
-                                                    },
-                                                    "Regenerate"
-                                                }
-                                            }
-                                            label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
-                                                input {
-                                                    r#type: "checkbox",
-                                                    "data-testid": "welcome-funds-confirm-checkbox",
-                                                    class: "mt-0.5 rounded border-border",
-                                                    checked: *funds_backup_checked.read(),
-                                                    onchange: move |evt| funds_backup_checked.set(evt.checked()),
-                                                }
-                                                span { "I have safely backed up my 24-word Funds Recovery Phrase." }
                                             }
                                         }
                                     } else {
-                                        textarea {
-                                            class: "w-full h-24 p-3 text-xs font-mono rounded-lg border border-border bg-background resize-none",
-                                            placeholder: "Enter your existing 12 or 24 BIP-39 words separated by spaces...",
-                                            value: "{import_funds_input}",
-                                            oninput: move |evt| import_funds_input.set(crate::utils::zeroize_string::ZeroizeString(evt.value())),
+                                        if returning_prefs_unverified {
+                                            div { class: "p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
+                                                div { class: "flex items-start gap-2 text-amber-700 dark:text-amber-300",
+                                                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                    span {
+                                                        "Your encrypted Nostr backup hasn't been verified yet. Check for an existing backup or import your 12/24 words before generating a new phrase."
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *funds_backup_retrying.read(),
+                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        funds_backup_retrying.set(true);
+                                                        funds_error.set(None);
+                                                        spawn(async move {
+                                                            crate::stores::user_prefs::migration::load_preferences().await;
+                                                            onboarding::init_for_active_account();
+                                                            funds_backup_retrying.set(false);
+                                                        });
+                                                    },
+                                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    if *funds_backup_retrying.read() { "Checking..." } else { "Check Encrypted Backup" }
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex gap-2 p-1 rounded-lg bg-muted",
+                                            button {
+                                                r#type: "button",
+                                                class: if *funds_mode.read() == "generate" {
+                                                    "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
+                                                } else {
+                                                    "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
+                                                },
+                                                onclick: move |_| {
+                                                    funds_mode.set("generate");
+                                                    funds_error.set(None);
+                                                },
+                                                "Generate New 24 Words"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: if *funds_mode.read() == "import" {
+                                                    "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
+                                                } else {
+                                                    "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
+                                                },
+                                                onclick: move |_| {
+                                                    funds_mode.set("import");
+                                                    funds_error.set(None);
+                                                },
+                                                "Import 12 / 24 Words"
+                                            }
+                                        }
+
+                                        if *funds_mode.read() == "generate" {
+                                            if returning_prefs_unverified && !*funds_unverified_override.read() {
+                                                label { class: "flex items-start gap-2 p-3 rounded-xl bg-muted/40 border border-border text-xs text-foreground cursor-pointer",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        class: "mt-0.5 rounded border-border",
+                                                        checked: *funds_unverified_override.read(),
+                                                        onchange: move |evt| funds_unverified_override.set(evt.checked()),
+                                                    }
+                                                    span {
+                                                        "I'm sure I don't have an existing Funding Key on another device and want to generate a brand-new 24-word phrase."
+                                                    }
+                                                }
+                                            } else {
+                                                div { class: "space-y-3",
+                                                    div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
+                                                        for (idx, word) in words.iter().enumerate() {
+                                                            div {
+                                                                key: "{idx}",
+                                                                class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
+                                                                span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
+                                                                span { class: "font-semibold", "{word}" }
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "flex items-center gap-2",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let p = generated_funds_phrase.read().clone();
+                                                                spawn(async move {
+                                                                    if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
+                                                                        funds_copied.set(true);
+                                                                        crate::platform::timer::sleep_ms(2000).await;
+                                                                        funds_copied.set(false);
+                                                                    }
+                                                                });
+                                                            },
+                                                            if *funds_copied.read() { "Copied!" } else { "Copy 24 Words" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
+                                                            onclick: move |_| {
+                                                                if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
+                                                                    generated_funds_phrase.set(fresh);
+                                                                    funds_backup_checked.set(false);
+                                                                }
+                                                            },
+                                                            "Regenerate"
+                                                        }
+                                                    }
+                                                    label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                        input {
+                                                            r#type: "checkbox",
+                                                            "data-testid": "welcome-funds-confirm-checkbox",
+                                                            class: "mt-0.5 rounded border-border",
+                                                            checked: *funds_backup_checked.read(),
+                                                            onchange: move |evt| funds_backup_checked.set(evt.checked()),
+                                                        }
+                                                        span { "I have safely backed up my 24-word Funds Recovery Phrase." }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            textarea {
+                                                class: "w-full h-24 p-3 text-xs font-mono rounded-lg border border-border bg-background resize-none",
+                                                placeholder: "Enter your existing 12 or 24 BIP-39 words separated by spaces...",
+                                                value: "{import_funds_input}",
+                                                oninput: move |evt| import_funds_input.set(crate::utils::zeroize_string::ZeroizeString(evt.value())),
+                                            }
                                         }
                                     }
                                 } else {
@@ -970,9 +1138,17 @@ pub fn Welcome() -> Element {
                                         onclick: move |_| {
                                             let rails_to_save = welcome_selected_rails.read().clone();
                                             let pay_on = *welcome_payments_enabled.read();
-                                            let must_save_key = needs_funding_key;
+                                            let already_ready = *onboarding::FUNDS_KEY_READY.peek();
+                                            let must_save_key = needs_funding_key && !already_ready;
                                             let phrase = if must_save_key {
                                                 if *funds_mode.read() == "generate" {
+                                                    if returning_prefs_unverified && !*funds_unverified_override.read() {
+                                                        funds_error.set(Some(
+                                                            "Check your encrypted backup, import your existing words, or confirm generating a new phrase."
+                                                                .to_string(),
+                                                        ));
+                                                        return;
+                                                    }
                                                     if !*funds_backup_checked.read() {
                                                         funds_error.set(Some("Please confirm you backed up your 24 words.".to_string()));
                                                         return;
@@ -988,13 +1164,20 @@ pub fn Welcome() -> Element {
                                             funds_error.set(None);
                                             spawn(async move {
                                                 if let Some(phrase) = phrase {
-                                                    if let Err(e) = onboarding::store_funds_mnemonic(&phrase) {
-                                                        funds_error.set(Some(e));
-                                                        funds_busy.set(false);
-                                                        return;
+                                                    // Guard against a concurrent `UserPrefsBlob` restore landing
+                                                    // in the same tick before overwriting local secure storage.
+                                                    if !matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_))) {
+                                                        if let Err(e) = onboarding::store_funds_mnemonic(&phrase) {
+                                                            funds_error.set(Some(e));
+                                                            funds_busy.set(false);
+                                                            return;
+                                                        }
+                                                        let target_schema = onboarding::schema_version_for_phrase(&phrase);
+                                                        onboarding::set_funds_schema_version(target_schema);
+                                                        if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+                                                            log::warn!("Welcome Step 3: web vault flush failed: {e}");
+                                                        }
                                                     }
-                                                    let target_schema = onboarding::schema_version_for_phrase(&phrase);
-                                                    onboarding::set_funds_schema_version(target_schema);
                                                     generated_funds_phrase.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                     import_funds_input.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                 }

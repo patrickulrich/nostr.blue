@@ -50,7 +50,8 @@ pub fn MostroUrgentTradeBanner() -> Element {
     let target_order_id = trade.order_id.clone();
 
     rsx! {
-        div { class: "border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 flex items-center justify-between gap-3 text-xs",
+        div { class: "border-b border-amber-500/30 bg-background/95 shadow-sm lg:shadow-none backdrop-blur-md text-xs",
+            div { class: "bg-amber-500/10 px-4 py-2 flex items-center justify-between gap-3",
             div { class: "flex items-center gap-2 min-w-0",
                 AlertTriangleIcon { class: "w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
                 span { class: "font-semibold text-amber-800 dark:text-amber-300 shrink-0",
@@ -86,6 +87,7 @@ pub fn MostroUrgentTradeBanner() -> Element {
                     },
                     XIcon { class: "w-3.5 h-3.5".to_string() }
                 }
+            }
             }
         }
     }

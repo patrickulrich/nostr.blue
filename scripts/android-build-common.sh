@@ -1046,6 +1046,32 @@ if [ -d "$ANDROID_FLAVOR_RES_SRC" ]; then
 fi
 
 echo ""
+echo "--- Step 4b: Copy runtime WebView JS/media assets from public/ ---"
+ANDROID_ASSETS_OUT="$DX_ANDROID/app/src/main/assets"
+mkdir -p "$ANDROID_ASSETS_OUT/vendor"
+for rel_file in \
+    "moq-nest.js" \
+    "voice-recorder.js" \
+    "vendor/moq-net.esm.js" \
+    "vendor/hls.min.js" \
+    "vendor/mermaid.min.js"; do
+    src_file="$PROJECT_ROOT/public/$rel_file"
+    if [ -f "$src_file" ]; then
+        mkdir -p "$ANDROID_ASSETS_OUT/$(dirname "$rel_file")"
+        cp "$src_file" "$ANDROID_ASSETS_OUT/$rel_file"
+    else
+        echo "ERROR: Missing runtime WebView asset $src_file (run 'npm run build:assets' first)" >&2
+        exit 1
+    fi
+done
+for rel_dir in "vendor/map" "pieces/chess" "docs"; do
+    if [ -d "$PROJECT_ROOT/public/$rel_dir" ]; then
+        copy_overlay_dir "$PROJECT_ROOT/public/$rel_dir" "$ANDROID_ASSETS_OUT/$rel_dir"
+    fi
+done
+echo "Copied runtime WebView assets (moq-nest, voice-recorder, hls, mermaid, map, chess, docs) to Android assets"
+
+echo ""
 echo "--- Step 4c: Copy Android Kotlin sources ---"
 rm -f \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/CloudAuthBridge.kt" \
@@ -1075,7 +1101,12 @@ require_files \
     "$DX_ANDROID/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png" "generated launcher foreground asset (mdpi)" \
     "$DX_ANDROID/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png" "generated launcher foreground asset (xhdpi)" \
     "$DX_ANDROID/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png" "generated launcher foreground asset (xxhdpi)" \
-    "$DX_ANDROID/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png" "generated launcher foreground asset (xxxhdpi)"
+    "$DX_ANDROID/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png" "generated launcher foreground asset (xxxhdpi)" \
+    "$DX_ANDROID/app/src/main/assets/moq-nest.js" "bundled Nests MoQ audio runtime" \
+    "$DX_ANDROID/app/src/main/assets/vendor/moq-net.esm.js" "bundled @moq/net ESM module" \
+    "$DX_ANDROID/app/src/main/assets/voice-recorder.js" "bundled voice recorder runtime" \
+    "$DX_ANDROID/app/src/main/assets/vendor/hls.min.js" "bundled HLS.js runtime" \
+    "$DX_ANDROID/app/src/main/assets/vendor/map/engine.js" "bundled map engine runtime"
 
 echo ""
 echo "--- Step 5: Run Gradle packaging ---"

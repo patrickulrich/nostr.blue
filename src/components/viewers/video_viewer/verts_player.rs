@@ -671,6 +671,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             | VertsSessionSource::HubShelf { .. }
             | VertsSessionSource::Relay { .. }
             | VertsSessionSource::Hashtag { .. }
+            | VertsSessionSource::Hashtags { .. }
     );
     let favorite_relays = crate::stores::relay::nip65::FAVORITE_RELAYS.read().clone();
     let circles: Vec<crate::hooks::UserList> = people_lists
@@ -799,8 +800,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
 
     rsx! {
         div {
-            class: "fixed inset-0 z-40 bg-black text-white flex overflow-hidden select-none outline-none",
-            style: "height: 100dvh;",
+            class: "fixed inset-x-0 top-0 bottom-verts-chrome sm:bottom-[var(--persistent-player-offset,0px)] z-40 bg-black text-white flex overflow-hidden select-none outline-none",
             tabindex: "0",
             onkeydown: move |e: KeyboardEvent| {
                 if *show_comment_composer.peek() || *show_save_list_modal.peek() {
@@ -1193,8 +1193,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         }
                     }
                 } else {
-                    // Centered 9:16 theatre container on desktop (`lg+`), full-bleed on mobile
-                    div { class: "relative w-full h-full lg:h-[calc(100dvh-2rem)] lg:max-w-[calc((100dvh-2rem)*9/16)] lg:rounded-2xl overflow-hidden bg-black shadow-2xl",
+                    // Centered 9:16 theatre container on desktop (`lg+`), full-bleed above bottom chrome on mobile
+                    div { class: "relative w-full h-full lg:h-[calc(100%-2rem)] lg:aspect-[9/16] lg:w-auto lg:max-w-full lg:rounded-2xl overflow-hidden bg-black shadow-2xl",
                         for (rel_offset, _slot_idx, slot_ev) in visible_slots.into_iter() {
                             {
                                 let is_cur = rel_offset == 0;
@@ -1357,9 +1357,9 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         if let (Some(ev), Some(parsed)) = (&active_event, &active_parsed) {
                             div {
                                 class: if *peek_mode.read() {
-                                    "absolute inset-x-0 bottom-0 z-20 px-4 pb-6 pt-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent opacity-0 pointer-events-none transition-opacity duration-200"
+                                    "absolute inset-x-0 bottom-0 z-20 px-4 pb-8 sm:pb-6 pt-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent opacity-0 pointer-events-none transition-opacity duration-200"
                                 } else {
-                                    "absolute inset-x-0 bottom-0 z-20 px-4 pb-6 pt-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent opacity-100 transition-opacity duration-200 pointer-events-none"
+                                    "absolute inset-x-0 bottom-0 z-20 px-4 pb-8 sm:pb-6 pt-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent opacity-100 transition-opacity duration-200 pointer-events-none"
                                 },
                                 div { class: "flex items-end justify-between gap-3",
                                     // Bottom-left creator & description
@@ -1618,7 +1618,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                 let _ev_ref = ev;
                                 rsx! {
                                     div {
-                                        class: "absolute inset-x-0 bottom-0 z-30 px-2 pb-1 pt-3 group/scrub cursor-pointer",
+                                        class: "absolute inset-x-0 bottom-0 z-30 px-2 pb-1.5 pt-3 group/scrub cursor-pointer",
                                         onclick: move |e| e.stop_propagation(),
                                         input {
                                             r#type: "range",

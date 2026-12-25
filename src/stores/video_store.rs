@@ -53,6 +53,10 @@ pub enum VertsSessionSource {
     Hashtag {
         tag: String,
     },
+    Hashtags {
+        label: String,
+        tags: Vec<String>,
+    },
     Author {
         pubkey: String,
         display_name: String,
@@ -75,6 +79,7 @@ impl VertsSessionSource {
             Self::VideoList { title, .. } => title.clone(),
             Self::Relay { label, .. } => label.clone(),
             Self::Hashtag { tag } => format!("#{tag}"),
+            Self::Hashtags { label, .. } => label.clone(),
             Self::Author { display_name, .. } => display_name.clone(),
             Self::HubShelf { label, .. } => label.clone(),
             Self::SingleVideo { .. } => "Short".to_string(),

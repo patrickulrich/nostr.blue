@@ -801,16 +801,11 @@ pub async fn publish_plated_note(
 /// Fetch short-form cooking video **Bites** (`kind 22` / `34236`) tagged with recipe hashtags.
 pub async fn fetch_recipe_bites(limit: usize) -> StdResult<Vec<NostrEvent>, String> {
     use nostrblue_protocol::recipes::cookbook_export::{is_recipe_bite_event, RECIPE_BITE_HASHTAGS};
-    let mut filters = Vec::new();
-    for tag in RECIPE_BITE_HASHTAGS.iter().take(4) {
-        filters.push(
-            Filter::new()
-                .kinds([Kind::Custom(22), Kind::Custom(34236)])
-                .hashtag(*tag)
-                .limit(limit),
-        );
-    }
-    let mut events = fetch_with_multiple_filters(filters, Duration::from_secs(6)).await?;
+    let filter = Filter::new()
+        .kinds([Kind::Custom(22), Kind::Custom(34236)])
+        .hashtags(RECIPE_BITE_HASHTAGS.iter().copied())
+        .limit(limit.saturating_mul(2).max(limit));
+    let mut events = fetch_with_multiple_filters(vec![filter], Duration::from_secs(6)).await?;
     events.retain(is_recipe_bite_event);
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     events.truncate(limit);

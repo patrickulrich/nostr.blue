@@ -241,7 +241,6 @@ impl Drop for SettleOnExit {
 
 /// Wait until a slot's load for this session has settled — it is neither
 /// pending nor loading — or `timeout` elapses. Returns whether it settled.
-#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub async fn wait_for_slot(slot: BlobSlot, timeout: Duration, context: &str) -> bool {
     wait_for_gate(
         move || !matches!(*slot.load_state.peek(), Nip78LoadState::Pending | Nip78LoadState::Loading),

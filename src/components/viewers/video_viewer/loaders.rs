@@ -103,6 +103,7 @@ async fn fetch_single_window(
             | VertsSessionSource::HubShelf { .. }
             | VertsSessionSource::Relay { .. }
             | VertsSessionSource::Hashtag { .. }
+            | VertsSessionSource::Hashtags { .. }
     );
     let apply_wot = is_open && wot_only && wot_store::is_wot_active();
 
@@ -266,6 +267,35 @@ async fn fetch_single_window(
             let mut filter = Filter::new()
                 .kinds(vertical_kinds())
                 .custom_tag(SingleLetterTag::LOWERCASE_T, norm)
+                .limit(VERTS_WINDOW_LIMIT);
+            if let Some(u) = until {
+                filter = filter.until(Timestamp::from(u));
+            }
+            let pool_fut =
+                nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(10));
+            let spec_fut = fetch_specialty_video_events(filter, Duration::from_secs(6));
+            let (pool_res, spec_evs) = futures::join!(pool_fut, spec_fut);
+            let mut raw = pool_res.unwrap_or_default();
+            raw.extend(spec_evs);
+            let raw_timestamps: Vec<u64> = raw.iter().map(|e| e.created_at.as_secs()).collect();
+            let kept = filter_verts_events(raw, apply_wot);
+            VertsLoadResult::Ready(VertsWindow {
+                events: kept,
+                raw_timestamps,
+            })
+        }
+        VertsSessionSource::Hashtags { tags, .. } => {
+            let norm_tags: Vec<String> = tags
+                .iter()
+                .map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if norm_tags.is_empty() {
+                return VertsLoadResult::Empty("No matching shorts found.".to_string());
+            }
+            let mut filter = Filter::new()
+                .kinds(vertical_kinds())
+                .hashtags(norm_tags)
                 .limit(VERTS_WINDOW_LIMIT);
             if let Some(u) = until {
                 filter = filter.until(Timestamp::from(u));

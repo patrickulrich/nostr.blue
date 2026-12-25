@@ -44,8 +44,8 @@ pub fn RelayAuthBanner() -> Element {
         div {
             role: "status",
             aria_live: "polite",
-            class: "sticky top-0 z-40 border-b border-amber-500/40 bg-amber-500/10 backdrop-blur-sm px-4 py-2.5 text-sm",
-            div { class: "flex flex-wrap items-center justify-between gap-2",
+            class: "lg:sticky lg:top-0 z-40 border-b border-amber-500/40 bg-background/95 shadow-md lg:shadow-none backdrop-blur-md text-sm",
+            div { class: "bg-amber-500/12 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2",
                 div { class: "min-w-0 flex-1",
                     p { class: "font-medium text-foreground truncate",
                         "Relay requests authentication (NIP-42)"

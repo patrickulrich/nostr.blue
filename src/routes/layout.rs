@@ -207,6 +207,11 @@ pub fn Layout() -> Element {
     } else {
         "0px"
     };
+    let mobile_bottom_chrome = if music_bar_active {
+        "calc(3.5rem + 76px + var(--safe-area-bottom))"
+    } else {
+        "calc(3.5rem + var(--safe-area-bottom))"
+    };
     let active_locale = *crate::stores::ui::i18n::ACTIVE_LOCALE.read();
     use_effect(use_reactive(&active_locale, move |loc| {
         crate::stores::ui::i18n::apply_document_direction(loc);
@@ -219,7 +224,7 @@ pub fn Layout() -> Element {
             dir: "{active_locale.text_dir()}",
             class: "min-h-dynamic-screen bg-background transition-colors",
             style: format!(
-                "--persistent-player-offset: {player_offset}; --mobile-nav-bottom-offset: {player_offset}; --mobile-shell-header-height: calc(var(--safe-area-top) + 52px);"
+                "--persistent-player-offset: {player_offset}; --mobile-nav-bottom-offset: {player_offset}; --mobile-bottom-chrome-height: {mobile_bottom_chrome}; --mobile-shell-header-height: calc(var(--safe-area-top) + 52px);"
             ),
             onkeydown: move |e: KeyboardEvent| {
                 if e.key() == Key::Escape {
@@ -355,8 +360,11 @@ pub fn Layout() -> Element {
                             }
                         }
                     }
-                    div { class: "shrink-0",
-                        crate::components::OfflineBanner {}
+                    crate::components::OfflineBanner {}
+                    // Dock mobile/tablet warnings right below the 52px safe-area header
+                    // so they never collide with the Android status bar / camera cutout
+                    // or create a double safe-top gap above custom mobile headers.
+                    div { class: "fixed inset-x-0 sm:start-[72px] top-[var(--mobile-shell-header-height)] z-[42] lg:static lg:inset-auto lg:start-auto lg:top-auto lg:z-auto shrink-0 flex flex-col",
                         crate::components::RelayAuthBanner {}
                         {
                             #[cfg(feature = "mostro")]

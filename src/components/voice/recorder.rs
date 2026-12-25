@@ -117,8 +117,8 @@ async fn ensure_voice_recorder_js() -> Result<(), String> {
     #[cfg(not(feature = "web"))]
     {
         let script = r#"
-            return (async () => {
-                if (typeof window.voiceRecorderManager !== 'undefined') return true;
+            try {
+                if (typeof window.voiceRecorderManager !== 'undefined') return { ok: true };
                 window.__nbScripts = window.__nbScripts || new Map();
                 let p = window.__nbScripts.get('/voice-recorder.js');
                 if (!p) {
@@ -130,25 +130,32 @@ async fn ensure_voice_recorder_js() -> Result<(), String> {
                         s.onerror = () => {
                             window.__nbScripts.delete('/voice-recorder.js');
                             s.remove();
-                            reject(new Error('Failed to load /voice-recorder.js'));
+                            reject(new Error('Failed to load /voice-recorder.js from WebView assets'));
                         };
                         (document.head || document.documentElement).appendChild(s);
                     });
                     window.__nbScripts.set('/voice-recorder.js', p);
                 }
                 await p;
-                return typeof window.voiceRecorderManager !== 'undefined';
-            })();
+                if (typeof window.voiceRecorderManager === 'undefined') {
+                    return { ok: false, error: 'voice-recorder.js loaded but window.voiceRecorderManager is unavailable' };
+                }
+                return { ok: true };
+            } catch (e) {
+                return { ok: false, error: String((e && e.message) || e) };
+            }
         "#;
         let ready = document::eval(script)
             .await
-            .map_err(|e| format!("Failed to load voice recorder runtime: {e:?}"))?
-            .as_bool()
-            .unwrap_or(false);
-        if ready {
+            .map_err(|e| format!("Failed to load voice recorder runtime: {e:?}"))?;
+        if ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             Ok(())
         } else {
-            Err("Voice recorder runtime failed to initialize".to_string())
+            let msg = ready
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Voice recorder runtime failed to initialize");
+            Err(msg.to_string())
         }
     }
 }

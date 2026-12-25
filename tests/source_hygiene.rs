@@ -1166,7 +1166,6 @@ const RAW_OVERLAY_SANCTIONED: &[&str] = &[
     "components/media/lightbox.rs",
     "components/music/player/player_expanded.rs",
     "components/stories/viewer.rs",
-    "components/viewers/video_viewer/verts_player.rs",
 ];
 
 fn raw_fixed_inset_overlays(root: &Path) -> Vec<Violation> {
