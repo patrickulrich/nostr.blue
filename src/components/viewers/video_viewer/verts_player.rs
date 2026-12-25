@@ -52,7 +52,7 @@ use crate::utils::list_encryption::get_all_list_members;
 use crate::utils::nips::nip19_urls::{profile_route_id, video_route_id};
 use crate::utils::pagination::{is_likely_future, is_likely_future_secs, safe_cursor_from_timestamps};
 use crate::utils::video_kinds::{
-    dedupe_video_events, format_video_duration, is_vertical_video, parse_video_event,
+    dedupe_video_events, format_video_duration, is_vertical_video, parse_video_event, ParsedVideo,
     PlaybackPreference, PointerScrollPager, VideoCreditTarget,
 };
 use crate::utils::FeedItem;
@@ -69,6 +69,24 @@ const DOUBLE_TAP_WINDOW_MS: u64 = 260;
 enum SidePanelTab {
     Comments,
     Details,
+}
+
+/// Precomputed per-slot view model so `div { key: "slot-{slot.slot_id_hex}", ... }`
+/// sits directly as the root element of `for slot in rendered_slots` (preserving
+/// Dioxus keyed diffing instead of wrapping it in a `{ ... rsx! { ... } }` block,
+/// which loses `TemplateBody::implicit_key()` and unmounts/remounts every slide).
+struct VertsSlotRender {
+    is_cur: bool,
+    slot_id_hex: String,
+    cw_id: String,
+    slot_dom_id: String,
+    slot_ident: String,
+    slot_parsed: ParsedVideo,
+    cw_reason: Option<Option<String>>,
+    cw_locked: bool,
+    slot_active: bool,
+    preload_mode: VideoPreloadMode,
+    translate_style: String,
 }
 
 #[derive(Props, Clone, PartialEq)]
@@ -465,6 +483,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         let idx = *current_index.peek();
         let len = events.peek().len();
         if idx + 1 < len {
+            warm_next_ready.set(false);
             current_index.set(idx + 1);
         } else if *has_more.peek() {
             trigger_load_more();
@@ -475,6 +494,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         show_still_watching.set(false);
         let idx = *current_index.peek();
         if idx > 0 {
+            warm_next_ready.set(false);
             current_index.set(idx - 1);
         }
     };
@@ -533,42 +553,41 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         });
     }));
 
-    let mut trigger_like = {
-        let ev_opt = active_event.clone();
-        move || {
-            let Some(ev) = ev_opt.clone() else { return };
-            if !*nostr_client::HAS_SIGNER.peek() || *liking.peek() {
-                if !*nostr_client::HAS_SIGNER.peek() {
-                    toast.info("Sign in to like shorts".to_string(), ToastOptions::new());
-                }
-                return;
+    let mut trigger_like = move || {
+        let Some(ev) = events.peek().get(*current_index.peek()).cloned() else {
+            return;
+        };
+        if !*nostr_client::HAS_SIGNER.peek() || *liking.peek() {
+            if !*nostr_client::HAS_SIGNER.peek() {
+                toast.info("Sign in to like shorts".to_string(), ToastOptions::new());
             }
-            if interaction.peek().user_liked {
-                return;
-            }
-            liking.set(true);
-            let token = interaction_guard.current();
-            interaction.with_mut(|s| {
-                s.user_liked = true;
-                s.likes = s.likes.saturating_add(1);
-            });
-            spawn(async move {
-                if let Err(e) =
-                    nostr_client::publish_reaction_for_event_tracked(&ev, "+".to_string(), None)
-                        .await
-                {
-                    log::warn!("Failed to like short: {e}");
-                    if !interaction_guard.is_stale(token) {
-                        interaction.with_mut(|s| {
-                            s.user_liked = false;
-                            s.likes = s.likes.saturating_sub(1);
-                        });
-                    }
-                    toast.error(e, ToastOptions::new());
-                }
-                liking.set(false);
-            });
+            return;
         }
+        if interaction.peek().user_liked {
+            return;
+        }
+        liking.set(true);
+        let token = interaction_guard.current();
+        interaction.with_mut(|s| {
+            s.user_liked = true;
+            s.likes = s.likes.saturating_add(1);
+        });
+        spawn(async move {
+            if let Err(e) =
+                nostr_client::publish_reaction_for_event_tracked(&ev, "+".to_string(), None)
+                    .await
+            {
+                log::warn!("Failed to like short: {e}");
+                if !interaction_guard.is_stale(token) {
+                    interaction.with_mut(|s| {
+                        s.user_liked = false;
+                        s.likes = s.likes.saturating_sub(1);
+                    });
+                }
+                toast.error(e, ToastOptions::new());
+            }
+            liking.set(false);
+        });
     };
 
     let mut trigger_repost = {
@@ -727,6 +746,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         source_menu_open.set(false);
         skip_initial_fetch.set(false);
         up_next_loaded.set(false);
+        warm_next_ready.set(false);
         events.set(Vec::new());
         current_index.set(0);
         source.set(next_src.clone());
@@ -758,45 +778,87 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         }
     };
 
-    let handle_stage_tap = {
-        let dom_id = active_dom_id.clone();
-        let mut like_cb = trigger_like.clone();
-        move |_| {
-            if *peek_mode.peek() {
-                peek_mode.set(false);
-                return;
-            }
-            unattended_advances.set(0);
-            show_still_watching.set(false);
-            let now = now_millis();
-            let prev = *last_tap_ms.peek();
-            if now.saturating_sub(prev) <= DOUBLE_TAP_WINDOW_MS {
-                // Double-tap -> optimistic Like + heart burst!
-                last_tap_ms.set(0);
-                let _ = tap_guard.bump();
-                like_cb();
-                show_heart_burst.set(true);
-                spawn(async move {
-                    sleep_ms(650).await;
-                    show_heart_burst.set(false);
-                });
-            } else {
-                last_tap_ms.set(now);
-                let tok = tap_guard.bump();
-                let target_id = dom_id.clone();
-                spawn(async move {
-                    sleep_ms(DOUBLE_TAP_WINDOW_MS as u32).await;
-                    if !tap_guard.is_stale(tok) && !target_id.is_empty() {
-                        let outcome = video_toggle_play_pause(&target_id).await;
-                        is_paused_indicator.set(outcome == "paused");
-                    }
-                });
-            }
+    let mut handle_stage_tap = move || {
+        if *peek_mode.peek() {
+            peek_mode.set(false);
+            return;
+        }
+        unattended_advances.set(0);
+        show_still_watching.set(false);
+        let now = now_millis();
+        let prev = *last_tap_ms.peek();
+        if now.saturating_sub(prev) <= DOUBLE_TAP_WINDOW_MS {
+            // Double-tap -> optimistic Like + heart burst!
+            last_tap_ms.set(0);
+            let _ = tap_guard.bump();
+            trigger_like();
+            show_heart_burst.set(true);
+            spawn(async move {
+                sleep_ms(650).await;
+                show_heart_burst.set(false);
+            });
+        } else {
+            last_tap_ms.set(now);
+            let tok = tap_guard.bump();
+            let target_id = events
+                .peek()
+                .get(*current_index.peek())
+                .map(|ev| format!("verts-slot-{}", &ev.id.to_hex()[..12]))
+                .unwrap_or_default();
+            spawn(async move {
+                sleep_ms(DOUBLE_TAP_WINDOW_MS as u32).await;
+                if !tap_guard.is_stale(tok) && !target_id.is_empty() {
+                    let outcome = video_toggle_play_pause(&target_id).await;
+                    is_paused_indicator.set(outcome == "paused");
+                }
+            });
         }
     };
 
     let active_dom_for_keys = active_dom_id.clone();
-    let mut like_for_keys = trigger_like.clone();
+    let is_muted_val = *is_muted.read();
+    let loop_video_val = !*auto_advance.read();
+    let captions_enabled_val = *captions_enabled.read();
+    let warm_next_val = *warm_next_ready.read();
+    let dy_val = *drag_offset_y.read();
+    let revealed_cw_snapshot = revealed_cw_ids.read().clone();
+    let rendered_slots: Vec<VertsSlotRender> = visible_slots
+        .into_iter()
+        .map(|(rel_offset, _slot_idx, slot_ev)| {
+            let is_cur = rel_offset == 0;
+            let slot_parsed = parse_video_event(&slot_ev, PlaybackPreference::ShortLoop);
+            let slot_id_hex = slot_ev.id.to_hex();
+            let slot_dom_id = format!("verts-slot-{}", &slot_id_hex[..12]);
+            let slot_ident = video_identity_key(&slot_ev);
+            let cw_reason = slot_parsed.content_warning.clone();
+            let cw_locked = cw_reason.is_some() && !revealed_cw_snapshot.contains(&slot_id_hex);
+            let slot_active = is_cur && !modal_blocks_playback && !cw_locked;
+            let preload_mode = match rel_offset {
+                0 => VideoPreloadMode::Active,
+                1 if warm_next_val => VideoPreloadMode::WarmNext,
+                -1 => VideoPreloadMode::WarmPrev,
+                _ => VideoPreloadMode::MetadataOnly,
+            };
+            let translate_style = format!(
+                "transform: translate3d(0, calc({}% + {:.1}px), 0);",
+                rel_offset * 100,
+                dy_val
+            );
+            VertsSlotRender {
+                is_cur,
+                cw_id: slot_id_hex.clone(),
+                slot_id_hex,
+                slot_dom_id,
+                slot_ident,
+                slot_parsed,
+                cw_reason,
+                cw_locked,
+                slot_active,
+                preload_mode,
+                translate_style,
+            }
+        })
+        .collect();
 
     rsx! {
         div {
@@ -835,7 +897,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         toggle_mute_fn();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("l") => {
-                        like_for_keys();
+                        trigger_like();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("a") => {
                         toggle_auto_advance_fn();
@@ -1195,111 +1257,83 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 } else {
                     // Centered 9:16 theatre container on desktop (`lg+`), full-bleed above bottom chrome on mobile
                     div { class: "relative w-full h-full lg:h-[calc(100%-2rem)] lg:aspect-[9/16] lg:w-auto lg:max-w-full lg:rounded-2xl overflow-hidden bg-black shadow-2xl",
-                        for (rel_offset, _slot_idx, slot_ev) in visible_slots.into_iter() {
-                            {
-                                let is_cur = rel_offset == 0;
-                                let slot_parsed = parse_video_event(&slot_ev, PlaybackPreference::ShortLoop);
-                                let slot_id_hex = slot_ev.id.to_hex();
-                                let slot_dom_id = format!("verts-slot-{}", &slot_id_hex[..12]);
-                                let slot_ident = video_identity_key(&slot_ev);
-                                let cw_reason = slot_parsed.content_warning.clone();
-                                let cw_locked = cw_reason.is_some()
-                                    && !revealed_cw_ids.read().contains(&slot_id_hex);
-                                let slot_active = is_cur && !modal_blocks_playback && !cw_locked;
-                                let preload_mode = match rel_offset {
-                                    0 => VideoPreloadMode::Active,
-                                    1 if *warm_next_ready.read() => VideoPreloadMode::WarmNext,
-                                    -1 => VideoPreloadMode::WarmPrev,
-                                    _ => VideoPreloadMode::MetadataOnly,
-                                };
-                                let dy = *drag_offset_y.read();
-                                let translate_style = format!(
-                                    "transform: translate3d(0, calc({}% + {:.1}px), 0);",
-                                    rel_offset * 100,
-                                    dy
-                                );
-                                let slot_id_for_cw = slot_id_hex.clone();
-                                let mut stage_tap = handle_stage_tap.clone();
-
-                                rsx! {
-                                    div {
-                                        key: "slot-{slot_id_hex}",
-                                        class: "absolute inset-0 w-full h-full transition-transform duration-200 ease-out motion-reduce:transition-none",
-                                        style: "{translate_style}",
-                                        onclick: move |e| {
-                                            if is_cur && !cw_locked {
-                                                e.stop_propagation();
-                                                stage_tap(());
-                                            }
-                                        },
-                                        VideoSurface {
-                                            video_dom_id: slot_dom_id,
-                                            parsed: slot_parsed,
-                                            identity_key: slot_ident,
-                                            active: slot_active,
-                                            preload_mode,
-                                            mode: VideoSurfaceMode::ShortLoop,
-                                            muted: *is_muted.read(),
-                                            loop_video: !*auto_advance.read(),
-                                            native_controls: false,
-                                            smart_aspect_fit: true,
-                                            captions_enabled: *captions_enabled.read(),
-                                            on_playing: move |_| {
-                                                if is_cur {
-                                                    warm_next_ready.set(true);
-                                                    is_paused_indicator.set(false);
-                                                }
-                                            },
-                                            on_pause: move |_| {
-                                                if is_cur {
-                                                    is_paused_indicator.set(true);
-                                                }
-                                            },
-                                            on_ended: move |_| {
-                                                if is_cur && *auto_advance.peek() && !modal_blocks_playback {
-                                                    let count = *unattended_advances.peek() + 1;
-                                                    if count >= AUTO_ADVANCE_BUDGET {
-                                                        show_still_watching.set(true);
-                                                    } else {
-                                                        unattended_advances.set(count);
-                                                        step_next(false);
-                                                    }
-                                                }
-                                            },
-                                            on_time_update: move |snap| {
-                                                if is_cur {
-                                                    active_snap.set(snap);
-                                                }
-                                            },
-                                            on_autoplay_blocked: move |_| {
-                                                if is_cur {
-                                                    is_muted.set(true);
-                                                    autoplay_blocked_notice.set(true);
-                                                }
-                                            },
+                        for slot in rendered_slots {
+                            div {
+                                key: "slot-{slot.slot_id_hex}",
+                                class: "absolute inset-0 w-full h-full transition-transform duration-200 ease-out motion-reduce:transition-none",
+                                style: "{slot.translate_style}",
+                                onclick: move |e| {
+                                    if slot.is_cur && !slot.cw_locked {
+                                        e.stop_propagation();
+                                        handle_stage_tap();
+                                    }
+                                },
+                                VideoSurface {
+                                    video_dom_id: slot.slot_dom_id,
+                                    parsed: slot.slot_parsed,
+                                    identity_key: slot.slot_ident,
+                                    active: slot.slot_active,
+                                    preload_mode: slot.preload_mode,
+                                    mode: VideoSurfaceMode::ShortLoop,
+                                    muted: is_muted_val,
+                                    loop_video: loop_video_val,
+                                    native_controls: false,
+                                    smart_aspect_fit: true,
+                                    captions_enabled: captions_enabled_val,
+                                    on_playing: move |_| {
+                                        if slot.is_cur {
+                                            warm_next_ready.set(true);
+                                            is_paused_indicator.set(false);
                                         }
-
-                                        // CW Gate blocking autoplay until explicit reveal
-                                        if cw_locked {
-                                            div {
-                                                class: "absolute inset-0 z-20 bg-black/80 backdrop-blur-xl flex flex-col items-center justify-center p-6 text-center gap-3",
-                                                onclick: move |e| e.stop_propagation(),
-                                                div { class: "w-12 h-12 rounded-full bg-white/10 flex items-center justify-center",
-                                                    EyeOffIcon { class: "w-6 h-6 text-amber-400".to_string() }
-                                                }
-                                                p { class: "text-sm font-semibold", "Sensitive content" }
-                                                if let Some(Some(reason_text)) = cw_reason {
-                                                    p { class: "text-xs text-white/75 max-w-xs", "{reason_text}" }
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    class: "px-4 py-2 rounded-full bg-white text-black text-xs font-semibold hover:bg-white/90 transition cursor-pointer",
-                                                    onclick: move |_| {
-                                                        revealed_cw_ids.write().insert(slot_id_for_cw.clone());
-                                                    },
-                                                    "Show video"
-                                                }
+                                    },
+                                    on_pause: move |_| {
+                                        if slot.is_cur {
+                                            is_paused_indicator.set(true);
+                                        }
+                                    },
+                                    on_ended: move |_| {
+                                        if slot.is_cur && *auto_advance.peek() && !modal_blocks_playback {
+                                            let count = *unattended_advances.peek() + 1;
+                                            if count >= AUTO_ADVANCE_BUDGET {
+                                                show_still_watching.set(true);
+                                            } else {
+                                                unattended_advances.set(count);
+                                                step_next(false);
                                             }
+                                        }
+                                    },
+                                    on_time_update: move |snap| {
+                                        if slot.is_cur {
+                                            active_snap.set(snap);
+                                        }
+                                    },
+                                    on_autoplay_blocked: move |_| {
+                                        if slot.is_cur {
+                                            is_muted.set(true);
+                                            autoplay_blocked_notice.set(true);
+                                        }
+                                    },
+                                }
+
+                                // CW Gate blocking autoplay until explicit reveal
+                                if slot.cw_locked {
+                                    div {
+                                        class: "absolute inset-0 z-20 bg-black/80 backdrop-blur-xl flex flex-col items-center justify-center p-6 text-center gap-3",
+                                        onclick: move |e| e.stop_propagation(),
+                                        div { class: "w-12 h-12 rounded-full bg-white/10 flex items-center justify-center",
+                                            EyeOffIcon { class: "w-6 h-6 text-amber-400".to_string() }
+                                        }
+                                        p { class: "text-sm font-semibold", "Sensitive content" }
+                                        if let Some(Some(reason_text)) = slot.cw_reason {
+                                            p { class: "text-xs text-white/75 max-w-xs", "{reason_text}" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-4 py-2 rounded-full bg-white text-black text-xs font-semibold hover:bg-white/90 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                revealed_cw_ids.write().insert(slot.cw_id.clone());
+                                            },
+                                            "Show video"
                                         }
                                     }
                                 }

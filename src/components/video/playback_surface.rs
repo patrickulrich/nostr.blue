@@ -28,10 +28,22 @@ use crate::utils::video_kinds::{
 use dioxus::prelude::*;
 use nostrblue_protocol::media_placeholder::media_placeholder_data_url;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const STALL_WATCHDOG_MS: u32 = 8_000;
 const TIME_UPDATE_THROTTLE_MS: u64 = 450;
 const WATCH_SAVE_INTERVAL_MS: u64 = 5_000;
+
+static NEXT_SURFACE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+struct RenderedCaptionTrack {
+    key: String,
+    kind: String,
+    url: String,
+    lang: String,
+    label: String,
+    is_default: bool,
+}
 
 /// Preload priority for slots inside a multi-slot stage (e.g. 3-slot Verts carousel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -115,7 +127,7 @@ pub struct VideoPlaybackSnapshot {
 pub async fn video_seek_to(element_id: &str, secs: f64) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             const el = document.getElementById({id});
             if (!el) return false;
             if (window.hlsManager && window.hlsManager.seekTo) {{
@@ -124,7 +136,7 @@ pub async fn video_seek_to(element_id: &str, secs: f64) {
             const max = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : {secs};
             el.currentTime = Math.max(0, Math.min({secs}, max));
             return true;
-        }})()"#,
+        }})();"#,
         id = id_json,
         secs = secs,
     );
@@ -135,11 +147,11 @@ pub async fn video_seek_to(element_id: &str, secs: f64) {
 pub async fn video_set_playback_rate(element_id: &str, rate: f64) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             const el = document.getElementById({id});
             if (!el) return false;
             try {{ el.playbackRate = {rate}; return true; }} catch (_e) {{ return false; }}
-        }})()"#,
+        }})();"#,
         id = id_json,
         rate = rate,
     );
@@ -189,11 +201,11 @@ pub async fn video_set_muted(element_id: &str, muted: bool) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let m = if muted { "true" } else { "false" };
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             const el = document.getElementById({id});
             if (el) el.muted = {m};
             return true;
-        }})()"#,
+        }})();"#,
         id = id_json,
         m = m,
     );
@@ -204,12 +216,12 @@ pub async fn video_set_muted(element_id: &str, muted: bool) {
 pub async fn video_set_quality_level(element_id: &str, level_index: i32) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             if (window.hlsManager && window.hlsManager.setQualityLevel) {{
                 window.hlsManager.setQualityLevel({id}, {lvl});
             }}
             return true;
-        }})()"#,
+        }})();"#,
         id = id_json,
         lvl = level_index,
     );
@@ -292,7 +304,7 @@ pub async fn video_toggle_fullscreen(container_id: Option<&str>, element_id: &st
 pub async fn video_get_snapshot(element_id: &str) -> Option<VideoPlaybackSnapshot> {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             if (window.hlsManager && window.hlsManager.getPlaybackSnapshot) {{
                 return window.hlsManager.getPlaybackSnapshot({id});
             }}
@@ -314,7 +326,7 @@ pub async fn video_get_snapshot(element_id: &str) -> Option<VideoPlaybackSnapsho
                 videoHeight: el.videoHeight || 0,
                 readyState: el.readyState || 0
             }};
-        }})()"#,
+        }})();"#,
         id = id_json,
     );
     let val = document::eval(&script).await.ok()?;
@@ -324,23 +336,65 @@ pub async fn video_get_snapshot(element_id: &str) -> Option<VideoPlaybackSnapsho
     serde_json::from_value(val).ok()
 }
 
-/// Cleanly detach any HLS worker, pause playback, and release media buffers.
-pub async fn video_detach(element_id: &str) {
+/// Instance-scoped teardown used by `VideoSurface::use_drop`.
+///
+/// If a newer `VideoSurface` instance has already mounted with the same DOM `id`,
+/// `el.dataset.surfaceInstance` will no longer match `expected_instance`, preventing
+/// a stale async teardown from wiping `src` or destroying the live HLS instance.
+async fn video_detach_scoped(element_id: &str, expected_instance: u64) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
+    let expected_json = serde_json::to_string(&expected_instance.to_string()).unwrap_or_default();
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
+            const el = document.getElementById({id});
+            if (el && el.dataset.surfaceInstance !== {expected}) {{
+                return false;
+            }}
             if (window.hlsManager && window.hlsManager.detach) {{
                 window.hlsManager.detach({id});
             }}
-            const el = document.getElementById({id});
             if (el) {{
                 try {{ el.pause(); }} catch (_e) {{}}
                 el.removeAttribute('src');
                 try {{ el.load(); }} catch (_e) {{}}
             }}
             return true;
-        }})()"#,
+        }})();"#,
         id = id_json,
+        expected = expected_json,
+    );
+    let _ = document::eval(&script).await;
+}
+
+/// Release buffered media for an idle `MetadataOnly` slot without racing a newer
+/// promotion to `WarmNext`/`Active` (checked via `preload === 'none'` and instance token).
+async fn video_release_idle_buffer(element_id: &str, expected_instance: u64) {
+    let id_json = serde_json::to_string(element_id).unwrap_or_default();
+    let expected_json = serde_json::to_string(&expected_instance.to_string()).unwrap_or_default();
+    let script = format!(
+        r#"return (() => {{
+            const el = document.getElementById({id});
+            if (!el || el.dataset.surfaceInstance !== {expected}) {{
+                return false;
+            }}
+            if (el.getAttribute('preload') !== 'none') {{
+                return false;
+            }}
+            if (window.hlsManager && window.hlsManager.detach) {{
+                window.hlsManager.detach({id});
+            }}
+            try {{ el.pause(); }} catch (_e) {{}}
+            const curSrc = el.getAttribute('src');
+            if (curSrc && curSrc.startsWith('blob:')) {{
+                el.removeAttribute('src');
+            }}
+            if (!el.getAttribute('src')) {{
+                try {{ el.load(); }} catch (_e) {{}}
+            }}
+            return true;
+        }})();"#,
+        id = id_json,
+        expected = expected_json,
     );
     let _ = document::eval(&script).await;
 }
@@ -349,7 +403,7 @@ async fn apply_captions_enabled(element_id: &str, enabled: bool) {
     let id_json = serde_json::to_string(element_id).unwrap_or_default();
     let en = if enabled { "true" } else { "false" };
     let script = format!(
-        r#"(() => {{
+        r#"return (() => {{
             if (window.hlsManager && window.hlsManager.setCaptionsEnabled) {{
                 return window.hlsManager.setCaptionsEnabled({id}, {en});
             }}
@@ -365,7 +419,7 @@ async fn apply_captions_enabled(element_id: &str, enabled: bool) {
                 }}
             }}
             return shown;
-        }})()"#,
+        }})();"#,
         id = id_json,
         en = en,
     );
@@ -450,6 +504,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     let attach_guard = use_stale_guard();
     let watchdog_guard = use_stale_guard();
     let caption_guard = use_stale_guard();
+    let surface_instance = use_hook(|| NEXT_SURFACE_INSTANCE.fetch_add(1, Ordering::Relaxed));
 
     // Reset state whenever the target video identity or manual retry nonce changes.
     let reset_key = (props.identity_key.clone(), props.retry_nonce);
@@ -554,7 +609,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         }
         let dom_id = drop_dom_id.clone();
         spawn_forever_catch_unwind("video_surface_detach", async move {
-            video_detach(&dom_id).await;
+            video_detach_scoped(&dom_id, surface_instance).await;
         });
     });
 
@@ -629,14 +684,17 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         let w_token = watchdog_guard.bump();
 
         if preload_mode == VideoPreloadMode::MetadataOnly && !active {
-            // Keep slot quiet until promoted.
+            // Keep slot quiet until promoted without racing a newer WarmNext/Active render.
             spawn(async move {
-                video_detach(&dom_id).await;
+                if attach_guard.is_stale(token) {
+                    return;
+                }
+                video_release_idle_buffer(&dom_id, surface_instance).await;
             });
             return;
         }
 
-        if active {
+        if active && !*has_first_frame.peek() {
             is_buffering.set(true);
         }
 
@@ -806,7 +864,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 // Non-active warm slide: ensure paused and rewound to start.
                 let id_json = serde_json::to_string(&dom_id).unwrap_or_default();
                 let _ = document::eval(&format!(
-                    r#"(() => {{
+                    r#"return (() => {{
                         const el = document.getElementById({id});
                         if (el) {{
                             try {{ el.pause(); }} catch (_e) {{}}
@@ -815,7 +873,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                             }}
                         }}
                         return true;
-                    }})()"#,
+                    }})();"#,
                     id = id_json,
                 ))
                 .await;
@@ -873,6 +931,33 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         _ => None,
     };
     let tracks_snapshot = resolved_captions.read().clone();
+    // Only request CORS mode when loading external HTTP(S) `<track>` captions;
+    // unconditional `crossorigin="anonymous"` blocks progressive MP4/WebM hosts
+    // that omit `Access-Control-Allow-Origin`.
+    let needs_crossorigin = tracks_snapshot
+        .iter()
+        .any(|t| t.url.starts_with("http://") || t.url.starts_with("https://"));
+    let rendered_tracks: Vec<RenderedCaptionTrack> = tracks_snapshot
+        .into_iter()
+        .enumerate()
+        .filter(|(_, track)| !track.url.is_empty())
+        .map(|(i, track)| {
+            let lang = track.language.as_deref().unwrap_or("en").to_string();
+            let label = track
+                .language
+                .as_deref()
+                .map(|l| l.to_ascii_uppercase())
+                .unwrap_or_else(|| "Captions".to_string());
+            RenderedCaptionTrack {
+                key: format!("{i}-{}", track.url),
+                kind: track.kind,
+                url: track.url,
+                lang,
+                label,
+                is_default: i == 0 && props.captions_enabled,
+            }
+        })
+        .collect();
 
     if !has_candidates || *all_failed.read() {
         let reason_text = failure_reason
@@ -965,6 +1050,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
 
             video {
                 id: "{props.video_dom_id}",
+                "data-surface-instance": "{surface_instance}",
                 class: "{video_fit_class}",
                 src: direct_src,
                 poster: poster_url,
@@ -973,7 +1059,7 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                 r#loop: props.loop_video,
                 muted: props.muted,
                 playsinline: true,
-                crossorigin: "anonymous",
+                crossorigin: needs_crossorigin.then_some("anonymous"),
                 onloadedmetadata: move |_| {
                     let dom_id = dom_id_meta.clone();
                     let captions_on = props.captions_enabled;
@@ -1085,26 +1171,14 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                         advance_for_err("Media element decode or network error".to_string());
                     }
                 },
-                for (i, track) in tracks_snapshot.iter().enumerate() {
-                    if !track.url.is_empty() {
-                        {
-                            let lang = track.language.as_deref().unwrap_or("en");
-                            let label = track
-                                .language
-                                .as_deref()
-                                .map(|l| l.to_ascii_uppercase())
-                                .unwrap_or_else(|| "Captions".to_string());
-                            rsx! {
-                                track {
-                                    key: "{i}-{track.url}",
-                                    kind: "{track.kind}",
-                                    src: "{track.url}",
-                                    srclang: "{lang}",
-                                    label: "{label}",
-                                    default: i == 0 && props.captions_enabled,
-                                }
-                            }
-                        }
+                for track in rendered_tracks {
+                    track {
+                        key: "{track.key}",
+                        kind: "{track.kind}",
+                        src: "{track.url}",
+                        srclang: "{track.lang}",
+                        label: "{track.label}",
+                        default: track.is_default,
                     }
                 }
             }
