@@ -15,6 +15,8 @@ use crate::stores::shop_store;
 use crate::utils::nip99::{extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder};
 use crate::utils::nips::nipa3::PayToTarget;
 use dioxus::prelude::*;
+use nostrblue_protocol::bch_tips::format_bch_auto;
+use nostrblue_protocol::bch_uri::format_bch_payment_uri;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_protocol::wallet_keys::rail_ids;
 
@@ -31,6 +33,8 @@ pub fn ShopOrders() -> Element {
     let mut show_manual_invoice = use_signal(|| None::<String>);
     let mut show_manual_scruple_l1 = use_signal(|| None::<String>);
     let mut manual_scruple_txid = use_signal(String::new);
+    let mut show_manual_bch = use_signal(|| None::<String>);
+    let mut manual_bch_txid = use_signal(String::new);
     // Signing out clears the list (`use_shop_orders`), and the open details
     // with it.
     let signed_in = crate::stores::auth_store::is_authenticated();
@@ -121,6 +125,8 @@ pub fn ShopOrders() -> Element {
                     show_manual_invoice.set(None);
                     show_manual_scruple_l1.set(None);
                     manual_scruple_txid.set(String::new());
+                    show_manual_bch.set(None);
+                    manual_bch_txid.set(String::new());
                 };
                 let merchant_pk_for_dm = order.merchant_pubkey.clone();
                 let is_unpaid = order.paid_at.is_none()
@@ -154,9 +160,12 @@ pub fn ShopOrders() -> Element {
                         if is_unpaid {
                             {
                                 let is_scruple_order = order.is_scruple();
+                                let is_bch_order = order.is_bch();
                                 let scruple_ecash = order.scruple_ecash_option();
                                 let scruple_l1 = order.scruple_l1_option();
+                                let bch_addr = order.bch_onchain_option();
                                 let has_scruple_request = scruple_ecash.is_some() || scruple_l1.is_some();
+                                let has_bch_request = bch_addr.is_some();
                                 let bolt11 = payment_req_str
                                     .as_deref()
                                     .filter(|s| {
@@ -182,6 +191,24 @@ pub fn ShopOrders() -> Element {
                                             .map(|addr| {
                                                 vec![PayToTarget {
                                                     payto_type: "scruple".to_string(),
+                                                    address: addr.clone(),
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                        allow_pay_later: false,
+                                        ..Default::default()
+                                    }
+                                } else if is_bch_order {
+                                    PaymentTarget {
+                                        asset: PaymentAsset::BchSats,
+                                        amount_bch_sats: order.amount_bch_sats,
+                                        recipient_pubkey: Some(order.merchant_pubkey.clone()),
+                                        recipient_bch_address: bch_addr.clone(),
+                                        recipient_payto: bch_addr
+                                            .as_ref()
+                                            .map(|addr| {
+                                                vec![PayToTarget {
+                                                    payto_type: "bitcoincash".to_string(),
                                                     address: addr.clone(),
                                                 }]
                                             })
@@ -219,7 +246,7 @@ pub fn ShopOrders() -> Element {
                                         div { class: "flex items-center gap-2 text-sm font-semibold text-foreground",
                                             WalletIcon { class: "w-4 h-4 text-primary" }
                                             span {
-                                                if bolt11.is_some() || has_scruple_request {
+                                                if bolt11.is_some() || has_scruple_request || has_bch_request {
                                                     "Seller Requested Payment"
                                                 } else {
                                                     "Awaiting Seller Invoice"
@@ -243,7 +270,94 @@ pub fn ShopOrders() -> Element {
                                         } else if let Some(ref err) = *pay_order_error.read() {
                                             p { class: "text-xs text-destructive bg-destructive/10 p-2.5 rounded-lg", "{err}" }
                                         }
-                                        if let Some(ref l1_addr) = *show_manual_scruple_l1.read() {
+                                        if let Some(ref bch_target_addr) = *show_manual_bch.read() {
+                                            {
+                                                let bch_sats = order.amount_bch_sats.unwrap_or(0);
+                                                let bip21 = format_bch_payment_uri(
+                                                    bch_target_addr,
+                                                    (bch_sats > 0).then_some(bch_sats),
+                                                    None,
+                                                )
+                                                .unwrap_or_else(|_| bch_target_addr.clone());
+                                                rsx! {
+                                                    div { class: "rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-3 space-y-3",
+                                                        div { class: "flex justify-center",
+                                                            div { class: "bg-white p-3 rounded-lg",
+                                                                crate::components::QrCodeSvg {
+                                                                    value: bip21.clone(),
+                                                                    label: Some("Bitcoin Cash BIP-21 payment QR".to_string()),
+                                                                    class: Some("w-36 h-36".to_string()),
+                                                                }
+                                                            }
+                                                        }
+                                                        p { class: "text-center text-sm font-bold text-emerald-600 dark:text-emerald-400",
+                                                            "{format_bch_auto(bch_sats)}"
+                                                        }
+                                                        div { class: "flex items-center gap-2",
+                                                            code { class: "text-[11px] font-mono break-all flex-1 bg-background p-2 rounded border border-border",
+                                                                "{bch_target_addr}"
+                                                            }
+                                                            CopyButton {
+                                                                value: bch_target_addr.clone(),
+                                                                icon: true,
+                                                                label: String::new(),
+                                                                copied_label: String::new(),
+                                                                title: "Copy BCH address".to_string(),
+                                                                class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
+                                                            }
+                                                        }
+                                                        {
+                                                            #[cfg(feature = "external_payment_uris")]
+                                                            {
+                                                                rsx! {
+                                                                    a {
+                                                                        href: "{bip21}",
+                                                                        class: "block w-full text-center py-1.5 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition",
+                                                                        "Open in External BCH Wallet"
+                                                                    }
+                                                                }
+                                                            }
+                                                            #[cfg(not(feature = "external_payment_uris"))]
+                                                            {
+                                                                rsx! {}
+                                                            }
+                                                        }
+                                                        input {
+                                                            r#type: "text",
+                                                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-xs font-mono",
+                                                            placeholder: "Optional 64-hex BCH txid after sending",
+                                                            value: "{manual_bch_txid}",
+                                                            oninput: move |e| manual_bch_txid.set(e.value()),
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "w-full py-2 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let raw = manual_bch_txid.read().trim().to_string();
+                                                                let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                                                                    raw.to_ascii_lowercase()
+                                                                } else {
+                                                                    "manual_payment".to_string()
+                                                                };
+                                                                let oid = order_id_for_pay.clone();
+                                                                spawn(async move {
+                                                                    let _ = shop_store::record_buyer_order_payment(
+                                                                        &oid,
+                                                                        "bch_onchain",
+                                                                        &proof,
+                                                                    )
+                                                                    .await;
+                                                                    show_manual_bch.set(None);
+                                                                    manual_bch_txid.set(String::new());
+                                                                    selected_order.set(None);
+                                                                });
+                                                            },
+                                                            "I've Sent Bitcoin Cash Payment"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(ref l1_addr) = *show_manual_scruple_l1.read() {
                                             div { class: "rounded-xl border border-teal-500/40 bg-teal-500/5 p-3 space-y-3",
                                                 div { class: "flex justify-center",
                                                     div { class: "bg-white p-3 rounded-lg",
@@ -320,10 +434,62 @@ pub fn ShopOrders() -> Element {
                                                     });
                                                 },
                                             }
+                                        } else if is_bch_order && has_bch_request {
+                                            WalletRailPicker {
+                                                options: options.clone(),
+                                                selected_rail: active_rail.clone(),
+                                                asset: Some(PaymentAsset::BchSats),
+                                                on_select: move |r| selected_pay_rail.set(Some(r)),
+                                                compact: true,
+                                            }
+                                            {
+                                                let rail_to_run = active_rail.clone();
+                                                let addr_for_btn = bch_addr.clone();
+                                                let target_for_btn = target.clone();
+                                                let oid_for_btn = order.order_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *paying_order.read() || is_ambiguous_locked || rail_to_run.is_none(),
+                                                        class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let Some(rail) = rail_to_run.clone() else { return; };
+                                                            if rail == rail_ids::NIP_A3_PAYTO || rail == rail_ids::EXTERNAL_QR {
+                                                                if let Some(addr) = addr_for_btn.clone() {
+                                                                    show_manual_bch.set(Some(addr));
+                                                                }
+                                                                return;
+                                                            }
+                                                            paying_order.set(true);
+                                                            pay_order_error.set(None);
+                                                            let t = target_for_btn.clone();
+                                                            let oid = oid_for_btn.clone();
+                                                            spawn(async move {
+                                                                match coordinator::pay_via_rail(&rail, &t, None).await {
+                                                                    CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
+                                                                        let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
+                                                                        selected_order.set(None);
+                                                                    }
+                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                                                        ambiguous_order_lock.set(Some((oid.clone(), reason.clone())));
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                    CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                }
+                                                                paying_order.set(false);
+                                                            });
+                                                        },
+                                                        if *paying_order.read() { "Paying..." } else { "Pay Bitcoin Cash Order Now" }
+                                                    }
+                                                }
+                                            }
                                         } else if is_scruple_order && has_scruple_request {
                                             WalletRailPicker {
                                                 options: options.clone(),
                                                 selected_rail: active_rail.clone(),
+                                                asset: Some(PaymentAsset::ScrupleGrains),
                                                 on_select: move |r| selected_pay_rail.set(Some(r)),
                                                 compact: true,
                                             }
@@ -374,6 +540,7 @@ pub fn ShopOrders() -> Element {
                                             WalletRailPicker {
                                                 options: options.clone(),
                                                 selected_rail: active_rail.clone(),
+                                                asset: Some(PaymentAsset::BtcSats),
                                                 on_select: move |r| selected_pay_rail.set(Some(r)),
                                                 compact: true,
                                             }
@@ -420,7 +587,7 @@ pub fn ShopOrders() -> Element {
                                             }
                                         } else {
                                             p { class: "text-xs text-muted-foreground",
-                                                "Your Pay-Later order was sent to the seller. Once they send a Lightning, Cashu, or Scruple payment request, you can pay directly here."
+                                                "Your Pay-Later order was sent to the seller. Once they send a Lightning, Cashu, Bitcoin Cash, or Scruple payment request, you can pay directly here."
                                             }
                                         }
                                     }

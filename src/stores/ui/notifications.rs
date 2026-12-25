@@ -155,6 +155,9 @@ pub fn notification_subscription_kinds() -> Vec<Kind> {
     kinds.push(Kind::Custom(
         nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
     ));
+    kinds.push(Kind::Custom(
+        nostrblue_protocol::bch_tips::KIND_BCH_TIP,
+    ));
     kinds
 }
 

@@ -27,9 +27,10 @@ pub mod traits;
 
 pub use error::{ScrupleError, ScrupleResult};
 pub use scruple_cash_core::{
-    CompactNote, FederationInfo, Hash32, LockDescriptor, MeltQuote, MeltSpeed, MeltState,
-    MintQuote, MintQuoteState, Network, NullifierState, P2pkLock, TokenV1, BEARER_LOCK_HASH,
-    DUST_FLOOR, GRAINS_PER_SCRUPLE, PK_LEN, SIG_LEN, TREE_DEPTH,
+    compute_nullifier, CompactNote, FederationInfo, FederationStatus, Hash32, LockDescriptor,
+    MeltQuote, MeltSpeed, MeltState, MerkleRootResponse, MerkleSubtreeResponse, MintQuote,
+    MintQuoteState, Network, NullifierState, P2pkLock, TokenV1, BEARER_LOCK_HASH, DUST_FLOOR,
+    GRAINS_PER_SCRUPLE, MAX_SWAP_INPUTS, PK_LEN, SIG_LEN, TREE_DEPTH,
 };
 pub use traits::{
     HttpResponse, ScrupleClock, ScrupleStorage, ScrupleTransport, StarkInputWitnessDto,
@@ -39,10 +40,16 @@ pub use traits::{
 #[cfg(feature = "native-prover")]
 pub use traits::NativeStarkProver;
 
-/// Default Scruple mainnet federation gateway URL.
-pub const DEFAULT_FEDERATION_URL: &str = "https://mint.scruple.money";
+/// Default Scruple mainnet federation gateway URL ("The Nostr Mint").
+pub const DEFAULT_FEDERATION_URL: &str = "https://scruple.grownostr.org";
+/// Display name for the default Scruple mainnet federation.
+pub const DEFAULT_FEDERATION_NAME: &str = "The Nostr Mint";
 /// Default Scruple mainnet Electrum HTTP JSON-RPC URL.
 pub const DEFAULT_ELECTRUM_URL: &str = "https://electrum.scruple.money";
+/// Default Scruple mainnet Block Explorer base URL.
+pub const DEFAULT_EXPLORER_URL: &str = "https://explorer.scruple.money";
+/// Mainnet coinbase maturity in blocks.
+pub const MAINNET_COINBASE_MATURITY: u64 = 24;
 /// Deterministic SQIsign HD account for SIP-0002 user P2PK / Nostr tip lock keys.
 pub const USER_LOCK_SQISIGN_ACCOUNT: u32 = 2;
 /// Minimum Scruple L1 UTXO / recipient dust floor in grains (`0.00005 XSL`).

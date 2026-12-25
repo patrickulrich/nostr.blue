@@ -14,8 +14,8 @@ use crate::{L1_DUST_FLOOR_GRAINS, MIN_RELAY_FEE_PER_BYTE};
 /// Fixed wire size of a `TxAuth::SingleSig` entry: `1 B tag + 83 B pk + 176 B sig = 260 B`.
 pub const SINGLE_SIG_AUTH_BYTES: usize = 260;
 
-/// Maximum standard outputs per transaction.
-pub const MAX_STANDARD_TX_OUTPUTS: usize = 256;
+/// Maximum standard outputs per transaction (matches Scruple consensus/mempool policy).
+pub const MAX_STANDARD_TX_OUTPUTS: usize = 64;
 
 /// Unspent L1 output tracked by the wallet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

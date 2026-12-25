@@ -193,6 +193,34 @@ pub fn ScrupleIcon(props: IconProps) -> Element {
     }
 }
 
+/// Bitcoin Cash (`BCH`) tilted coin emblem icon
+#[component]
+pub fn BchIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            circle { cx: "12", cy: "12", r: "10" }
+            g { transform: "rotate(-14 12 12)",
+                path { d: "M9.5 7v10" }
+                path { d: "M9.5 9h4a2 2 0 0 1 0 4h-4" }
+                path { d: "M9.5 13h4.5a2 2 0 0 1 0 4h-4.5" }
+                path { d: "M11.5 6.5V8" }
+                path { d: "M11.5 16v1.5" }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn LockIcon(props: IconProps) -> Element {
     rsx! {

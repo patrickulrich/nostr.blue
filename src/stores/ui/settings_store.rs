@@ -341,13 +341,57 @@ impl PaymentPreferences {
         match rail_id {
             rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
             rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => cfg!(feature = "scruple"),
+            rail_ids::BCH_ONCHAIN => cfg!(feature = "bch"),
+            rail_ids::WEBLN => cfg!(feature = "web"),
             rail_ids::NWC
-            | rail_ids::WEBLN
             | rail_ids::EXTERNAL_QR
             | rail_ids::NIP_A3_PAYTO
             | rail_ids::PAY_LATER => true,
             // Unknown or future rails are stored forward-compatibly but not executable yet.
             _ => false,
+        }
+    }
+
+    /// Sensible default build-supported rails when enabling an asset from scratch.
+    pub fn default_build_rails_for_asset(
+        asset: nostrblue_protocol::wallet_keys::PaymentAssetKind,
+    ) -> Vec<String> {
+        use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
+        match asset {
+            PaymentAssetKind::BtcSats => vec![
+                #[cfg(feature = "cashu")]
+                rail_ids::CASHU_DIRECT.to_string(),
+                #[cfg(feature = "cashu")]
+                rail_ids::CASHU_LIGHTNING.to_string(),
+                rail_ids::NWC.to_string(),
+                #[cfg(feature = "web")]
+                rail_ids::WEBLN.to_string(),
+                rail_ids::EXTERNAL_QR.to_string(),
+            ],
+            PaymentAssetKind::ScrupleGrains => {
+                #[cfg(feature = "scruple")]
+                {
+                    vec![
+                        rail_ids::SCRUPLE_ECASH.to_string(),
+                        rail_ids::SCRUPLE_ONCHAIN.to_string(),
+                    ]
+                }
+                #[cfg(not(feature = "scruple"))]
+                {
+                    Vec::new()
+                }
+            }
+            PaymentAssetKind::BchSats => {
+                #[cfg(feature = "bch")]
+                {
+                    vec![rail_ids::BCH_ONCHAIN.to_string()]
+                }
+                #[cfg(not(feature = "bch"))]
+                {
+                    Vec::new()
+                }
+            }
+            PaymentAssetKind::MultiAsset => vec![rail_ids::NIP_A3_PAYTO.to_string()],
         }
     }
 
@@ -408,8 +452,181 @@ impl PaymentPreferences {
         ordered
     }
 
-    pub fn is_rail_enabled(&self, rail_id: &str) -> bool {
-        self.enabled && self.enabled_rails.iter().any(|r| r == rail_id)
+    /// Resolve the effective ordered list of enabled, build-supported rails
+    /// belonging strictly to `asset`.
+    pub fn effective_ordered_rails_for_asset(
+        &self,
+        asset: nostrblue_protocol::wallet_keys::PaymentAssetKind,
+        settings: &AppSettings,
+    ) -> Vec<String> {
+        use nostrblue_protocol::wallet_keys::asset_for_rail;
+        self.effective_ordered_rails(settings)
+            .into_iter()
+            .filter(|id| asset_for_rail(id) == Some(asset))
+            .collect()
+    }
+
+    /// Return true if payments are enabled and at least one build-supported rail
+    /// for `asset` is active.
+    pub fn is_asset_enabled(
+        &self,
+        asset: nostrblue_protocol::wallet_keys::PaymentAssetKind,
+        settings: &AppSettings,
+    ) -> bool {
+        !self
+            .effective_ordered_rails_for_asset(asset, settings)
+            .is_empty()
+    }
+
+    /// Toggle all build-supported rails for `asset` on or off while preserving
+    /// any compiled-out rails for cross-device sync (e.g., `playstore` never
+    /// strips desktop/FOSS Cashu, WebLN, or Scruple rails).
+    pub fn apply_asset_toggle(
+        &mut self,
+        asset: nostrblue_protocol::wallet_keys::PaymentAssetKind,
+        enabled: bool,
+        restore_rails: Option<&[String]>,
+    ) {
+        use nostrblue_protocol::wallet_keys::asset_for_rail;
+        if enabled {
+            self.enabled = true;
+            let restored: Vec<String> = restore_rails
+                .map(|list| {
+                    list.iter()
+                        .filter(|id| {
+                            asset_for_rail(id) == Some(asset)
+                                && Self::is_rail_supported_in_build(id)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let to_enable = if restored.is_empty() {
+                Self::default_build_rails_for_asset(asset)
+            } else {
+                restored
+            };
+            for id in to_enable {
+                if !self.enabled_rails.contains(&id) {
+                    self.enabled_rails.push(id.clone());
+                }
+                if !self.spend_priority.contains(&id) {
+                    self.spend_priority.push(id);
+                }
+            }
+        } else {
+            let should_remove = |id: &String| {
+                asset_for_rail(id) == Some(asset) && Self::is_rail_supported_in_build(id)
+            };
+            self.enabled_rails.retain(|id| !should_remove(id));
+            self.spend_priority.retain(|id| !should_remove(id));
+        }
+    }
+
+    /// Swap `rail_id` strictly with the previous or next build-supported rail in
+    /// the same settlement asset, skipping interleaved other-asset or compiled-out
+    /// rails so every Up/Down click moves the visible row by one slot.
+    pub fn move_rail_priority_within_asset(&mut self, rail_id: &str, move_up: bool) {
+        use nostrblue_protocol::wallet_keys::asset_for_rail;
+        for id in &self.enabled_rails {
+            if !self.spend_priority.contains(id) {
+                self.spend_priority.push(id.clone());
+            }
+        }
+        let target_asset = asset_for_rail(rail_id);
+        let group_indices: Vec<usize> = self
+            .spend_priority
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| {
+                self.enabled_rails.contains(id)
+                    && Self::is_rail_supported_in_build(id)
+                    && (target_asset.is_none() || asset_for_rail(id) == target_asset)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if let Some(pos) = group_indices
+            .iter()
+            .position(|&idx| self.spend_priority[idx] == rail_id)
+        {
+            if move_up && pos > 0 {
+                self.spend_priority
+                    .swap(group_indices[pos], group_indices[pos - 1]);
+            } else if !move_up && pos + 1 < group_indices.len() {
+                self.spend_priority
+                    .swap(group_indices[pos], group_indices[pos + 1]);
+            }
+        }
+    }
+
+    /// Merge `/welcome` Step 3 selections into `self`, replacing only build-supported
+    /// rails while preserving compiled-out rails synced from other platforms/builds.
+    pub fn merge_welcome_selection(&mut self, enabled: bool, selected_build_rails: Vec<String>) {
+        let mut preserved_other_build: Vec<String> = self
+            .enabled_rails
+            .iter()
+            .filter(|id| !Self::is_rail_supported_in_build(id))
+            .cloned()
+            .collect();
+        let mut next_enabled: Vec<String> = Vec::new();
+        for id in selected_build_rails {
+            if Self::is_rail_supported_in_build(&id) && !next_enabled.contains(&id) {
+                next_enabled.push(id);
+            }
+        }
+        for id in preserved_other_build.drain(..) {
+            if !next_enabled.contains(&id) {
+                next_enabled.push(id);
+            }
+        }
+
+        let mut next_priority: Vec<String> = Vec::with_capacity(next_enabled.len());
+        if self.configured {
+            for id in &self.spend_priority {
+                if next_enabled.contains(id) && !next_priority.contains(id) {
+                    next_priority.push(id.clone());
+                }
+            }
+        }
+        for id in &next_enabled {
+            if !next_priority.contains(id) {
+                next_priority.push(id.clone());
+            }
+        }
+
+        self.enabled = enabled;
+        self.configured = true;
+        self.enabled_rails = next_enabled;
+        self.spend_priority = next_priority;
+    }
+
+    /// Derive the legacy `payment_method_preference` mirror strictly from the
+    /// highest-priority Bitcoin (`BtcSats`) rail so non-BTC assets never skew
+    /// Bitcoin zap/checkout fallback behavior.
+    pub fn derive_legacy_payment_method_preference(&self) -> String {
+        use nostrblue_protocol::wallet_keys::{asset_for_rail, rail_ids, PaymentAssetKind};
+        if !self.enabled || self.enabled_rails.is_empty() {
+            return "manual_only".to_string();
+        }
+        if self.ask_before_paying {
+            return "always_ask".to_string();
+        }
+        let top_btc = self
+            .spend_priority
+            .iter()
+            .chain(self.enabled_rails.iter())
+            .find(|id| {
+                self.enabled_rails.contains(id)
+                    && asset_for_rail(id) == Some(PaymentAssetKind::BtcSats)
+            })
+            .map(String::as_str);
+        match top_btc {
+            Some(rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING) => "cashu_first".to_string(),
+            Some(rail_ids::WEBLN) => "webln_first".to_string(),
+            Some(rail_ids::NWC) => "nwc_first".to_string(),
+            Some(rail_ids::EXTERNAL_QR) | None => "manual_only".to_string(),
+            _ => "nwc_first".to_string(),
+        }
     }
 }
 
@@ -1447,9 +1664,31 @@ pub async fn update_notification_sync(enabled: bool) {
     .await;
 }
 
+/// Materialize legacy inferred rails before mutating an unconfigured `PaymentPreferences`.
+fn materialize_unconfigured_payment_prefs(settings: &AppSettings) -> PaymentPreferences {
+    use nostrblue_protocol::wallet_keys::rail_ids;
+    let mut prefs = settings.payments.clone();
+    if !prefs.configured {
+        if settings.cashu_wallet_auto_load {
+            for id in [rail_ids::CASHU_DIRECT, rail_ids::CASHU_LIGHTNING] {
+                if !prefs.enabled_rails.iter().any(|r| r == id) {
+                    prefs.enabled_rails.insert(0, id.to_string());
+                }
+            }
+        }
+        if settings.payment_method_preference == "manual_only" {
+            prefs
+                .enabled_rails
+                .retain(|r| r == rail_ids::EXTERNAL_QR || r == rail_ids::NIP_A3_PAYTO);
+        }
+    }
+    prefs
+}
+
 /// Save the full multi-rail `PaymentPreferences` struct and keep legacy fields
 /// synchronized for backward compatibility across older clients/zaps.
 pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
+    #[cfg(feature = "cashu")]
     use nostrblue_protocol::wallet_keys::rail_ids;
     prefs.configured = true;
     // Ensure spend_priority covers all enabled rails without duplicates.
@@ -1465,6 +1704,7 @@ pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
         }
     }
     prefs.spend_priority = dedup_priority;
+    let legacy_pref = prefs.derive_legacy_payment_method_preference();
 
     update_and_publish("payment & wallet preferences", |settings| {
         #[cfg(feature = "cashu")]
@@ -1477,22 +1717,7 @@ pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
                         .any(|r| r == rail_ids::CASHU_LIGHTNING));
             settings.cashu_wallet_auto_load = cashu_on;
         }
-        // Mirror top priority / ask mode into legacy `payment_method_preference`.
-        if !prefs.enabled || prefs.enabled_rails.is_empty() {
-            settings.payment_method_preference = "manual_only".to_string();
-        } else if prefs.ask_before_paying {
-            settings.payment_method_preference = "always_ask".to_string();
-        } else {
-            settings.payment_method_preference = match prefs.spend_priority.first().map(String::as_str)
-            {
-                Some(rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING) => {
-                    "cashu_first".to_string()
-                }
-                Some(rail_ids::WEBLN) => "webln_first".to_string(),
-                Some(rail_ids::EXTERNAL_QR) => "manual_only".to_string(),
-                _ => "nwc_first".to_string(),
-            };
-        }
+        settings.payment_method_preference = legacy_pref;
         settings.payments = prefs;
     })
     .await;
@@ -1500,14 +1725,33 @@ pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
 
 /// Toggle the master payments switch on/off without discarding the user's selected rails.
 pub async fn set_payments_enabled(enabled: bool) {
-    let mut prefs = SETTINGS.peek().payments.clone();
+    let mut prefs = materialize_unconfigured_payment_prefs(&SETTINGS.peek());
     prefs.enabled = enabled;
+    update_payment_preferences(prefs).await;
+}
+
+/// Toggle an entire settlement currency (`Bitcoin` or `Scruple`) on or off while
+/// preserving compiled-out rails from other platforms/builds.
+pub async fn toggle_payment_asset(
+    asset: nostrblue_protocol::wallet_keys::PaymentAssetKind,
+    enabled: bool,
+    restore_rails: Option<Vec<String>>,
+) {
+    let mut prefs = materialize_unconfigured_payment_prefs(&SETTINGS.peek());
+    prefs.apply_asset_toggle(asset, enabled, restore_rails.as_deref());
+    update_payment_preferences(prefs).await;
+}
+
+/// Save `/welcome` Step 3 payment selections without stripping compiled-out rails.
+pub async fn merge_welcome_payment_selection(enabled: bool, selected_build_rails: Vec<String>) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.merge_welcome_selection(enabled, selected_build_rails);
     update_payment_preferences(prefs).await;
 }
 
 /// Independently enable or disable a single payment rail (users can enable 0, 1, or many).
 pub async fn toggle_payment_rail(rail_id: &str, enabled: bool) {
-    let mut prefs = SETTINGS.peek().payments.clone();
+    let mut prefs = materialize_unconfigured_payment_prefs(&SETTINGS.peek());
     if enabled {
         prefs.enabled = true;
         if !prefs.enabled_rails.iter().any(|r| r == rail_id) {
@@ -1523,22 +1767,10 @@ pub async fn toggle_payment_rail(rail_id: &str, enabled: bool) {
     update_payment_preferences(prefs).await;
 }
 
-/// Reorder an enabled rail higher or lower in the user's spend priority list.
+/// Reorder an enabled rail higher or lower within its settlement asset's spend priority.
 pub async fn move_payment_rail_priority(rail_id: &str, move_up: bool) {
-    let mut prefs = SETTINGS.peek().payments.clone();
-    // Ensure priority list is initialized from enabled rails.
-    for id in &prefs.enabled_rails {
-        if !prefs.spend_priority.contains(id) {
-            prefs.spend_priority.push(id.clone());
-        }
-    }
-    if let Some(idx) = prefs.spend_priority.iter().position(|r| r == rail_id) {
-        if move_up && idx > 0 {
-            prefs.spend_priority.swap(idx, idx - 1);
-        } else if !move_up && idx + 1 < prefs.spend_priority.len() {
-            prefs.spend_priority.swap(idx, idx + 1);
-        }
-    }
+    let mut prefs = materialize_unconfigured_payment_prefs(&SETTINGS.peek());
+    prefs.move_rail_priority_within_asset(rail_id, move_up);
     update_payment_preferences(prefs).await;
 }
 
@@ -1998,5 +2230,177 @@ mod tests {
             assert!(faith.enabled, "legacy load_settings must not clear Faith selection");
             assert_eq!(faith.traditions, vec![super::FaithTradition::Quran]);
         });
+    }
+
+    #[test]
+    fn payment_asset_filtering_excludes_cross_asset_rails() {
+        use super::PaymentPreferences;
+        use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
+
+        let settings = AppSettings {
+            payments: PaymentPreferences {
+                enabled: true,
+                configured: true,
+                enabled_rails: vec![
+                    rail_ids::SCRUPLE_ECASH.to_string(),
+                    rail_ids::NWC.to_string(),
+                    rail_ids::EXTERNAL_QR.to_string(),
+                    rail_ids::NIP_A3_PAYTO.to_string(),
+                ],
+                spend_priority: vec![
+                    rail_ids::SCRUPLE_ECASH.to_string(),
+                    rail_ids::NWC.to_string(),
+                    rail_ids::EXTERNAL_QR.to_string(),
+                    rail_ids::NIP_A3_PAYTO.to_string(),
+                ],
+                ask_before_paying: false,
+                display_currency: "USD".to_string(),
+            },
+            ..Default::default()
+        };
+
+        let btc = settings
+            .payments
+            .effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings);
+        assert_eq!(
+            btc,
+            vec![rail_ids::NWC.to_string(), rail_ids::EXTERNAL_QR.to_string()]
+        );
+        assert!(!btc.iter().any(|r| r == rail_ids::SCRUPLE_ECASH));
+        assert!(!btc.iter().any(|r| r == rail_ids::NIP_A3_PAYTO));
+        assert!(settings
+            .payments
+            .is_asset_enabled(PaymentAssetKind::BtcSats, &settings));
+        assert_eq!(
+            settings.payments.is_asset_enabled(PaymentAssetKind::ScrupleGrains, &settings),
+            cfg!(feature = "scruple")
+        );
+        // WebLN is strictly web-only.
+        assert_eq!(
+            PaymentPreferences::is_rail_supported_in_build(rail_ids::WEBLN),
+            cfg!(feature = "web")
+        );
+    }
+
+    #[test]
+    fn move_rail_priority_swaps_strictly_within_same_asset_and_skips_hidden_rails() {
+        use super::PaymentPreferences;
+        use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
+
+        // Interleave a non-BTC rail (and possibly compiled-out rails) between NWC and EXTERNAL_QR.
+        let mut prefs = PaymentPreferences {
+            enabled: true,
+            configured: true,
+            enabled_rails: vec![
+                rail_ids::NWC.to_string(),
+                rail_ids::SCRUPLE_ECASH.to_string(),
+                "future_btc_rail".to_string(),
+                rail_ids::EXTERNAL_QR.to_string(),
+            ],
+            spend_priority: vec![
+                rail_ids::NWC.to_string(),
+                rail_ids::SCRUPLE_ECASH.to_string(),
+                "future_btc_rail".to_string(),
+                rail_ids::EXTERNAL_QR.to_string(),
+            ],
+            ask_before_paying: false,
+            display_currency: "USD".to_string(),
+        };
+
+        // Single move-up on EXTERNAL_QR must immediately jump ahead of NWC in BTC order,
+        // without needing multiple clicks past hidden or other-asset rails.
+        prefs.move_rail_priority_within_asset(rail_ids::EXTERNAL_QR, true);
+        let settings = AppSettings {
+            payments: prefs.clone(),
+            ..Default::default()
+        };
+        let btc = prefs.effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings);
+        assert_eq!(
+            btc,
+            vec![rail_ids::EXTERNAL_QR.to_string(), rail_ids::NWC.to_string()]
+        );
+        // Unknown & other-asset rails remain preserved in spend_priority.
+        assert!(prefs.spend_priority.iter().any(|r| r == "future_btc_rail"));
+        assert!(prefs
+            .spend_priority
+            .iter()
+            .any(|r| r == rail_ids::SCRUPLE_ECASH));
+    }
+
+    #[test]
+    fn toggle_asset_and_welcome_merge_preserve_compiled_out_rails() {
+        use super::PaymentPreferences;
+        use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
+
+        let mut prefs = PaymentPreferences {
+            enabled: true,
+            configured: true,
+            enabled_rails: vec![
+                rail_ids::NWC.to_string(),
+                rail_ids::EXTERNAL_QR.to_string(),
+                "future_cross_device_rail".to_string(),
+                rail_ids::CASHU_DIRECT.to_string(),
+            ],
+            spend_priority: vec![
+                rail_ids::NWC.to_string(),
+                rail_ids::EXTERNAL_QR.to_string(),
+                "future_cross_device_rail".to_string(),
+                rail_ids::CASHU_DIRECT.to_string(),
+            ],
+            ask_before_paying: false,
+            display_currency: "USD".to_string(),
+        };
+
+        prefs.apply_asset_toggle(PaymentAssetKind::BtcSats, false, None);
+        assert!(!prefs.enabled_rails.iter().any(|r| r == rail_ids::NWC));
+        assert!(!prefs
+            .enabled_rails
+            .iter()
+            .any(|r| r == rail_ids::EXTERNAL_QR));
+        assert!(prefs
+            .enabled_rails
+            .iter()
+            .any(|r| r == "future_cross_device_rail"));
+        if !cfg!(feature = "cashu") {
+            assert!(
+                prefs.enabled_rails.iter().any(|r| r == rail_ids::CASHU_DIRECT),
+                "non-cashu / playstore build must preserve Cashu preference when toggling Bitcoin off"
+            );
+        }
+
+        // Welcome merge also preserves compiled-out rails.
+        prefs.merge_welcome_selection(true, vec![rail_ids::NWC.to_string()]);
+        assert!(prefs.enabled_rails.iter().any(|r| r == rail_ids::NWC));
+        assert!(prefs
+            .enabled_rails
+            .iter()
+            .any(|r| r == "future_cross_device_rail"));
+        if !cfg!(feature = "cashu") {
+            assert!(prefs.enabled_rails.iter().any(|r| r == rail_ids::CASHU_DIRECT));
+        }
+    }
+
+    #[test]
+    fn legacy_payment_preference_uses_first_btc_rail_not_scruple() {
+        use super::PaymentPreferences;
+        use nostrblue_protocol::wallet_keys::rail_ids;
+
+        let prefs = PaymentPreferences {
+            enabled: true,
+            configured: true,
+            enabled_rails: vec![
+                rail_ids::SCRUPLE_ECASH.to_string(),
+                rail_ids::CASHU_DIRECT.to_string(),
+                rail_ids::NWC.to_string(),
+            ],
+            spend_priority: vec![
+                rail_ids::SCRUPLE_ECASH.to_string(),
+                rail_ids::CASHU_DIRECT.to_string(),
+                rail_ids::NWC.to_string(),
+            ],
+            ask_before_paying: false,
+            display_currency: "USD".to_string(),
+        };
+        assert_eq!(prefs.derive_legacy_payment_method_preference(), "cashu_first");
     }
 }

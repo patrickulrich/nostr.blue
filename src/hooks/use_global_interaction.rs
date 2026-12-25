@@ -111,6 +111,9 @@ pub fn apply_global_interaction_delta(
             {
                 current.user_scruple_tipped = Some(true);
             }
+            nostr::event::Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+                current.user_bch_tipped = Some(true);
+            }
             _ => {}
         }
     }

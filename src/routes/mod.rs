@@ -25,6 +25,8 @@ pub mod bookmarks;
 pub mod cashu_wallet;
 #[cfg(feature = "scruple")]
 pub mod scruple_wallet;
+#[cfg(feature = "bch")]
+pub mod bch_wallet;
 pub mod chats;
 pub mod citations;
 #[cfg(feature = "code_hosting")]
@@ -105,6 +107,8 @@ use bookmarks::Bookmarks;
 use cashu_wallet::CashuWallet;
 #[cfg(feature = "scruple")]
 use scruple_wallet::ScrupleWallet;
+#[cfg(feature = "bch")]
+use bch_wallet::BchWallet;
 use chats::{ChatDetail, ChatNew, Chats};
 use citations::{CitationsHome};
 #[cfg(feature = "code_hosting")]

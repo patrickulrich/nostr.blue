@@ -62,8 +62,10 @@ pub enum SidebarItem {
     WebBookmarks,
     Podcasts,
     Radio,
-    Wallet,
+    #[serde(alias = "wallet")]
+    Cashu,
     ScrupleWallet,
+    BchWallet,
     Mostro,
     Communities,
     Topics,
@@ -145,8 +147,9 @@ impl SidebarItem {
             Self::WebBookmarks => "web_bookmarks",
             Self::Podcasts => "podcasts",
             Self::Radio => "radio",
-            Self::Wallet => "wallet",
+            Self::Cashu => "cashu",
             Self::ScrupleWallet => "scruple_wallet",
+            Self::BchWallet => "bch_wallet",
             Self::Mostro => "mostro",
             Self::Communities => "communities",
             Self::Topics => "topics",
@@ -203,8 +206,9 @@ impl SidebarItem {
             "web_bookmarks" => Some(Self::WebBookmarks),
             "podcasts" => Some(Self::Podcasts),
             "radio" => Some(Self::Radio),
-            "wallet" => Some(Self::Wallet),
+            "cashu" | "wallet" => Some(Self::Cashu),
             "scruple_wallet" | "scruple" => Some(Self::ScrupleWallet),
+            "bch_wallet" | "bch" | "bitcoincash" => Some(Self::BchWallet),
             "mostro" => Some(Self::Mostro),
             "communities" => Some(Self::Communities),
             "topics" => Some(Self::Topics),
@@ -254,7 +258,7 @@ impl SidebarItem {
             Self::VoiceMessages | Self::PinBoards | Self::Mostro | Self::Blossom => "text-amber-500",
             Self::Radio | Self::Workouts | Self::ScrupleWallet => "text-teal-500",
             Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
-            Self::Polls | Self::Wallet => "text-emerald-500",
+            Self::Polls | Self::Cashu | Self::BchWallet => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
             Self::Calendar | Self::Events | Self::Places | Self::Sites => "text-cyan-500",
             Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
@@ -297,8 +301,9 @@ impl SidebarItem {
             | Self::Badges
             | Self::Attestations => Some(AppDirectoryGroup::CommunityAndReading),
             Self::Explore
-            | Self::Wallet
+            | Self::Cashu
             | Self::ScrupleWallet
+            | Self::BchWallet
             | Self::Mostro
             | Self::Shop
             | Self::Code
@@ -345,8 +350,9 @@ impl SidebarItem {
         Self::WebBookmarks,
         Self::Podcasts,
         Self::Radio,
-        Self::Wallet,
+        Self::Cashu,
         Self::ScrupleWallet,
+        Self::BchWallet,
         Self::Mostro,
         Self::Communities,
         Self::Topics,
@@ -408,17 +414,20 @@ impl SidebarItem {
              | SidebarItem::Groups
              | SidebarItem::Nests => true,
             #[cfg(feature = "cashu")]
-            SidebarItem::Wallet => true,
+            SidebarItem::Cashu => true,
             #[cfg(feature = "scruple")]
             SidebarItem::ScrupleWallet => true,
+            #[cfg(feature = "bch")]
+            SidebarItem::BchWallet => true,
             _ => false,
         }
     }
     /// Whether this item's vertical is enabled at compile time via Cargo features.
     pub fn is_feature_enabled(&self) -> bool {
         match self {
-            SidebarItem::Wallet => cfg!(feature = "cashu"),
+            SidebarItem::Cashu => cfg!(feature = "cashu"),
             SidebarItem::ScrupleWallet => cfg!(feature = "scruple"),
+            SidebarItem::BchWallet => cfg!(feature = "bch"),
             SidebarItem::Mostro => cfg!(feature = "mostro"),
             SidebarItem::Code => cfg!(feature = "code_hosting"),
             SidebarItem::Shop => cfg!(feature = "marketplace"),
@@ -468,13 +477,17 @@ impl SidebarItem {
             SidebarItem::Podcasts => tr("nav.podcasts"),
             SidebarItem::Radio => tr("nav.radio"),
             #[cfg(feature = "cashu")]
-            SidebarItem::Wallet => tr("nav.wallet"),
+            SidebarItem::Cashu => tr("nav.cashu"),
             #[cfg(not(feature = "cashu"))]
-            SidebarItem::Wallet => String::new(),
+            SidebarItem::Cashu => String::new(),
             #[cfg(feature = "scruple")]
             SidebarItem::ScrupleWallet => tr("nav.scruple_wallet"),
             #[cfg(not(feature = "scruple"))]
             SidebarItem::ScrupleWallet => String::new(),
+            #[cfg(feature = "bch")]
+            SidebarItem::BchWallet => tr("nav.bch_wallet"),
+            #[cfg(not(feature = "bch"))]
+            SidebarItem::BchWallet => String::new(),
             SidebarItem::Mostro => tr("nav.mostro"),
             SidebarItem::Communities => tr("nav.communities"),
             SidebarItem::Topics => tr("nav.topics"),
@@ -553,13 +566,17 @@ impl SidebarItem {
             SidebarItem::Podcasts => None,
             SidebarItem::Radio => Some(Route::RadioHome {}),
             #[cfg(feature = "cashu")]
-            SidebarItem::Wallet => Some(Route::CashuWallet {}),
+            SidebarItem::Cashu => Some(Route::CashuWallet {}),
             #[cfg(not(feature = "cashu"))]
-            SidebarItem::Wallet => None,
+            SidebarItem::Cashu => None,
             #[cfg(feature = "scruple")]
             SidebarItem::ScrupleWallet => Some(Route::ScrupleWallet { tab: None }),
             #[cfg(not(feature = "scruple"))]
             SidebarItem::ScrupleWallet => None,
+            #[cfg(feature = "bch")]
+            SidebarItem::BchWallet => Some(Route::BchWallet { tab: None }),
+            #[cfg(not(feature = "bch"))]
+            SidebarItem::BchWallet => None,
             #[cfg(feature = "mostro")]
             SidebarItem::Mostro => Some(Route::MostroHome {}),
             #[cfg(not(feature = "mostro"))]
@@ -639,19 +656,23 @@ impl Default for SidebarPreferencesData {
         Self {
             items_order: default_sidebar_items(),
             items_per_page: DEFAULT_MAIN_SIDEBAR_SLOTS,
-            version: 2,
+            version: crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION,
         }
     }
 }
 impl SidebarPreferencesData {
-    /// Migrate v1 format to v2 by deduplicating legacy aliases and appending
-    /// any missing variants.
-    pub fn migrate_to_v2(mut self) -> Self {
-        if self.version < 2 {
-            self.version = 2;
+    /// Migrate legacy sidebar preferences (v1/v2, including `"wallet"` → `"cashu"`,
+    /// `"bible"`/`"quran"` → `"faith"`, `"deflock"` → `"maps"`) to the latest
+    /// schema version by deduplicating aliases and appending any missing visible
+    /// variants.
+    pub fn migrate_to_latest(mut self) -> Self {
+        let latest = crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION;
+        if self.version < latest {
+            self.version = latest;
         }
         // Deduplicate preserving first occurrence (e.g. legacy lists carrying
-        // both `"bible"` and `"quran"` collapse cleanly into a single `Faith`).
+        // both `"wallet"` and `"cashu"`, or `"bible"` and `"quran"`, collapse
+        // cleanly into a single canonical variant).
         let mut deduped = Vec::with_capacity(self.items_order.len());
         for item in self.items_order {
             if !deduped.contains(&item) {
@@ -699,7 +720,7 @@ pub fn default_fast_pass_ids() -> Vec<String> {
         SidebarItem::Verts.id().to_string(),
         SidebarItem::Articles.id().to_string(),
         SidebarItem::Music.id().to_string(),
-        SidebarItem::Wallet.id().to_string(),
+        SidebarItem::Cashu.id().to_string(),
         SidebarItem::Nests.id().to_string(),
         SidebarItem::Recipes.id().to_string(),
         SidebarItem::AIChat.id().to_string(),
@@ -756,6 +777,26 @@ impl FastPassEntry {
 }
 
 impl FastPassPreferencesData {
+    /// Migrate legacy Fast Pass wire IDs in place (`"wallet"` → `"cashu"`) and
+    /// deduplicate preserving first occurrence, even on builds where `cashu` is
+    /// compiled out (e.g. Play Store).
+    pub fn migrate_legacy_ids(mut self) -> Self {
+        let mut out = Vec::with_capacity(self.items.len());
+        let mut seen = std::collections::HashSet::new();
+        for raw in self.items {
+            let canonical = if raw == "wallet" {
+                SidebarItem::Cashu.id().to_string()
+            } else {
+                raw
+            };
+            if seen.insert(canonical.clone()) {
+                out.push(canonical);
+            }
+        }
+        self.items = out;
+        self
+    }
+
     /// Normalized slot cap (strictly 6 or 8).
     pub fn normalized_limit(&self) -> usize {
         if self.max_slots <= MIN_FAST_PASS_SLOTS {
@@ -833,6 +874,7 @@ impl FastPassPreferencesData {
             items,
             max_slots: limit,
         }
+        .migrate_legacy_ids()
     }
 
     /// Construct an updated Fast Pass preference while preserving any IDs from
@@ -865,6 +907,7 @@ impl FastPassPreferencesData {
             items,
             max_slots: limit,
         }
+        .migrate_legacy_ids()
     }
 }
 
@@ -881,7 +924,7 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Articles,
         SidebarItem::Music,
         #[cfg(feature = "cashu")]
-        SidebarItem::Wallet,
+        SidebarItem::Cashu,
         SidebarItem::Videos,
         SidebarItem::Live,
         SidebarItem::Nests,
@@ -903,6 +946,8 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Mostro,
         #[cfg(feature = "scruple")]
         SidebarItem::ScrupleWallet,
+        #[cfg(feature = "bch")]
+        SidebarItem::BchWallet,
         SidebarItem::Code,
         SidebarItem::Workouts,
         SidebarItem::Games,
@@ -981,13 +1026,17 @@ pub(crate) fn cache_sidebar(data: &SidebarPreferencesData) {
 /// Initialize sidebar from localStorage cache (synchronous, for instant UI)
 /// Call this during app init BEFORE async client initialization
 pub fn init_sidebar_from_cache() {
-    if let Some(cached) = load_cached_sidebar() {
-        let cached = cached.migrate_to_v2();
+    if let Some(raw_cached) = load_cached_sidebar() {
+        let needs_rewrite = raw_cached.version < crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION;
+        let cached = raw_cached.migrate_to_latest();
         if !cached.items_order.is_empty() {
             log::info!(
                 "Initialized {} sidebar items from localStorage",
                 cached.items_order.len()
             );
+            if needs_rewrite {
+                cache_sidebar(&cached);
+            }
             *SIDEBAR_ITEMS.write() = cached.items_order;
             *SIDEBAR_SLOT_COUNT.write() = cached.items_per_page;
         }
@@ -1014,7 +1063,7 @@ pub async fn load_sidebar_preferences() {
     log::info!("Loading sidebar preferences...");
     let mut loaded_from_cache = false;
     if let Some(cached) = load_cached_sidebar() {
-        let cached = cached.migrate_to_v2();
+        let cached = cached.migrate_to_latest();
         log::info!(
             "Loaded {} sidebar items from localStorage",
             cached.items_order.len()
@@ -1084,7 +1133,7 @@ pub async fn load_sidebar_preferences() {
         && let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             log::info!("Found sidebar preference in local database: {}", event.id);
             if let Ok(data) = serde_json::from_str::<SidebarPreferencesData>(&event.content) {
-                let data = data.migrate_to_v2();
+                let data = data.migrate_to_latest();
                 if !data.items_order.is_empty() {
                     *SIDEBAR_ITEMS.write() = data.items_order.clone();
                     *SIDEBAR_SLOT_COUNT.write() = data.items_per_page;
@@ -1117,7 +1166,7 @@ pub async fn load_sidebar_preferences() {
             log::info!("Found sidebar preference event from relays: {}", event.id);
             match serde_json::from_str::<SidebarPreferencesData>(&event.content) {
                 Ok(data) => {
-                    let data = data.migrate_to_v2();
+                    let data = data.migrate_to_latest();
                     if !data.items_order.is_empty() {
                         log::info!(
                             "Loaded {} sidebar items from Nostr relays",
@@ -1182,7 +1231,7 @@ pub async fn save_sidebar_preferences(
     let data = SidebarPreferencesData {
         items_order: items.clone(),
         items_per_page,
-        version: 2,
+        version: crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION,
     };
     cache_sidebar(&data);
     *SIDEBAR_ITEMS.write() = items;
@@ -1198,7 +1247,7 @@ pub async fn save_sidebar_preferences(
 
 /// Save Fast Pass quick-access preferences optimistically and sync via NIP-78.
 pub async fn save_fast_pass_preferences(prefs: FastPassPreferencesData) {
-    *FAST_PASS_PREFS.write() = prefs;
+    *FAST_PASS_PREFS.write() = prefs.migrate_legacy_ids();
     crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
     if auth_store::is_authenticated() {
         crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
@@ -1257,7 +1306,7 @@ mod tests {
         }"#;
         let parsed: SidebarPreferencesData =
             serde_json::from_str(legacy_json).expect("legacy sidebar JSON deserializes");
-        let migrated = parsed.migrate_to_v2();
+        let migrated = parsed.migrate_to_latest();
         let faith_count = migrated
             .items_order
             .iter()
@@ -1273,6 +1322,91 @@ mod tests {
         {
             assert_eq!(faith_count, 0);
         }
+    }
+
+    #[test]
+    fn legacy_wallet_migrates_to_cashu_across_sidebar_and_fast_pass() {
+        // Case 1: Only "wallet" present -> migrates in-place to "cashu" and never re-emits "wallet".
+        let wallet_only: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "wallet", "explore"], "items_per_page": 8, "version": 2}"#,
+        )
+        .expect("wallet-only sidebar deserializes");
+        let migrated = wallet_only.migrate_to_latest();
+        assert_eq!(migrated.version, crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION);
+        let serialized = serde_json::to_string(&migrated).expect("serialize migrated sidebar");
+        assert!(!serialized.contains("\"wallet\""));
+        #[cfg(feature = "cashu")]
+        {
+            assert_eq!(migrated.items_order[1], SidebarItem::Cashu);
+            assert!(serialized.contains("\"cashu\""));
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            assert!(!migrated.items_order.contains(&SidebarItem::Cashu));
+        }
+
+        // Case 2: Both "wallet" and "cashu" present -> deduplicates to a single "cashu" at first occurrence.
+        let both: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "wallet", "explore", "cashu"], "items_per_page": 8, "version": 2}"#,
+        )
+        .expect("both wallet+cashu sidebar deserializes");
+        let migrated_both = both.migrate_to_latest();
+        let cashu_count = migrated_both
+            .items_order
+            .iter()
+            .filter(|i| **i == SidebarItem::Cashu)
+            .count();
+        #[cfg(feature = "cashu")]
+        {
+            assert_eq!(cashu_count, 1);
+            assert_eq!(migrated_both.items_order[1], SidebarItem::Cashu);
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            assert_eq!(cashu_count, 0);
+        }
+
+        // Case 3: Neither present -> appends Cashu only when feature enabled; defaults emit only "cashu".
+        let neither: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "explore"], "items_per_page": 8, "version": 2}"#,
+        )
+        .expect("neither sidebar deserializes");
+        let migrated_neither = neither.migrate_to_latest();
+        let serialized_neither = serde_json::to_string(&migrated_neither).unwrap();
+        assert!(!serialized_neither.contains("\"wallet\""));
+        #[cfg(feature = "cashu")]
+        assert!(migrated_neither.items_order.contains(&SidebarItem::Cashu));
+        #[cfg(not(feature = "cashu"))]
+        assert!(!migrated_neither.items_order.contains(&SidebarItem::Cashu));
+
+        // Fast Pass: all three cases (even on playstore where cashu is disabled, "wallet" -> "cashu").
+        let fp_wallet_only = FastPassPreferencesData {
+            items: vec!["photos".into(), "wallet".into(), "music".into()],
+            max_slots: 8,
+        }
+        .migrate_legacy_ids();
+        assert_eq!(fp_wallet_only.items, vec!["photos", "cashu", "music"]);
+
+        let fp_both = FastPassPreferencesData {
+            items: vec!["photos".into(), "wallet".into(), "music".into(), "cashu".into()],
+            max_slots: 8,
+        }
+        .migrate_legacy_ids();
+        assert_eq!(fp_both.items, vec!["photos", "cashu", "music"]);
+
+        let fp_neither = FastPassPreferencesData {
+            items: vec!["photos".into(), "music".into()],
+            max_slots: 8,
+        }
+        .migrate_legacy_ids();
+        assert_eq!(fp_neither.items, vec!["photos", "music"]);
+
+        let fp_defaults = default_fast_pass_ids();
+        assert!(fp_defaults.contains(&"cashu".to_string()));
+        assert!(!fp_defaults.contains(&"wallet".to_string()));
+        assert_eq!(SidebarItem::from_id("wallet"), Some(SidebarItem::Cashu));
+        assert_eq!(SidebarItem::from_id("cashu"), Some(SidebarItem::Cashu));
+        assert_eq!(SidebarItem::Cashu.id(), "cashu");
     }
 
     #[test]
@@ -1302,8 +1436,9 @@ mod tests {
                 | SidebarItem::WebBookmarks
                 | SidebarItem::Podcasts
                 | SidebarItem::Radio
-                | SidebarItem::Wallet
+                | SidebarItem::Cashu
                 | SidebarItem::ScrupleWallet
+                | SidebarItem::BchWallet
                 | SidebarItem::Mostro
                 | SidebarItem::Communities
                 | SidebarItem::Topics
@@ -1338,6 +1473,6 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
-        assert_eq!(SidebarItem::ALL.len(), 52);
+        assert_eq!(SidebarItem::ALL.len(), 53);
     }
 }

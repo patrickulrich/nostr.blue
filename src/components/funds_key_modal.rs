@@ -205,9 +205,9 @@ fn FundsKeyModalInner() -> Element {
             }
             DialogDescription { class: "text-sm text-muted-foreground",
                 if is_legacy_12_upgrade {
-                    "Upgrading from 12 to 24 words unlocks post-quantum Scruple wallets while preserving your Cashu legacy keys and keeping your existing Mostro P2P identity untouched by default."
+                    "Upgrading from 12 to 24 words unlocks post-quantum Scruple wallets while preserving your Cashu legacy keys, automatically archiving your prior 12-word Bitcoin Cash phrase for 1-click sweep, and keeping your existing Mostro P2P identity untouched by default."
                 } else {
-                    "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Cashu ecash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Cashu & Mostro)."
+                    "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Cashu ecash wallet, Bitcoin Cash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Cashu, Bitcoin Cash & Mostro)."
                 }
             }
             if prefs_checking || *retrying_backup.read() {

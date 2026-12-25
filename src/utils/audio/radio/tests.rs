@@ -681,3 +681,152 @@ fn test_parse_observer_ranking_health_and_track_events() {
         Some("Boards of Canada - Roygbiv")
     );
 }
+
+#[test]
+fn test_split_window_isolates_wavefunc_cursor_from_old_pool_events() {
+    let keys = nostr::key::Keys::generate();
+    let make_station_event = |d: &str, name: &str, ts: u64| {
+        EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "")
+            .tags([
+                Tag::custom("d", vec![d.to_string()]),
+                Tag::custom("name", vec![name.to_string()]),
+                Tag::custom(
+                    "stream",
+                    vec![format!("https://stream.example.com/{d}.mp3"), "audio/mpeg".to_string()],
+                ),
+            ])
+            .custom_created_at(Timestamp::from_secs(ts))
+            .finalize(&keys)
+            .unwrap()
+    };
+
+    // WaveFunc returns a full page (limit = 2) of recent 2026 stations.
+    let wavefunc_events = vec![
+        make_station_event("wf-1", "WF Newest", 1_770_000_200),
+        make_station_event("wf-2", "WF Second", 1_770_000_100),
+    ];
+    // General pool is sparse and returns a single 2023 station.
+    let pool_events = vec![make_station_event("pool-old", "Old Pool Station", 1_690_000_000)];
+
+    let prev = RadioBrowseCursor::default();
+    let existing = HashSet::new();
+    let (stations, next) = process_split_station_window(
+        Some(&wavefunc_events),
+        Some(&pool_events),
+        &prev,
+        2,
+        &existing,
+        None,
+        true,
+        true,
+    );
+
+    assert_eq!(stations.len(), 3);
+    // Deterministic newest-first sort.
+    assert_eq!(stations[0].d_tag, "wf-1");
+    assert_eq!(stations[1].d_tag, "wf-2");
+    assert_eq!(stations[2].d_tag, "pool-old");
+    // WaveFunc cursor MUST stay at 2026 (not dragged to 2023!) and remain non-exhausted.
+    assert_eq!(next.radio_relay_until, Some(1_770_000_100));
+    assert!(!next.radio_relay_exhausted);
+    // General pool returned 1 < 2 raw events so only the pool is exhausted.
+    assert_eq!(next.pool_until, Some(1_690_000_000));
+    assert!(next.pool_exhausted);
+    assert!(next.has_more());
+}
+
+#[test]
+fn test_split_window_uses_raw_count_for_exhaustion_with_squatters_and_collisions() {
+    let keys = nostr::key::Keys::generate();
+    let valid_ev = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "")
+        .tags([
+            Tag::custom("d", vec!["valid-1".to_string()]),
+            Tag::custom("name", vec!["Valid FM".to_string()]),
+            Tag::custom(
+                "stream",
+                vec!["https://stream.example.com/valid.mp3".to_string(), "audio/mpeg".to_string()],
+            ),
+        ])
+        .custom_created_at(Timestamp::from_secs(1_770_000_500))
+        .finalize(&keys)
+        .unwrap();
+    // Non-station kind-31237 squatter (missing name & stream) rejected by parser.
+    let squatter_ev = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "disco")
+        .tags([Tag::custom("d", vec!["squatter-1".to_string()])])
+        .custom_created_at(Timestamp::from_secs(1_770_000_400))
+        .finalize(&keys)
+        .unwrap();
+
+    // Limit = 2, raw count = 2, parsed count = 1: MUST NOT declare exhaustion!
+    let (stations, next) = process_split_station_window(
+        Some(&[valid_ev.clone(), squatter_ev.clone()]),
+        None,
+        &RadioBrowseCursor::default(),
+        2,
+        &HashSet::new(),
+        None,
+        true,
+        false,
+    );
+    assert_eq!(stations.len(), 1);
+    assert!(!next.radio_relay_exhausted);
+    assert_eq!(next.radio_relay_until, Some(1_770_000_400));
+
+    // Bulk-migration collision: all raw events share the exact previous cursor second
+    // and produce zero new unique stations -> cursor steps to ts - 1.
+    let mut existing = HashSet::new();
+    existing.insert(stations[0].coordinate.clone());
+    let dup_ts = 1_770_000_500;
+    let same_sec_squatter = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "disco2")
+        .tags([Tag::custom("d", vec!["squatter-2".to_string()])])
+        .custom_created_at(Timestamp::from_secs(dup_ts))
+        .finalize(&keys)
+        .unwrap();
+    let prev = RadioBrowseCursor {
+        radio_relay_until: Some(dup_ts),
+        radio_relay_exhausted: false,
+        pool_until: None,
+        pool_exhausted: true,
+    };
+    let (_stations2, stepped) = process_split_station_window(
+        Some(&[valid_ev, same_sec_squatter]),
+        None,
+        &prev,
+        2,
+        &existing,
+        None,
+        true,
+        false,
+    );
+    assert!(!stepped.radio_relay_exhausted);
+    assert_eq!(stepped.radio_relay_until, Some(dup_ts - 1));
+}
+
+#[test]
+fn test_dedupe_and_sort_stations_keeps_newest_revision_per_coordinate() {
+    let keys = nostr::key::Keys::generate();
+    let mk = |d: &str, name: &str, ts: u64| {
+        let ev = EventBuilder::new(Kind::Custom(KIND_RADIO_STATION), "")
+            .tags([
+                Tag::custom("d", vec![d.to_string()]),
+                Tag::custom("name", vec![name.to_string()]),
+                Tag::custom(
+                    "stream",
+                    vec![format!("https://stream.example.com/{d}.mp3"), "audio/mpeg".to_string()],
+                ),
+            ])
+            .custom_created_at(Timestamp::from_secs(ts))
+            .finalize(&keys)
+            .unwrap();
+        RadioStation::from_event(&ev).unwrap()
+    };
+
+    let old_rev = mk("same-station", "Old Name", 100);
+    let new_rev = mk("same-station", "New Name", 200);
+    let other = mk("other-station", "Other", 150);
+
+    let result = dedupe_and_sort_stations(vec![old_rev, other, new_rev]);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].name, "New Name");
+    assert_eq!(result[1].name, "Other");
+}

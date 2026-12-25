@@ -114,7 +114,8 @@ pub use fetching::{
     fetch_page_per_relay, fetch_private_outbox_events_verified, fetch_profile_events_db,
     fetch_profile_events_from_relays, fetch_profile_events_targeted,
     fetch_profile_events_targeted_for, fetch_radio_events, fetch_radio_events_multi,
-    fetch_radio_events_targeted_only, fetch_radio_search_events, fetch_nest_events,
+    fetch_radio_events_split, fetch_radio_events_targeted_only, fetch_radio_search_events,
+    fetch_nest_events,
     fetch_topic_events, parse_metadata_content, query_db, query_db_multi, query_db_with_client,
     sync_filter_with_relays_deduped, RelayPageOutcome,
 };

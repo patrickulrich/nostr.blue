@@ -72,8 +72,9 @@ fn mobile_header_title(route: &Route) -> &'static str {
         Section::VoiceMessages => "Voice",
         Section::Polls => "Polls",
         Section::Workouts => "Workouts",
-        Section::Wallet => "Wallet",
+        Section::Wallet => "Cashu",
         Section::ScrupleWallet => "Scruple Wallet",
+        Section::BchWallet => "Bitcoin Cash",
         Section::Lists => "Lists",
         Section::Blossom => "Blossom",
         Section::Sites => "Sites",
@@ -338,7 +339,7 @@ pub fn Layout() -> Element {
                     } else if is_wide_page {
                         "w-full flex-1 min-w-0 overflow-x-hidden border-e border-border pb-mobile-shell sm:pb-safe-player"
                     } else {
-                        "w-full max-w-[600px] min-w-0 shrink grow border-e border-border pb-mobile-shell sm:pb-safe-player"
+                        "w-full max-w-[600px] min-w-0 shrink grow overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player"
                     },
                     // On Home and Photos, each page renders its own single unified 52px mobile bar
                     // (avoiding stacked sticky headers and duplicate controls).

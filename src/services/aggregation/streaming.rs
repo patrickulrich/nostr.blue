@@ -169,6 +169,12 @@ fn counter_delta(
                 delta.scruple_tip_grains = delta.scruple_tip_grains.saturating_add(grains);
             }
         }
+        Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+            delta.bch_tips += 1;
+            if let Some(sats) = zap_amount {
+                delta.bch_tip_sats = delta.bch_tip_sats.saturating_add(sats);
+            }
+        }
         _ => {}
     }
     delta
@@ -231,6 +237,9 @@ pub fn increment_cached_counts(
                 }
                 Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
                     cached.counts.user_scruple_tipped = Some(true);
+                }
+                Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+                    cached.counts.user_bch_tipped = Some(true);
                 }
                 _ => {}
             }
@@ -395,6 +404,9 @@ async fn stream_interaction_counts_since_inner(
         kinds.push(Kind::Custom(
             nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
         ));
+        kinds.push(Kind::Custom(
+            nostrblue_protocol::bch_tips::KIND_BCH_TIP,
+        ));
     }
     let interaction_filter = Filter::new()
         .kinds(kinds)
@@ -503,6 +515,9 @@ async fn stream_interaction_counts_since_inner(
         // Stream-scoped Scruple Tip commitment (`cm`) set so replayed notes across
         // distinct kind:9322 events never inflate live interaction counters.
         let mut seen_scruple_commitments: HashSet<[u8; 32]> = HashSet::new();
+        // Stream-scoped BCH `(txid, vout)` outpoint set so dual-published `kind:9323` +
+        // legacy `kind:9735` `#bch-tip` events never double-count live counters.
+        let mut seen_bch_outpoints: HashSet<(String, u32)> = HashSet::new();
         // E9: Bounded event-ID and per-author reaction dedup caches so
         // multi-relay replays and own-reaction live echoes never double-count.
         let mut seen_event_ids: lru::LruCache<EventId, ()> =
@@ -550,10 +565,68 @@ async fn stream_interaction_counts_since_inner(
                 None
             };
             for (referenced_id, is_quote) in referenced_ids {
+                let is_bch_tip_event = event.kind
+                    == Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP)
+                    || (event.kind == Kind::ZapReceipt
+                        && nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(&event));
+                let effective_kind = if is_bch_tip_event {
+                    Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP)
+                } else {
+                    event.kind
+                };
                 // Zap receipts are remote input: verify per anchor AND bind to
                 // the anchor's legitimate recipients (author or NIP-57 splits).
                 // Fails closed if the anchor event cannot be resolved locally.
-                let (is_current_user, zap_amount) = if event.kind == Kind::ZapReceipt {
+                let (is_current_user, zap_amount) = if is_bch_tip_event {
+                    if is_quote {
+                        continue;
+                    }
+                    let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(&event)
+                    else {
+                        continue;
+                    };
+                    if parsed.target_event_id.as_deref() != Some(referenced_id.as_str()) {
+                        continue;
+                    }
+                    let Some(target) = nostr::event::EventId::from_hex(&referenced_id).ok() else {
+                        continue;
+                    };
+                    let allowed = if let Some(cached) = anchor_recipients_cache.get(&referenced_id)
+                    {
+                        cached.as_slice()
+                    } else {
+                        let resolved = crate::stores::event_cache::get_note(&target)
+                            .map(|n| (*n.event).clone());
+                        let anchor_event = match resolved {
+                            Some(ev) => Some(ev),
+                            None => client.database().event_by_id(&target).await.ok().flatten(),
+                        };
+                        if let Some(ev) = anchor_event {
+                            let list = super::counting::allowed_zap_recipients(&ev);
+                            anchor_recipients_cache.insert(referenced_id.clone(), list);
+                            anchor_recipients_cache
+                                .get(&referenced_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    if !allowed
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                    {
+                        continue;
+                    }
+                    let Some(verified_sats) = super::counting::verify_live_bch_tip(
+                        &event,
+                        &parsed.recipient_pubkey,
+                        &mut seen_bch_outpoints,
+                    ) else {
+                        continue;
+                    };
+                    (base_is_current_user, Some(verified_sats))
+                } else if event.kind == Kind::ZapReceipt {
                     if is_quote {
                         continue;
                     }
@@ -670,10 +743,10 @@ async fn stream_interaction_counts_since_inner(
                         }
                     }
                 }
-                let delta = counter_delta(event.kind, content, is_quote, zap_amount);
+                let delta = counter_delta(effective_kind, content, is_quote, zap_amount);
                 let updated_counts = if let Some(cached_updated) = increment_cached_counts(
                     &referenced_id,
-                    event.kind,
+                    effective_kind,
                     content,
                     is_current_user,
                     zap_amount,
@@ -693,7 +766,7 @@ async fn stream_interaction_counts_since_inner(
                     crate::hooks::apply_global_interaction_delta(
                         &referenced_id,
                         &delta,
-                        event.kind,
+                        effective_kind,
                         content,
                         is_current_user,
                         repost_id.as_deref(),

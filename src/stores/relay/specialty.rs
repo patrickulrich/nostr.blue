@@ -72,6 +72,22 @@ pub mod urls {
     /// Gamestr gaming directory & high-score specialty relay (`GOSSIP`-only so
     /// unrelated home/notification REQs never hit it).
     pub const GAMES_GAMESTR: &str = "wss://relay.gamestr.io";
+    /// Secondary score mirror relays for Gamestr `kind 30762` & `kind 5555` scores (`GOSSIP`-only).
+    pub const GAMES_SCORE_MIRRORS: &[&str] = &[
+        "wss://relay.ditto.pub",
+        "wss://nos.lol",
+        "wss://relay.damus.io",
+        "wss://relay.primal.net",
+    ];
+    /// Public NIP-51 starter pack discovery fallback relays (`GOSSIP`-only so
+    /// untargeted READ/WRITE broadcasts never leak onto public relays when a
+    /// user runs private NIP-65 relays).
+    pub const PACKS_DISCOVERY: &[&str] = &[
+        "wss://relay.damus.io",
+        "wss://nos.lol",
+        "wss://relay.primal.net",
+        "wss://relay.ditto.pub",
+    ];
 }
 /// Returns `true` when E2E override mode is active and `relay_url` is NOT the
 /// active local E2E relay. Keeps E2E runs 100% isolated from external relays.
@@ -362,6 +378,18 @@ pub async fn ensure_knowledge_relays_connected(
     ensure_gossip_relays_connected_bounded(client, urls::KNOWLEDGE_BASE, extra_urls, timeout).await
 }
 
+/// Connect public starter-pack discovery relays in parallel with a bounded
+/// timeout (`GOSSIP`-only). Honors E2E isolation and user relay blocklists.
+pub async fn ensure_packs_discovery_relays_connected(
+    client: &Client,
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return RelayUrl::parse(&e2e_url).into_iter().collect();
+    }
+    ensure_gossip_relays_connected_bounded(client, urls::PACKS_DISCOVERY, &[], timeout).await
+}
+
 /// Ensure the Gamestr games directory & leaderboard relay (`wss://relay.gamestr.io`)
 /// is registered (`GOSSIP`-only) and connecting, bounded to ~3s.
 pub async fn ensure_games_relay_connected(client: &Client) -> Option<String> {
@@ -379,6 +407,17 @@ pub async fn ensure_games_relay_connected(client: &Client) -> Option<String> {
     )
     .await;
     connected.into_iter().next().map(|u| u.to_string())
+}
+
+/// Connect Gamestr score mirror relays in parallel with a bounded timeout (`GOSSIP`-only).
+pub async fn ensure_games_score_mirrors_connected(
+    client: &Client,
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return RelayUrl::parse(&e2e_url).into_iter().collect();
+    }
+    ensure_gossip_relays_connected_bounded(client, urls::GAMES_SCORE_MIRRORS, &[], timeout).await
 }
 
 /// Connect NIP-54 wiki discovery relays in parallel (`GOSSIP`-only).

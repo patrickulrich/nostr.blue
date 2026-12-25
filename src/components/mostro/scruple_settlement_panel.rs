@@ -422,7 +422,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
 
             if chat_hints.has_ecash_token {
                 div { class: "p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300",
-                    "Experimental Scruple eCash (`scashA...`) detected in chat. Scruple eCash is currently testnet-only and MUST be swapped immediately upon receipt — prefer L1 on-chain XSL for mainnet trades."
+                    "SIP-0002 Scruple eCash (`scashA...`) detected in chat. Bearer eCash tokens MUST be claimed (swapped) immediately upon receipt — for P2P escrow settlement, prefer verifiable L1 on-chain XSL."
                 }
             }
 

@@ -54,6 +54,12 @@ pub type ScruplePrefsField = crate::stores::scruple::ScruplePrefsData;
 #[cfg(not(feature = "scruple"))]
 pub type ScruplePrefsField = serde_json::Value;
 
+/// Wire-compatible Bitcoin Cash wallet preferences payload (preserved across builds without `bch`).
+#[cfg(feature = "bch")]
+pub type BchPrefsField = crate::stores::bch::BchPrefsData;
+#[cfg(not(feature = "bch"))]
+pub type BchPrefsField = serde_json::Value;
+
 /// Carries forward preference fields belonging to verticals disabled at compile
 /// time (`ai_chat` / `mostro` / `weather`) so saving `UserPrefsBlob` from a lean
 /// build never erases data authored on a full build. Cleared on logout.
@@ -74,6 +80,11 @@ struct PreservedDisabledFields {
     scruple_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "scruple"))]
     scruple_terms_accepted: Option<u32>,
+    /// Bitcoin Cash wallet preferences & terms preserved when `feature = "bch"` is disabled (e.g. Play Store).
+    #[cfg(not(feature = "bch"))]
+    bch_prefs: Option<serde_json::Value>,
+    #[cfg(not(feature = "bch"))]
+    bch_terms_accepted: Option<u32>,
     /// Sidebar items compiled out in lean / Play Store builds (e.g. `Wallet`
     /// without `cashu`, `Mostro` without `mostro`) retained so saving from a
     /// lean build never erases slots authored on a full build.
@@ -162,6 +173,10 @@ pub struct UserPrefsBlob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scruple_terms_accepted: Option<u32>,
 
+    /// Bitcoin Cash wallet terms acceptance version (`Some(v)` if accepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bch_terms_accepted: Option<u32>,
+
     /// Unified 24-word (or legacy 12-word) BIP-39 Funds Recovery Phrase (deriving
     /// Cashu NUT-13 seed, Cashu P2PK key, Mostro trade keys, Scruple On-Chain L1,
     /// and Scruple eCash). Encrypted at the blob level via NIP-44 to self;
@@ -180,6 +195,11 @@ pub struct UserPrefsBlob {
     /// and zeroized on drop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_cashu_seeds: Vec<ZeroizeString>,
+
+    /// Superseded BIP-39 Funding Key phrases archived before 12w -> 24w upgrades so
+    /// Bitcoin Cash BIP-44 funds can always be swept. Stripped from plaintext cache & zeroized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_bch_mnemonics: Vec<ZeroizeString>,
 
     /// Funds schema version (`1` = legacy, `2` = unified BIP-39 + seed-scoped DB).
     #[serde(default = "default_funds_schema_version")]
@@ -229,6 +249,11 @@ pub struct UserPrefsBlob {
     /// tip relays, `pubkey_prev` rotation history). Preserved across builds without `scruple`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scruple_prefs: Option<ScruplePrefsField>,
+
+    /// Bitcoin Cash wallet preferences (custom Fulcrum WSS, display unit, legacy interop writes).
+    /// Preserved across builds without `bch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bch_prefs: Option<BchPrefsField>,
 }
 
 fn default_version() -> u32 {
@@ -254,6 +279,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("cashu_terms_accepted", &self.cashu_terms_accepted)
             .field("p2p_terms_accepted", &self.p2p_terms_accepted)
             .field("scruple_terms_accepted", &self.scruple_terms_accepted)
+            .field("bch_terms_accepted", &self.bch_terms_accepted)
             .field(
                 "funds_mnemonic",
                 &self.funds_mnemonic.as_ref().map(|_| "<redacted>"),
@@ -263,6 +289,7 @@ impl std::fmt::Debug for UserPrefsBlob {
                 &self.legacy_cashu_p2pk_privkeys.len(),
             )
             .field("legacy_cashu_seeds_len", &self.legacy_cashu_seeds.len())
+            .field("legacy_bch_mnemonics_len", &self.legacy_bch_mnemonics.len())
             .field("funds_schema_version", &self.funds_schema_version)
             .field(
                 "mostro_mnemonic",
@@ -276,6 +303,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("nsite_prefs_present", &self.nsite_prefs.is_some())
             .field("dm_prefs_present", &self.dm_prefs.is_some())
             .field("scruple_prefs_present", &self.scruple_prefs.is_some())
+            .field("bch_prefs_present", &self.bch_prefs.is_some())
             .finish()
     }
 }
@@ -295,9 +323,11 @@ impl Default for UserPrefsBlob {
             cashu_terms_accepted: None,
             p2p_terms_accepted: None,
             scruple_terms_accepted: None,
+            bch_terms_accepted: None,
             funds_mnemonic: None,
             legacy_cashu_p2pk_privkeys: Vec::new(),
             legacy_cashu_seeds: Vec::new(),
+            legacy_bch_mnemonics: Vec::new(),
             funds_schema_version: default_funds_schema_version(),
             mostro_mnemonic: None,
             weather: None,
@@ -308,6 +338,7 @@ impl Default for UserPrefsBlob {
             nsite_prefs: None,
             dm_prefs: None,
             scruple_prefs: None,
+            bch_prefs: None,
         }
     }
 }
@@ -320,6 +351,7 @@ impl UserPrefsBlob {
         funds_mnemonic: Option<ZeroizeString>,
         legacy_cashu_p2pk_privkeys: Vec<ZeroizeString>,
         legacy_cashu_seeds: Vec<ZeroizeString>,
+        legacy_bch_mnemonics: Vec<ZeroizeString>,
     ) -> Self {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
@@ -343,7 +375,10 @@ impl UserPrefsBlob {
             items_per_page: *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.read(),
             version: SIDEBAR_SCHEMA_VERSION,
         };
-        let fast_pass = crate::stores::sidebar_store::FAST_PASS_PREFS.read().clone();
+        let fast_pass = crate::stores::sidebar_store::FAST_PASS_PREFS
+            .read()
+            .clone()
+            .migrate_legacy_ids();
         let create_menu = crate::stores::create_menu_store::CREATE_MENU_PREFS
             .read()
             .clone();
@@ -377,9 +412,11 @@ impl UserPrefsBlob {
             cashu_terms_accepted: snapshot_cashu_terms(),
             p2p_terms_accepted: snapshot_p2p_terms(),
             scruple_terms_accepted: snapshot_scruple_terms(),
+            bch_terms_accepted: snapshot_bch_terms(),
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
+            legacy_bch_mnemonics,
             funds_schema_version,
             mostro_mnemonic,
             weather: snapshot_weather_prefs(),
@@ -390,6 +427,7 @@ impl UserPrefsBlob {
             nsite_prefs: crate::stores::nsite::snapshot_nsite_prefs(),
             dm_prefs: crate::stores::dms::snapshot_dm_prefs(),
             scruple_prefs: snapshot_scruple_prefs(),
+            bch_prefs: snapshot_bch_prefs(),
         }
     }
 }
@@ -403,6 +441,7 @@ impl PrefsBlob for UserPrefsBlob {
             crate::stores::onboarding::load_funds_mnemonic(),
             crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys(),
             crate::stores::onboarding::load_legacy_cashu_seeds_hex(),
+            crate::stores::onboarding::load_legacy_bch_mnemonics(),
         )
     }
 
@@ -420,10 +459,12 @@ impl PrefsBlob for UserPrefsBlob {
         let legacy_cashu_p2pk_privkeys =
             crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?;
         let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?;
+        let legacy_bch_mnemonics = crate::stores::onboarding::try_load_legacy_bch_mnemonics()?;
         Ok(Self::snapshot_with_secrets(
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
+            legacy_bch_mnemonics,
         ))
     }
 
@@ -469,13 +510,14 @@ impl PrefsBlob for UserPrefsBlob {
                 .unwrap_or_else(|e| e.into_inner())
                 .disabled_sidebar_items = disabled;
         }
-        let sidebar_migrated = sidebar.migrate_to_v2();
+        let sidebar_migrated = sidebar.migrate_to_latest();
         crate::stores::sidebar_store::cache_sidebar(&sidebar_migrated);
         *crate::stores::sidebar_store::SIDEBAR_ITEMS.write() = sidebar_migrated.items_order;
         *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = sidebar_migrated.items_per_page;
 
         // Fast Pass & global `+` Create Menu.
-        *crate::stores::sidebar_store::FAST_PASS_PREFS.write() = self.fast_pass.clone();
+        *crate::stores::sidebar_store::FAST_PASS_PREFS.write() =
+            self.fast_pass.clone().migrate_legacy_ids();
         *crate::stores::create_menu_store::CREATE_MENU_PREFS.write() = self.create_menu.clone();
 
         // Reactions.
@@ -540,6 +582,19 @@ impl PrefsBlob for UserPrefsBlob {
                     .scruple_terms_accepted = Some(version);
             }
         }
+        if let Some(version) = self.bch_terms_accepted {
+            #[cfg(feature = "bch")]
+            {
+                crate::stores::bch::apply_bch_terms(version);
+            }
+            #[cfg(not(feature = "bch"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bch_terms_accepted = Some(version);
+            }
+        }
 
         // Unified BIP-39 Funds Key & archived legacy Cashu keys — restore from
         // authoritative encrypted relay/live blob only (never from plaintext cache).
@@ -574,6 +629,9 @@ impl PrefsBlob for UserPrefsBlob {
             for legacy_seed in &self.legacy_cashu_seeds {
                 let _ =
                     crate::stores::onboarding::archive_legacy_cashu_keys(None, Some(legacy_seed));
+            }
+            for legacy_bch in &self.legacy_bch_mnemonics {
+                let _ = crate::stores::onboarding::archive_legacy_bch_mnemonic(legacy_bch);
             }
             let current_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if self.funds_schema_version > current_schema {
@@ -707,6 +765,21 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
+        // Bitcoin Cash wallet preferences (preserved across builds without `bch`).
+        if let Some(ref remote_bch) = self.bch_prefs {
+            #[cfg(feature = "bch")]
+            {
+                crate::stores::bch::apply_bch_prefs(remote_bch.clone());
+            }
+            #[cfg(not(feature = "bch"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bch_prefs = Some(remote_bch.clone());
+            }
+        }
+
         log::debug!(
             "apply (main): applied from {:?} (settings.theme={}, {} reactions, checked_at={})",
             source,
@@ -734,6 +807,7 @@ impl PrefsBlob for UserPrefsBlob {
         copy.funds_mnemonic = None;
         copy.legacy_cashu_p2pk_privkeys.clear();
         copy.legacy_cashu_seeds.clear();
+        copy.legacy_bch_mnemonics.clear();
         copy.ai_credentials = AiCredentialsField::default();
         copy
     }
@@ -927,6 +1001,45 @@ fn snapshot_scruple_prefs() -> Option<ScruplePrefsField> {
     }
 }
 
+fn snapshot_bch_terms() -> Option<u32> {
+    #[cfg(feature = "bch")]
+    {
+        if crate::stores::bch::check_terms_accepted() {
+            return Some(1);
+        }
+        None
+    }
+    #[cfg(not(feature = "bch"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bch_terms_accepted
+    }
+}
+
+fn snapshot_bch_prefs() -> Option<BchPrefsField> {
+    #[cfg(feature = "bch")]
+    {
+        use crate::stores::bch::BchWalletStoreStoreExt;
+        Some(
+            crate::stores::bch::BCH_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .clone(),
+        )
+    }
+    #[cfg(not(feature = "bch"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bch_prefs
+            .clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,6 +1072,7 @@ mod tests {
             funds_mnemonic: Some(ZeroizeString::from("secret funds words")),
             legacy_cashu_p2pk_privkeys: vec![ZeroizeString("aa".repeat(32))],
             legacy_cashu_seeds: vec![ZeroizeString("bb".repeat(64))],
+            legacy_bch_mnemonics: vec![ZeroizeString::from("secret legacy bch phrase")],
             app_terms_accepted: Some(1),
             funds_schema_version: 2,
             ..Default::default()
@@ -968,10 +1082,12 @@ mod tests {
         assert!(sanitized.funds_mnemonic.is_none());
         assert!(sanitized.legacy_cashu_p2pk_privkeys.is_empty());
         assert!(sanitized.legacy_cashu_seeds.is_empty());
+        assert!(sanitized.legacy_bch_mnemonics.is_empty());
         assert_eq!(sanitized.app_terms_accepted, Some(1));
         assert_eq!(sanitized.funds_schema_version, 2);
         let debug_str = format!("{blob:?}");
         assert!(!debug_str.contains("secret funds words"));
         assert!(!debug_str.contains("secret mostro words"));
+        assert!(!debug_str.contains("secret legacy bch phrase"));
     }
 }

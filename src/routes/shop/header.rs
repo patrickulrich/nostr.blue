@@ -426,6 +426,7 @@ fn ShopCartSheet() -> Element {
     let items = shop_store::CART_ITEMS.read().clone();
     let total_sats = *shop_store::CART_TOTAL_SATS.read();
     let total_grains = *shop_store::CART_TOTAL_GRAINS.read();
+    let total_bch_sats = *shop_store::CART_TOTAL_BCH_SATS.read();
     let grouped = shop_store::group_cart_by_merchant(&items);
 
     rsx! {
@@ -567,7 +568,12 @@ fn ShopCartSheet() -> Element {
                                         "℈ {nostrblue_protocol::scruple_tips::format_scruple_auto(total_grains)}"
                                     }
                                 }
-                                if total_sats == 0 && total_grains == 0 {
+                                if total_bch_sats > 0 {
+                                    div { class: "text-emerald-600 dark:text-emerald-400",
+                                        "{nostrblue_protocol::bch_tips::format_bch_auto(total_bch_sats)}"
+                                    }
+                                }
+                                if total_sats == 0 && total_grains == 0 && total_bch_sats == 0 {
                                     div { class: "text-foreground", "Calculated at checkout" }
                                 }
                             }

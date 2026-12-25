@@ -55,6 +55,7 @@ pub(crate) fn ProfileHeader(
     mut show_dm_dialog: Signal<bool>,
     mut show_info_dialog: Signal<bool>,
     mut show_zap_modal: Signal<bool>,
+    mut zap_initial_asset: Signal<Option<crate::services::payments::asset::PaymentAsset>>,
     mut show_add_to_list_modal: Signal<bool>,
     mut show_followers_modal: Signal<bool>,
     mut followers_modal_tab: Signal<FollowersTab>,
@@ -468,7 +469,10 @@ pub(crate) fn ProfileHeader(
                                     class: "p-2 rounded-full border border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition cursor-pointer",
                                     aria_label: "Zap user",
                                     title: "Send Zap",
-                                    onclick: move |_| show_zap_modal.set(true),
+                                    onclick: move |_| {
+                                        zap_initial_asset.set(None);
+                                        show_zap_modal.set(true);
+                                    },
                                     ZapIcon { class: "w-4.5 h-4.5".to_string() }
                                 }
                             }
@@ -809,7 +813,25 @@ pub(crate) fn ProfileHeader(
                 PayToChips {
                     pubkey: pubkey_hex.clone(),
                     lud16: metadata.lud16.clone(),
-                    on_zap: move |_| show_zap_modal.set(true),
+                    bch_address: metadata
+                        .custom
+                        .get("bch_address")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            profiles::get_cached_profile(&pubkey_hex)
+                                .and_then(|p| p.bch_address)
+                        }),
+                    on_zap: move |_| {
+                        zap_initial_asset.set(None);
+                        show_zap_modal.set(true);
+                    },
+                    on_zap_bch: move |_| {
+                        zap_initial_asset.set(Some(
+                            crate::services::payments::asset::PaymentAsset::BchSats,
+                        ));
+                        show_zap_modal.set(true);
+                    },
                 }
             }
 

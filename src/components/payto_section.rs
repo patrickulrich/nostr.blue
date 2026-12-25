@@ -9,7 +9,7 @@
 //! `PayToTargetPanel` is the full payment surface used inside the zap modal:
 //! a QR of the preferred URI (scannable by wallet apps), a copyable address,
 //! and an "Open in …" handoff button.
-use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletIcon, ZapIcon};
+use crate::components::icons::{BchIcon, BitcoinIcon, QrCodeIcon, ScrupleIcon, WalletIcon, ZapIcon};
 use crate::hooks::use_long_press;
 use crate::hooks::use_payto_targets;
 #[cfg(feature = "external_payment_uris")]
@@ -73,6 +73,7 @@ fn open_target(target: PayToTarget, toast: Toasts) {
 fn chip_classes(payto_type: &str) -> &'static str {
     match payto_type {
         "bitcoin" => "text-orange-500 border-orange-500/40 bg-orange-500/10",
+        "bitcoincash" => "text-emerald-600 dark:text-emerald-400 border-emerald-500/40 bg-emerald-500/10",
         "lightning" => "text-yellow-500 border-yellow-500/40 bg-yellow-500/10",
         "monero" => "text-orange-600 border-orange-600/40 bg-orange-600/10",
         "ethereum" => "text-indigo-400 border-indigo-400/40 bg-indigo-400/10",
@@ -95,11 +96,40 @@ pub fn PayToChips(
     pubkey: String,
     /// Profile kind-0 lightning address, if any — surfaced as a zap chip.
     lud16: Option<String>,
+    /// Optional profile kind-0 `bch_address` (bare or prefixed CashAddr) used to
+    /// synthesize a Bitcoin Cash chip when NIP-A3 `kind:10133` lacks one.
+    #[props(default)]
+    bch_address: Option<String>,
     /// Invoked for lightning-family chips (opens the zap flow).
     #[props(default)]
     on_zap: Option<EventHandler<()>>,
+    /// Invoked for Bitcoin Cash chips (opens the zap flow focused on BCH).
+    #[props(default)]
+    on_zap_bch: Option<EventHandler<()>>,
 ) -> Element {
     let targets = use_payto_targets(&pubkey);
+
+    #[cfg(feature = "bch")]
+    {
+        let pk_for_bch = pubkey.clone();
+        use_effect(use_reactive(&pk_for_bch, move |pk| {
+            if crate::stores::bch::peek_recipient_info(&pk).is_none() {
+                crate::stores::bch::queue_bch_address_request(pk);
+            }
+        }));
+    }
+
+    #[cfg(feature = "bch")]
+    let cached_bch_addr = crate::stores::bch::get_recipient_info_tracked(&pubkey)
+        .and_then(|info| info.primary_address().map(str::to_string));
+    #[cfg(not(feature = "bch"))]
+    let cached_bch_addr: Option<String> = None;
+
+    let fallback_bch_addr = cached_bch_addr.or_else(|| {
+        bch_address
+            .as_deref()
+            .and_then(|raw| nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok())
+    });
 
     rsx! {
         {
@@ -109,7 +139,16 @@ pub fn PayToChips(
                 .find(|t| render_kind_for(t) == RenderKind::NativeLightning)
                 .cloned();
             let show_lightning_chip = lud16.is_some() || lightning_target.is_some();
-            if targets_now.is_empty() && !show_lightning_chip {
+            let has_nipa3_bch = targets_now.iter().any(|t| t.payto_type == "bitcoincash");
+            let synthesized_bch = if has_nipa3_bch {
+                None
+            } else {
+                fallback_bch_addr.clone().map(|address| PayToTarget {
+                    payto_type: "bitcoincash".to_string(),
+                    address,
+                })
+            };
+            if targets_now.is_empty() && !show_lightning_chip && synthesized_bch.is_none() {
                 return rsx! {};
             }
             rsx! {
@@ -124,10 +163,22 @@ pub fn PayToChips(
                                     .unwrap_or_default(),
                             },
                             on_zap: on_zap,
+                            on_zap_bch: on_zap_bch,
+                        }
+                    }
+                    if let Some(bch_target) = synthesized_bch {
+                        PayToChip {
+                            target: bch_target,
+                            on_zap: on_zap,
+                            on_zap_bch: on_zap_bch,
                         }
                     }
                     for target in targets_now.iter().filter(|t| render_kind_for(t) != RenderKind::NativeLightning) {
-                        PayToChip { target: target.clone(), on_zap: on_zap }
+                        PayToChip {
+                            target: target.clone(),
+                            on_zap: on_zap,
+                            on_zap_bch: on_zap_bch,
+                        }
                     }
                 }
             }
@@ -136,13 +187,15 @@ pub fn PayToChips(
 }
 
 /// One payment chip: icon + label + short address. Click opens the payment
-/// (zap flow for lightning, platform URI handoff otherwise); long-press or
-/// right-click copies the address.
+/// (zap flow for lightning / BCH / Scruple, platform URI handoff otherwise);
+/// long-press or right-click copies the address.
 #[component]
 fn PayToChip(
     target: PayToTarget,
     #[props(default)]
     on_zap: Option<EventHandler<()>>,
+    #[props(default)]
+    on_zap_bch: Option<EventHandler<()>>,
 ) -> Element {
     let toast = consume_toast();
     let label = label_for(&target);
@@ -156,12 +209,23 @@ fn PayToChip(
         chip_classes(&target.payto_type)
     );
     let is_lightning = render_kind_for(&target) == RenderKind::NativeLightning;
+    let is_scruple = target.payto_type == "scruple";
+    let is_bch = target.payto_type == "bitcoincash";
     let title_address = target.address.clone();
 
     let click_target = target.clone();
     let click_toast = toast;
     let on_click = move |_| {
-        if is_lightning
+        if is_bch
+            && let Some(handler) = on_zap_bch.as_ref()
+        {
+            handler.call(());
+            return;
+        }
+        let route_via_modal = is_lightning
+            || (cfg!(feature = "scruple") && is_scruple)
+            || (cfg!(feature = "bch") && is_bch);
+        if route_via_modal
             && let Some(handler) = on_zap.as_ref() {
                 handler.call(());
                 return;
@@ -211,6 +275,10 @@ fn PayToChip(
             ontouchcancel: on_touch_cancel,
             if target.payto_type == "bitcoin" {
                 BitcoinIcon { class: "w-3.5 h-3.5".to_string() }
+            } else if is_bch {
+                BchIcon { class: "w-3.5 h-3.5".to_string() }
+            } else if is_scruple {
+                ScrupleIcon { class: "w-3.5 h-3.5".to_string() }
             } else if is_lightning {
                 ZapIcon { class: "w-3.5 h-3.5".to_string() }
             } else {
@@ -226,10 +294,21 @@ fn PayToChip(
 /// bare address when no scheme exists), copyable address, and an open
 /// handoff button.
 #[component]
-pub fn PayToTargetPanel(target: PayToTarget) -> Element {
+pub fn PayToTargetPanel(
+    target: PayToTarget,
+    /// Optional BCH satoshi amount so Bitcoin Cash QR panels encode BIP-21 `?amount=<bch>`.
+    #[props(default)]
+    amount_bch_sats: Option<u64>,
+) -> Element {
     let toast = consume_toast();
     let label = label_for(&target);
-    let uri = uri_for(&target);
+    let uri = if target.payto_type == "bitcoincash" && amount_bch_sats.is_some() {
+        nostrblue_protocol::bch_uri::format_bch_payment_uri(&target.address, amount_bch_sats, None)
+            .ok()
+            .or_else(|| uri_for(&target))
+    } else {
+        uri_for(&target)
+    };
     // QR encodes the preferred URI so wallet apps can act on a scan;
     // bare address for types without a scheme.
     let qr_value = uri.clone().unwrap_or_else(|| target.address.clone());

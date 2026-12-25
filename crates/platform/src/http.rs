@@ -56,6 +56,30 @@ static PROXY_STREAM_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientSta
     std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
 
 #[cfg(not(target_arch = "wasm32"))]
+static PROXY_PRIVACY_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientState>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
+
+/// Resolved native proxy configuration for WebSocket transports (e.g., Scruple Electrum WS)
+/// that must route through SOCKS5h or fail closed without leaking clearnet DNS/traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Socks5ProxyTarget {
+    Direct,
+    Socks5h {
+        host: String,
+        port: u16,
+        onion_only: bool,
+    },
+    /// An HTTP (non-SOCKS5) proxy is configured; raw WS sockets should fall back to proxied HTTP polling.
+    NonSocksProxy,
+    /// Proxy specification was invalid; callers MUST fail closed and never connect directly.
+    FailedClosed(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static ACTIVE_SOCKS5_PROXY: std::sync::LazyLock<std::sync::RwLock<Socks5ProxyTarget>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(Socks5ProxyTarget::Direct));
+
+#[cfg(not(target_arch = "wasm32"))]
 static FULL_PROXY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -167,6 +191,12 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                 *PROXY_STREAM_CLIENT
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
+                *PROXY_PRIVACY_CLIENT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
+                *ACTIVE_SOCKS5_PROXY
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Socks5ProxyTarget::Direct;
                 FULL_PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
                 #[cfg(feature = "mobile_platform")]
                 sync_android_okhttp_proxy(None);
@@ -174,7 +204,20 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
             }
             Some(spec) => {
                 let is_onion_only = spec.starts_with("onion://");
-                let build_res = (|| -> Result<(reqwest::Client, reqwest::Client, reqwest::Client), String> {
+                let (_, normalized_spec) = normalize_proxy_spec_for_reqwest(spec);
+                let socks_target = reqwest::Url::parse(&normalized_spec).ok().and_then(|u| {
+                    let scheme = u.scheme();
+                    if scheme == "socks5h" || scheme == "socks5" {
+                        Some(Socks5ProxyTarget::Socks5h {
+                            host: u.host_str()?.to_string(),
+                            port: u.port()?,
+                            onion_only: is_onion_only,
+                        })
+                    } else {
+                        Some(Socks5ProxyTarget::NonSocksProxy)
+                    }
+                });
+                let build_res = (|| -> Result<(reqwest::Client, reqwest::Client, reqwest::Client, reqwest::Client), String> {
                     let proxy = build_proxy_for_spec(spec)?;
                     let built = reqwest::Client::builder()
                         .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
@@ -204,10 +247,21 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                         .map_err(|e| {
                             format!("Failed to build proxied streaming HTTP client: {e}")
                         })?;
-                    Ok((built, built_dl, built_stream))
+                    let privacy_proxy = build_proxy_for_spec(spec)?;
+                    let built_privacy = reqwest::Client::builder()
+                        .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+                        .timeout(REQUEST_TIMEOUT)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .pool_max_idle_per_host(0)
+                        .proxy(privacy_proxy)
+                        .build()
+                        .map_err(|e| {
+                            format!("Failed to build proxied privacy HTTP client: {e}")
+                        })?;
+                    Ok((built, built_dl, built_stream, built_privacy))
                 })();
                 match build_res {
-                    Ok((built, built_dl, built_stream)) => {
+                    Ok((built, built_dl, built_stream, built_privacy)) => {
                         *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::Proxied(built);
                         *PROXY_DOWNLOAD_CLIENT
@@ -218,6 +272,14 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::Proxied(built_stream);
+                        *PROXY_PRIVACY_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::Proxied(built_privacy);
+                        *ACTIVE_SOCKS5_PROXY
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            socks_target.unwrap_or(Socks5ProxyTarget::NonSocksProxy);
                         FULL_PROXY_ACTIVE
                             .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
                         #[cfg(feature = "mobile_platform")]
@@ -237,6 +299,14 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::FailedClosed(err.clone());
+                        *PROXY_PRIVACY_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::FailedClosed(err.clone());
+                        *ACTIVE_SOCKS5_PROXY
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Socks5ProxyTarget::FailedClosed(err.clone());
                         FULL_PROXY_ACTIVE
                             .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
                         #[cfg(feature = "mobile_platform")]
@@ -422,6 +492,58 @@ pub async fn read_response_bytes_bounded(
             ));
         }
         Ok(bytes.to_vec())
+    }
+}
+
+/// Return a connection-isolated HTTP client (`pool_max_idle_per_host(0)`, redirects disabled)
+/// honoring the configured native SOCKS5/Tor proxy and failing closed when invalid.
+/// Prevents TCP/TLS keep-alive socket correlation across privacy-sensitive eCash calls
+/// (`/v1/mint`, `/v1/swap`, `/v1/checkstate`, `/v1/restore`).
+pub fn privacy_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match &*PROXY_PRIVACY_CLIENT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::FailedClosed(reason) => {
+                return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+            }
+            ProxyClientState::Direct => {}
+        }
+        static DEFAULT_PRIVACY: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+            std::sync::OnceLock::new();
+        match DEFAULT_PRIVACY.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+                .timeout(REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .build()
+        }) {
+            Ok(client) => Ok(client.clone()),
+            Err(e) => Err(format!("Privacy HTTP client init failed: {e}")),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        http_client_cloned()
+    }
+}
+
+/// Inspect the active native SOCKS5/Tor proxy configuration for WebSocket transports.
+pub fn active_socks5_proxy() -> Socks5ProxyTarget {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Socks5ProxyTarget::Direct
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ACTIVE_SOCKS5_PROXY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

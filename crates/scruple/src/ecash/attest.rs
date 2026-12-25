@@ -77,6 +77,73 @@ pub fn verify_federation_info(info: &FederationInfo) -> ScrupleResult<()> {
     Ok(())
 }
 
+/// Deterministic BLAKE3 digest over all security-critical fields of [`FederationInfo`]
+/// used to verify `>= M` multi-guardian quorum agreement on `GET /v1/info` responses.
+pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"scruple-ecash-info-quorum-v1");
+    h.update(info.network.to_string().as_bytes());
+    h.update(&info.federation_id);
+    h.update(&[info.suite_id]);
+    h.update(format!("{:?}", info.status).as_bytes());
+    if let Some(ref target) = info.migration_target_fed_id {
+        h.update(&[1]);
+        h.update(target);
+    } else {
+        h.update(&[0]);
+    }
+    h.update(&info.migration_deadline_unix.unwrap_or(0).to_le_bytes());
+
+    h.update(format!("{:?}", info.custody.mode).as_bytes());
+    h.update(&info.custody.threshold.to_le_bytes());
+    h.update(&info.custody.guardians_total.to_le_bytes());
+
+    let mut guardians = info.custody.guardians.clone();
+    guardians.sort_by_key(|g| g.guardian_id);
+    h.update(&(guardians.len() as u32).to_le_bytes());
+    for g in &guardians {
+        h.update(&g.guardian_id.to_le_bytes());
+        let norm_url = g.url.trim().trim_end_matches('/').to_ascii_lowercase();
+        h.update(&(norm_url.len() as u32).to_le_bytes());
+        h.update(norm_url.as_bytes());
+        h.update(&(g.mldsa65_pk.len() as u32).to_le_bytes());
+        h.update(&g.mldsa65_pk);
+    }
+
+    h.update(&info.trees.active_tree_id.to_le_bytes());
+    let mut retired = info.trees.retired_trees.clone();
+    retired.sort_by_key(|t| t.tree_id);
+    h.update(&(retired.len() as u32).to_le_bytes());
+    for t in &retired {
+        h.update(&t.tree_id.to_le_bytes());
+        h.update(&t.sunset_unix.to_le_bytes());
+    }
+
+    h.update(&info.fees.swap_fee_grains.to_le_bytes());
+    h.update(&info.fees.min_melt_fee_reserve_grains.to_le_bytes());
+
+    h.update(&info.limits.min_mint_grains.to_le_bytes());
+    h.update(&info.limits.max_mint_grains.to_le_bytes());
+    h.update(&info.limits.min_melt_grains.to_le_bytes());
+    h.update(&info.limits.max_melt_grains.to_le_bytes());
+    h.update(&(info.limits.max_stark_proof_bytes as u64).to_le_bytes());
+    h.update(&info.limits.max_total_deposits_grains.unwrap_or(0).to_le_bytes());
+
+    h.update(&info.l1_policy.standard_confirmations.to_le_bytes());
+    if let Some(fc) = info.l1_policy.fast_confirmations {
+        h.update(&[1]);
+        h.update(&fc.to_le_bytes());
+    } else {
+        h.update(&[0]);
+    }
+    h.update(&info.l1_policy.fast_mint_max_grains.to_le_bytes());
+    h.update(&info.l1_policy.melt_batch_interval_secs.to_le_bytes());
+    h.update(&info.l1_policy.melt_timeout_secs.to_le_bytes());
+    h.update(&info.l1_policy.late_deposit_monitor_secs.to_le_bytes());
+
+    *h.finalize().as_bytes()
+}
+
 fn verify_quorum_digest_sigs(
     info: &FederationInfo,
     digest: &Hash32,

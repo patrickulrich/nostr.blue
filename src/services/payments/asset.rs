@@ -19,6 +19,8 @@ pub enum PaymentAsset {
     BtcSats,
     /// Scruple (`XSL` / `℈`) settled in grains (`1 XSL = 100,000,000 grains`).
     ScrupleGrains,
+    /// Bitcoin Cash (`BCH`) settled in satoshis (`1 BCH = 100,000,000 sats`).
+    BchSats,
 }
 
 impl PaymentAsset {
@@ -27,6 +29,7 @@ impl PaymentAsset {
     pub fn from_currency_code(code: &str) -> Self {
         match code.trim().to_ascii_uppercase().as_str() {
             "XSL" | "GRAIN" | "GRAINS" => Self::ScrupleGrains,
+            "BCH" | "BCH-SAT" | "BCH_SAT" => Self::BchSats,
             _ => Self::BtcSats,
         }
     }
@@ -55,11 +58,20 @@ impl AssetAmount {
         }
     }
 
-    /// Exact human-readable formatting (`"1,250 sats"`, `"50,000 grains"`, or `"1.25 XSL"`).
+    #[cfg(feature = "bch")]
+    pub const fn bch_sats(sats: u64) -> Self {
+        Self {
+            asset: PaymentAsset::BchSats,
+            minor_units: sats,
+        }
+    }
+
+    /// Exact human-readable formatting (`"1,250 sats"`, `"50,000 grains"`, `"1.25 XSL"`, `"0.01 BCH"`).
     pub fn format_exact(self) -> String {
         match self.asset {
             PaymentAsset::BtcSats => format_sats_exact(self.minor_units),
             PaymentAsset::ScrupleGrains => format_scruple_display(self.minor_units),
+            PaymentAsset::BchSats => nostrblue_protocol::bch_tips::format_bch_auto(self.minor_units),
         }
     }
 }
@@ -115,6 +127,8 @@ mod tests {
     fn asset_currency_detection() {
         assert_eq!(PaymentAsset::from_currency_code("XSL"), PaymentAsset::ScrupleGrains);
         assert_eq!(PaymentAsset::from_currency_code("grains"), PaymentAsset::ScrupleGrains);
+        assert_eq!(PaymentAsset::from_currency_code("BCH"), PaymentAsset::BchSats);
+        assert_eq!(PaymentAsset::from_currency_code("bch-sat"), PaymentAsset::BchSats);
         assert_eq!(PaymentAsset::from_currency_code("sats"), PaymentAsset::BtcSats);
         assert_eq!(PaymentAsset::from_currency_code("USD"), PaymentAsset::BtcSats);
     }

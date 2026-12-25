@@ -1,7 +1,10 @@
 //! Ranked Gamestr (`kind 30762`) & NIP-133 (`kind 33334`) Leaderboard table.
 
 use dioxus::prelude::*;
-use nostrblue_protocol::games::{aggregate_leaderboard, GameScore, KIND_GAMESTR_SCORE};
+use nostrblue_protocol::games::{
+    aggregate_leaderboard_with_direction, GameScore, ScoreDirection, KIND_GAMESTR_SCORE,
+    KIND_LEGACY_GAME_SCORE,
+};
 
 use crate::components::icons::{AwardIcon, CheckCircleIcon, ShieldIcon};
 use crate::components::UserAvatar;
@@ -15,11 +18,12 @@ pub fn LeaderboardTable(
     scores: Vec<GameScore>,
     #[props(default = false)] show_game_column: bool,
     #[props(default = 50)] max_rows: usize,
+    #[props(default)] direction: ScoreDirection,
 ) -> Element {
     let mut verified_only = use_signal(|| false);
 
     let verified_count = scores.iter().filter(|s| s.verified_developer).count();
-    let rows = aggregate_leaderboard(&scores, *verified_only.read());
+    let rows = aggregate_leaderboard_with_direction(&scores, *verified_only.read(), direction);
 
     rsx! {
         div { class: "rounded-2xl border border-border bg-card overflow-hidden",
@@ -80,6 +84,8 @@ pub fn LeaderboardTable(
                             };
                             let proto_label = if row.best_score.source_kind == KIND_GAMESTR_SCORE {
                                 "30762"
+                            } else if row.best_score.source_kind == KIND_LEGACY_GAME_SCORE {
+                                "5555"
                             } else {
                                 "33334"
                             };

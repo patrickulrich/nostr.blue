@@ -53,6 +53,8 @@ pub(super) enum NotificationType {
     Nutzap(NostrEvent),
     #[cfg(feature = "scruple")]
     ScrupleTip(NostrEvent),
+    #[cfg(feature = "bch")]
+    BchTip(NostrEvent),
     BadgeAward(NostrEvent),
     Highlight(NostrEvent),
     WikiMergeRequest(NostrEvent),
@@ -106,6 +108,8 @@ impl NotificationFilter {
                 let is_zap = matches!(notification, NotificationType::Zap(_));
                 #[cfg(feature = "scruple")]
                 let is_zap = is_zap || matches!(notification, NotificationType::ScrupleTip(_));
+                #[cfg(feature = "bch")]
+                let is_zap = is_zap || matches!(notification, NotificationType::BchTip(_));
                 #[cfg(feature = "cashu")]
                 let is_zap = is_zap || matches!(notification, NotificationType::Nutzap(_));
                 is_zap
@@ -240,6 +244,8 @@ fn is_zap_notification(notif: &NotificationType) -> bool {
     let z = matches!(notif, NotificationType::Zap(_));
     #[cfg(feature = "scruple")]
     let z = z || matches!(notif, NotificationType::ScrupleTip(_));
+    #[cfg(feature = "bch")]
+    let z = z || matches!(notif, NotificationType::BchTip(_));
     #[cfg(feature = "cashu")]
     let z = z
         || matches!(notif, NotificationType::Nutzap(ev) if loader::extract_nutzap_amount(ev).is_some());

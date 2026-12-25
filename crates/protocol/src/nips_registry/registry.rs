@@ -938,6 +938,20 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
             "Powers stealth NIP-44 private lists under opaque kind 30078 d-tags, kind 10013 Private Outbox routing, encrypted Trip Scratchpad / Travel Passport / My Kitchen companion blobs, and subscribable mute sets (30029 / 10026).",
         ),
     },
+    SupportedSpec {
+        spec_type: SpecType::Nbip,
+        number: "05",
+        title: "Bitcoin Cash On-Chain Tips & CashAddr Discovery",
+        kinds: Some("9323, 10133, 30078, 9735"),
+        upstream_url: NBIP_URL_BASE,
+        notes_file: Some("nbip_05.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /bchwallet self-custodial BIP-44 Bitcoin Cash tips, CashAddr discovery (NIP-A3 kind 10133 + legacy kind 30078/kind 0), NBT1 OP_RETURN context binding, Fulcrum raw-tx/DSProof/SPV verification, and legacy kind 9735 #bch-tip interop.",
+        ),
+    },
     // --- External Community Specs ---
     SupportedSpec {
         spec_type: SpecType::Community,
@@ -1554,7 +1568,8 @@ mod tests {
         assert!(find("nbip-02").is_some());
         assert!(find("nbip-03").is_some());
         assert!(find("nbip-04").is_some());
-        assert!(find("nbip-05").is_none());
+        assert!(find("nbip-05").is_some());
+        assert!(find("nbip-06").is_none());
     }
 
     #[test]
@@ -1647,6 +1662,6 @@ mod tests {
 
     #[test]
     fn test_registry_is_populated() {
-        assert_eq!(SUPPORTED_SPECS.len(), 156);
+        assert_eq!(SUPPORTED_SPECS.len(), 157);
     }
 }

@@ -16,7 +16,8 @@ use crate::components::icons::{
 };
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{
-    AuthorHeader, EntityRatingSummary, EntityRatingsList, Modal, PinSaveButton, WotAuthorCue,
+    AuthorHeader, EntityRatingSummary, EntityRatingsList, Modal, PinSaveButton, SanitizedMarkdown,
+    WotAuthorCue,
 };
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
@@ -188,7 +189,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
     let current_img_idx = (*hero_index.read()).min(images.len().saturating_sub(1));
 
     rsx! {
-        div { class: "max-w-4xl mx-auto space-y-6 pb-16",
+        div { class: "max-w-4xl mx-auto min-w-0 space-y-6 pb-16",
             // Multi-image editorial hero gallery
             if !images.is_empty() {
                 div { class: "space-y-2",
@@ -270,7 +271,10 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                 }
 
                 if let Some(ref sum) = summary {
-                    p { class: "text-base text-muted-foreground leading-relaxed", "{sum}" }
+                    SanitizedMarkdown {
+                        content: sum.clone(),
+                        class: "text-base text-muted-foreground min-w-0 max-w-full overflow-hidden [overflow-wrap:anywhere] [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2 [&_a]:[overflow-wrap:anywhere] [&_p]:leading-relaxed [&_p+p]:mt-2".to_string(),
+                    }
                 }
 
                 div { class: "flex flex-wrap items-center justify-between gap-3",
@@ -538,14 +542,12 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
 
             // Chef's notes
             if let Some(ref notes) = parsed.chef_notes {
-                div { class: "rounded-2xl border border-border/70 bg-muted/30 p-4 space-y-2",
+                div { class: "rounded-2xl border border-border/70 bg-muted/30 p-4 space-y-2 min-w-0 overflow-hidden",
                     h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",
                         ChefHatIcon { class: "w-4 h-4 text-primary".to_string() }
                         "Chef's Notes"
                     }
-                    p { class: "text-sm text-foreground/90 whitespace-pre-wrap leading-relaxed",
-                        "{notes}"
-                    }
+                    SanitizedMarkdown { content: notes.clone() }
                 }
             }
 
@@ -658,9 +660,9 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                                             }
                                             span {
                                                 class: if checked {
-                                                    "text-sm line-through text-muted-foreground leading-relaxed"
+                                                    "min-w-0 break-words [overflow-wrap:anywhere] text-sm line-through text-muted-foreground leading-relaxed"
                                                 } else {
-                                                    "text-sm text-foreground leading-relaxed"
+                                                    "min-w-0 break-words [overflow-wrap:anywhere] text-sm text-foreground leading-relaxed"
                                                 },
                                                 "{display_ing}"
                                             }
@@ -769,13 +771,13 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                                                                 }
                                                             }
                                                         }
-                                                        p {
+                                                        SanitizedMarkdown {
+                                                            content: step_text.clone(),
                                                             class: if done {
-                                                                "text-sm text-muted-foreground line-through whitespace-pre-wrap leading-relaxed"
+                                                                "text-sm text-muted-foreground line-through min-w-0 max-w-full overflow-hidden [overflow-wrap:anywhere] [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2 [&_a]:[overflow-wrap:anywhere] [&_p]:leading-relaxed [&_p+p]:mt-2".to_string()
                                                             } else {
-                                                                "text-sm text-foreground whitespace-pre-wrap leading-relaxed"
+                                                                "text-sm text-foreground min-w-0 max-w-full overflow-hidden [overflow-wrap:anywhere] [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2 [&_a]:[overflow-wrap:anywhere] [&_p]:leading-relaxed [&_p+p]:mt-2".to_string()
                                                             },
-                                                            "{step_text}"
                                                         }
                                                     }
                                                 }
@@ -793,18 +795,18 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
             for (heading, body) in parsed.other_sections.iter() {
                 section {
                     key: "other-{heading}",
-                    class: "rounded-2xl border border-border/70 bg-card p-4 space-y-2",
+                    class: "rounded-2xl border border-border/70 bg-card p-4 space-y-2 min-w-0 overflow-hidden",
                     h2 { class: "text-base font-bold text-foreground", "{heading}" }
-                    p { class: "text-sm text-foreground/90 whitespace-pre-wrap leading-relaxed", "{body}" }
+                    SanitizedMarkdown { content: body.clone() }
                 }
             }
             if let Some(ref resources) = parsed.additional_resources {
-                section { class: "rounded-2xl border border-border/70 bg-muted/30 p-4 space-y-2",
+                section { class: "rounded-2xl border border-border/70 bg-muted/30 p-4 space-y-2 min-w-0 overflow-hidden",
                     h2 { class: "text-base font-bold text-foreground flex items-center gap-2",
                         BookOpenIcon { class: "w-4 h-4 text-primary".to_string() }
                         "Additional Resources"
                     }
-                    p { class: "text-sm text-foreground/90 whitespace-pre-wrap leading-relaxed", "{resources}" }
+                    SanitizedMarkdown { content: resources.clone() }
                 }
             }
 

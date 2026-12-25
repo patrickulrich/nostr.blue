@@ -14,9 +14,10 @@ use serde_json::{json, Value};
 
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::onchain::coin_selection::SpendableUtxo;
+use crate::onchain::fees::{FeeHistogramEntry, FeeRatePresets};
 use crate::onchain::tx::OutPoint;
 use crate::traits::ScrupleTransport;
-use crate::{L1_DUST_FLOOR_GRAINS, MIN_RELAY_FEE_PER_BYTE};
+use crate::{Hash32, L1_DUST_FLOOR_GRAINS, MAINNET_COINBASE_MATURITY, MIN_RELAY_FEE_PER_BYTE};
 
 const DEFAULT_MAX_BATCH_SIZE: usize = 100;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +53,171 @@ pub struct DoubleSpendProofSummary {
     pub original_txid: String,
     pub conflicting_txid: Option<String>,
     pub raw_hex: Option<String>,
+    /// Affected address hashes/addresses reported by `scruple-electrum` (`blockchain.dsproof.list`).
+    #[serde(default)]
+    pub affected_addresses: Vec<String>,
+}
+
+/// Structured response returned by `blockchain.transaction.broadcast`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectrumBroadcastResult {
+    pub txid: String,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default)]
+    pub fast_fluff: bool,
+}
+
+/// Structured response returned by `blockchain.transaction.bump` (Ownership-Proven FSS-RBF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectrumBumpResult {
+    pub txid: String,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub bytes: usize,
+    #[serde(default)]
+    pub replaced_txids: Vec<String>,
+}
+
+/// Single output inside verbose `blockchain.transaction.get [txid, true]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerboseTxOutput {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub amount: u64,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub addr_hash: String,
+    #[serde(default)]
+    pub addr_version: u8,
+}
+
+/// Verbose transaction returned by `blockchain.transaction.get [txid, true]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerboseTransaction {
+    #[serde(default)]
+    pub txid: String,
+    #[serde(default)]
+    pub block_hash: Option<String>,
+    #[serde(default)]
+    pub block_height: Option<u64>,
+    #[serde(default)]
+    pub confirmations: u32,
+    #[serde(default)]
+    pub double_spend_detected: bool,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub fee_per_byte: Option<f64>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub outputs: Vec<VerboseTxOutput>,
+}
+
+/// Detailed L1 payment verification outcome (fails closed on 0-conf double-spend alerts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1PaymentVerification {
+    pub txid: String,
+    pub paid_grains: u64,
+    pub confirmations: u32,
+    pub confirmed: bool,
+    pub double_spend_detected: bool,
+    pub block_height: Option<u64>,
+    pub spv_merkle_verified: bool,
+}
+
+/// Scruple dual-root SPV Merkle inclusion proof (`blockchain.transaction.get_merkle`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxMerkleProof {
+    pub block_height: u64,
+    pub pos: u32,
+    #[serde(default)]
+    pub tx_branch: Vec<String>,
+    pub wt_root: String,
+}
+
+/// Block header summary (`blockchain.block.header`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockHeaderSummary {
+    pub height: u64,
+    pub hash: String,
+    pub prev_hash: String,
+    pub merkle_root: String,
+    pub timestamp: u64,
+}
+
+fn parse_hash32_hex(s: &str) -> Option<Hash32> {
+    let bytes = hex::decode(s.trim()).ok()?;
+    bytes.try_into().ok()
+}
+
+fn blake3_domain(domain: &[u8], data: &[u8]) -> Hash32 {
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(data);
+    *h.finalize().as_bytes()
+}
+
+/// Cryptographically verify a Scruple dual-root SPV Merkle inclusion proof against
+/// `expected_merkle_root` from the block header (`scruple-merkle-leaf`, `scruple-merkle-node`,
+/// `scruple-block-root-v1`).
+pub fn verify_tx_merkle_inclusion(
+    txid_hex: &str,
+    proof: &TxMerkleProof,
+    expected_merkle_root_hex: &str,
+) -> bool {
+    let Some(txid) = parse_hash32_hex(txid_hex) else {
+        return false;
+    };
+    let Some(expected_root) = parse_hash32_hex(expected_merkle_root_hex) else {
+        return false;
+    };
+    let Some(wt_root) = parse_hash32_hex(&proof.wt_root) else {
+        return false;
+    };
+    let mut cur = blake3_domain(b"scruple-merkle-leaf", &txid);
+    for (level_idx, sib_hex) in proof.tx_branch.iter().enumerate() {
+        let Some(sib) = parse_hash32_hex(sib_hex) else {
+            return false;
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"scruple-merkle-node");
+        if level_idx < 32 && ((proof.pos >> level_idx) & 1) == 0 {
+            hasher.update(&cur);
+            hasher.update(&sib);
+        } else {
+            hasher.update(&sib);
+            hasher.update(&cur);
+        }
+        cur = *hasher.finalize().as_bytes();
+    }
+    let mut combined = [0u8; 64];
+    combined[..32].copy_from_slice(&cur);
+    combined[32..].copy_from_slice(&wt_root);
+    let computed_root = blake3_domain(b"scruple-block-root-v1", &combined);
+    computed_root == expected_root
+}
+
+/// Returns `true` strictly for definite server-side broadcast/bump rejections where
+/// the transaction was NOT admitted to the mempool, making it safe to roll back a
+/// write-ahead pending spend lock. Ambiguous transport/timeout/5xx errors return `false`
+/// so retries cannot accidentally double-spend already-broadcast inputs.
+pub fn is_definite_broadcast_rejection(err: &ScrupleError) -> bool {
+    matches!(
+        err,
+        ScrupleError::Electrum {
+            code: Some(-32002 | -32602 | -32006),
+            ..
+        }
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,16 +236,20 @@ struct RpcResponse {
 #[derive(Debug, Deserialize)]
 struct ElectrumFeaturesDto {
     network: String,
-    #[serde(default = "default_maturity")]
-    coinbase_maturity: u64,
+    #[serde(default)]
+    coinbase_maturity: Option<u64>,
     #[serde(default = "default_dust")]
     dust_floor: u64,
     #[serde(default = "default_min_fee")]
     min_relay_fee_per_byte: u64,
 }
 
-fn default_maturity() -> u64 {
-    100
+fn default_maturity_for_network(network: Network) -> u64 {
+    match network {
+        Network::Mainnet => MAINNET_COINBASE_MATURITY,
+        Network::Testnet => 6,
+        Network::Devnet => 2,
+    }
 }
 fn default_dust() -> u64 {
     L1_DUST_FLOOR_GRAINS
@@ -139,6 +309,8 @@ struct DsProofDto {
     original_txid: String,
     conflicting_txid: Option<String>,
     raw_hex: Option<String>,
+    #[serde(default)]
+    affected_addresses: Vec<String>,
 }
 
 fn parse_network_strict(raw: &str) -> ScrupleResult<Network> {
@@ -380,7 +552,9 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
             height,
             best_block_hash,
             mempool_count,
-            coinbase_maturity: features.coinbase_maturity,
+            coinbase_maturity: features
+                .coinbase_maturity
+                .unwrap_or_else(|| default_maturity_for_network(network)),
             dust_floor: features.dust_floor.max(L1_DUST_FLOOR_GRAINS),
             min_relay_fee_per_byte: features
                 .min_relay_fee_per_byte
@@ -518,7 +692,7 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
         Ok(sorted.into_iter().skip(offset).take(limit).collect())
     }
 
-    /// Fetch raw hex transaction by `txid`, returning `None` if unknown (`-32004`).
+    /// Fetch raw hex transaction by `txid`, returning `None` if unknown (`-32001` `NOT_FOUND`).
     pub async fn get_raw_transaction(&self, txid: &str) -> ScrupleResult<Option<String>> {
         match self
             .call::<Value>("blockchain.transaction.get", json!([txid, false]))
@@ -531,30 +705,66 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
                 .map(ToString::to_string)),
             Ok(_) => Ok(None),
             Err(ScrupleError::Electrum {
-                code: Some(-32004), ..
+                code: Some(-32001), ..
             }) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Broadcast a signed canonical transaction hex; returns `txid`.
+    /// Broadcast a signed canonical transaction hex; parses `BroadcastResult` JSON object
+    /// (with fallback for legacy bare-string txid responses).
     pub async fn broadcast_transaction(
         &self,
         tx_hex: &str,
         fast_fluff: bool,
-    ) -> ScrupleResult<String> {
+    ) -> ScrupleResult<ElectrumBroadcastResult> {
         let params = if fast_fluff {
             json!([tx_hex, true])
         } else {
             json!([tx_hex])
         };
-        self.call("blockchain.transaction.broadcast", params).await
+        let val: Value = self.call("blockchain.transaction.broadcast", params).await?;
+        if let Some(txid) = val.as_str() {
+            return Ok(ElectrumBroadcastResult {
+                txid: txid.to_ascii_lowercase(),
+                fee: 0,
+                bytes: 0,
+                fast_fluff,
+            });
+        }
+        let mut parsed: ElectrumBroadcastResult = serde_json::from_value(val).map_err(|e| {
+            ScrupleError::InvalidResponse(format!(
+                "electrum result (blockchain.transaction.broadcast): {e}"
+            ))
+        })?;
+        parsed.txid = parsed.txid.to_ascii_lowercase();
+        Ok(parsed)
     }
 
-    /// Broadcast an Ownership-Proven FSS-RBF `TxBump` hex; returns replacement `txid`.
-    pub async fn bump_transaction(&self, bump_hex: &str) -> ScrupleResult<String> {
-        self.call("blockchain.transaction.bump", json!([bump_hex]))
-            .await
+    /// Broadcast an Ownership-Proven FSS-RBF `TxBump` hex; parses `BumpResult` JSON object
+    /// (with fallback for legacy bare-string txid responses).
+    pub async fn bump_transaction(&self, bump_hex: &str) -> ScrupleResult<ElectrumBumpResult> {
+        let val: Value = self
+            .call("blockchain.transaction.bump", json!([bump_hex]))
+            .await?;
+        if let Some(txid) = val.as_str() {
+            return Ok(ElectrumBumpResult {
+                txid: txid.to_ascii_lowercase(),
+                fee: 0,
+                bytes: 0,
+                replaced_txids: Vec::new(),
+            });
+        }
+        let mut parsed: ElectrumBumpResult = serde_json::from_value(val).map_err(|e| {
+            ScrupleError::InvalidResponse(format!(
+                "electrum result (blockchain.transaction.bump): {e}"
+            ))
+        })?;
+        parsed.txid = parsed.txid.to_ascii_lowercase();
+        for r in &mut parsed.replaced_txids {
+            *r = r.to_ascii_lowercase();
+        }
+        Ok(parsed)
     }
 
     /// Estimate fee rate in grains/byte clamped to `[MIN_RELAY_FEE_PER_BYTE, max_fee_rate_per_byte]`.
@@ -583,6 +793,113 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
         Ok(rounded)
     }
 
+    /// Fetch verbose transaction details (`blockchain.transaction.get [txid, true]`),
+    /// returning `Ok(None)` when the server reports `-32001` (`NOT_FOUND`).
+    pub async fn get_transaction_verbose(
+        &self,
+        txid: &str,
+    ) -> ScrupleResult<Option<VerboseTransaction>> {
+        match self
+            .call::<Value>("blockchain.transaction.get", json!([txid.trim(), true]))
+            .await
+        {
+            Ok(Value::Null) => Ok(None),
+            Ok(val) => {
+                let mut tx: VerboseTransaction = serde_json::from_value(val).map_err(|e| {
+                    ScrupleError::InvalidResponse(format!(
+                        "electrum verbose transaction decode: {e}"
+                    ))
+                })?;
+                tx.txid = tx.txid.to_ascii_lowercase();
+                Ok(Some(tx))
+            }
+            Err(ScrupleError::Electrum {
+                code: Some(-32001), ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetch Scruple dual-root SPV Merkle inclusion proof (`blockchain.transaction.get_merkle`).
+    pub async fn get_transaction_merkle(
+        &self,
+        txid: &str,
+        height: u64,
+    ) -> ScrupleResult<TxMerkleProof> {
+        self.call(
+            "blockchain.transaction.get_merkle",
+            json!([txid.trim(), height]),
+        )
+        .await
+    }
+
+    /// Fetch block header summary at `height` (`blockchain.block.header`).
+    pub async fn get_block_header(&self, height: u64) -> ScrupleResult<BlockHeaderSummary> {
+        self.call("blockchain.block.header", json!([height])).await
+    }
+
+    /// Fetch mempool fee histogram buckets (`mempool.get_fee_histogram`).
+    pub async fn get_mempool_fee_histogram(&self) -> ScrupleResult<Vec<FeeHistogramEntry>> {
+        let raw: Vec<Value> = self.call("mempool.get_fee_histogram", json!([])).await?;
+        let mut out = Vec::with_capacity(raw.len());
+        for entry in raw {
+            if let Some(arr) = entry.as_array()
+                && arr.len() >= 2
+                && let (Some(rate), Some(bytes)) = (arr[0].as_f64(), arr[1].as_u64())
+            {
+                out.push(FeeHistogramEntry {
+                    fee_rate_per_byte: rate,
+                    bytes,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetch `blockchain.estimatefee` (`[1]`, `[3]`, `[6]`) + `mempool.get_fee_histogram`
+    /// in a single HTTP round-trip and compute quiet-mempool-safe `Eco / Normal / Priority` presets.
+    pub async fn get_fee_presets(
+        &self,
+        min_relay_fee: u64,
+        mempool_txs: usize,
+    ) -> FeeRatePresets {
+        let calls = vec![
+            ("blockchain.estimatefee".to_string(), json!([1])),
+            ("blockchain.estimatefee".to_string(), json!([3])),
+            ("blockchain.estimatefee".to_string(), json!([6])),
+            ("mempool.get_fee_histogram".to_string(), json!([])),
+        ];
+        let Ok(results) = self.batch::<Value>(&calls).await else {
+            return FeeRatePresets::quiet_defaults(min_relay_fee, mempool_txs, 0);
+        };
+        let parse_est = |v: Option<&Value>| -> Option<u64> {
+            let f = v?.as_f64()?;
+            if f.is_finite() && f > 0.0 {
+                Some((f.ceil() as u64).max(MIN_RELAY_FEE_PER_BYTE))
+            } else {
+                None
+            }
+        };
+        let est1 = parse_est(results.first());
+        let est3 = parse_est(results.get(1));
+        let est6 = parse_est(results.get(2));
+        let mut histogram = Vec::new();
+        if let Some(arr) = results.get(3).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && pair.len() >= 2
+                    && let (Some(rate), Some(bytes)) = (pair[0].as_f64(), pair[1].as_u64())
+                {
+                    histogram.push(FeeHistogramEntry {
+                        fee_rate_per_byte: rate,
+                        bytes,
+                    });
+                }
+            }
+        }
+        FeeRatePresets::from_electrum_signals(min_relay_fee, est1, est3, est6, &histogram, mempool_txs)
+    }
+
     /// Fetch active 0-conf double-spend fraud proofs from the server mempool.
     pub async fn get_double_spend_proofs(&self) -> ScrupleResult<Vec<DoubleSpendProofSummary>> {
         let raw: Vec<DsProofDto> = self.call("blockchain.dsproof.list", json!([])).await?;
@@ -593,6 +910,12 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
                 original_txid: item.original_txid.to_ascii_lowercase(),
                 conflicting_txid: item.conflicting_txid.map(|s| s.to_ascii_lowercase()),
                 raw_hex: item.raw_hex,
+                affected_addresses: item
+                    .affected_addresses
+                    .into_iter()
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
             });
         }
         Ok(out)
@@ -655,11 +978,65 @@ mod tests {
             let result = match method {
                 "server.features" => json!({
                     "network": "mainnet",
-                    "coinbase_maturity": 100,
+                    "coinbase_maturity": 24,
                     "dust_floor": 5000,
                     "min_relay_fee_per_byte": 1
                 }),
                 "blockchain.estimatefee" => json!(2.5),
+                "blockchain.transaction.broadcast" => {
+                    let tx_hex = v["params"][0].as_str().unwrap_or("");
+                    if tx_hex == "legacy_bare" {
+                        json!("bb".repeat(32))
+                    } else if tx_hex == "reject_32002" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(&json!({
+                                "jsonrpc":"2.0",
+                                "id":id,
+                                "error":{"code":-32002,"message":"bad tx"}
+                            }))
+                            .unwrap(),
+                        });
+                    } else {
+                        json!({
+                            "txid": "cc".repeat(32),
+                            "fee": 420,
+                            "bytes": 380,
+                            "fast_fluff": v["params"].get(1).and_then(Value::as_bool).unwrap_or(false)
+                        })
+                    }
+                }
+                "blockchain.transaction.bump" => json!({
+                    "txid": "dd".repeat(32),
+                    "fee": 900,
+                    "bytes": 395,
+                    "replaced_txids": ["cc".repeat(32)]
+                }),
+                "blockchain.transaction.get" => {
+                    let txid = v["params"][0].as_str().unwrap_or("");
+                    if txid == "missing_32001" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(&json!({
+                                "jsonrpc":"2.0",
+                                "id":id,
+                                "error":{"code":-32001,"message":"not found"}
+                            }))
+                            .unwrap(),
+                        });
+                    } else if txid == "err_32004" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(&json!({
+                                "jsonrpc":"2.0",
+                                "id":id,
+                                "error":{"code":-32004,"message":"internal failure"}
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    json!("deadbeef")
+                }
                 _ => Value::Null,
             };
             Ok(HttpResponse {
@@ -700,6 +1077,72 @@ mod tests {
         assert!(matches!(
             client.get_chain_info().await,
             Err(ScrupleError::NetworkMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn electrum_broadcast_bump_error_codes_and_spv_merkle() {
+        let client = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::new(MockElectrumTransport),
+        );
+
+        // Structured BroadcastResult JSON object + fast_fluff
+        let b_obj = client.broadcast_transaction("00deadbeef", true).await.unwrap();
+        assert_eq!(b_obj.txid, "cc".repeat(32));
+        assert_eq!(b_obj.fee, 420);
+        assert!(b_obj.fast_fluff);
+
+        // Legacy bare-string fallback
+        let b_str = client.broadcast_transaction("legacy_bare", false).await.unwrap();
+        assert_eq!(b_str.txid, "bb".repeat(32));
+
+        // Definite rejection classification (-32002 rolls back; transport error does not)
+        let rej_err = client.broadcast_transaction("reject_32002", false).await.unwrap_err();
+        assert!(is_definite_broadcast_rejection(&rej_err));
+        assert!(!is_definite_broadcast_rejection(&ScrupleError::Transport("timeout".into())));
+
+        // Structured BumpResult JSON object
+        let bump = client.bump_transaction("01deadbeef").await.unwrap();
+        assert_eq!(bump.txid, "dd".repeat(32));
+        assert_eq!(bump.replaced_txids, vec!["cc".repeat(32)]);
+
+        // -32001 NOT_FOUND -> Ok(None), while -32004 propagates Err
+        assert!(client.get_raw_transaction("missing_32001").await.unwrap().is_none());
+        assert!(client.get_raw_transaction("err_32004").await.is_err());
+
+        // Dual-root SPV Merkle inclusion proof verification (valid vs tampered)
+        let txid_bytes = [0x11u8; 32];
+        let sib_bytes = [0x22u8; 32];
+        let leaf = blake3_domain(b"scruple-merkle-leaf", &txid_bytes);
+        let mut h_tx = blake3::Hasher::new();
+        h_tx.update(b"scruple-merkle-node");
+        h_tx.update(&leaf);
+        h_tx.update(&sib_bytes);
+        let tx_root = *h_tx.finalize().as_bytes();
+        let wt_root = [0x33u8; 32];
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&tx_root);
+        combined[32..].copy_from_slice(&wt_root);
+        let header_merkle = hex::encode(blake3_domain(b"scruple-block-root-v1", &combined));
+
+        let valid_proof = TxMerkleProof {
+            block_height: 100,
+            pos: 0,
+            tx_branch: vec![hex::encode(sib_bytes)],
+            wt_root: hex::encode(wt_root),
+        };
+        assert!(verify_tx_merkle_inclusion(
+            &hex::encode(txid_bytes),
+            &valid_proof,
+            &header_merkle
+        ));
+        // Tampering with sibling or header root must fail closed!
+        assert!(!verify_tx_merkle_inclusion(
+            &hex::encode(txid_bytes),
+            &valid_proof,
+            &"ff".repeat(32)
         ));
     }
 }

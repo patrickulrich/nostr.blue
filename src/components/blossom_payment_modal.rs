@@ -13,6 +13,7 @@ use nostrblue_protocol::wallet_keys::rail_ids;
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, CopyIcon, WalletIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{Modal, QrCodeSvg, WalletRailPicker};
+use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{
     self, CoordinatorPayOutcome, PaymentTarget,
 };
@@ -323,6 +324,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                 WalletRailPicker {
                     options: options.clone(),
                     selected_rail: active_rail.clone(),
+                    asset: Some(PaymentAsset::BtcSats),
                     on_select: move |id: String| {
                         selected_rail.set(Some(id));
                         error.set(None);

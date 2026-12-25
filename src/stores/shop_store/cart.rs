@@ -133,6 +133,7 @@ pub fn clear_cart() {
     CART_ITEMS.write().clear();
     *CART_TOTAL_SATS.write() = 0;
     *CART_TOTAL_GRAINS.write() = 0;
+    *CART_TOTAL_BCH_SATS.write() = 0;
     clear_persisted_cart();
 }
 
@@ -240,12 +241,101 @@ pub fn calculate_item_total_grains(item: &CartItem) -> std::result::Result<u64, 
     Ok(item_total)
 }
 
-/// Recalculate cart totals separately for Bitcoin (sats) and Scruple (grains).
+/// Calculate the exact Bitcoin Cash satoshi total for a single BCH-priced cart item,
+/// including quantity and selected shipping cost. Fails closed if the item is not
+/// BCH-priced, shipping is non-BCH and non-free, or arithmetic overflows.
+pub fn calculate_item_total_bch_sats(item: &CartItem) -> std::result::Result<u64, String> {
+    let unit_bch_sats = item.product.price.to_bch_sats().ok_or_else(|| {
+        format!(
+            "Item '{}' ({} {}) is not priced in Bitcoin Cash (BCH/bch-sat)",
+            item.product.title, item.product.price.amount, item.product.price.currency
+        )
+    })?;
+    let mut item_total = unit_bch_sats
+        .checked_mul(item.quantity as u64)
+        .ok_or_else(|| format!("Price overflow for '{}'", item.product.title))?;
+    if item.fulfillment_mode.as_deref() == Some("pickup") {
+        return Ok(item_total);
+    }
+    if let Some(shipping_naddr) = &item.selected_shipping {
+        let shipping = get_cached_shipping(shipping_naddr).ok_or_else(|| {
+            format!(
+                "Selected shipping option not loaded for '{}'",
+                item.product.title
+            )
+        })?;
+        let shipping_bch_sats = shipping.to_bch_sats().ok_or_else(|| {
+            format!(
+                "Shipping rate {} {} for '{}' is not denominated in Bitcoin Cash (BCH/bch-sat)",
+                shipping.base_price, shipping.currency, shipping.title
+            )
+        })?;
+        item_total = item_total
+            .checked_add(shipping_bch_sats)
+            .ok_or_else(|| format!("Shipping total overflow for '{}'", item.product.title))?;
+    }
+    Ok(item_total)
+}
+
+/// Convert a fiat-priced cart item (and optional fiat/free shipping) into Bitcoin Cash satoshis
+/// using the live `BCH_PRICES` quote table (used when buyer opts into "Pay in BCH" on fiat listings).
+pub fn calculate_fiat_item_total_bch_sats(item: &CartItem) -> std::result::Result<u64, String> {
+    if !item.product.price.is_fiat() {
+        return Err(format!(
+            "Item '{}' is not fiat-priced ({})",
+            item.product.title, item.product.price.currency
+        ));
+    }
+    let unit_bch_sats = crate::services::btc_price::fiat_to_bch_sats(
+        item.product.price.amount,
+        &item.product.price.currency,
+    )
+    .ok_or_else(|| {
+        format!(
+            "Live BCH/{} exchange rate unavailable for '{}'",
+            item.product.price.currency, item.product.title
+        )
+    })?;
+    let mut item_total = unit_bch_sats
+        .checked_mul(item.quantity as u64)
+        .ok_or_else(|| format!("BCH quote overflow for '{}'", item.product.title))?;
+    if item.fulfillment_mode.as_deref() == Some("pickup") {
+        return Ok(item_total);
+    }
+    if let Some(shipping_naddr) = &item.selected_shipping {
+        let shipping = get_cached_shipping(shipping_naddr).ok_or_else(|| {
+            format!(
+                "Selected shipping option not loaded for '{}'",
+                item.product.title
+            )
+        })?;
+        let ship_bch_sats = if shipping.base_price == 0.0 {
+            0
+        } else if let Some(bch) = shipping.to_bch_sats() {
+            bch
+        } else {
+            crate::services::btc_price::fiat_to_bch_sats(shipping.base_price, &shipping.currency)
+                .ok_or_else(|| {
+                    format!(
+                        "Unable to quote shipping {} {} in BCH for '{}'",
+                        shipping.base_price, shipping.currency, shipping.title
+                    )
+                })?
+        };
+        item_total = item_total
+            .checked_add(ship_bch_sats)
+            .ok_or_else(|| format!("Shipping BCH quote overflow for '{}'", item.product.title))?;
+    }
+    Ok(item_total)
+}
+
+/// Recalculate cart totals separately for Bitcoin (sats), Scruple (grains), and Bitcoin Cash (bch-sat).
 pub(super) fn recalculate_cart_total() {
     use crate::services::payments::asset::PaymentAsset;
     let items = CART_ITEMS.read();
     let mut total_sats: u64 = 0;
     let mut total_grains: u64 = 0;
+    let mut total_bch_sats: u64 = 0;
     for item in items.iter() {
         match item_payment_asset(item) {
             PaymentAsset::BtcSats => match calculate_item_total_sats(item) {
@@ -264,8 +354,17 @@ pub(super) fn recalculate_cart_total() {
                     log::debug!("Cart item grain conversion pending: {}", e);
                 }
             },
+            PaymentAsset::BchSats => match calculate_item_total_bch_sats(item) {
+                Ok(item_bch) => {
+                    total_bch_sats = total_bch_sats.saturating_add(item_bch);
+                }
+                Err(e) => {
+                    log::debug!("Cart item BCH conversion pending: {}", e);
+                }
+            },
         }
     }
     *CART_TOTAL_SATS.write() = total_sats;
     *CART_TOTAL_GRAINS.write() = total_grains;
+    *CART_TOTAL_BCH_SATS.write() = total_bch_sats;
 }

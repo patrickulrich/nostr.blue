@@ -28,9 +28,8 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::stores::games::{
-    compute_player_stats, fetch_games_catalog, fetch_gaming_live_streams, fetch_recent_scores,
-    get_endorsement_count, list_all_game_listings, GAMES_LOADING, GAMING_LIVE_STREAMS,
-    RECENT_HIGH_SCORES,
+    compute_player_stats, fetch_games_hub_feed, fetch_gaming_live_streams, get_endorsement_count,
+    list_all_game_listings, GAMES_LOADING, GAMING_LIVE_STREAMS, RECENT_HIGH_SCORES,
 };
 use crate::stores::nsite::{fetch_manifest, is_site_pinned};
 use crate::stores::sidebar_store::{pin_nsite_to_fast_pass, unpin_nsite_from_fast_pass};
@@ -58,7 +57,6 @@ pub fn GamesHub() -> Element {
     let mut wot_only = use_signal(|| false);
 
     let reload_trigger = use_stale_guard();
-    let guard = use_stale_guard();
 
     let reload_stamp = reload_trigger.track();
     use_effect(use_reactive(
@@ -67,17 +65,8 @@ pub fn GamesHub() -> Element {
             if !ready {
                 return;
             }
-            let stamp = guard.bump();
             spawn(async move {
-                let _ = fetch_games_catalog().await;
-                if guard.is_stale(stamp) {
-                    return;
-                }
-                let _ = fetch_recent_scores(80).await;
-                if guard.is_stale(stamp) {
-                    return;
-                }
-                let _ = fetch_gaming_live_streams().await;
+                let _ = futures::future::join(fetch_games_hub_feed(), fetch_gaming_live_streams()).await;
             });
         },
     ));
@@ -94,7 +83,12 @@ pub fn GamesHub() -> Element {
         .iter()
         .filter(|g| g.matches_genre(&genre))
         .filter(|g| g.matches_query(&q))
-        .filter(|g| !filter_wot || wot_store::is_known_or_trusted(&g.pubkey))
+        .filter(|g| {
+            !filter_wot
+                || (!g.developer_pubkey.is_empty()
+                    && wot_store::is_known_or_trusted(&g.developer_pubkey))
+                || (!g.pubkey.is_empty() && wot_store::is_known_or_trusted(&g.pubkey))
+        })
         .cloned()
         .collect();
 
@@ -574,6 +568,11 @@ fn GameDirectoryCard(listing: GameListing) -> Element {
                         span { class: "absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-background/90 backdrop-blur-xs text-amber-600 dark:text-amber-400 border border-border/70",
                             StarIcon { class: "w-3 h-3".to_string() }
                             "{endorsements}"
+                        }
+                    } else if listing.score_count > 0 {
+                        span { class: "absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-background/90 backdrop-blur-xs text-primary border border-border/70",
+                            AwardIcon { class: "w-3 h-3".to_string() }
+                            "{listing.score_count}"
                         }
                     }
                 }

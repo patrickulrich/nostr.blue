@@ -163,7 +163,7 @@ mod tests {
             version: TOKEN_VERSION_V1,
             suite_id: SUITE_PQ_STARK_BLAKE3,
             fed_id,
-            gateway_url: "https://mint.scruple.money".to_string(),
+            gateway_url: "https://scruple.grownostr.org".to_string(),
             memo: "tip".to_string(),
             notes: vec![CompactNote {
                 tree_id: 0,

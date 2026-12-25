@@ -1,0 +1,30 @@
+[package]
+name = "nostrblue-bch"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Cross-platform pure-Rust Bitcoin Cash (BCH) wallet engine: BIP-44 HD, BIP-143 SIGHASH_FORKID signing, CashTokens quarantine, Fulcrum Electrum JSON-RPC, SPV Merkle & DSProof verification"
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+bip39 = { workspace = true }
+bitcoin = "0.32"
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2.0"
+zeroize = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

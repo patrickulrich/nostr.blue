@@ -1,20 +1,67 @@
-//! Scruple (`℈` / `XSL`) dual-layer wallet UI components.
+//! Scruple (`℈` / `XSL`) flagship dual-layer wallet UI components.
+//!
+//! Organized around the calm two-pocket mental model:
+//! - **Spending** (`spending_tab.rs`): instant private SIP-0002 eCash (`scashA...`)
+//! - **Saving** (`saving_tab.rs`): self-custodial Scruple L1 on-chain HD wallet (`xsl1p...`)
+//! - **Move** (`move_tab.rs`): 1-click Saving ↔ Spending bridge
+//! - **Home** (`home_tab.rs`) + `inflight_strip.rs` + `balance_hero.rs`
+//! - **Activity** (`activity_tab.rs`): unified chronological Spending + Saving + Tips ledger
+//! - **Settings** (`settings_tab.rs`): Mints, Proof-of-Reserves, Nostr Tips, Electrum, Restore
+//! - **QR Scanner** (`qr_scan_modal.rs`): universal camera/image/paste Scruple router
 
+mod activity_tab;
 mod balance_hero;
-mod bridge_tab;
-mod ecash_tab;
-mod onchain_tab;
+mod home_tab;
+mod inflight_strip;
+mod move_tab;
+mod qr_scan_modal;
+mod saving_tab;
+mod settings_tab;
 mod setup_card;
-mod tips_panel;
+mod spending_tab;
 
+pub use activity_tab::ScrupleActivityTab;
 pub use balance_hero::ScrupleBalanceHero;
-pub use bridge_tab::ScrupleBridgeTab;
-pub use ecash_tab::ScrupleEcashTab;
-pub use onchain_tab::ScrupleOnChainTab;
+pub use home_tab::ScrupleHomeTab;
+pub use inflight_strip::ScrupleInFlightStrip;
+pub use move_tab::ScrupleMoveTab;
+pub use qr_scan_modal::ScrupleQrScanModal;
+pub use saving_tab::ScrupleSavingTab;
+pub use settings_tab::ScrupleSettingsTab;
 pub use setup_card::ScrupleSetupCard;
-pub use tips_panel::ScrupleTipsPanel;
+pub use spending_tab::ScrupleSpendingTab;
 
-use nostrblue_protocol::scruple_tips::parse_xsl_to_grains;
+use nostrblue_protocol::nip99_commerce::format_int_commas;
+use nostrblue_protocol::scruple_tips::{format_xsl_number, parse_xsl_to_grains};
+use nostrblue_scruple::ecash::{clean_host_label, FederationBalance};
+use nostrblue_scruple::{DEFAULT_FEDERATION_NAME, DEFAULT_FEDERATION_URL};
+
+use crate::stores::scruple::ScrupleDisplayUnit;
+
+/// Cross-tab navigation & prefill intent emitted by Quick Actions, Scan QR, and Banners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScruplePrefillAction {
+    OpenSpendingSend,
+    OpenSpendingReceive,
+    ReceiveEcashToken(String),
+    PayEcashRequest {
+        fed_id: String,
+        amount_grains: Option<u64>,
+        mint_url: Option<String>,
+        memo: Option<String>,
+    },
+    PayL1Request {
+        address: String,
+        amount_grains: Option<u64>,
+        memo: Option<String>,
+    },
+    OpenMoveDeposit,
+    OpenMoveWithdraw {
+        fed_id: Option<String>,
+        amount_grains: Option<u64>,
+    },
+    JoinMintUrl(String),
+}
 
 /// Parse a user-entered Scruple amount (in whole/decimal `XSL` or integer `grains`) into exact `grains`.
 pub fn parse_scruple_input_to_grains(raw: &str, in_xsl: bool) -> Result<u64, String> {
@@ -36,6 +83,51 @@ pub fn parse_scruple_input_to_grains(raw: &str, in_xsl: bool) -> Result<u64, Str
         return Err("Amount must be greater than 0".to_string());
     }
     Ok(total)
+}
+
+/// Format an amount in the user's selected display unit (`XSL` or `grains`).
+pub fn format_scruple_unit(grains: u64, unit: ScrupleDisplayUnit) -> String {
+    match unit {
+        ScrupleDisplayUnit::Xsl => format!("℈{} XSL", format_xsl_number(grains)),
+        ScrupleDisplayUnit::Grains => format!("{} gr", format_int_commas(grains)),
+    }
+}
+
+/// Complementary subtitle formatting (shows grains when primary is XSL and vice versa).
+pub fn format_scruple_alt(grains: u64, unit: ScrupleDisplayUnit) -> String {
+    match unit {
+        ScrupleDisplayUnit::Xsl => format!("{} grains", format_int_commas(grains)),
+        ScrupleDisplayUnit::Grains => format!("℈{} XSL", format_xsl_number(grains)),
+    }
+}
+
+/// Format a Bech32m Scruple address in 4-character visual verification groups for Confirm Send modals.
+pub fn format_address_grouped(addr: &str) -> String {
+    let cleaned = addr.trim();
+    let chars: Vec<char> = cleaned.chars().collect();
+    chars
+        .chunks(4)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Human-friendly display name for a joined federation.
+pub fn federation_display_name(fed: &FederationBalance) -> String {
+    if fed
+        .guardian_urls
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(DEFAULT_FEDERATION_URL))
+    {
+        return DEFAULT_FEDERATION_NAME.to_string();
+    }
+    if let Some(first_url) = fed.guardian_urls.first() {
+        let host = clean_host_label(first_url);
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    truncate_mid(&fed.federation_id, 8, 6)
 }
 
 /// Shorten a hex identifier or Bech32m address for compact UI badges.

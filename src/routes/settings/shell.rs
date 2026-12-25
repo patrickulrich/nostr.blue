@@ -109,8 +109,27 @@ pub(super) fn live_category_badge(category: SettingsCategory) -> Option<(String,
             if !settings.payments.enabled {
                 Some(("Off".to_string(), SettingsTone::Neutral))
             } else {
-                let n = settings.payments.effective_ordered_rails(&settings).len();
-                Some((format!("{n} active"), SettingsTone::Amber))
+                use nostrblue_protocol::wallet_keys::PaymentAssetKind;
+                let btc_n = settings
+                    .payments
+                    .effective_ordered_rails_for_asset(PaymentAssetKind::BtcSats, &settings)
+                    .len();
+                let xsl_n = settings
+                    .payments
+                    .effective_ordered_rails_for_asset(PaymentAssetKind::ScrupleGrains, &settings)
+                    .len();
+                let label = match (btc_n > 0, xsl_n > 0) {
+                    (true, true) => "BTC + XSL".to_string(),
+                    (true, false) => format!("BTC · {btc_n}"),
+                    (false, true) => format!("XSL · {xsl_n}"),
+                    (false, false) => "0 active".to_string(),
+                };
+                let tone = if btc_n > 0 || xsl_n > 0 {
+                    SettingsTone::Amber
+                } else {
+                    SettingsTone::Neutral
+                };
+                Some((label, tone))
             }
         }
         SettingsCategory::TrustSafety => {

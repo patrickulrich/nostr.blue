@@ -10,11 +10,12 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{
-    Event as NostrEvent, EventBuilder, Filter, FromBech32, Kind, Nip19Coordinate, SingleLetterTag,
-    Tag,
+    Event as NostrEvent, EventBuilder, Filter, FromBech32, Kind, Nip19Coordinate, PublicKey,
+    SingleLetterTag, Tag,
 };
 use nostrblue_protocol::games::{
-    parse_game_listing, GameListing, GamePlayTarget, KIND_GAME_LISTING,
+    canonical_game_identifier, find_gamestr_game, parse_game_listing, GameListing, GamePlayTarget,
+    KIND_GAME_LISTING,
 };
 use nostrblue_protocol::nsite::parse_address_param;
 use nostrblue_protocol::ratings::RatingMark;
@@ -45,6 +46,11 @@ fn resolve_listing_from_param(param: &str) -> Option<GameListing> {
     if let Some(direct) = get_game_listing(param) {
         return Some(direct);
     }
+    let canonical = canonical_game_identifier(param.strip_prefix("gamestr:").unwrap_or(param));
+    let gamestr_key = format!("gamestr:{canonical}");
+    if let Some(direct) = get_game_listing(&gamestr_key) {
+        return Some(direct);
+    }
     if let Ok(coord) = Nip19Coordinate::from_bech32(param) {
         let key = format!(
             "{}:{}:{}",
@@ -56,12 +62,17 @@ fn resolve_listing_from_param(param: &str) -> Option<GameListing> {
             return Some(found);
         }
     }
-    list_all_game_listings().into_iter().find(|g| {
-        g.naddr == param
+    if let Some(found) = list_all_game_listings().into_iter().find(|g| {
+        g.naddr.eq_ignore_ascii_case(param)
             || g.coordinate.eq_ignore_ascii_case(param)
+            || g.coordinate.eq_ignore_ascii_case(&gamestr_key)
             || g.d_tag.eq_ignore_ascii_case(param)
+            || g.d_tag.eq_ignore_ascii_case(&canonical)
             || g.nsite_address.as_deref() == Some(param)
-    })
+    }) {
+        return Some(found);
+    }
+    find_gamestr_game(&canonical).map(GameListing::from_gamestr_entry)
 }
 
 #[component]
@@ -128,7 +139,7 @@ pub fn GameDetail(naddr: String) -> Element {
                 loading.set(false);
 
                 if let Some(ref game) = found {
-                    let _ = fetch_scores_for_game(&game.coordinate, &game.d_tag).await;
+                    let _ = fetch_scores_for_game(game).await;
                     // Fetch NIP-22 `kind 1111` comments targeting this game coordinate
                     let f_upper = Filter::new()
                         .kind(Kind::Custom(1111))
@@ -210,11 +221,24 @@ pub fn GameDetail(naddr: String) -> Element {
                     }
                 } else if let Some(ref game) = listing_opt {
                     {
-                        let dev_profile = profiles::get_cached_profile_tracked(&game.pubkey);
+                        let has_valid_dev_pubkey =
+                            PublicKey::from_hex(&game.developer_pubkey).is_ok();
+                        let dev_profile = if has_valid_dev_pubkey {
+                            profiles::get_cached_profile_tracked(&game.developer_pubkey)
+                        } else {
+                            None
+                        };
                         let dev_name = dev_profile
                             .as_ref()
                             .map(|p| p.get_display_name())
-                            .unwrap_or_else(|| format_npub_short(&game.pubkey));
+                            .or_else(|| game.developer_label.clone())
+                            .unwrap_or_else(|| {
+                                if has_valid_dev_pubkey {
+                                    format_npub_short(&game.developer_pubkey)
+                                } else {
+                                    "Community Game".to_string()
+                                }
+                            });
                         let dev_pic = dev_profile.as_ref().and_then(|p| p.picture.clone());
                         let dev_lud16 = dev_profile.as_ref().and_then(|p| p.lud16.clone());
                         let dev_lud06 = dev_profile.as_ref().and_then(|p| p.lud06.clone());
@@ -256,14 +280,20 @@ pub fn GameDetail(naddr: String) -> Element {
                                                     }
                                                 }
                                             }
-                                            AuthorHeader {
-                                                pubkey: game.pubkey.clone(),
-                                                name: dev_name.clone(),
-                                                picture: dev_pic.clone(),
-                                                avatar_class: "w-7 h-7 rounded-full".to_string(),
-                                                subtitle: Some(rsx! {
-                                                    span { class: "text-[11px] text-muted-foreground", "Publisher" }
-                                                }),
+                                            if has_valid_dev_pubkey {
+                                                AuthorHeader {
+                                                    pubkey: game.developer_pubkey.clone(),
+                                                    name: dev_name.clone(),
+                                                    picture: dev_pic.clone(),
+                                                    avatar_class: "w-7 h-7 rounded-full".to_string(),
+                                                    subtitle: Some(rsx! {
+                                                        span { class: "text-[11px] text-muted-foreground", "Developer" }
+                                                    }),
+                                                }
+                                            } else if let Some(ref dev_label) = game.developer_label {
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Developer: {dev_label}"
+                                                }
                                             }
                                             if let Some(ref about) = game.about {
                                                 p { class: "text-sm text-muted-foreground leading-relaxed max-w-2xl",
@@ -342,12 +372,14 @@ pub fn GameDetail(naddr: String) -> Element {
                                                 "Endorse ({endorsements})"
                                             }
 
-                                            button {
-                                                r#type: "button",
-                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 text-xs font-semibold transition cursor-pointer",
-                                                onclick: move |_| show_zap_modal.set(true),
-                                                ZapIcon { class: "w-3.5 h-3.5".to_string() }
-                                                "Zap Developer"
+                                            if has_valid_dev_pubkey {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/15 text-xs font-semibold transition cursor-pointer",
+                                                    onclick: move |_| show_zap_modal.set(true),
+                                                    ZapIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    "Zap Developer"
+                                                }
                                             }
 
                                             {
@@ -403,9 +435,9 @@ pub fn GameDetail(naddr: String) -> Element {
                                             mark: RatingMark::Games,
                                             target: game.coordinate.clone(),
                                             target_title: Some(game.name.clone()),
-                                            target_event_id: Some(game.event_id.clone()),
+                                            target_event_id: (!game.event_id.is_empty()).then(|| game.event_id.clone()),
                                             target_kind: Some(KIND_GAME_LISTING),
-                                            target_author_pubkey: Some(game.developer_pubkey.clone()),
+                                            target_author_pubkey: has_valid_dev_pubkey.then(|| game.developer_pubkey.clone()),
                                         }
                                     }
                                 }
@@ -416,6 +448,7 @@ pub fn GameDetail(naddr: String) -> Element {
                                 scores,
                                 show_game_column: false,
                                 max_rows: 50,
+                                direction: game.score_direction,
                             }
 
                             // Ratings & Reviews (`kind 34259`)
@@ -456,14 +489,16 @@ pub fn GameDetail(naddr: String) -> Element {
                                                     posting_comment.set(true);
                                                     spawn(async move {
                                                         let kind_str = KIND_GAME_LISTING.to_string();
-                                                        let tags = vec![
+                                                        let mut tags = vec![
                                                             Tag::custom("A", vec![g.coordinate.clone()]),
                                                             Tag::custom("a", vec![g.coordinate.clone()]),
                                                             Tag::custom("K", vec![kind_str.clone()]),
                                                             Tag::custom("k", vec![kind_str]),
-                                                            Tag::custom("P", vec![g.developer_pubkey.clone()]),
-                                                            Tag::custom("p", vec![g.developer_pubkey.clone()]),
                                                         ];
+                                                        if PublicKey::from_hex(&g.developer_pubkey).is_ok() {
+                                                            tags.push(Tag::custom("P", vec![g.developer_pubkey.clone()]));
+                                                            tags.push(Tag::custom("p", vec![g.developer_pubkey.clone()]));
+                                                        }
                                                         let builder = EventBuilder::new(Kind::Custom(1111), body).tags(tags);
                                                         match enqueue_builder_to_relays_and_outbox(
                                                             builder,
@@ -532,13 +567,13 @@ pub fn GameDetail(naddr: String) -> Element {
                                 }
                             }
 
-                            if *show_zap_modal.read() {
+                            if *show_zap_modal.read() && has_valid_dev_pubkey {
                                 ZapModal {
                                     recipient_pubkey: game.developer_pubkey.clone(),
                                     recipient_name: dev_name,
                                     lud16: dev_lud16,
                                     lud06: dev_lud06,
-                                    event_id: Some(game.event_id.clone()),
+                                    event_id: (!game.event_id.is_empty()).then(|| game.event_id.clone()),
                                     on_close: move |_| show_zap_modal.set(false),
                                 }
                             }

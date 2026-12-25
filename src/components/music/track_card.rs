@@ -2,19 +2,24 @@
 //! Both are drawn from one state: whether the track is the one playing,
 //! who its artist is, where its links lead, and the library.
 
-use crate::components::{icons, PinSaveButton, WotAuthorCue};
+use crate::components::board::item_selector::PinToBoardModal;
+use crate::components::{icons, ActionMenuPanel, ActionMenuTrigger, WotAuthorCue};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::music_library;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
 use crate::stores::nostr_client;
 use crate::stores::nostr_music::TrackSource;
+use crate::stores::pin_boards_store::{
+    is_target_pinned_reactive, BoardDomainId, PinContentType, PinReference,
+};
 use crate::stores::profiles;
 use crate::utils::duration::format_duration_timecode_padded;
 use crate::utils::format::format_sats_with_unit;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
+use nostrblue_ui::action_menu::MENU_ITEM_CLASS;
 use std::sync::Arc;
 
 use super::add_to_playlist_sheet::AddToPlaylistSheet;
@@ -274,9 +279,23 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
         _ => None,
     };
     let mut sheet_open = playlist_sheet_open;
+    let mut menu_open = use_signal(|| false);
+    let mut pin_modal_open = use_signal(|| false);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let nostr_coordinate = match &track.source {
+        TrackSource::Nostr { coordinate, .. } => Some(coordinate.clone()),
+        _ => None,
+    };
+    let is_pinned = nostr_coordinate.as_ref().is_some_and(|coord| {
+        let reference = PinReference::Coordinate {
+            address: coord.clone(),
+            relay_hint: None,
+        };
+        is_target_pinned_reactive(&reference.d_tag_value())
+    });
     rsx! {
         div {
-            class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group cursor-pointer",
+            class: "flex items-center gap-2.5 sm:gap-3 p-2.5 sm:p-3 hover:bg-muted/50 rounded-lg transition group cursor-pointer",
             role: "button",
             tabindex: "0",
             "data-card-root": "true",
@@ -299,7 +318,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                 img {
                     src: "{art_src}",
                     alt: "Album art",
-                    class: "w-14 h-14 rounded object-cover",
+                    class: "w-12 h-12 sm:w-14 sm:h-14 rounded object-cover",
                     loading: "lazy",
                     referrerpolicy: "no-referrer",
                     onerror: move |_| art_src.set(FALLBACK_ART_URL.to_string()),
@@ -312,6 +331,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     }
                 }
                 button {
+                    r#type: "button",
                     class: "absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 transition rounded",
                     if *is_playing.read() {
                         icons::PauseIcon { class: "w-5 h-5" }
@@ -372,74 +392,119 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     }
                 }
             }
-            if props.show_sats {
-                if let Some(sats) = sats_earned.as_deref() {
-                    div {
-                        class: "flex items-center gap-1 text-xs font-medium text-amber-500 shrink-0",
-                        icons::ZapIcon { class: "w-5 h-5" }
-                        span { "{sats}" }
-                    }
-                }
-            }
-            div { class: "text-xs text-muted-foreground shrink-0", "{duration_str}" }
-            // List rows keep only the library, the playlist and the
-            // download; vote, zap and share are on the player and on the
-            // track's page.
-            div { class: "flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 transition",
-                SaveToLibraryButton {
-                    saved: *is_saved.read(),
-                    on_toggle: toggle_library,
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                }
-                if can_add_to_playlist && *nostr_client::HAS_SIGNER.read() {
-                    AddToPlaylistButton {
-                        on_open: move |_| sheet_open.set(true),
-                        class: "p-2 hover:bg-muted rounded-full transition text-sm leading-none",
-                    }
-                    if let TrackSource::Nostr { ref coordinate, .. } = track.source {
-                        PinSaveButton {
-                            content_type: crate::stores::pin_boards_store::PinContentType::Music,
-                            reference: crate::stores::pin_boards_store::PinReference::Coordinate {
-                                address: coordinate.clone(),
-                                relay_hint: None,
-                            },
-                            title: Some(track.title.clone()),
-                            image: track.album_art_url.clone(),
-                            domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Mixtape),
-                            label: Some("Save to Mixtape".to_string()),
-                            icon_only: true,
+            div { class: "flex flex-col items-end sm:flex-row sm:items-center sm:gap-3 shrink-0 tabular-nums",
+                if props.show_sats {
+                    if let Some(sats) = sats_earned.as_deref() {
+                        div {
+                            class: "flex items-center gap-1 text-[11px] sm:text-xs font-medium text-amber-500 whitespace-nowrap",
+                            icons::ZapIcon { class: "w-3.5 h-3.5" }
+                            span { "{sats}" }
                         }
                     }
                 }
-                if !track.is_live_stream {
-                    button {
-                        r#type: "button",
-                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
-                        title: "Play Next",
-                        onclick: {
-                            let t = track.clone();
-                            move |e: Event<MouseData>| {
-                                e.stop_propagation();
-                                music_player::play_next(t.clone());
+                div { class: "text-[11px] sm:text-xs text-muted-foreground whitespace-nowrap",
+                    "{duration_str}"
+                }
+            }
+            // Universal 3-dot overflow menu across all viewport sizes so track
+            // metadata always retains full width without duplicate inline buttons.
+            div { class: "relative shrink-0",
+                ActionMenuTrigger {
+                    label: format!("Actions for {}", track.title),
+                    is_open: menu_open,
+                    class: Some("p-1.5 sm:p-2 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground cursor-pointer".to_string()),
+                    icon_class: "w-4 h-4 sm:w-5 sm:h-5".to_string(),
+                }
+                if *menu_open.read() {
+                    ActionMenuPanel {
+                        label: format!("Actions for {}", track.title),
+                        is_open: menu_open,
+                        class: Some("absolute right-0 mt-1.5 w-52 bg-background border border-border rounded-lg shadow-lg z-50 py-1 text-xs font-medium text-foreground".to_string()),
+                        button {
+                            r#type: "button",
+                            role: "menuitem",
+                            class: "{MENU_ITEM_CLASS} cursor-pointer",
+                            onclick: move |e: MouseEvent| {
+                                toggle_library.call(e);
+                                menu_open.set(false);
+                            },
+                            icons::BookmarkIcon {
+                                class: "w-4 h-4 shrink-0".to_string(),
+                                filled: *is_saved.read(),
                             }
-                        },
-                        icons::ListIcon { class: "w-4 h-4" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
-                        title: "Add to Queue",
-                        onclick: {
-                            let t = track.clone();
-                            move |e: Event<MouseData>| {
-                                e.stop_propagation();
-                                music_player::add_to_queue(t.clone());
+                            span {
+                                if *is_saved.read() { "Remove from Library" } else { "Save to Library" }
                             }
-                        },
-                        icons::PlusIcon { class: "w-4 h-4" }
-                    }
-                    crate::components::downloads::DownloadButton {
-                        track: track.clone(),
+                        }
+                        if can_add_to_playlist && has_signer {
+                            button {
+                                r#type: "button",
+                                role: "menuitem",
+                                class: "{MENU_ITEM_CLASS} cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    menu_open.set(false);
+                                    sheet_open.set(true);
+                                },
+                                icons::MusicIcon { class: "w-4 h-4 shrink-0" }
+                                span { "Add to Playlist" }
+                            }
+                            if nostr_coordinate.is_some() {
+                                button {
+                                    r#type: "button",
+                                    role: "menuitem",
+                                    class: "{MENU_ITEM_CLASS} cursor-pointer",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        menu_open.set(false);
+                                        pin_modal_open.set(true);
+                                    },
+                                    icons::PinIcon {
+                                        class: "w-4 h-4 shrink-0".to_string(),
+                                        filled: is_pinned,
+                                    }
+                                    span {
+                                        if is_pinned { "Saved to Mixtape" } else { "Save to Mixtape" }
+                                    }
+                                }
+                            }
+                        }
+                        if !track.is_live_stream {
+                            button {
+                                r#type: "button",
+                                role: "menuitem",
+                                class: "{MENU_ITEM_CLASS} cursor-pointer",
+                                onclick: {
+                                    let t = track.clone();
+                                    move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        music_player::play_next(t.clone());
+                                        menu_open.set(false);
+                                    }
+                                },
+                                icons::ListIcon { class: "w-4 h-4 shrink-0" }
+                                span { "Play Next" }
+                            }
+                            button {
+                                r#type: "button",
+                                role: "menuitem",
+                                class: "{MENU_ITEM_CLASS} cursor-pointer",
+                                onclick: {
+                                    let t = track.clone();
+                                    move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        music_player::add_to_queue(t.clone());
+                                        menu_open.set(false);
+                                    }
+                                },
+                                icons::PlusIcon { class: "w-4 h-4 shrink-0" }
+                                span { "Add to Queue" }
+                            }
+                            TrackDownloadMenuItem {
+                                track: track.clone(),
+                                menu_open: menu_open,
+                            }
+                        }
                     }
                 }
             }
@@ -449,6 +514,24 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     AddToPlaylistSheet {
                         open: sheet_open,
                         track: track.clone(),
+                    }
+                }
+            }
+            if *pin_modal_open.read() {
+                if let Some(ref coord) = nostr_coordinate {
+                    div {
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        PinToBoardModal {
+                            content_type: PinContentType::Music,
+                            reference: PinReference::Coordinate {
+                                address: coord.clone(),
+                                relay_hint: None,
+                            },
+                            title: Some(track.title.clone()),
+                            image: track.album_art_url.clone(),
+                            domain_preset: Some(BoardDomainId::Mixtape),
+                            on_close: move |_| pin_modal_open.set(false),
+                        }
                     }
                 }
             }
@@ -580,6 +663,165 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
     }
 }
 
+/// Offline download action rendered inside the track row overflow menu,
+/// mirroring `DownloadButton`'s cross-platform state machine.
+#[component]
+fn TrackDownloadMenuItem(track: MusicTrack, mut menu_open: Signal<bool>) -> Element {
+    if track.is_live_stream || track.media_url.is_empty() {
+        return rsx! {};
+    }
+    #[cfg(feature = "web")]
+    {
+        if !crate::stores::downloads::store::DOWNLOADS
+            .read()
+            .web_opfs_supported
+        {
+            return rsx! {};
+        }
+    }
+    #[cfg(all(not(feature = "native"), not(feature = "web")))]
+    {
+        let _ = (track, menu_open);
+        return rsx! {};
+    }
+    #[cfg(any(feature = "native", feature = "web"))]
+    {
+        use crate::stores::downloads::model::DownloadStatus;
+        use crate::stores::downloads::store as downloads_store;
+
+        let item = downloads_store::find_item_for_track(&track);
+        match item.as_ref().map(|i| i.status) {
+            None => rsx! {
+                button {
+                    r#type: "button",
+                    role: "menuitem",
+                    class: "{MENU_ITEM_CLASS} cursor-pointer",
+                    onclick: {
+                        let track = track.clone();
+                        move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::enqueue_manual(&track);
+                            menu_open.set(false);
+                        }
+                    },
+                    icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    span { "Download for offline" }
+                }
+            },
+            Some(DownloadStatus::Queued) => {
+                let id = item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_else(|| track.id.clone());
+                rsx! {
+                    button {
+                        r#type: "button",
+                        role: "menuitem",
+                        class: "{MENU_ITEM_CLASS} cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::delete_download(&id);
+                            menu_open.set(false);
+                        },
+                        icons::DownloadIcon { class: "w-4 h-4 shrink-0 animate-pulse".to_string() }
+                        span { "Cancel queued download" }
+                    }
+                }
+            }
+            Some(DownloadStatus::Downloading) => {
+                let id = item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_else(|| track.id.clone());
+                let progress = item
+                    .as_ref()
+                    .and_then(|i| i.progress())
+                    .map(|p| format!("{}%", (p * 100.0) as u32))
+                    .unwrap_or_else(|| "...".to_string());
+                let action_label = if cfg!(feature = "native") {
+                    format!("Pause download ({progress})")
+                } else {
+                    format!("Cancel download ({progress})")
+                };
+                rsx! {
+                    button {
+                        r#type: "button",
+                        role: "menuitem",
+                        class: "{MENU_ITEM_CLASS} cursor-pointer tabular-nums",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::pause_download(&id);
+                            menu_open.set(false);
+                        },
+                        icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "{action_label}" }
+                    }
+                }
+            }
+            Some(DownloadStatus::Paused) => {
+                let id = item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_else(|| track.id.clone());
+                rsx! {
+                    button {
+                        r#type: "button",
+                        role: "menuitem",
+                        class: "{MENU_ITEM_CLASS} cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::resume_download(&id);
+                            menu_open.set(false);
+                        },
+                        icons::DownloadIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Resume download" }
+                    }
+                }
+            }
+            Some(DownloadStatus::Completed) => {
+                let id = item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_else(|| track.id.clone());
+                rsx! {
+                    button {
+                        r#type: "button",
+                        role: "menuitem",
+                        class: "{MENU_ITEM_CLASS} text-primary cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::delete_download(&id);
+                            menu_open.set(false);
+                        },
+                        icons::CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Remove offline download" }
+                    }
+                }
+            }
+            Some(DownloadStatus::Failed) => {
+                let id = item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_else(|| track.id.clone());
+                rsx! {
+                    button {
+                        r#type: "button",
+                        role: "menuitem",
+                        class: "{MENU_ITEM_CLASS} text-destructive cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            downloads_store::retry_download(&id);
+                            menu_open.set(false);
+                        },
+                        icons::RotateCwIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Retry download" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Save the track to the library, or take it out.
 #[derive(Props, Clone, PartialEq)]
 struct SaveToLibraryButtonProps {
@@ -592,13 +834,13 @@ struct SaveToLibraryButtonProps {
 fn SaveToLibraryButton(props: SaveToLibraryButtonProps) -> Element {
     rsx! {
         button {
+            r#type: "button",
             class: "{props.class}",
             title: if props.saved { "Remove from Library" } else { "Save to Library" },
             onclick: move |e: MouseEvent| props.on_toggle.call(e),
-            if props.saved {
-                icons::CheckIcon { class: "w-5 h-5" }
-            } else {
-                icons::PlusIcon { class: "w-4 h-4" }
+            icons::BookmarkIcon {
+                class: "w-4 h-4".to_string(),
+                filled: props.saved,
             }
         }
     }
@@ -631,14 +873,17 @@ fn AddToPlaylistButton(props: AddToPlaylistButtonProps) -> Element {
 #[component]
 pub fn TrackCardSkeleton() -> Element {
     rsx! {
-        div { class: "flex items-center gap-3 p-3 rounded-lg animate-pulse",
-            div { class: "w-14 h-14 bg-muted rounded shrink-0" }
+        div { class: "flex items-center gap-2.5 sm:gap-3 p-2.5 sm:p-3 rounded-lg animate-pulse",
+            div { class: "w-12 h-12 sm:w-14 sm:h-14 bg-muted rounded shrink-0" }
             div { class: "flex-1 min-w-0 space-y-2",
                 div { class: "h-4 bg-muted rounded w-3/4" }
                 div { class: "h-3 bg-muted rounded w-1/2" }
             }
-            div { class: "w-16 h-4 bg-muted rounded shrink-0" }
-            div { class: "w-12 h-3 bg-muted rounded shrink-0" }
+            div { class: "flex flex-col items-end sm:flex-row sm:items-center gap-1 sm:gap-3 shrink-0",
+                div { class: "w-14 h-3.5 bg-muted rounded" }
+                div { class: "w-10 h-3 bg-muted rounded" }
+            }
+            div { class: "w-8 h-8 bg-muted rounded-full shrink-0" }
         }
     }
 }

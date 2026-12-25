@@ -229,7 +229,10 @@ pub async fn prime_zap_recipient_keys_filtered(
 ) {
     let recipients: Vec<PublicKey> = events
         .iter()
-        .filter(|event| event.kind == Kind::ZapReceipt)
+        .filter(|event| {
+            event.kind == Kind::ZapReceipt
+                && !nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event)
+        })
         .filter_map(nip57_verify::zap_receipt_recipient)
         .filter(|pk| allowed_recipients.is_none_or(|allowed| allowed.contains(pk)))
         .collect();

@@ -222,6 +222,8 @@ impl ScrupleTipAccumulator {
             // commitment has passed federation verification (suppresses forged tips,
             // including on `playstore`).
             let Some(cfg) = lookup_config(&recipient_pk) else {
+                #[cfg(feature = "scruple")]
+                crate::stores::scruple::queue_tip_config_request(recipient_pk.clone());
                 continue;
             };
             let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(&tip_events, &cfg);
@@ -230,9 +232,16 @@ impl ScrupleTipAccumulator {
             }
             let verified_cms: HashSet<[u8; 32]> = tally
                 .unique_commitments
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|cm| commitment_verified(cm))
                 .collect();
+            #[cfg(feature = "scruple")]
+            if verified_cms.len() < tally.unique_commitments.len() {
+                let pairs: Vec<(Event, nostrblue_protocol::scruple_tips::ScrupleTipConfig)> =
+                    tip_events.iter().map(|ev| (ev.clone(), cfg.clone())).collect();
+                crate::stores::scruple::enqueue_mode2_tip_verification(&pairs);
+            }
             if verified_cms.is_empty() {
                 continue;
             }
@@ -317,7 +326,11 @@ pub(crate) fn verify_live_scruple_tip(
     seen_commitments: &mut HashSet<[u8; 32]>,
 ) -> Option<u64> {
     let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(event).ok()?;
-    let cfg = cached_scruple_tip_config(recipient_pk)?;
+    let Some(cfg) = cached_scruple_tip_config(recipient_pk) else {
+        #[cfg(feature = "scruple")]
+        crate::stores::scruple::queue_tip_config_request(recipient_pk.to_string());
+        return None;
+    };
     let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
         std::slice::from_ref(event),
         &cfg,
@@ -327,9 +340,14 @@ pub(crate) fn verify_live_scruple_tip(
     }
     let valid_cms: HashSet<[u8; 32]> = tally
         .unique_commitments
-        .into_iter()
+        .iter()
+        .copied()
         .filter(scruple_tip_commitment_verified)
         .collect();
+    #[cfg(feature = "scruple")]
+    if valid_cms.len() < tally.unique_commitments.len() {
+        crate::stores::scruple::enqueue_mode2_tip_verification(&[(event.clone(), cfg)]);
+    }
     if valid_cms.is_empty() {
         return None;
     }
@@ -347,6 +365,182 @@ pub(crate) fn verify_live_scruple_tip(
     saw_new_note.then_some(new_grains)
 }
 
+/// Accumulates candidate Bitcoin Cash tip events (`kind:9323` and legacy `kind:9735`
+/// `#bch-tip`) per `(event_key, recipient_pubkey)` for fail-closed Fulcrum on-chain
+/// verification and strict `(txid, vout)` deduplication.
+#[derive(Default)]
+pub(super) struct BchTipAccumulator {
+    by_target_and_recipient: HashMap<(String, String), Vec<Event>>,
+}
+
+impl BchTipAccumulator {
+    pub(super) fn record(&mut self, event_key: &str, recipient_pubkey: &str, event: &Event) {
+        self.by_target_and_recipient
+            .entry((event_key.to_string(), recipient_pubkey.to_string()))
+            .or_default()
+            .push(event.clone());
+    }
+
+    pub(super) fn finalize_into(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+    ) {
+        self.finalize_with_verifiers(
+            counts_map,
+            current_user_pk,
+            cached_bch_recipient_addresses,
+            cached_bch_verified_tip,
+        );
+    }
+
+    pub(super) fn finalize_with_verifiers<A, V>(
+        self,
+        counts_map: &mut HashMap<String, InteractionCounts>,
+        current_user_pk: Option<nostr::key::PublicKey>,
+        lookup_addresses: A,
+        lookup_verified: V,
+    ) where
+        A: Fn(&str) -> Vec<String>,
+        V: Fn(&str, &str, Option<&str>) -> Option<(u32, u64, bool)>,
+    {
+        // Global per-batch `(txid, vout)` deduplication so dual-published `kind:9323` +
+        // legacy `kind:9735` `#bch-tip` or cross-note replays never double-count.
+        let mut seen_outpoints: HashSet<(String, u32)> = HashSet::new();
+
+        for ((event_key, recipient_pk), tip_events) in self.by_target_and_recipient {
+            let addrs = lookup_addresses(&recipient_pk);
+            if addrs.is_empty() {
+                #[cfg(feature = "bch")]
+                crate::stores::bch::queue_bch_address_request(recipient_pk.clone());
+                continue;
+            }
+
+            #[cfg(feature = "bch")]
+            let mut unverified_to_enqueue: Vec<(Event, Vec<String>)> = Vec::new();
+
+            let mut verified_count = 0usize;
+            let mut verified_sats = 0u64;
+            let mut user_tipped = false;
+
+            for ev in &tip_events {
+                let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(ev) else {
+                    continue;
+                };
+                if parsed.target_event_id.as_deref() != Some(event_key.as_str()) {
+                    continue;
+                }
+                if !parsed.recipient_pubkey.eq_ignore_ascii_case(&recipient_pk) {
+                    continue;
+                }
+                let txid_lower = parsed.txid.to_ascii_lowercase();
+                let Some((vout, actual_paid_sats, dsproof_detected)) =
+                    lookup_verified(&txid_lower, &recipient_pk, Some(&event_key))
+                else {
+                    #[cfg(feature = "bch")]
+                    unverified_to_enqueue.push((ev.clone(), addrs.clone()));
+                    continue;
+                };
+                if dsproof_detected
+                    || actual_paid_sats < nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS
+                {
+                    continue;
+                }
+                // Check user_bch_tipped across duplicate receipts of the same verified outpoint,
+                // while counting the on-chain payment strictly ONCE.
+                if let Some(me) = current_user_pk
+                    && ev.pubkey == me
+                {
+                    user_tipped = true;
+                }
+                if seen_outpoints.insert((txid_lower, vout)) {
+                    verified_count += 1;
+                    verified_sats = verified_sats.saturating_add(actual_paid_sats);
+                }
+            }
+
+            #[cfg(feature = "bch")]
+            if !unverified_to_enqueue.is_empty() {
+                crate::stores::bch::enqueue_bch_tip_verification(&unverified_to_enqueue);
+            }
+
+            if verified_count == 0 && !user_tipped {
+                continue;
+            }
+            let counts = counts_map.entry(event_key).or_default();
+            counts.bch_tips += verified_count;
+            counts.bch_tip_sats = counts.bch_tip_sats.saturating_add(verified_sats);
+            if user_tipped {
+                counts.user_bch_tipped = Some(true);
+            }
+        }
+    }
+}
+
+fn cached_bch_recipient_addresses(recipient_pk: &str) -> Vec<String> {
+    #[cfg(feature = "bch")]
+    {
+        crate::stores::bch::peek_recipient_info(recipient_pk)
+            .map(|i| i.addresses)
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "bch"))]
+    {
+        let _ = recipient_pk;
+        Vec::new()
+    }
+}
+
+fn cached_bch_verified_tip(
+    txid: &str,
+    recipient_pk: &str,
+    target_event_id: Option<&str>,
+) -> Option<(u32, u64, bool)> {
+    #[cfg(feature = "bch")]
+    {
+        crate::stores::bch::get_verified_bch_tip(txid, recipient_pk, target_event_id)
+            .map(|r| (r.vout, r.paid_sats, false))
+    }
+    #[cfg(not(feature = "bch"))]
+    {
+        let _ = (txid, recipient_pk, target_event_id);
+        None
+    }
+}
+
+/// Verify a single live-streamed BCH tip event (`kind:9323` or legacy `kind:9735` `#bch-tip`)
+/// fail-closed against cached recipient CashAddrs, Fulcrum verification, and stream-scoped
+/// `(txid, vout)` deduplication. Returns verified `actual_paid_sats`, or `None`.
+pub(crate) fn verify_live_bch_tip(
+    event: &Event,
+    recipient_pk: &str,
+    seen_outpoints: &mut HashSet<(String, u32)>,
+) -> Option<u64> {
+    let parsed = nostrblue_protocol::bch_tips::parse_bch_tip_event(event).ok()?;
+    let addrs = cached_bch_recipient_addresses(recipient_pk);
+    if addrs.is_empty() {
+        #[cfg(feature = "bch")]
+        crate::stores::bch::queue_bch_address_request(recipient_pk.to_string());
+        return None;
+    }
+    let txid_lower = parsed.txid.to_ascii_lowercase();
+    let Some((vout, actual_paid_sats, dsproof_detected)) =
+        cached_bch_verified_tip(&txid_lower, recipient_pk, parsed.target_event_id.as_deref())
+    else {
+        #[cfg(feature = "bch")]
+        crate::stores::bch::enqueue_bch_tip_verification(&[(event.clone(), addrs)]);
+        return None;
+    };
+    if dsproof_detected || actual_paid_sats < nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS {
+        return None;
+    }
+    if seen_outpoints.insert((txid_lower, vout)) {
+        Some(actual_paid_sats)
+    } else {
+        None
+    }
+}
+
 /// Apply one interaction event's effect on a single attributed anchor's
 /// counts row. Shared by the batch backfill, the negentropy sync and the
 /// local-DB count paths so their semantics cannot drift.
@@ -361,6 +555,7 @@ pub(super) fn apply_count_for_reference(
     counts: &mut InteractionCounts,
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     scruple_tips: &mut ScrupleTipAccumulator,
+    bch_tips: &mut BchTipAccumulator,
     event_key: &str,
     current_user_pk: Option<nostr::key::PublicKey>,
     allowed_zap_recipients: &[nostr::key::PublicKey],
@@ -418,6 +613,20 @@ pub(super) fn apply_count_for_reference(
             }
         }
         Kind::ZapReceipt => {
+            // Legacy BCH ecosystem tips reuse kind:9735 with `["t", "bch-tip"]` and NO `bolt11`.
+            // Route them strictly to `BchTipAccumulator` so they NEVER contaminate Lightning zaps!
+            if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event) {
+                if !allowed_zap_recipients.is_empty()
+                    && let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event)
+                    && parsed.target_event_id.as_deref() == Some(event_key)
+                    && allowed_zap_recipients
+                        .iter()
+                        .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+                {
+                    bch_tips.record(event_key, &parsed.recipient_pubkey, event);
+                }
+                return;
+            }
             // The receipt's zap request must reference the note being counted
             // AND pay one of its legitimate recipients (author or NIP-57 zap split).
             // Fails closed when `allowed_zap_recipients` is empty.
@@ -444,6 +653,17 @@ pub(super) fn apply_count_for_reference(
                     .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
             {
                 scruple_tips.record(event_key, &parsed.recipient_pubkey, event);
+            }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+            if !allowed_zap_recipients.is_empty()
+                && let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event)
+                && parsed.target_event_id.as_deref() == Some(event_key)
+                && allowed_zap_recipients
+                    .iter()
+                    .any(|pk| pk.to_hex() == parsed.recipient_pubkey)
+            {
+                bch_tips.record(event_key, &parsed.recipient_pubkey, event);
             }
         }
         _ => {}

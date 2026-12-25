@@ -1,5 +1,6 @@
 //! Modular per-rail payment evaluators and executors.
 
+pub mod bch_onchain;
 #[cfg(feature = "cashu")]
 pub mod cashu;
 pub mod lightning;

@@ -1743,4 +1743,35 @@ Key quote about sovereign publishing lives here."#;
         );
         assert!(!tag_contains(&xss, "onerror"), "xss breakout must be impossible: {xss}");
     }
+
+    #[test]
+    fn render_markdown_renders_recipe_resource_links_emphasis_and_strips_xss() {
+        let md = concat!(
+            "[The original recipe at cooking.nytimes.com](https://cooking.nytimes.com/recipes/1020659)\n\n",
+            "*[More recipes from Monday, December 21](https://brainstorm.world/e/naddr1qvzqqqr4qupzpcnkzrj8q98qm0uzyhpn6kmre3sflqvkr0mcxyez6v33ydjkq6t3d9hkudmnjha)*\n\n",
+            "Bare link: https://example.org/long/path/naddr1qqxnzd3cxqmrzv3exgmr2wfeqgs00000000000000000000000000000000000000000000000000000000\n\n",
+            "[bad](javascript:alert(1)) <script>alert(2)</script>"
+        );
+        let html = render_markdown(md);
+        assert!(
+            html.contains(r#"href="https://cooking.nytimes.com/recipes/1020659""#),
+            "standard link missing: {html}"
+        );
+        assert!(
+            html.contains("<em><a ")
+                && html.contains(
+                    r#"href="https://brainstorm.world/e/naddr1qvzqqqr4qupzpcnkzrj8q98qm0uzyhpn6kmre3sflqvkr0mcxyez6v33ydjkq6t3d9hkudmnjha""#
+                )
+                && html.contains(">More recipes from Monday, December 21</a></em>"),
+            "italic link missing: {html}"
+        );
+        assert!(
+            html.contains(r#"href="https://example.org/long/path/naddr1qqxnzd3cxqmrzv3exgmr2wfeqgs00000000000000000000000000000000000000000000000000000000""#),
+            "bare URL autolink missing: {html}"
+        );
+        assert!(html.contains(r#"target="_blank""#), "external link target missing: {html}");
+        assert!(html.contains(r#"rel="noopener noreferrer""#), "rel missing: {html}");
+        assert!(!html.contains("javascript:"), "javascript scheme leaked: {html}");
+        assert!(!html.contains("<script"), "script tag leaked: {html}");
+    }
 }

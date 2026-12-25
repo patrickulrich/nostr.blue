@@ -11,15 +11,18 @@ use crate::stores::nwc_store::{self, NwcPayOutcome};
 use crate::stores::payto_targets_cache;
 use crate::stores::profiles;
 use crate::stores::shop_store::{
-    calculate_item_total_grains, calculate_item_total_sats, clear_cart, create_pay_later_order,
-    create_scruple_shop_order_with_proofs, create_shop_order_with_proofs, fetch_shipping_options,
-    get_cart_count, item_payment_asset, remove_asset_items_from_cart, set_cart_item_shipping,
-    CART_ITEMS, CART_TOTAL_GRAINS, CART_TOTAL_SATS,
+    calculate_fiat_item_total_bch_sats, calculate_item_total_bch_sats, calculate_item_total_grains,
+    calculate_item_total_sats, clear_cart, create_bch_shop_order_with_proofs,
+    create_pay_later_order, create_scruple_shop_order_with_proofs, create_shop_order_with_proofs,
+    fetch_shipping_options, get_cart_count, item_payment_asset, remove_asset_items_from_cart,
+    set_cart_item_shipping, CART_ITEMS, CART_TOTAL_BCH_SATS, CART_TOTAL_GRAINS, CART_TOTAL_SATS,
 };
 use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
 use crate::utils::nip99::{CartItem, ShippingOption};
 use crate::utils::nips::nipa3::PayToTarget;
 use dioxus::prelude::*;
+use nostrblue_protocol::bch_tips::format_bch_auto;
+use nostrblue_protocol::bch_uri::format_bch_payment_uri;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_protocol::wallet_keys::rail_ids;
 use serde::{Deserialize, Serialize};
@@ -40,7 +43,8 @@ enum PaymentMethod {
     Lightning,
 }
 
-/// Per-merchant payment tracking for single- and multi-merchant checkout (BTC/sats or Scruple/grains)
+/// Per-merchant payment tracking for single- and multi-merchant checkout
+/// (`BTC/sats`, `Scruple/grains`, or `BCH/bch-sat`).
 #[derive(Clone, PartialEq)]
 struct MerchantPayment {
     pubkey: String,
@@ -49,11 +53,13 @@ struct MerchantPayment {
     lud16: String,
     amount_sats: u64,
     amount_grains: u64,
+    amount_bch_sats: u64,
     cashu_mints: Vec<String>,
     cashu_p2pk: Option<String>,
     scruple_federations: Vec<(String, String)>,
     scruple_lock_pubkey: Option<String>,
     scruple_l1_address: Option<String>,
+    bch_address: Option<String>,
     items: Vec<CartItem>,
     invoice: Option<String>,
     payment_hash: Option<String>,
@@ -186,7 +192,7 @@ fn scruple_proofs_by_merchant(payments: &[MerchantPayment]) -> HashMap<String, (
 }
 
 /// Group cart items deterministically by merchant for one specific `PaymentAsset`
-/// and calculate exact integer subtotals (sats for `BtcSats`, grains for `ScrupleGrains`).
+/// and calculate exact integer subtotals (`sats`, `grains`, or `bch-sat`).
 /// Fails closed if any price/shipping option cannot be converted or if a merchant's total is zero.
 fn group_items_for_asset(
     items: &[CartItem],
@@ -200,6 +206,7 @@ fn group_items_for_asset(
         let item_minor = match asset {
             PaymentAsset::BtcSats => calculate_item_total_sats(item)?,
             PaymentAsset::ScrupleGrains => calculate_item_total_grains(item)?,
+            PaymentAsset::BchSats => calculate_item_total_bch_sats(item)?,
         };
         let entry = groups
             .entry(item.product.pubkey.clone())
@@ -228,6 +235,43 @@ fn group_items_for_asset(
     Ok(result)
 }
 
+/// Group fiat-priced cart items by merchant and quote them in BCH satoshis using `BCH_PRICES`.
+fn group_fiat_items_for_bch(
+    items: &[CartItem],
+) -> Result<Vec<(String, Vec<CartItem>, u64)>, String> {
+    let mut groups: BTreeMap<String, (Vec<CartItem>, u64)> = BTreeMap::new();
+    for item in items {
+        if item_payment_asset(item) != PaymentAsset::BtcSats {
+            continue;
+        }
+        let item_bch = calculate_fiat_item_total_bch_sats(item)?;
+        let entry = groups
+            .entry(item.product.pubkey.clone())
+            .or_insert_with(|| (Vec::new(), 0));
+        entry.0.push(item.clone());
+        entry.1 = entry
+            .1
+            .checked_add(item_bch)
+            .ok_or_else(|| {
+                format!(
+                    "Merchant BCH quote overflow for {}",
+                    truncate_pubkey(&item.product.pubkey)
+                )
+            })?;
+    }
+    let mut result = Vec::with_capacity(groups.len());
+    for (pk, (merchant_items, total)) in groups {
+        if total == 0 {
+            return Err(format!(
+                "Invalid zero BCH quote for merchant {}",
+                truncate_pubkey(&pk)
+            ));
+        }
+        result.push((pk, merchant_items, total));
+    }
+    Ok(result)
+}
+
 /// Check a merchant's invoice against the amount the buyer approved before
 /// it is paid over NWC or shown as a QR code. Returns the invoice's payment
 /// hash hex on success.
@@ -242,10 +286,12 @@ fn check_merchant_invoice(invoice: &str, amount_sats: u64) -> Result<String, Str
 #[allow(clippy::too_many_arguments)]
 async fn submit_paid_shop_order(
     asset: PaymentAsset,
+    cart_partition_asset: PaymentAsset,
     mut merchant_payments: Signal<Vec<MerchantPayment>>,
     mut lightning_invoice: Signal<Option<String>>,
     mut show_invoice_qr: Signal<bool>,
     mut show_scruple_manual_idx: Signal<Option<usize>>,
+    mut show_bch_manual_idx: Signal<Option<usize>>,
     mut payment_processing: Signal<bool>,
     mut order_id: Signal<Option<String>>,
     mut order_warning: Signal<Option<String>>,
@@ -298,6 +344,23 @@ async fn submit_paid_shop_order(
             )
             .await
         }
+        PaymentAsset::BchSats => {
+            let merchant_proofs = proofs_by_merchant(&payments);
+            let merchant_amounts: HashMap<String, u64> = payments
+                .iter()
+                .map(|p| (p.pubkey.clone(), p.amount_bch_sats))
+                .collect();
+            create_bch_shop_order_with_proofs(
+                items,
+                shipping,
+                None,
+                "bch_onchain",
+                &proof,
+                merchant_proofs,
+                merchant_amounts,
+            )
+            .await
+        }
         PaymentAsset::BtcSats => {
             let merchant_proofs = proofs_by_merchant(&payments);
             let payment_medium = if payments
@@ -326,9 +389,10 @@ async fn submit_paid_shop_order(
             order_id.set(Some(id));
             order_warning.set(None);
             pending_order_retry.set(false);
-            remove_asset_items_from_cart(asset);
+            remove_asset_items_from_cart(cart_partition_asset);
             show_invoice_qr.set(false);
             show_scruple_manual_idx.set(None);
+            show_bch_manual_idx.set(None);
             lightning_invoice.set(None);
             merchant_payments.set(Vec::new());
             step.set(CheckoutStep::Complete);
@@ -338,6 +402,7 @@ async fn submit_paid_shop_order(
             pending_order_retry.set(true);
             show_invoice_qr.set(false);
             show_scruple_manual_idx.set(None);
+            show_bch_manual_idx.set(None);
             lightning_invoice.set(None);
             order_warning.set(Some(format!(
                 "All payments succeeded, but sending the order notification failed: {}. Your cart and payment proofs are preserved below — click \"Retry Sending Order\" or copy your proofs to contact the merchant directly.",
@@ -349,17 +414,19 @@ async fn submit_paid_shop_order(
 }
 
 /// Iterative N-merchant payment runner (works uniformly for 1, 2, 3, ... N merchants)
-/// across both Bitcoin (`BtcSats`) and Scruple (`ScrupleGrains`) checkout partitions.
+/// across Bitcoin (`BtcSats`), Scruple (`ScrupleGrains`), and Bitcoin Cash (`BchSats`) partitions.
 #[allow(clippy::too_many_arguments)]
 async fn process_merchant_payments(
     start_idx: usize,
     asset: PaymentAsset,
+    cart_partition_asset: PaymentAsset,
     chosen_rail: String,
     mut merchant_payments: Signal<Vec<MerchantPayment>>,
     mut current_merchant_idx: Signal<usize>,
     mut lightning_invoice: Signal<Option<String>>,
     mut show_invoice_qr: Signal<bool>,
     mut show_scruple_manual_idx: Signal<Option<usize>>,
+    mut show_bch_manual_idx: Signal<Option<usize>>,
     mut payment_processing: Signal<bool>,
     mut payment_error: Signal<Option<String>>,
     mut ambiguous_payment: Signal<Option<String>>,
@@ -372,12 +439,12 @@ async fn process_merchant_payments(
     payment_processing.set(true);
     payment_error.set(None);
 
-    // Pay-Later / Request Invoice works even when a merchant has no lud16 or Scruple config!
+    // Pay-Later / Request Invoice works even when a merchant has no lud16, BCH, or Scruple config!
     if chosen_rail == rail_ids::PAY_LATER {
         let items: Vec<CartItem> = CART_ITEMS
             .read()
             .iter()
-            .filter(|i| item_payment_asset(i) == asset)
+            .filter(|i| item_payment_asset(i) == cart_partition_asset)
             .cloned()
             .collect();
         let addr = shipping_address.peek().trim().to_string();
@@ -386,7 +453,7 @@ async fn process_merchant_payments(
             Ok(id) => {
                 order_id.set(Some(id));
                 order_warning.set(None);
-                remove_asset_items_from_cart(asset);
+                remove_asset_items_from_cart(cart_partition_asset);
                 step.set(CheckoutStep::Complete);
             }
             Err(e) => payment_error.set(Some(e)),
@@ -403,6 +470,9 @@ async fn process_merchant_payments(
             }
             PaymentAsset::BtcSats => {
                 "No merchants with Lightning addresses. Choose Pay Later / Request Invoice instead."
+            }
+            PaymentAsset::BchSats => {
+                "No merchants with Bitcoin Cash addresses. Choose Pay Later / Request Invoice instead."
             }
         };
         payment_error.set(Some(missing_msg.to_string()));
@@ -480,6 +550,67 @@ async fn process_merchant_payments(
             }
             payment_error.set(Some(format!(
                 "{} has not published a Scruple L1 address. Use Pay Later / Request Invoice instead.",
+                current.name
+            )));
+            payment_processing.set(false);
+            return;
+        }
+
+        // Bitcoin Cash settlement (Built-in /bchwallet L1 or Manual BIP-21 QR/Copy).
+        if asset == PaymentAsset::BchSats {
+            if chosen_rail == rail_ids::BCH_ONCHAIN {
+                let target = PaymentTarget {
+                    asset: PaymentAsset::BchSats,
+                    amount_bch_sats: Some(current.amount_bch_sats),
+                    recipient_pubkey: Some(current.pubkey.clone()),
+                    recipient_bch_address: current.bch_address.clone(),
+                    ..Default::default()
+                };
+                match coordinator::pay_via_rail(&chosen_rail, &target, None).await {
+                    CoordinatorPayOutcome::Paid {
+                        proof_medium,
+                        proof,
+                        ..
+                    } => {
+                        let mut updated = merchant_payments.peek().clone();
+                        if idx < updated.len() {
+                            updated[idx].paid = true;
+                            updated[idx].preimage = Some(proof);
+                            updated[idx].payment_medium = Some(proof_medium);
+                            persist_merchant_receipt(&updated[idx]);
+                            merchant_payments.set(updated);
+                        }
+                        continue;
+                    }
+                    CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                        let msg = format!(
+                            "Bitcoin Cash payment status for {} is uncertain ({}). Check /bchwallet before retrying to avoid double payment.",
+                            current.name, reason
+                        );
+                        ambiguous_payment.set(Some(msg.clone()));
+                        payment_error.set(Some(msg));
+                        payment_processing.set(false);
+                        return;
+                    }
+                    CoordinatorPayOutcome::Failed { reason, .. } => {
+                        payment_error.set(Some(format!(
+                            "Bitcoin Cash payment to {} failed: {}",
+                            current.name, reason
+                        )));
+                        payment_processing.set(false);
+                        return;
+                    }
+                }
+            }
+
+            // External / NIP-A3 BCH dynamic BIP-21 QR/Copy settlement (works on all builds incl. playstore)
+            if current.bch_address.is_some() {
+                show_bch_manual_idx.set(Some(idx));
+                payment_processing.set(false);
+                return;
+            }
+            payment_error.set(Some(format!(
+                "{} has not published a Bitcoin Cash address. Use Pay Later / Request Invoice instead.",
                 current.name
             )));
             payment_processing.set(false);
@@ -749,10 +880,12 @@ async fn process_merchant_payments(
     if all_paid {
         submit_paid_shop_order(
             asset,
+            cart_partition_asset,
             merchant_payments,
             lightning_invoice,
             show_invoice_qr,
             show_scruple_manual_idx,
+            show_bch_manual_idx,
             payment_processing,
             order_id,
             order_warning,
@@ -784,6 +917,8 @@ pub fn ShopCheckout() -> Element {
     let mut lightning_invoice = use_signal(|| None::<String>);
     let mut show_invoice_qr = use_signal(|| false);
     let mut show_scruple_manual_idx = use_signal(|| None::<usize>);
+    let mut show_bch_manual_idx = use_signal(|| None::<usize>);
+    let mut pay_fiat_in_bch = use_signal(|| false);
     let mut all_merchants_have_lightning = use_signal(|| false);
     let mut merchants_without_lightning = use_signal(Vec::<String>::new);
     let mut merchant_payments = use_signal(Vec::<MerchantPayment>::new);
@@ -804,37 +939,74 @@ pub fn ShopCheckout() -> Element {
         .data()
         .read()
         .len();
+    let _bch_prices_tick = crate::services::btc_price::BCH_PRICES
+        .resolve()
+        .data()
+        .read()
+        .len();
     let cart_items = CART_ITEMS.read();
     let total_sats = *CART_TOTAL_SATS.read();
     let total_grains = *CART_TOTAL_GRAINS.read();
+    let total_bch_sats = *CART_TOTAL_BCH_SATS.read();
     let has_btc_items = cart_items
         .iter()
         .any(|i| item_payment_asset(i) == PaymentAsset::BtcSats);
     let has_scruple_items = cart_items
         .iter()
         .any(|i| item_payment_asset(i) == PaymentAsset::ScrupleGrains);
-    let effective_asset = if has_btc_items && has_scruple_items {
-        *active_asset.read()
-    } else if has_scruple_items {
-        PaymentAsset::ScrupleGrains
-    } else {
-        PaymentAsset::BtcSats
+    let has_bch_items = cart_items
+        .iter()
+        .any(|i| item_payment_asset(i) == PaymentAsset::BchSats);
+    let asset_count = (has_btc_items as u8) + (has_scruple_items as u8) + (has_bch_items as u8);
+    let cart_partition_asset = {
+        let req = *active_asset.read();
+        match req {
+            PaymentAsset::BtcSats if has_btc_items => PaymentAsset::BtcSats,
+            PaymentAsset::ScrupleGrains if has_scruple_items => PaymentAsset::ScrupleGrains,
+            PaymentAsset::BchSats if has_bch_items => PaymentAsset::BchSats,
+            _ if has_btc_items => PaymentAsset::BtcSats,
+            _ if has_scruple_items => PaymentAsset::ScrupleGrains,
+            _ if has_bch_items => PaymentAsset::BchSats,
+            _ => PaymentAsset::BtcSats,
+        }
     };
     let active_items: Vec<CartItem> = cart_items
         .iter()
-        .filter(|i| item_payment_asset(i) == effective_asset)
+        .filter(|i| item_payment_asset(i) == cart_partition_asset)
         .cloned()
         .collect();
+    let all_active_are_fiat = cart_partition_asset == PaymentAsset::BtcSats
+        && !active_items.is_empty()
+        && active_items.iter().all(|i| i.product.price.is_fiat());
+    let fiat_bch_quote_total: Option<u64> = if all_active_are_fiat {
+        group_fiat_items_for_bch(&active_items)
+            .ok()
+            .map(|g| g.iter().map(|(_, _, amt)| *amt).sum())
+    } else {
+        None
+    };
+    let use_fiat_bch = all_active_are_fiat && *pay_fiat_in_bch.read() && fiat_bch_quote_total.is_some();
+    let effective_asset = if use_fiat_bch {
+        PaymentAsset::BchSats
+    } else {
+        cart_partition_asset
+    };
     let item_count: usize = active_items.iter().map(|i| i.quantity as usize).sum();
     let _total_cart_count = get_cart_count();
     let _nwc_connected = nwc_store::is_connected();
 
-    // Reactively recompute merchant subtotals whenever CART_ITEMS or active_asset changes
+    // Reactively recompute merchant subtotals whenever CART_ITEMS, active_asset, or pay_fiat_in_bch changes
     // (including when shipping options are selected in ShippingStep), while
     // never wiping merchant_payments once any merchant has already been paid.
     use_effect(move || {
         let items: Vec<CartItem> = CART_ITEMS.read().clone();
         let requested_asset = *active_asset.read();
+        let fiat_bch_pref = *pay_fiat_in_bch.read();
+        let _bch_rate_tick = crate::services::btc_price::BCH_PRICES
+            .resolve()
+            .data()
+            .read()
+            .len();
         if merchant_payments.peek().iter().any(|p| p.paid) {
             return;
         }
@@ -852,14 +1024,34 @@ pub fn ShopCheckout() -> Element {
         let has_xsl = items
             .iter()
             .any(|i| item_payment_asset(i) == PaymentAsset::ScrupleGrains);
-        let eff_asset = if has_btc && has_xsl {
-            requested_asset
-        } else if has_xsl {
-            PaymentAsset::ScrupleGrains
-        } else {
-            PaymentAsset::BtcSats
+        let has_bch = items
+            .iter()
+            .any(|i| item_payment_asset(i) == PaymentAsset::BchSats);
+        let partition_asset = match requested_asset {
+            PaymentAsset::BtcSats if has_btc => PaymentAsset::BtcSats,
+            PaymentAsset::ScrupleGrains if has_xsl => PaymentAsset::ScrupleGrains,
+            PaymentAsset::BchSats if has_bch => PaymentAsset::BchSats,
+            _ if has_btc => PaymentAsset::BtcSats,
+            _ if has_xsl => PaymentAsset::ScrupleGrains,
+            _ if has_bch => PaymentAsset::BchSats,
+            _ => PaymentAsset::BtcSats,
         };
-        let grouped = match group_items_for_asset(&items, eff_asset) {
+        let is_fiat_bch_mode = partition_asset == PaymentAsset::BtcSats
+            && fiat_bch_pref
+            && items
+                .iter()
+                .filter(|i| item_payment_asset(i) == PaymentAsset::BtcSats)
+                .all(|i| i.product.price.is_fiat());
+        let eff_asset = if is_fiat_bch_mode {
+            PaymentAsset::BchSats
+        } else {
+            partition_asset
+        };
+        let grouped = match if is_fiat_bch_mode {
+            group_fiat_items_for_bch(&items)
+        } else {
+            group_items_for_asset(&items, eff_asset)
+        } {
             Ok(g) => {
                 pricing_error.set(None);
                 g
@@ -927,11 +1119,13 @@ pub fn ShopCheckout() -> Element {
                                 lud16: lud16_opt.unwrap_or_default(),
                                 amount_sats: amount,
                                 amount_grains: 0,
+                                amount_bch_sats: 0,
                                 cashu_mints,
                                 cashu_p2pk,
                                 scruple_federations: Vec::new(),
                                 scruple_lock_pubkey: None,
                                 scruple_l1_address: None,
+                                bch_address: None,
                                 items: merchant_items,
                                 invoice: None,
                                 payment_hash: None,
@@ -982,11 +1176,63 @@ pub fn ShopCheckout() -> Element {
                                 lud16: String::new(),
                                 amount_sats: 0,
                                 amount_grains: amount,
+                                amount_bch_sats: 0,
                                 cashu_mints: Vec::new(),
                                 cashu_p2pk: None,
                                 scruple_federations: scruple_feds,
                                 scruple_lock_pubkey: scruple_lock_pk,
                                 scruple_l1_address: l1_addr,
+                                bch_address: None,
+                                items: merchant_items,
+                                invoice: None,
+                                payment_hash: None,
+                                paid: false,
+                                preimage: None,
+                                payment_medium: None,
+                            });
+                        } else {
+                            all_have_direct_route = false;
+                            missing_route.push(name);
+                        }
+                    }
+                    PaymentAsset::BchSats => {
+                        payto_targets_cache::fetch_targets(pk.clone()).await;
+                        let payto_bch = payto_targets_cache::peek_targets(&pk)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|t| t.payto_type.eq_ignore_ascii_case("bitcoincash"))
+                            .and_then(|t| {
+                                nostrblue_protocol::bch_tips::normalize_cashaddr(&t.address).ok()
+                            });
+                        #[cfg(feature = "bch")]
+                        let store_bch = crate::stores::bch::fetch_recipient_bch_info(&pk, false)
+                            .await
+                            .and_then(|info| info.primary_address().map(str::to_string));
+                        #[cfg(not(feature = "bch"))]
+                        let store_bch: Option<String> = None;
+                        let profile_bch = profile_result
+                            .as_ref()
+                            .ok()
+                            .and_then(|p| p.bch_address.as_deref())
+                            .and_then(|raw| {
+                                nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok()
+                            });
+                        let bch_addr = payto_bch.or(store_bch).or(profile_bch);
+                        if bch_addr.is_some() {
+                            payments.push(MerchantPayment {
+                                pubkey: pk.clone(),
+                                name,
+                                asset: PaymentAsset::BchSats,
+                                lud16: String::new(),
+                                amount_sats: 0,
+                                amount_grains: 0,
+                                amount_bch_sats: amount,
+                                cashu_mints: Vec::new(),
+                                cashu_p2pk: None,
+                                scruple_federations: Vec::new(),
+                                scruple_lock_pubkey: None,
+                                scruple_l1_address: None,
+                                bch_address: bch_addr,
                                 items: merchant_items,
                                 invoice: None,
                                 payment_hash: None,
@@ -1021,6 +1267,12 @@ pub fn ShopCheckout() -> Element {
         && active_items.iter().any(|item| item.product.format.is_digital());
     let total_formatted = format_sats_with_separator(total_sats);
     let total_grains_formatted = format_scruple_auto(total_grains);
+    let active_bch_total = if use_fiat_bch {
+        fiat_bch_quote_total.unwrap_or(0)
+    } else {
+        total_bch_sats
+    };
+    let total_bch_formatted = format_bch_auto(active_bch_total);
 
     rsx! {
         div { class: "min-h-screen",
@@ -1090,30 +1342,69 @@ pub fn ShopCheckout() -> Element {
                         CheckoutStep::Review => rsx! {
                             div { class: "space-y-6",
                                 h2 { class: "text-lg font-semibold", "Review Your Order" }
-                                if has_btc_items && has_scruple_items {
+                                if asset_count > 1 {
                                     div { class: "rounded-xl border border-teal-500/30 bg-teal-500/10 p-4 space-y-3",
                                         p { class: "text-xs font-medium text-foreground",
-                                            "Your cart contains both Bitcoin (sats) and Scruple (XSL) items. Assets are never silently converted — choose which currency batch to check out first:"
+                                            "Your cart contains items in multiple currencies. Assets are never silently converted — choose which currency batch to check out first:"
                                         }
-                                        div { class: "flex gap-2",
-                                            button {
-                                                r#type: "button",
-                                                class: if effective_asset == PaymentAsset::BtcSats { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-500 text-white cursor-pointer" } else { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-accent cursor-pointer" },
-                                                onclick: move |_| {
-                                                    active_asset.set(PaymentAsset::BtcSats);
-                                                    selected_rail.set(None);
-                                                },
-                                                "⚡ Bitcoin ({total_formatted} sats)"
+                                        div { class: "flex flex-wrap gap-2",
+                                            if has_btc_items {
+                                                button {
+                                                    r#type: "button",
+                                                    class: if cart_partition_asset == PaymentAsset::BtcSats { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-500 text-white cursor-pointer" } else { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-accent cursor-pointer" },
+                                                    onclick: move |_| {
+                                                        active_asset.set(PaymentAsset::BtcSats);
+                                                        pay_fiat_in_bch.set(false);
+                                                        selected_rail.set(None);
+                                                    },
+                                                    "⚡ Bitcoin ({total_formatted} sats)"
+                                                }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                class: if effective_asset == PaymentAsset::ScrupleGrains { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-teal-600 text-white cursor-pointer" } else { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-accent cursor-pointer" },
-                                                onclick: move |_| {
-                                                    active_asset.set(PaymentAsset::ScrupleGrains);
-                                                    selected_rail.set(None);
-                                                },
-                                                "℈ Scruple ({total_grains_formatted})"
+                                            if has_scruple_items {
+                                                button {
+                                                    r#type: "button",
+                                                    class: if cart_partition_asset == PaymentAsset::ScrupleGrains { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-teal-600 text-white cursor-pointer" } else { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-accent cursor-pointer" },
+                                                    onclick: move |_| {
+                                                        active_asset.set(PaymentAsset::ScrupleGrains);
+                                                        pay_fiat_in_bch.set(false);
+                                                        selected_rail.set(None);
+                                                    },
+                                                    "℈ Scruple ({total_grains_formatted})"
+                                                }
                                             }
+                                            if has_bch_items {
+                                                button {
+                                                    r#type: "button",
+                                                    class: if cart_partition_asset == PaymentAsset::BchSats { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-emerald-600 text-white cursor-pointer" } else { "flex-1 py-2 px-3 rounded-lg text-xs font-semibold border border-border bg-card text-foreground hover:bg-accent cursor-pointer" },
+                                                    onclick: move |_| {
+                                                        active_asset.set(PaymentAsset::BchSats);
+                                                        pay_fiat_in_bch.set(false);
+                                                        selected_rail.set(None);
+                                                    },
+                                                    "Bitcoin Cash ({format_bch_auto(total_bch_sats)})"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if all_active_are_fiat && fiat_bch_quote_total.is_some() {
+                                    label { class: "flex items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-xs cursor-pointer",
+                                        div { class: "space-y-0.5",
+                                            span { class: "font-semibold text-foreground block",
+                                                "Pay this fiat-priced order in Bitcoin Cash (BCH)"
+                                            }
+                                            span { class: "text-muted-foreground",
+                                                "Locks a live BCH quote ({format_bch_auto(fiat_bch_quote_total.unwrap_or(0))}) if the merchant accepts BCH."
+                                            }
+                                        }
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "rounded border-border",
+                                            checked: *pay_fiat_in_bch.read(),
+                                            onchange: move |evt| {
+                                                pay_fiat_in_bch.set(evt.checked());
+                                                selected_rail.set(None);
+                                            },
                                         }
                                     }
                                 }
@@ -1147,6 +1438,21 @@ pub fn ShopCheckout() -> Element {
                                                                 p { class: "text-sm text-destructive", "{item.product.price.display()}" }
                                                             },
                                                         },
+                                                        PaymentAsset::BchSats => {
+                                                            let bch_res = if use_fiat_bch {
+                                                                calculate_fiat_item_total_bch_sats(item)
+                                                            } else {
+                                                                calculate_item_total_bch_sats(item)
+                                                            };
+                                                            match bch_res {
+                                                                Ok(item_bch) => rsx! {
+                                                                    p { class: "font-medium text-emerald-600 dark:text-emerald-400", "{format_bch_auto(item_bch)}" }
+                                                                },
+                                                                Err(_) => rsx! {
+                                                                    p { class: "text-sm text-destructive", "{item.product.price.display()}" }
+                                                                },
+                                                            }
+                                                        }
                                                         PaymentAsset::BtcSats => match calculate_item_total_sats(item) {
                                                             Ok(item_sats) => rsx! {
                                                                 p { class: "font-medium text-amber-500", "⚡{format_sats_with_separator(item_sats)}" }
@@ -1168,6 +1474,8 @@ pub fn ShopCheckout() -> Element {
                                         span { "Total ({item_count} items)" }
                                         if effective_asset == PaymentAsset::ScrupleGrains {
                                             span { class: "text-teal-500", "℈ {total_grains_formatted}" }
+                                        } else if effective_asset == PaymentAsset::BchSats {
+                                            span { class: "text-emerald-600 dark:text-emerald-400", "{total_bch_formatted}" }
                                         } else {
                                             span { class: "text-amber-500", "⚡{total_formatted} sats" }
                                         }
@@ -1243,6 +1551,32 @@ pub fn ShopCheckout() -> Element {
                                                 ..Default::default()
                                             }
                                         }
+                                        PaymentAsset::BchSats => {
+                                            let checkout_bch: u64 = payments_snap
+                                                .iter()
+                                                .map(|p| p.amount_bch_sats)
+                                                .sum::<u64>()
+                                                .max(active_bch_total);
+                                            let bch_payto = first_merchant
+                                                .and_then(|m| m.bch_address.clone())
+                                                .map(|addr| {
+                                                    vec![PayToTarget {
+                                                        payto_type: "bitcoincash".to_string(),
+                                                        address: addr,
+                                                    }]
+                                                })
+                                                .unwrap_or_default();
+                                            PaymentTarget {
+                                                asset: PaymentAsset::BchSats,
+                                                amount_bch_sats: Some(checkout_bch),
+                                                recipient_pubkey: first_merchant.map(|m| m.pubkey.clone()),
+                                                recipient_bch_address: first_merchant
+                                                    .and_then(|m| m.bch_address.clone()),
+                                                recipient_payto: bch_payto,
+                                                allow_pay_later: true,
+                                                ..Default::default()
+                                            }
+                                        }
                                         PaymentAsset::BtcSats => {
                                             let checkout_total: u64 = payments_snap
                                                 .iter()
@@ -1277,12 +1611,15 @@ pub fn ShopCheckout() -> Element {
                                             WalletRailPicker {
                                                 options: rail_options.clone(),
                                                 selected_rail: active_rail.clone(),
+                                                asset: Some(effective_asset),
                                                 on_select: move |rid| selected_rail.set(Some(rid)),
                                             }
                                             if !route_available && !merchants_missing.is_empty() {
                                                 p { class: "text-xs text-amber-600 dark:text-amber-400",
                                                     if effective_asset == PaymentAsset::ScrupleGrains {
                                                         "No published Scruple address or federation for: {merchants_missing.join(\", \")}. You can still place a Pay Later / Request Invoice order."
+                                                    } else if effective_asset == PaymentAsset::BchSats {
+                                                        "No published Bitcoin Cash address for: {merchants_missing.join(\", \")}. You can still place a Pay Later / Request Invoice order."
                                                     } else {
                                                         "Missing Lightning address for: {merchants_missing.join(\", \")}. You can still place a Pay Later / Request Invoice order."
                                                     }
@@ -1296,6 +1633,8 @@ pub fn ShopCheckout() -> Element {
                                         span { class: "text-muted-foreground", "Subtotal" }
                                         if effective_asset == PaymentAsset::ScrupleGrains {
                                             span { class: "text-teal-500", "℈ {total_grains_formatted}" }
+                                        } else if effective_asset == PaymentAsset::BchSats {
+                                            span { class: "text-emerald-600 dark:text-emerald-400", "{total_bch_formatted}" }
                                         } else {
                                             span { "⚡{total_formatted} sats" }
                                         }
@@ -1304,6 +1643,8 @@ pub fn ShopCheckout() -> Element {
                                         span { "Total" }
                                         if effective_asset == PaymentAsset::ScrupleGrains {
                                             span { class: "text-teal-500", "℈ {total_grains_formatted}" }
+                                        } else if effective_asset == PaymentAsset::BchSats {
+                                            span { class: "text-emerald-600 dark:text-emerald-400", "{total_bch_formatted}" }
                                         } else {
                                             span { class: "text-amber-500", "⚡{total_formatted} sats" }
                                         }
@@ -1339,6 +1680,8 @@ pub fn ShopCheckout() -> Element {
                                                             }
                                                             if payment.asset == PaymentAsset::ScrupleGrains {
                                                                 span { class: "text-teal-500", "℈ {format_scruple_auto(payment.amount_grains)}" }
+                                                            } else if payment.asset == PaymentAsset::BchSats {
+                                                                span { class: "text-emerald-600 dark:text-emerald-400", "{format_bch_auto(payment.amount_bch_sats)}" }
                                                             } else {
                                                                 span { class: "text-amber-500", "⚡{format_sats_with_separator(payment.amount_sats)}" }
                                                             }
@@ -1408,12 +1751,14 @@ pub fn ShopCheckout() -> Element {
                                                         spawn(process_merchant_payments(
                                                             manual_idx + 1,
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             rail_for_next,
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             payment_error,
                                                             ambiguous_payment,
@@ -1426,6 +1771,63 @@ pub fn ShopCheckout() -> Element {
                                                     },
                                                     on_cancel: move |_| {
                                                         show_scruple_manual_idx.set(None);
+                                                        payment_processing.set(false);
+                                                    },
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                }
+                                if let Some(bch_manual_idx) = *show_bch_manual_idx.read() {
+                                    {
+                                        let payments = merchant_payments.read().clone();
+                                        if let Some(m) = payments.get(bch_manual_idx)
+                                            && let Some(ref bch_addr) = m.bch_address
+                                        {
+                                            rsx! {
+                                                BchManualPaymentDisplay {
+                                                    merchant_name: m.name.clone(),
+                                                    address: bch_addr.clone(),
+                                                    amount_bch_sats: m.amount_bch_sats,
+                                                    on_paid: move |proof: String| {
+                                                        let mut updated = merchant_payments.peek().clone();
+                                                        if bch_manual_idx < updated.len() {
+                                                            updated[bch_manual_idx].paid = true;
+                                                            updated[bch_manual_idx].preimage = Some(proof);
+                                                            updated[bch_manual_idx].payment_medium = Some("bch_onchain".to_string());
+                                                            persist_merchant_receipt(&updated[bch_manual_idx]);
+                                                            merchant_payments.set(updated);
+                                                        }
+                                                        show_bch_manual_idx.set(None);
+                                                        let rail_for_next = selected_rail
+                                                            .peek()
+                                                            .clone()
+                                                            .unwrap_or_else(|| rail_ids::NIP_A3_PAYTO.to_string());
+                                                        spawn(process_merchant_payments(
+                                                            bch_manual_idx + 1,
+                                                            effective_asset,
+                                                            cart_partition_asset,
+                                                            rail_for_next,
+                                                            merchant_payments,
+                                                            current_merchant_idx,
+                                                            lightning_invoice,
+                                                            show_invoice_qr,
+                                                            show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
+                                                            payment_processing,
+                                                            payment_error,
+                                                            ambiguous_payment,
+                                                            order_id,
+                                                            order_warning,
+                                                            pending_order_retry,
+                                                            step,
+                                                            shipping_address,
+                                                        ));
+                                                    },
+                                                    on_cancel: move |_| {
+                                                        show_bch_manual_idx.set(None);
                                                         payment_processing.set(false);
                                                     },
                                                 }
@@ -1463,12 +1865,14 @@ pub fn ShopCheckout() -> Element {
                                                         spawn(process_merchant_payments(
                                                             idx + 1,
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             rail_for_next,
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             payment_error,
                                                             ambiguous_payment,
@@ -1511,10 +1915,12 @@ pub fn ShopCheckout() -> Element {
                                                         lightning_invoice.set(None);
                                                         spawn(submit_paid_shop_order(
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             merchant_payments,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             order_id,
                                                             order_warning,
@@ -1535,7 +1941,10 @@ pub fn ShopCheckout() -> Element {
                                         }
                                     }
                                 }
-                                if !*show_invoice_qr.read() && show_scruple_manual_idx.read().is_none() {
+                                if !*show_invoice_qr.read()
+                                    && show_scruple_manual_idx.read().is_none()
+                                    && show_bch_manual_idx.read().is_none()
+                                {
                                     {
                                         let payments = merchant_payments.read().clone();
                                         let any_paid = payments.iter().any(|p| p.paid);
@@ -1554,10 +1963,12 @@ pub fn ShopCheckout() -> Element {
                                                         payment_error.set(None);
                                                         spawn(submit_paid_shop_order(
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             merchant_payments,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             order_id,
                                                             order_warning,
@@ -1575,12 +1986,14 @@ pub fn ShopCheckout() -> Element {
                                                         spawn(process_merchant_payments(
                                                             next_unpaid_idx,
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             rail_for_resume,
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             payment_error,
                                                             ambiguous_payment,
@@ -1638,6 +2051,35 @@ pub fn ShopCheckout() -> Element {
                                                                 .and_then(|m| m.scruple_lock_pubkey.clone()),
                                                             recipient_scruple_l1_address: first_m
                                                                 .and_then(|m| m.scruple_l1_address.clone()),
+                                                            recipient_payto: payto,
+                                                            allow_pay_later: true,
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                }
+                                                PaymentAsset::BchSats => {
+                                                    let b: u64 = payments
+                                                        .iter()
+                                                        .map(|p| p.amount_bch_sats)
+                                                        .sum::<u64>()
+                                                        .max(active_bch_total);
+                                                    let payto = first_m
+                                                        .and_then(|m| m.bch_address.clone())
+                                                        .map(|addr| {
+                                                            vec![PayToTarget {
+                                                                payto_type: "bitcoincash".to_string(),
+                                                                address: addr,
+                                                            }]
+                                                        })
+                                                        .unwrap_or_default();
+                                                    (
+                                                        format_bch_auto(b),
+                                                        PaymentTarget {
+                                                            asset: PaymentAsset::BchSats,
+                                                            amount_bch_sats: Some(b),
+                                                            recipient_pubkey: first_m.map(|m| m.pubkey.clone()),
+                                                            recipient_bch_address: first_m
+                                                                .and_then(|m| m.bch_address.clone()),
                                                             recipient_payto: payto,
                                                             allow_pay_later: true,
                                                             ..Default::default()
@@ -1705,12 +2147,14 @@ pub fn ShopCheckout() -> Element {
                                                         spawn(process_merchant_payments(
                                                             0,
                                                             effective_asset,
+                                                            cart_partition_asset,
                                                             rail_for_click.clone(),
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
                                                             show_invoice_qr,
                                                             show_scruple_manual_idx,
+                                                            show_bch_manual_idx,
                                                             payment_processing,
                                                             payment_error,
                                                             ambiguous_payment,
@@ -1820,6 +2264,10 @@ fn PaidReceiptsCard(
                                     if payment.asset == PaymentAsset::ScrupleGrains {
                                         span { class: "text-teal-500 font-medium",
                                             "℈ {format_scruple_auto(payment.amount_grains)}"
+                                        }
+                                    } else if payment.asset == PaymentAsset::BchSats {
+                                        span { class: "text-emerald-600 dark:text-emerald-400 font-medium",
+                                            "{format_bch_auto(payment.amount_bch_sats)}"
                                         }
                                     } else {
                                         span { class: "text-amber-500 font-medium",
@@ -2015,6 +2463,132 @@ fn ScrupleManualPaymentDisplay(
             button {
                 r#type: "button",
                 class: "w-full py-3 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-medium transition cursor-pointer",
+                onclick: move |_| {
+                    let raw = txid_input.read().trim().to_string();
+                    if !raw.is_empty() && (raw.len() != 64 || !raw.chars().all(|c| c.is_ascii_hexdigit())) {
+                        txid_error.set(Some("Txid must be exactly 64 hexadecimal characters.".to_string()));
+                        return;
+                    }
+                    let proof = if raw.is_empty() {
+                        "manual_payment".to_string()
+                    } else {
+                        raw.to_ascii_lowercase()
+                    };
+                    on_paid.call(proof);
+                },
+                "I've Paid - Continue"
+            }
+            button {
+                r#type: "button",
+                class: "w-full py-2 text-muted-foreground hover:text-foreground text-sm transition cursor-pointer",
+                onclick: move |_| on_cancel.call(()),
+                "Cancel"
+            }
+        }
+    }
+}
+
+/// External / dynamic BIP-21 QR Bitcoin Cash manual settlement display (also powers `playstore` checkout).
+#[component]
+fn BchManualPaymentDisplay(
+    merchant_name: String,
+    address: String,
+    amount_bch_sats: u64,
+    on_paid: EventHandler<String>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let mut copied = use_signal(|| false);
+    let mut txid_input = use_signal(String::new);
+    let mut txid_error = use_signal(|| None::<String>);
+    let qr_value = format_bch_payment_uri(
+        &address,
+        (amount_bch_sats > 0).then_some(amount_bch_sats),
+        None,
+    )
+    .unwrap_or_else(|_| address.clone());
+    let amount_label = format_bch_auto(amount_bch_sats);
+    rsx! {
+        div { class: "bg-card border border-emerald-500/40 rounded-lg p-6 space-y-4",
+            div { class: "text-center",
+                h3 { class: "text-lg font-semibold mb-1", "Pay {merchant_name} with Bitcoin Cash (BCH)" }
+                p { class: "text-muted-foreground text-sm",
+                    "Scan the BIP-21 QR code from any external BCH wallet, then paste your txid or confirm below."
+                }
+            }
+            div { class: "flex justify-center py-3",
+                div { class: "bg-white p-4 rounded-lg",
+                    crate::components::QrCodeSvg {
+                        value: qr_value.clone(),
+                        label: Some("Bitcoin Cash BIP-21 payment QR code".to_string()),
+                        class: Some("w-48 h-48".to_string()),
+                    }
+                }
+            }
+            div { class: "text-center",
+                p { class: "text-2xl font-bold text-emerald-600 dark:text-emerald-400", "{amount_label}" }
+            }
+            div { class: "bg-muted/50 rounded-lg p-3",
+                p { class: "text-xs font-mono break-all text-muted-foreground", "{address}" }
+            }
+            div { class: "flex gap-2",
+                {
+                    let addr_for_copy = address.clone();
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            class: "flex-1 py-2.5 border border-border hover:bg-accent rounded-lg text-sm font-medium transition cursor-pointer",
+                            onclick: move |_| {
+                                let a = addr_for_copy.clone();
+                                spawn(async move {
+                                    if crate::platform::clipboard::copy_to_clipboard(&a).await.is_ok() {
+                                        copied.set(true);
+                                        crate::platform::timer::sleep_ms(2000).await;
+                                        copied.set(false);
+                                    }
+                                });
+                            },
+                            if *copied.read() { "✓ Copied Address" } else { "Copy Address" }
+                        }
+                    }
+                }
+                {
+                    #[cfg(feature = "external_payment_uris")]
+                    {
+                        rsx! {
+                            a {
+                                href: "{qr_value}",
+                                class: "px-4 py-2.5 border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 rounded-lg text-sm font-medium transition",
+                                "Open Wallet"
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "external_payment_uris"))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
+            div { class: "space-y-1.5",
+                label { class: "block text-xs font-medium text-muted-foreground",
+                    "Transaction ID (optional 64-hex txid for instant Fulcrum verification)"
+                }
+                input {
+                    r#type: "text",
+                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-xs font-mono",
+                    placeholder: "64-character hex txid (or leave blank for manual confirmation)",
+                    value: "{txid_input}",
+                    oninput: move |e| {
+                        txid_input.set(e.value());
+                        txid_error.set(None);
+                    },
+                }
+                if let Some(ref err) = *txid_error.read() {
+                    p { class: "text-xs text-destructive", "{err}" }
+                }
+            }
+            button {
+                r#type: "button",
+                class: "w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium transition cursor-pointer",
                 onclick: move |_| {
                     let raw = txid_input.read().trim().to_string();
                     if !raw.is_empty() && (raw.len() != 64 || !raw.chars().all(|c| c.is_ascii_hexdigit())) {
@@ -2642,13 +3216,24 @@ mod tests {
                 event_occurrence_coord: None,
                 fulfillment_mode: None,
             },
+            CartItem {
+                product: sample_product("merchant-a", "bch-item", 0.05, "BCH"),
+                quantity: 3,
+                selected_shipping: None,
+                event_market_coord: None,
+                event_occurrence_coord: None,
+                fulfillment_mode: None,
+            },
         ];
         let btc = group_items_for_asset(&mixed, PaymentAsset::BtcSats).expect("btc group");
         let xsl = group_items_for_asset(&mixed, PaymentAsset::ScrupleGrains).expect("xsl group");
+        let bch = group_items_for_asset(&mixed, PaymentAsset::BchSats).expect("bch group");
         assert_eq!(btc.len(), 1);
         assert_eq!(btc[0].2, 10_000);
         assert_eq!(xsl.len(), 1);
         assert_eq!(xsl[0].2, 300_000_000);
+        assert_eq!(bch.len(), 1);
+        assert_eq!(bch[0].2, 15_000_000);
     }
 
     #[test]
@@ -2661,11 +3246,13 @@ mod tests {
                 lud16: "alice@example.com".to_string(),
                 amount_sats: 1000,
                 amount_grains: 0,
+                amount_bch_sats: 0,
                 cashu_mints: Vec::new(),
                 cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,
+                bch_address: None,
                 items: Vec::new(),
                 invoice: None,
                 payment_hash: None,
@@ -2680,11 +3267,13 @@ mod tests {
                 lud16: "bob@example.com".to_string(),
                 amount_sats: 2000,
                 amount_grains: 0,
+                amount_bch_sats: 0,
                 cashu_mints: Vec::new(),
                 cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,
+                bch_address: None,
                 items: Vec::new(),
                 invoice: None,
                 payment_hash: None,
@@ -2699,11 +3288,13 @@ mod tests {
                 lud16: "carol@example.com".to_string(),
                 amount_sats: 3000,
                 amount_grains: 0,
+                amount_bch_sats: 0,
                 cashu_mints: Vec::new(),
                 cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,
+                bch_address: None,
                 items: Vec::new(),
                 invoice: None,
                 payment_hash: None,

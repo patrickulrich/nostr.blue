@@ -9,11 +9,32 @@ use crate::components::icons::{LayersIcon, SearchIcon, XIcon};
 use crate::components::{
     ClientInitializing, PackCard, PackCardSkeleton, PublishQueueIndicator, WotTogglePill,
 };
-use crate::routes::MobileMenuAvatarTrigger;
+use crate::hooks::use_infinite_scroll_gated;
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::stores::packs_store::StarterPack;
+use crate::routes::MobileMenuAvatarTrigger;
+use crate::stores::packs_store::{PacksBrowseCursor, StarterPack};
 use crate::stores::social::wot_store;
 use crate::stores::{auth_store, nostr_client, packs_store, profiles, relay};
+
+const PACKS_PAGE_SIZE: usize = 80;
+const PACKS_LOAD_MORE_MAX_FAILURES: u32 = 3;
+
+fn prefetch_pack_profiles(packs: &[StarterPack]) {
+    let mut pubkeys_to_prefetch = std::collections::HashSet::new();
+    for pack in packs {
+        pubkeys_to_prefetch.insert(pack.author_pubkey.clone());
+        for member in pack.members.iter().take(5) {
+            pubkeys_to_prefetch.insert(member.pubkey.clone());
+        }
+    }
+    if pubkeys_to_prefetch.is_empty() {
+        return;
+    }
+    let pubkeys_vec: Vec<String> = pubkeys_to_prefetch.into_iter().collect();
+    spawn(async move {
+        profiles::prefetch_profiles(pubkeys_vec).await;
+    });
+}
 
 /// Tab selection
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,7 +65,13 @@ pub fn PacksHome() -> Element {
     let mut packs = use_signal(Vec::<StarterPack>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
+    let mut browse_cursor = use_signal(PacksBrowseCursor::default);
+    let mut has_more = use_signal(|| false);
+    let mut loading_more = use_signal(|| false);
+    let mut scroll_ready = use_signal(|| false);
+    let mut load_more_failures = use_signal(|| 0u32);
     let request_id = use_stale_guard();
+    let feed_reset_generation = use_stale_guard();
 
     let is_authenticated = auth_store::is_authenticated();
 
@@ -59,20 +86,67 @@ pub fn PacksHome() -> Element {
         if !client_initialized {
             return;
         }
-        if tab != PacksTab::All && has_signer && !user_relays_applied {
+        let current_id = request_id.bump();
+        feed_reset_generation.bump();
+        error.set(None);
+        loading_more.set(false);
+        load_more_failures.set(0);
+        scroll_ready.set(false);
+        browse_cursor.set(PacksBrowseCursor::default());
+        has_more.set(tab == PacksTab::All);
+
+        // Wait for user NIP-65 relays on ALL tabs when signed in so the live
+        // fetch queries the user's real relay set. On `All Packs`, paint any
+        // locally cached packs immediately while waiting instead of a blank screen.
+        if has_signer && !user_relays_applied {
+            if tab == PacksTab::All {
+                spawn(async move {
+                    let cached = packs_store::query_cached_starter_packs(PACKS_PAGE_SIZE).await;
+                    if request_id.current() == current_id && !cached.is_empty() {
+                        prefetch_pack_profiles(&cached);
+                        packs.set(cached);
+                        loading.set(false);
+                    }
+                });
+            }
             return;
         }
-        let current_id = request_id.bump();
+
         loading.set(true);
-        error.set(None);
         spawn(async move {
+            let mut painted_from_db = false;
+            if tab == PacksTab::All {
+                let cached = packs_store::query_cached_starter_packs(PACKS_PAGE_SIZE).await;
+                if request_id.current() != current_id {
+                    return;
+                }
+                if !cached.is_empty() {
+                    painted_from_db = true;
+                    prefetch_pack_profiles(&cached);
+                    packs.set(cached);
+                    loading.set(false);
+                }
+            }
+
+            let mut page_cursor: Option<PacksBrowseCursor> = None;
+            let mut page_has_more = false;
             let result = match tab {
-                PacksTab::All => packs_store::fetch_starter_packs(50).await,
+                PacksTab::All => packs_store::fetch_starter_packs_page(
+                    PACKS_PAGE_SIZE,
+                    None,
+                    &std::collections::HashSet::new(),
+                )
+                .await
+                .map(|page| {
+                    page_cursor = Some(page.next_cursor);
+                    page_has_more = page.has_more;
+                    page.packs
+                }),
                 PacksTab::Following => {
                     if let Some(pk) = &pubkey {
                         match nostr_client::fetch_contacts(pk.clone()).await {
                             Ok(contacts) => {
-                                packs_store::fetch_packs_from_following(&contacts, 50).await
+                                packs_store::fetch_packs_from_following(&contacts, 80).await
                             }
                             Err(e) => Err(e),
                         }
@@ -82,14 +156,14 @@ pub fn PacksHome() -> Element {
                 }
                 PacksTab::ImIn => {
                     if let Some(pk) = &pubkey {
-                        packs_store::fetch_packs_containing_pubkey(pk, 50).await
+                        packs_store::fetch_packs_containing_pubkey(pk, 80).await
                     } else {
                         Ok(Vec::new())
                     }
                 }
                 PacksTab::Mine => {
                     if let Some(pk) = &pubkey {
-                        packs_store::fetch_packs_by_author(pk, 50).await
+                        packs_store::fetch_packs_by_author(pk, 80).await
                     } else {
                         Ok(Vec::new())
                     }
@@ -103,29 +177,98 @@ pub fn PacksHome() -> Element {
 
             match result {
                 Ok(fetched) => {
-                    // Prefetch author + first 5 member profiles per pack (deduped)
-                    let mut pubkeys_to_prefetch = std::collections::HashSet::new();
-                    for pack in &fetched {
-                        pubkeys_to_prefetch.insert(pack.author_pubkey.clone());
-                        for member in pack.members.iter().take(5) {
-                            pubkeys_to_prefetch.insert(member.pubkey.clone());
-                        }
+                    if fetched.is_empty() && painted_from_db {
+                        log::debug!("Live starter packs fetch returned empty; keeping DB paint");
+                        has_more.set(false);
+                        loading.set(false);
+                        return;
                     }
-                    let pubkeys_vec: Vec<String> = pubkeys_to_prefetch.into_iter().collect();
+                    prefetch_pack_profiles(&fetched);
+                    let has_items = !fetched.is_empty();
                     packs.set(fetched);
-                    spawn(async move {
-                        profiles::prefetch_profiles(pubkeys_vec).await;
-                    });
+                    if let Some(cur) = page_cursor {
+                        browse_cursor.set(cur);
+                    }
+                    has_more.set(tab == PacksTab::All && page_has_more);
+                    scroll_ready.set(tab == PacksTab::All && has_items);
                 }
                 Err(e) => {
                     log::warn!("Failed to fetch packs: {}", e);
-                    error.set(Some(e));
-                    packs.set(Vec::new());
+                    if !painted_from_db {
+                        error.set(Some(e));
+                        packs.set(Vec::new());
+                    }
+                    has_more.set(false);
+                    scroll_ready.set(false);
                 }
             }
             loading.set(false);
         });
     });
+
+    let trigger_load_more = move || {
+        let mut loading_more = loading_more;
+        let mut packs = packs;
+        let mut browse_cursor = browse_cursor;
+        let mut has_more = has_more;
+        let mut load_more_failures = load_more_failures;
+        if *loading_more.read() || !*has_more.read() || *active_tab.read() != PacksTab::All {
+            return;
+        }
+        let current_id = request_id.current();
+        let cur = browse_cursor.read().clone();
+        let existing_coords: std::collections::HashSet<(String, String)> = packs
+            .peek()
+            .iter()
+            .map(|p| (p.author_pubkey.clone(), p.d_tag.clone()))
+            .collect();
+        loading_more.set(true);
+        spawn(async move {
+            let result =
+                packs_store::fetch_starter_packs_page(PACKS_PAGE_SIZE, Some(&cur), &existing_coords)
+                    .await;
+            if request_id.current() != current_id {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    let existing_naddrs: std::collections::HashSet<String> =
+                        packs.read().iter().map(|p| p.naddr.clone()).collect();
+                    let unique: Vec<StarterPack> = page
+                        .packs
+                        .into_iter()
+                        .filter(|p| !existing_naddrs.contains(&p.naddr))
+                        .collect();
+                    if !unique.is_empty() {
+                        prefetch_pack_profiles(&unique);
+                        let mut updated = packs.read().clone();
+                        updated.extend(unique);
+                        packs.set(updated);
+                    }
+                    browse_cursor.set(page.next_cursor);
+                    has_more.set(page.has_more);
+                    load_more_failures.set(0);
+                    loading_more.set(false);
+                }
+                Err(e) => {
+                    log::warn!("Failed to load more starter packs: {e}");
+                    let failures = *load_more_failures.read() + 1;
+                    load_more_failures.set(failures);
+                    if failures >= PACKS_LOAD_MORE_MAX_FAILURES {
+                        has_more.set(false);
+                    }
+                    loading_more.set(false);
+                }
+            }
+        });
+    };
+    let sentinel_id = use_infinite_scroll_gated(
+        trigger_load_more,
+        has_more,
+        loading_more,
+        scroll_ready,
+        feed_reset_generation,
+    );
 
     let apply_wot = *active_tab.read() == PacksTab::All && *wot_only.read() && wot_store::is_wot_active();
     let show_wot_cue = *active_tab.read() == PacksTab::All;
@@ -275,6 +418,35 @@ pub fn PacksHome() -> Element {
                                 div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4",
                                     for pack in filtered {
                                         PackCard { key: "{pack.naddr}", pack, show_wot_cue }
+                                    }
+                                }
+                                if *active_tab.read() == PacksTab::All {
+                                    div {
+                                        id: "{sentinel_id}",
+                                        class: "py-8 flex justify-center",
+                                        if *loading_more.read() {
+                                            span { class: "animate-pulse text-muted-foreground text-sm",
+                                                "Loading more packs..."
+                                            }
+                                        } else if *has_more.read() && *scroll_ready.read() {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-2 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                                                onclick: move |_| trigger_load_more(),
+                                                "Load more packs"
+                                            }
+                                        } else if *load_more_failures.read() > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-2 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-foreground transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    load_more_failures.set(0);
+                                                    has_more.set(true);
+                                                    trigger_load_more();
+                                                },
+                                                "Retry loading more packs"
+                                            }
+                                        }
                                     }
                                 }
                             }

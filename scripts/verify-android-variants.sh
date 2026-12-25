@@ -96,13 +96,13 @@ for flavor in ("mobile", "playstore"):
     if flavor == "mobile":
         if "com.google.android.gms" in text:
             raise SystemExit("mobile merged manifest must not reference com.google.android.gms")
-        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash"):
+        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash", "bitcoincash"):
             if f'android:scheme="{scheme}"' not in text:
                 raise SystemExit(f"mobile merged manifest missing expected scheme {scheme}")
     else:
         if "com.google.android.gms.car.application" not in text:
             raise SystemExit("playstore merged manifest missing Android Auto metadata")
-        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash"):
+        for scheme in ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash", "bitcoincash"):
             if f'android:scheme="{scheme}"' in text:
                 raise SystemExit(f"playstore merged manifest must not declare crypto scheme {scheme}")
 PY
@@ -115,13 +115,14 @@ PY
         for forbidden in \
             "cdk " "cdk-common " "cdk-redb " \
             "mostro-core " "nostrblue-mostro " \
+            "nostrblue-bch " \
             "nostrblue-scruple " "scruple-cash-core " "scruple-cash-zk " \
             "winterfell " "sqisign " "fips204 "; do
             if grep -q "^${forbidden}" <<<"$tree_out"; then
                 fail "playstore Cargo dependency graph includes forbidden crate: ${forbidden}"
             fi
         done
-        pass "playstore Cargo dependency graph excludes Cashu, Mostro, and Scruple crates"
+        pass "playstore Cargo dependency graph excludes Cashu, Mostro, BCH, and Scruple crates"
     fi
 }
 
@@ -295,7 +296,7 @@ def walk_xml_element(buf):
 
 walk_xml_node(manifest_bytes)
 
-forbidden = ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash")
+forbidden = ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash", "bitcoincash")
 for scheme in forbidden:
     if scheme in declared_schemes:
         raise SystemExit(f"Play Store AAB manifest still declares forbidden <data android:scheme=\"{scheme}\">")
@@ -311,7 +312,7 @@ PY
         manifest_xml="$(java -jar "$bundletool" dump manifest --bundle="$aab")"
         grep -q 'package="com.nostr.blue"' <<<"$manifest_xml" || fail "bundletool: AAB package is not com.nostr.blue"
         grep -q 'com.google.android.gms.car.application' <<<"$manifest_xml" || fail "bundletool: missing Android Auto metadata"
-        for scheme in cashu bitcoin lightning payto scruple scash; do
+        for scheme in cashu bitcoin lightning payto scruple scash bitcoincash; do
             if grep -q "android:scheme=\"${scheme}\"" <<<"$manifest_xml"; then
                 fail "bundletool: Play Store AAB declares forbidden scheme=${scheme}"
             fi

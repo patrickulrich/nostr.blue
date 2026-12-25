@@ -13,6 +13,7 @@ members = [
     "crates/nests-audio",
     "crates/weather",
     "crates/scruple",
+    "crates/bch",
 ]
 exclude = [
     "vendor/*",
@@ -128,7 +129,9 @@ e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
 scruple = ["dep:nostrblue-scruple"]
-scruple_native = ["scruple", "nostrblue-scruple/native-prover"]
+scruple_native = ["scruple", "nostrblue-scruple/native-prover", "dep:tokio-tungstenite", "dep:tokio-socks"]
+bch = ["dep:nostrblue-bch"]
+bch_native = ["bch", "dep:tokio-tungstenite", "dep:tokio-socks"]
 mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform"]
 # Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
 # NWC-only payments (no Cashu, no Mostro, no in-app digital credit top-ups,
@@ -160,12 +163,13 @@ web = [
     "external_payment_uris",
     "cashu",
     "scruple",
+    "bch",
 ]
 native_audio = ["nostrblue-nests-audio?/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native", "bch_native"]
 # FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
-# (Cashu + Scruple + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native"]
+# (Cashu + Scruple + BCH + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
@@ -213,6 +217,11 @@ nostrblue-ui = { path = "crates/ui" }
 nostrblue-nests-audio = { path = "crates/nests-audio", optional = true }
 nostrblue-weather = { path = "crates/weather", default-features = false, optional = true }
 nostrblue-scruple = { path = "crates/scruple", default-features = false, optional = true }
+nostrblue-bch = { path = "crates/bch", optional = true }
+# Real-time Scruple Electrum WebSocket push on native Desktop & FOSS Android (MIT, verified
+# in registry LICENSE; ring-only rustls matching #381). Excluded from WASM and playstore builds.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+tokio-socks = { version = "0.5", optional = true }
 zeroize = { workspace = true }
 
 # Chess engine

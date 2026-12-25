@@ -46,6 +46,10 @@ pub struct InteractionCounts {
     pub scruple_tips: usize,
     /// Verified Scruple (`kind:9322`) tip total in exact grains
     pub scruple_tip_grains: u64,
+    /// Verified Bitcoin Cash (`kind:9323` + legacy `kind:9735` `#bch-tip`) tip count for this event
+    pub bch_tips: usize,
+    /// Verified Bitcoin Cash tip total in exact on-chain satoshis
+    pub bch_tip_sats: u64,
     /// Whether the current user has liked this event (None if not checked)
     pub user_liked: Option<bool>,
     /// The current user's reaction emoji if they reacted (None if not checked or no reaction)
@@ -60,6 +64,8 @@ pub struct InteractionCounts {
     pub user_zapped: Option<bool>,
     /// Whether the current user has sent a Scruple tip to this event (None if not checked)
     pub user_scruple_tipped: Option<bool>,
+    /// Whether the current user has sent a verified BCH tip to this event (None if not checked)
+    pub user_bch_tipped: Option<bool>,
 }
 
 impl InteractionCounts {
@@ -82,6 +88,8 @@ impl InteractionCounts {
         self.zap_amount_sats = self.zap_amount_sats.max(other.zap_amount_sats);
         self.scruple_tips = self.scruple_tips.max(other.scruple_tips);
         self.scruple_tip_grains = self.scruple_tip_grains.max(other.scruple_tip_grains);
+        self.bch_tips = self.bch_tips.max(other.bch_tips);
+        self.bch_tip_sats = self.bch_tip_sats.max(other.bch_tip_sats);
         if other.user_liked.is_some() {
             self.user_liked = other.user_liked;
         }
@@ -103,6 +111,9 @@ impl InteractionCounts {
         if other.user_scruple_tipped.is_some() {
             self.user_scruple_tipped = other.user_scruple_tipped;
         }
+        if other.user_bch_tipped.is_some() {
+            self.user_bch_tipped = other.user_bch_tipped;
+        }
     }
 
     /// Add another observation's counters into this one (R4 review).
@@ -120,6 +131,8 @@ impl InteractionCounts {
         self.scruple_tip_grains = self
             .scruple_tip_grains
             .saturating_add(other.scruple_tip_grains);
+        self.bch_tips += other.bch_tips;
+        self.bch_tip_sats = self.bch_tip_sats.saturating_add(other.bch_tip_sats);
     }
 }
 

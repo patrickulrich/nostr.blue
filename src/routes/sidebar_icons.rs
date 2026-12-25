@@ -101,13 +101,13 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
             }
         }
         #[cfg(feature = "cashu")]
-        SidebarItem::Wallet => {
+        SidebarItem::Cashu => {
             rsx! {
                 crate::components::icons::WalletIcon { class: class.to_string() }
             }
         }
         #[cfg(not(feature = "cashu"))]
-        SidebarItem::Wallet => {
+        SidebarItem::Cashu => {
             rsx! { div {} }
         }
         #[cfg(feature = "scruple")]
@@ -118,6 +118,16 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         #[cfg(not(feature = "scruple"))]
         SidebarItem::ScrupleWallet => {
+            rsx! { div {} }
+        }
+        #[cfg(feature = "bch")]
+        SidebarItem::BchWallet => {
+            rsx! {
+                crate::components::icons::BchIcon { class: class.to_string() }
+            }
+        }
+        #[cfg(not(feature = "bch"))]
+        SidebarItem::BchWallet => {
             rsx! { div {} }
         }
         SidebarItem::Mostro => {

@@ -138,6 +138,8 @@ pub fn ProfileViewer(
     let show_dm_dialog = use_signal(|| false);
     let show_info_dialog = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
+    let mut zap_initial_asset =
+        use_signal(|| None::<crate::services::payments::asset::PaymentAsset>);
     let mut show_add_to_list_modal = use_signal(|| false);
     let show_followers_modal = use_signal(|| false);
     let followers_modal_tab = use_signal(|| FollowersTab::Following);
@@ -898,6 +900,7 @@ pub fn ProfileViewer(
                 show_dm_dialog,
                 show_info_dialog,
                 show_zap_modal,
+                zap_initial_asset,
                 show_add_to_list_modal,
                 show_followers_modal,
                 followers_modal_tab,
@@ -1164,7 +1167,11 @@ pub fn ProfileViewer(
                 lud16: profile_data.read().as_ref().and_then(|m| m.lud16.clone()),
                 lud06: profile_data.read().as_ref().and_then(|m| m.lud06.clone()),
                 event_id: None,
-                on_close: move |_| show_zap_modal.set(false),
+                initial_asset: *zap_initial_asset.read(),
+                on_close: move |_| {
+                    zap_initial_asset.set(None);
+                    show_zap_modal.set(false);
+                },
             }
         }
         if *show_followers_modal.read() {

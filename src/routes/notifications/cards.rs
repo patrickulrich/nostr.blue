@@ -9,6 +9,8 @@ use crate::components::icons::{
 };
 #[cfg(feature = "scruple")]
 use crate::components::icons::ScrupleIcon;
+#[cfg(feature = "bch")]
+use crate::components::icons::{BchIcon, ExternalLinkIcon};
 use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::{
     ArticleCard, NoteCard, PhotoCard, PollCard, UserAvatar, VideoCard, VoiceMessageCard,
@@ -367,6 +369,13 @@ fn render_notification(
         #[cfg(feature = "scruple")]
         NotificationType::ScrupleTip(event) => rsx! {
             ScrupleTipNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        #[cfg(feature = "bch")]
+        NotificationType::BchTip(event) => rsx! {
+            BchTipNotification {
                 key: "{event.id}",
                 event: event.clone(),
             }
@@ -1537,7 +1546,13 @@ fn NutzapNotification(event: NostrEvent) -> Element {
 #[cfg(feature = "scruple")]
 #[component]
 fn ScrupleTipNotification(event: NostrEvent) -> Element {
+    let _verified_ver = *crate::stores::scruple::VERIFIED_TIP_COMMITMENTS_VERSION.read();
+    let mut redeem_state = use_signal(|| Option::<Result<String, String>>::None);
+    let mut redeeming = use_signal(|| false);
+
     let sender_pk = event.pubkey.to_hex();
+    let parsed_tip = nostrblue_protocol::scruple_tips::parse_tip_event(&event).ok();
+    let raw_token_opt = parsed_tip.as_ref().map(|p| p.raw_token.clone());
     // Fail closed: only render a verified Scruple grain amount when the recipient's
     // `kind:10022` config is primed and the note commitment is federation-verified.
     let grains: Option<u64> = crate::stores::auth_store::get_pubkey()
@@ -1551,6 +1566,9 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
                 .unique_commitments
                 .iter()
                 .any(crate::stores::scruple::is_tip_commitment_verified);
+            if tally.tip_count > 0 && !verified {
+                crate::stores::scruple::enqueue_mode2_tip_verification(&[(event.clone(), cfg)]);
+            }
             (tally.tip_count > 0 && verified && tally.total_grains > 0)
                 .then_some(tally.total_grains)
         });
@@ -1628,8 +1646,61 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
             {
                 #[cfg(feature = "scruple")]
                 {
+                    let terms_ok = crate::stores::scruple::check_terms_accepted();
                     rsx! {
-                        div { class: "pl-11 mt-2",
+                        div { class: "pl-11 mt-2 flex flex-wrap items-center gap-2.5",
+                            if let Some(ref tok) = raw_token_opt && terms_ok && redeem_state.read().is_none() {
+                                {
+                                    let tok_clone = tok.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: *redeeming.read(),
+                                            class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-semibold transition cursor-pointer disabled:opacity-50",
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
+                                                let tok_inner = tok_clone.clone();
+                                                redeeming.set(true);
+                                                spawn(async move {
+                                                    if !crate::stores::scruple::is_wallet_ready()
+                                                        && let Err(err) = crate::stores::scruple::init_wallet().await
+                                                    {
+                                                        redeem_state.set(Some(Err(err)));
+                                                        redeeming.set(false);
+                                                        return;
+                                                    }
+                                                    match crate::stores::scruple::receive_ecash_token(&tok_inner).await {
+                                                        Ok(note) => redeem_state.set(Some(Ok(format!(
+                                                            "Redeemed {}!",
+                                                            nostrblue_protocol::scruple_tips::format_scruple_auto(note.amount)
+                                                        )))),
+                                                        Err(err) => {
+                                                            let low = err.to_ascii_lowercase();
+                                                            if low.contains("already") {
+                                                                redeem_state.set(Some(Ok("Already claimed in wallet".to_string())));
+                                                            } else {
+                                                                redeem_state.set(Some(Err(err)));
+                                                            }
+                                                        }
+                                                    }
+                                                    redeeming.set(false);
+                                                });
+                                            },
+                                            if *redeeming.read() { "Redeeming…" } else { "Redeem to Wallet" }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref res) = *redeem_state.read() {
+                                match res {
+                                    Ok(ok) => rsx! {
+                                        span { class: "text-[11px] font-medium text-emerald-600 dark:text-emerald-400", "{ok}" }
+                                    },
+                                    Err(err) => rsx! {
+                                        span { class: "text-[11px] text-destructive", "{err}" }
+                                    },
+                                }
+                            }
                             Link {
                                 to: Route::ScrupleWallet { tab: None },
                                 class: "inline-flex items-center gap-1.5 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
@@ -1641,6 +1712,149 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
                 #[cfg(not(feature = "scruple"))]
                 {
                     rsx! {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bch")]
+#[component]
+fn BchTipNotification(event: NostrEvent) -> Element {
+    let _verified_ver = *crate::stores::bch::VERIFIED_BCH_TIPS_VERSION.read();
+    let parsed_tip = nostrblue_protocol::bch_tips::parse_bch_tip_event(&event).ok();
+    let sender_pk = event.pubkey.to_hex();
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let verified_rec = parsed_tip.as_ref().and_then(|p| {
+        crate::stores::bch::get_verified_bch_tip(&p.txid, &my_pk, p.target_event_id.as_deref())
+    });
+    let verified_sats = verified_rec.as_ref().map(|r| r.paid_sats);
+    let txid_opt = parsed_tip.as_ref().map(|p| p.txid.clone());
+    let comment = parsed_tip
+        .as_ref()
+        .map(|p| p.comment.trim().to_string())
+        .unwrap_or_default();
+
+    let validated_eid = first_e_tag_validated(&event);
+    let meta = (!sender_pk.is_empty())
+        .then(|| profiles::get_profile_tracked(&sender_pk))
+        .flatten();
+    let pk_for_queue = sender_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if !pk_for_queue.is_empty() && profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let target_post = validated_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let display_name = display_name_for_tracked(&sender_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let fiat_str = verified_sats.and_then(|s| {
+        let cur = crate::stores::ui::settings_store::SETTINGS
+            .peek()
+            .payments
+            .display_currency
+            .clone();
+        let cur = if cur.trim().is_empty() { "USD" } else { cur.trim() };
+        crate::services::payments::btc_price::bch_sats_to_fiat(s, cur)
+            .map(|v| nostrblue_protocol::nip99_commerce::format_market_price_compact(v, cur))
+    });
+    let dsproof = false;
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    if !sender_pk.is_empty() {
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            UserAvatar {
+                                picture: avatar_picture,
+                                name: display_name.clone(),
+                                class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                alt: display_name.clone(),
+                                author_pubkey: Some(sender_pk.clone()),
+                            }
+                        }
+                    } else {
+                        div { class: "w-9 h-9 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0",
+                            BchIcon { class: "w-5 h-5".to_string() }
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        BchIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                        if !sender_pk.is_empty() {
+                            Link {
+                                to: Route::AddressViewer {
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                                },
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                class: "font-semibold hover:underline truncate",
+                                "{display_name}"
+                            }
+                            WotAuthorCue { author_pubkey: sender_pk.clone() }
+                        } else {
+                            span { class: "font-semibold text-foreground", "Anonymous" }
+                        }
+                        span { class: "text-muted-foreground", "sent you a BCH tip" }
+                        if let Some(sats) = verified_sats {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-mono font-semibold tabular-nums",
+                                "{nostrblue_protocol::bch_tips::format_bch_auto(sats)}"
+                            }
+                        }
+                        if let Some(ref fiat) = fiat_str {
+                            span { class: "text-xs text-muted-foreground tabular-nums",
+                                "(≈ {fiat})"
+                            }
+                        }
+                        span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium",
+                            "BCH"
+                        }
+                        if dsproof {
+                            span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-destructive/15 text-destructive text-[11px] font-semibold",
+                                AlertTriangleIcon { class: "w-3 h-3".to_string() }
+                                "Double-Spend Warning"
+                            }
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !comment.is_empty() {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-emerald-500/50 pl-2.5",
+                        "{comment}"
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+            div { class: "pl-11 mt-2 flex flex-wrap items-center gap-3 text-xs",
+                Link {
+                    to: Route::BchWallet { tab: None },
+                    class: "inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 hover:underline",
+                    "View in BCH Wallet"
+                }
+                if let Some(ref txid) = txid_opt {
+                    a {
+                        href: "{nostrblue_protocol::bch_uri::explorer_tx_url(txid)}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        class: "inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline",
+                        "Explorer"
+                        ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                    }
                 }
             }
         }

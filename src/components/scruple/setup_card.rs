@@ -1,4 +1,5 @@
-//! Setup, Terms Acceptance, and 24-Word Post-Quantum Upgrade Gate for `/scruplewallet`.
+//! Setup, Geometry-Matched Skeleton Loader, Terms Acceptance, 24-Word Upgrade Gate,
+//! and Restore Entry Point for `/scruplewallet`.
 
 use dioxus::prelude::*;
 
@@ -31,7 +32,7 @@ pub fn ScrupleSetupCard() -> Element {
                     "Sign in to use Scruple Wallet"
                 }
                 p { class: "text-sm text-muted-foreground leading-relaxed",
-                    "Scruple Wallet combines self-custodial L1 on-chain keys and SIP-0002 post-quantum federated eCash derived from your 24-word Funding Recovery Phrase."
+                    "Scruple Wallet pairs instant private Spending (SIP-0002 eCash) with self-custodial Saving (L1 on-chain keys), backed by your 24-word Funding Key."
                 }
                 Link {
                     to: Route::Welcome {},
@@ -48,9 +49,12 @@ pub fn ScrupleSetupCard() -> Element {
             TermsAcceptanceModal {
                 terms: Terms::ScrupleWallet,
                 on_accept: move |_| {
-                    spawn(async move {
-                        let _ = scruple::init_wallet().await;
-                    });
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "scruple_terms_init",
+                        async move {
+                            let _ = scruple::init_wallet().await;
+                        },
+                    );
                 },
             }
         };
@@ -58,13 +62,31 @@ pub fn ScrupleSetupCard() -> Element {
 
     match status {
         ScrupleWalletStatus::Loading => rsx! {
-            div { class: "max-w-lg mx-auto my-10 rounded-2xl border border-border bg-card p-8 text-center space-y-3",
-                div { class: "w-10 h-10 mx-auto rounded-full border-2 border-teal-500 border-t-transparent animate-spin" }
-                h2 { class: "text-base font-semibold text-foreground",
-                    "Initializing Scruple Wallet…"
+            // Geometry-matched loading skeleton mirroring the dual-pocket Hero + Tabs layout.
+            div { class: "space-y-4 animate-pulse",
+                div { class: "rounded-2xl border border-border bg-card p-5 sm:p-6 space-y-5",
+                    div { class: "flex items-start justify-between gap-3",
+                        div { class: "space-y-2",
+                            div { class: "h-3 w-36 rounded bg-muted" }
+                            div { class: "h-9 w-52 rounded-lg bg-muted" }
+                            div { class: "h-3 w-28 rounded bg-muted/80" }
+                        }
+                        div { class: "h-6 w-24 rounded-full bg-muted" }
+                    }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                        div { class: "h-24 rounded-xl border border-border/60 bg-muted/35" }
+                        div { class: "h-24 rounded-xl border border-border/60 bg-muted/35" }
+                    }
+                    div { class: "grid grid-cols-4 gap-2",
+                        div { class: "h-10 rounded-xl bg-muted/50" }
+                        div { class: "h-10 rounded-xl bg-muted/50" }
+                        div { class: "h-10 rounded-xl bg-muted/50" }
+                        div { class: "h-10 rounded-xl bg-muted/50" }
+                    }
                 }
-                p { class: "text-xs text-muted-foreground",
-                    "Deriving post-quantum SQIsign keys, loading encrypted local vault, and syncing federation & Electrum state."
+                div { class: "flex items-center justify-center gap-2 text-xs text-muted-foreground py-2",
+                    div { class: "w-3.5 h-3.5 rounded-full border-2 border-teal-500 border-t-transparent animate-spin" }
+                    span { "Deriving post-quantum SQIsign keys and syncing Scruple mainnet…" }
                 }
             }
         },
@@ -76,10 +98,10 @@ pub fn ScrupleSetupCard() -> Element {
                     }
                     div { class: "space-y-1",
                         h2 { class: "text-base font-bold text-foreground",
-                            "24-Word Post-Quantum Recovery Phrase Required"
+                            "24-Word Post-Quantum Funding Key Required"
                         }
                         p { class: "text-xs text-muted-foreground leading-relaxed",
-                            "Your account currently uses a legacy 12-word Funds Recovery Phrase. Scruple's post-quantum SQIsign & SIP-0002 key derivation requires 256-bit entropy (24 BIP-39 words)."
+                            "Your account currently uses a legacy 12-word phrase. Scruple's post-quantum SQIsign & SIP-0002 key derivation requires 256-bit entropy (24 BIP-39 words)."
                         }
                     }
                 }
@@ -94,7 +116,7 @@ pub fn ScrupleSetupCard() -> Element {
                                 "Upgrade Unified Funding Key"
                             }
                             p { class: "text-xs text-muted-foreground leading-relaxed",
-                                "Move to one 24-word phrase for Cashu, Scruple, and future wallets (preserves your existing Mostro identity)."
+                                "Use one 24-word phrase for Cashu, Scruple, and future wallets while preserving your existing identity."
                             }
                         }
                         button {
@@ -117,7 +139,7 @@ pub fn ScrupleSetupCard() -> Element {
                                 "Standalone 24-Word Scruple Phrase"
                             }
                             p { class: "text-xs text-muted-foreground leading-relaxed",
-                                "Keep your legacy 12-word phrase for Cashu and store a separate 24-word recovery phrase just for Scruple."
+                                "Keep your existing 12-word phrase for Cashu and generate or import a dedicated 24-word phrase for Scruple."
                             }
                         }
                         button {
@@ -128,7 +150,7 @@ pub fn ScrupleSetupCard() -> Element {
                                 show_standalone.set(next);
                                 standalone_error.set(None);
                             },
-                            "Configure Standalone Phrase"
+                            "Set or Import 24 Words"
                         }
                     }
                 }
@@ -156,7 +178,7 @@ pub fn ScrupleSetupCard() -> Element {
                         }
                         textarea {
                             class: "w-full min-h-[84px] p-2.5 rounded-lg border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                            placeholder: "Paste or generate a 24-word BIP-39 recovery phrase…",
+                            placeholder: "Paste an existing 24-word Scruple phrase to restore, or generate fresh 24 words…",
                             value: "{standalone_phrase.read()}",
                             oninput: move |evt| standalone_phrase.set(evt.value()),
                         }
@@ -227,17 +249,19 @@ pub fn ScrupleSetupCard() -> Element {
                     "Activate Scruple Wallet"
                 }
                 p { class: "text-sm text-muted-foreground leading-relaxed",
-                    "Dual-layer post-quantum Scruple (℈ / XSL): instant private SIP-0002 eCash plus self-custodial L1 on-chain keys from your 24-word Funding Key."
+                    "Dual-layer post-quantum Scruple (℈ / XSL): instant private Spending (SIP-0002 eCash) plus self-custodial Saving (L1 SQIsign keys) backed by one 24-word key."
                 }
-                button {
-                    r#type: "button",
-                    class: "inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
-                    onclick: move |_| {
-                        spawn(async move {
-                            let _ = scruple::init_wallet().await;
-                        });
-                    },
-                    "Initialize Scruple Wallet"
+                div { class: "flex flex-wrap items-center justify-center gap-2.5",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            spawn(async move {
+                                let _ = scruple::init_wallet().await;
+                            });
+                        },
+                        "Open Scruple Wallet"
+                    }
                 }
             }
         },

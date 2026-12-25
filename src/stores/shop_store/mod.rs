@@ -170,6 +170,9 @@ pub static CART_TOTAL_SATS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 /// Cart total in Scruple grains (computed from XSL/grains items; never cross-converted with sats)
 pub static CART_TOTAL_GRAINS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
+/// Cart total in Bitcoin Cash satoshis (computed from BCH/bch-sat items; never cross-converted with BTC sats)
+pub static CART_TOTAL_BCH_SATS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
 /// Orders where current user is the buyer
 pub static BUYER_ORDERS: GlobalSignal<Vec<ShopOrder>> = GlobalSignal::new(Vec::new);
 
@@ -568,6 +571,7 @@ pub fn clear_caches() {
     HANDLER_RECS_PUBLISHED.store(false, AtomicOrdering::SeqCst);
     *CART_TOTAL_SATS.write() = 0;
     *CART_TOTAL_GRAINS.write() = 0;
+    *CART_TOTAL_BCH_SATS.write() = 0;
     *SHOP_DB.write() = None;
     ORDERS_LOADED_FROM_DB.store(false, AtomicOrdering::SeqCst);
     *SHOP_INITIALIZED.write() = false;

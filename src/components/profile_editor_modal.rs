@@ -1,11 +1,19 @@
-use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, EditIcon, PlusIcon, XIcon};
+use std::collections::BTreeMap;
+
+use crate::components::icons::{
+    AlertTriangleIcon, BchIcon, CheckCircleIcon, EditIcon, PlusIcon, XIcon,
+};
 use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::stores::{auth_store, nostr_client, payto_targets_cache, profiles};
+use crate::stores::{auth_store, nostr_client, payto_targets_cache, profiles, publish_queue};
 use crate::utils::nips::{nip39, nipa3::PayToTarget};
 use dioxus::prelude::*;
+use nostr::event::{EventBuilder, Kind};
 use nostr::nips::nip39::Identity;
 use nostr::nips::nip01::Metadata;
+use nostrblue_protocol::bch_tips::{
+    build_legacy_bch_address_tags, normalize_cashaddr, strip_cashaddr_prefix,
+};
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -35,6 +43,10 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
     let mut website = use_signal(String::new);
     let mut nip05 = use_signal(String::new);
     let mut lud16 = use_signal(String::new);
+    let mut bch_address_input = use_signal(String::new);
+    let mut original_bch_address = use_signal(String::new);
+    let mut sync_legacy_bch = use_signal(|| true);
+    let mut original_custom_metadata = use_signal(BTreeMap::<String, serde_json::Value>::new);
     let mut is_bot = use_signal(|| false);
     let mut birthday_year = use_signal(|| None::<u16>);
     let mut birthday_month = use_signal(|| None::<u8>);
@@ -75,6 +87,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             &website.read(),
             &nip05.read(),
             &lud16.read(),
+            &bch_address_input.read(),
             bot,
             &bday,
             &github_proof.read(),
@@ -104,6 +117,20 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             website.set(profile.website.unwrap_or_default());
                             nip05.set(profile.nip05.unwrap_or_default());
                             lud16.set(profile.lud16.unwrap_or_default());
+                            if let Some(ref raw_json) = profile.raw_metadata_json
+                                && let Ok(parsed_meta) = Metadata::from_json(raw_json)
+                            {
+                                original_custom_metadata.set(parsed_meta.custom);
+                            } else {
+                                original_custom_metadata.set(BTreeMap::new());
+                            }
+                            if let Some(ref kind0_bch) = profile.bch_address
+                                && let Ok(norm) = normalize_cashaddr(kind0_bch)
+                                && bch_address_input.peek().trim().is_empty()
+                            {
+                                bch_address_input.set(norm.clone());
+                                original_bch_address.set(norm);
+                            }
                             is_bot.set(profile.bot.unwrap_or(false));
                             if let Some(bday) = profile.birthday {
                                 birthday_year.set(bday.year);
@@ -172,9 +199,33 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     let was_clean = !*unsaved.is_dirty.peek();
                     let targets =
                         payto_targets_cache::peek_targets(&pubkey).unwrap_or_default();
-                    payto_row_seq.set(targets.len() as u32);
+                    let nipa3_bch = targets
+                        .iter()
+                        .find(|t| t.payto_type == "bitcoincash")
+                        .and_then(|t| normalize_cashaddr(&t.address).ok());
+                    let other_targets: Vec<PayToTarget> = targets
+                        .iter()
+                        .filter(|t| t.payto_type != "bitcoincash")
+                        .cloned()
+                        .collect();
+                    if let Some(bch_addr) = nipa3_bch {
+                        bch_address_input.set(bch_addr.clone());
+                        original_bch_address.set(bch_addr);
+                    } else {
+                        #[cfg(feature = "bch")]
+                        if let Some(info) =
+                            crate::stores::bch::fetch_recipient_bch_info(&pubkey, false).await
+                            && *modal_session.read() == session
+                            && let Some(addr) = info.primary_address()
+                            && bch_address_input.peek().trim().is_empty()
+                        {
+                            bch_address_input.set(addr.to_string());
+                            original_bch_address.set(addr.to_string());
+                        }
+                    }
+                    payto_row_seq.set(other_targets.len() as u32);
                     payto_rows.set(
-                        targets
+                        other_targets
                             .iter()
                             .enumerate()
                             .map(|(i, t)| PayToEditorRow {
@@ -199,12 +250,31 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         error.set(None);
         success.set(false);
         spawn(async move {
+            let bch_raw = bch_address_input.read().trim().to_string();
+            let normalized_bch = if bch_raw.is_empty() {
+                None
+            } else {
+                match normalize_cashaddr(&bch_raw) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => {
+                        error.set(Some(format!("Invalid Bitcoin Cash address: {e}")));
+                        saving.set(false);
+                        return;
+                    }
+                }
+            };
+            let sync_legacy = *sync_legacy_bch.read();
+            let prev_bch = original_bch_address.read().trim().to_string();
+            let bch_changed = normalized_bch.as_deref().unwrap_or("") != prev_bch.as_str();
+
             let mut metadata = Metadata::new()
                 .name(name.read().clone())
                 .display_name(display_name.read().clone())
                 .about(about.read().clone())
                 .nip05(nip05.read().clone())
                 .lud16(lud16.read().clone());
+            // Preserve all unknown/third-party custom fields from existing `kind:0`.
+            metadata.custom = original_custom_metadata.read().clone();
             if let Ok(url) = nostr::types::url::Url::parse(&picture.read().clone()) {
                 metadata = metadata.picture(url);
             }
@@ -218,6 +288,8 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                 metadata
                     .custom
                     .insert("bot".to_string(), serde_json::Value::Bool(true));
+            } else {
+                metadata.custom.remove("bot");
             }
             let year = *birthday_year.read();
             let month = *birthday_month.read();
@@ -237,6 +309,20 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     "birthday".to_string(),
                     serde_json::Value::Object(birthday_obj),
                 );
+            } else {
+                metadata.custom.remove("birthday");
+            }
+            if let Some(ref bch_canon) = normalized_bch {
+                if sync_legacy
+                    && let Ok(bare) = strip_cashaddr_prefix(bch_canon)
+                {
+                    metadata.custom.insert(
+                        "bch_address".to_string(),
+                        serde_json::Value::String(bare),
+                    );
+                }
+            } else if bch_changed {
+                metadata.custom.remove("bch_address");
             }
             match nostr_client::publish_metadata(metadata).await {
                 Ok(_) => {
@@ -284,14 +370,24 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             identity_errors.push(e);
                         }
                     // Payment targets (NIP-A3 kind 10133): validate rows,
-                    // skip fully-empty ones, and publish on change.
+                    // keep dedicated BCH field synchronized (zero duplicate rows), and publish on change.
                     let mut payto_targets: Vec<PayToTarget> = Vec::new();
+                    if let Some(ref bch_canon) = normalized_bch {
+                        payto_targets.push(PayToTarget {
+                            payto_type: "bitcoincash".to_string(),
+                            address: bch_canon.clone(),
+                        });
+                    }
                     for row in payto_rows.read().iter() {
                         let address = row.address.trim().to_string();
                         if address.is_empty() && row.payto_type.trim().is_empty() {
                             continue;
                         }
                         let payto_type = crate::utils::nips::nipa3::normalize_type(&row.payto_type);
+                        if payto_type == "bitcoincash" {
+                            // Dedicated Bitcoin Cash field above is authoritative.
+                            continue;
+                        }
                         if payto_type.is_empty() || payto_type == "custom" {
                             identity_errors.push("Payment method needs a type".to_string());
                             continue;
@@ -334,12 +430,36 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                     if let Some(pubkey) = auth_store::get_pubkey() {
                                         payto_targets_cache::store_targets(
                                             pubkey,
-                                            payto_targets,
+                                            payto_targets.clone(),
                                         )
                                         .await;
                                     }
+                                    original_payto.set(payto_targets);
                                 }
                                 Err(e) => identity_errors.push(e),
+                            }
+                        }
+                        if bch_changed && (sync_legacy || normalized_bch.is_none()) {
+                            let content = normalized_bch.clone().unwrap_or_default();
+                            let builder = EventBuilder::new(Kind::ApplicationSpecificData, content)
+                                .tags(build_legacy_bch_address_tags());
+                            if let Err(e) = publish_queue::enqueue_builder(
+                                builder,
+                                publish_queue::types::QueueEventType::Bch,
+                            )
+                            .await
+                            {
+                                log::warn!("Legacy kind:30078 BCH address sync skipped: {e}");
+                            }
+                        }
+                        if bch_changed {
+                            original_bch_address.set(normalized_bch.clone().unwrap_or_default());
+                            #[cfg(feature = "bch")]
+                            if let Some(pubkey) = auth_store::get_pubkey() {
+                                crate::stores::bch::invalidate_recipient_bch_cache(&pubkey);
+                                crate::stores::bch::update_bch_prefs(|p| {
+                                    p.last_published_address = normalized_bch.clone();
+                                });
                             }
                         }
                     }
@@ -380,6 +500,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         let next_type = crate::utils::nips::nipa3::PAYMENT_METHODS
             .iter()
             .map(|m| m.type_key)
+            .filter(|key| *key != "bitcoincash")
             .find(|key| !used.contains(*key))
             .map(|s| s.to_string())
             .unwrap_or_default();
@@ -585,6 +706,99 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         oninput: move |evt| lud16.set(evt.value()),
                     }
                 }
+                {
+                    let bch_val = bch_address_input.read().clone();
+                    let bch_trimmed = bch_val.trim();
+                    let bch_validation = if bch_trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(normalize_cashaddr(bch_trimmed))
+                    };
+                    rsx! {
+                        div { class: "space-y-2 p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5",
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                label { class: "inline-flex items-center gap-1.5 text-sm font-medium text-foreground",
+                                    BchIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400" }
+                                    "Bitcoin Cash Receiving Address (BCH)"
+                                }
+                                {
+                                    #[cfg(feature = "bch")]
+                                    {
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2.5 py-1 text-xs font-semibold rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    use crate::stores::bch::{BchWalletStoreStoreExt, BCH_WALLET};
+                                                    let addr = BCH_WALLET
+                                                        .resolve()
+                                                        .current_receive_address()
+                                                        .peek()
+                                                        .clone()
+                                                        .or_else(|| {
+                                                            crate::stores::onboarding::load_funds_mnemonic()
+                                                                .and_then(|phrase| {
+                                                                    nostrblue_bch::derive_first_receive_address(
+                                                                        &phrase,
+                                                                        nostrblue_bch::BchNetwork::Mainnet,
+                                                                    )
+                                                                    .ok()
+                                                                })
+                                                        });
+                                                    if let Some(a) = addr {
+                                                        bch_address_input.set(a);
+                                                        error.set(None);
+                                                    } else {
+                                                        error.set(Some(
+                                                            "Set up your Funding Key or open /bchwallet first to derive a receive address.".to_string(),
+                                                        ));
+                                                    }
+                                                },
+                                                "Fill from /bchwallet"
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(feature = "bch"))]
+                                    {
+                                        rsx! {}
+                                    }
+                                }
+                            }
+                            input {
+                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground font-mono text-xs placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:border-transparent",
+                                r#type: "text",
+                                placeholder: "bitcoincash:q...",
+                                value: "{bch_address_input}",
+                                oninput: move |evt| bch_address_input.set(evt.value()),
+                            }
+                            if let Some(ref res) = bch_validation {
+                                match res {
+                                    Ok(canon) => rsx! {
+                                        p { class: "text-[11px] text-emerald-600 dark:text-emerald-400 font-mono truncate",
+                                            "Valid CashAddr: {canon}"
+                                        }
+                                    },
+                                    Err(err) => rsx! {
+                                        p { class: "text-[11px] text-destructive",
+                                            "Invalid CashAddr: {err}"
+                                        }
+                                    },
+                                }
+                            }
+                            label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer pt-0.5",
+                                input {
+                                    r#type: "checkbox",
+                                    class: "rounded border-border",
+                                    checked: *sync_legacy_bch.read(),
+                                    onchange: move |evt| sync_legacy_bch.set(evt.checked()),
+                                }
+                                span {
+                                    "Sync legacy BCH Nostr formats (kind:30078 + kind:0 bch_address)"
+                                }
+                            }
+                        }
+                    }
+                }
                 div { class: "space-y-2",
                     label { class: "block text-sm font-medium text-foreground mb-1",
                         "Payment Addresses (NIP-A3)"
@@ -616,7 +830,10 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                                 });
                                             }
                                         },
-                                        for method in crate::utils::nips::nipa3::PAYMENT_METHODS.iter() {
+                                        for method in crate::utils::nips::nipa3::PAYMENT_METHODS
+                                            .iter()
+                                            .filter(|m| m.type_key != "bitcoincash")
+                                        {
                                             option {
                                                 value: "{method.type_key}",
                                                 selected: row.payto_type == method.type_key,

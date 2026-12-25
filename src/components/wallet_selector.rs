@@ -7,27 +7,53 @@
 //! PayTo, or Pay Later depending on what they turned on in `/settings/payments`.
 
 use crate::components::icons::{
-    BitcoinIcon, BoltIcon, CheckCircleIcon, ClockIcon, GlobeIcon, KeyIcon, ScrupleIcon,
+    BchIcon, BitcoinIcon, BoltIcon, CheckCircleIcon, ClockIcon, GlobeIcon, KeyIcon, ScrupleIcon,
     SettingsIcon, WalletIcon,
 };
 use crate::routes::Route;
-use crate::services::payments::asset::AssetAmount;
+use crate::services::payments::asset::{AssetAmount, PaymentAsset};
 use crate::services::payments::coordinator::{AvailableRailOption, RailReadiness};
 use crate::stores::settings_store;
 use dioxus::prelude::*;
-use nostrblue_protocol::wallet_keys::rail_ids;
+use nostrblue_protocol::wallet_keys::{asset_for_rail, rail_ids, PaymentAssetKind};
 
 #[component]
 pub fn WalletRailPicker(
     options: Vec<AvailableRailOption>,
     selected_rail: Option<String>,
     on_select: EventHandler<String>,
+    #[props(default)] asset: Option<PaymentAsset>,
     #[props(default = true)] show_manage_link: bool,
     #[props(default)] compact: bool,
 ) -> Element {
     let payments_enabled = settings_store::SETTINGS.read().payments.enabled;
+    let resolved_asset = asset.or_else(|| {
+        for opt in &options {
+            match asset_for_rail(&opt.rail_id) {
+                Some(PaymentAssetKind::ScrupleGrains) => return Some(PaymentAsset::ScrupleGrains),
+                Some(PaymentAssetKind::BchSats) => return Some(PaymentAsset::BchSats),
+                Some(PaymentAssetKind::BtcSats) => return Some(PaymentAsset::BtcSats),
+                _ => {}
+            }
+        }
+        None
+    });
 
     if !payments_enabled && options.is_empty() {
+        let disabled_msg = match resolved_asset {
+            Some(PaymentAsset::BtcSats) => {
+                "Turn payments on and choose your preferred Bitcoin providers (Cashu, NWC, WebLN, or QR / external wallet) in Payments & Wallets."
+            }
+            Some(PaymentAsset::ScrupleGrains) => {
+                "Turn payments on and enable Scruple (eCash or L1 on-chain) anytime in Payments & Wallets."
+            }
+            Some(PaymentAsset::BchSats) => {
+                "Turn payments on and enable Bitcoin Cash (BCH) anytime in Payments & Wallets."
+            }
+            None => {
+                "You can turn payments on and enable Bitcoin, Bitcoin Cash, or Scruple providers anytime in Payments & Wallets."
+            }
+        };
         return rsx! {
             div { class: "rounded-xl border border-border/80 bg-muted/30 p-4 space-y-2.5",
                 div { class: "flex items-center gap-2 text-sm font-semibold text-foreground",
@@ -35,7 +61,7 @@ pub fn WalletRailPicker(
                     span { "Payments are turned off" }
                 }
                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                    "You can turn payments on and pick one or more wallets (Cashu, NWC, WebLN, QR / external wallets) anytime in the Payments portal."
+                    "{disabled_msg}"
                 }
                 Link {
                     to: Route::SettingsPayments {},
@@ -47,29 +73,66 @@ pub fn WalletRailPicker(
         };
     }
 
+    let empty_msg = match resolved_asset {
+        Some(PaymentAsset::BtcSats) => {
+            "None of your enabled Bitcoin providers match this recipient's payment options."
+        }
+        Some(PaymentAsset::ScrupleGrains) => {
+            "None of your enabled Scruple providers match this recipient's payment options."
+        }
+        Some(PaymentAsset::BchSats) => {
+            "None of your enabled Bitcoin Cash providers match this recipient's payment options."
+        }
+        None => "None of your enabled payment providers match this recipient's payment options.",
+    };
+
     rsx! {
         div { class: "space-y-2.5",
             div { class: "flex items-center justify-between gap-2",
-                span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
-                    "Choose Wallet / Payment Rail"
+                div { class: "inline-flex items-center gap-1.5",
+                    match resolved_asset {
+                        Some(PaymentAsset::BtcSats) => rsx! {
+                            BitcoinIcon { class: "w-3.5 h-3.5 text-orange-500 shrink-0" }
+                            span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                "Pay with Bitcoin"
+                            }
+                        },
+                        Some(PaymentAsset::ScrupleGrains) => rsx! {
+                            ScrupleIcon { class: "w-3.5 h-3.5 text-teal-500 shrink-0" }
+                            span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                "Pay with Scruple (℈ / XSL)"
+                            }
+                        },
+                        Some(PaymentAsset::BchSats) => rsx! {
+                            BchIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0" }
+                            span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                "Pay with Bitcoin Cash (BCH)"
+                            }
+                        },
+                        None => rsx! {
+                            span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                "Choose Payment Provider"
+                            }
+                        },
+                    }
                 }
                 if show_manage_link {
                     Link {
                         to: Route::SettingsPayments {},
                         class: "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline",
                         SettingsIcon { class: "w-3.5 h-3.5" }
-                        "Manage Wallets"
+                        "Manage Providers"
                     }
                 }
             }
 
             if options.is_empty() {
                 div { class: "rounded-xl border border-border bg-muted/30 p-3.5 text-xs text-muted-foreground space-y-2",
-                    p { "None of your enabled wallets match this recipient's payment options." }
+                    p { "{empty_msg}" }
                     Link {
                         to: Route::SettingsPayments {},
                         class: "inline-flex items-center gap-1 text-primary font-medium hover:underline",
-                        "Enable more payment rails in Payments Settings →"
+                        "Configure providers in Payments Settings →"
                     }
                 }
             } else {
@@ -155,6 +218,9 @@ fn render_rail_icon(rail_id: &str) -> Element {
         },
         rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => rsx! {
             ScrupleIcon { class: "w-4 h-4 text-teal-600 dark:text-teal-400" }
+        },
+        rail_ids::BCH_ONCHAIN => rsx! {
+            BchIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400" }
         },
         rail_ids::NWC | rail_ids::WEBLN => rsx! {
             BoltIcon { class: "w-4 h-4 text-amber-500" }

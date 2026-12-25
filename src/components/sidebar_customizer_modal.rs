@@ -527,7 +527,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 icons::RadioIcon { class: "w-5 h-5 {class}" }
             }
         }
-        SidebarItem::Wallet => {
+        SidebarItem::Cashu => {
             {
                 #[cfg(feature = "cashu")]
                 {
@@ -565,6 +565,20 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                     }
                 }
                 #[cfg(not(feature = "scruple"))]
+                {
+                    rsx! { div {} }
+                }
+            }
+        }
+        SidebarItem::BchWallet => {
+            {
+                #[cfg(feature = "bch")]
+                {
+                    rsx! {
+                        icons::BchIcon { class: "w-5 h-5 {class}" }
+                    }
+                }
+                #[cfg(not(feature = "bch"))]
                 {
                     rsx! { div {} }
                 }

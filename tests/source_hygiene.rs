@@ -433,6 +433,8 @@ const ZAP_SANCTIONED: &[&str] = &[
     "utils/nips/nip57_verify.rs",
     "utils/nips/dip03.rs",
     "services/aggregation/",
+    // Classifies legacy kind:9735 #bch-tip events strictly by ensuring NO bolt11 tag is present.
+    "crates/protocol/src/nips/bch_tips.rs",
 ];
 
 fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
@@ -487,6 +489,7 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/publication/asciidoc_content.rs",
     "components/publish_confirm_dialog.rs",
     "components/rich_content/embeds.rs",
+    "components/sanitized_markdown.rs",
     "components/viewers/calendar_event_viewer/details.rs",
     "components/viewers/podcast_episode_viewer.rs",
     "routes/ai_chat/mod.rs",
@@ -903,6 +906,7 @@ fn every_rule_fails_on_its_fixture() {
     flagged("ungated external payment URI href", &payment_uris, "other/ungated_payment_uri.rs:3");
     flagged("ungated scruple URI href", &payment_uris, "other/ungated_payment_uri.rs:4");
     flagged("ungated scash URI href", &payment_uris, "other/ungated_payment_uri.rs:5");
+    flagged("ungated bitcoincash URI href", &payment_uris, "other/ungated_payment_uri.rs:6");
     let paths: BTreeSet<&str> = payment_uris
         .iter()
         .map(|v| v.split(':').next().unwrap_or(""))
@@ -1538,6 +1542,10 @@ fn android_variant_feature_boundaries() {
         "\"mostro\"",
         "\"cashu\"",
         "\"cashu_native\"",
+        "\"scruple\"",
+        "\"scruple_native\"",
+        "\"bch\"",
+        "\"bch_native\"",
         "\"direct_digital_payments\"",
         "\"external_payment_uris\"",
     ] {
@@ -1557,6 +1565,8 @@ fn android_variant_feature_boundaries() {
     for forbidden in [
         "\"mostro\"",
         "\"cashu\"",
+        "\"scruple\"",
+        "\"bch\"",
         "\"direct_digital_payments\"",
         "\"external_payment_uris\"",
     ] {
@@ -1573,7 +1583,7 @@ fn android_variant_feature_boundaries() {
             "`mobile` (FOSS APK) feature must not enable {forbidden}: {mobile_rhs}"
         );
     }
-    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\""] {
+    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\""] {
         assert!(
             mobile_rhs.contains(required),
             "`mobile` (FOSS APK) feature must enable {required}: {mobile_rhs}"
@@ -1828,9 +1838,10 @@ fn no_legacy_surface_or_text_classes() {
 
 // ─── rule 15: no ungated external payment URI hrefs (Play Store policy) ──
 //
-// `lightning:`, `bitcoin:`, `cashu:`, `payto:`, `scruple:`, and `scash:`
-// deep-link `href`s must be gated behind `#[cfg(feature = "external_payment_uris")]`
-// so Google Play builds stay strictly NWC + QR/copy only.
+// `lightning:`, `bitcoin:`, `cashu:`, `payto:`, `scruple:`, `scash:`, and
+// `bitcoincash:` deep-link `href`s must be gated behind
+// `#[cfg(feature = "external_payment_uris")]` so Google Play builds stay
+// strictly NWC + QR/copy only.
 
 const PAYMENT_URI_SCHEMES: &[&str] = &[
     "lightning:",
@@ -1839,6 +1850,7 @@ const PAYMENT_URI_SCHEMES: &[&str] = &[
     "payto:",
     "scruple:",
     "scash:",
+    "bitcoincash:",
 ];
 
 fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
@@ -1879,7 +1891,7 @@ fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
 }
 
 fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`bitcoincash:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         let raw_lines: Vec<&str> = text.lines().collect();

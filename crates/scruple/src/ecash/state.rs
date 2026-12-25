@@ -99,7 +99,9 @@ pub struct FederationRecord {
     #[serde(default)]
     pub cors_proxy_url: Option<String>,
     pub soft_balance_cap_grains: u64,
-    #[serde(default)]
+    /// Bounded in-memory LRU cache of public 1,024-leaf Merkle buckets (`#[serde(skip)]`
+    /// keeps encrypted vault blobs lean while preserving fast repeated sends/receives).
+    #[serde(skip)]
     pub cached_subtrees: BTreeMap<String, MerkleSubtreeResponse>,
     #[serde(default)]
     pub last_attested_epoch_id: u64,
@@ -155,6 +157,10 @@ pub struct PendingSendRecord {
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
     pub fee_grains: u64,
     pub memo: String,
+    #[serde(default)]
+    pub is_migration: bool,
+    #[serde(default)]
+    pub is_consolidation: bool,
 }
 
 /// Write-ahead persisted record for an in-flight `receive` swap-on-receipt.
@@ -221,6 +227,60 @@ pub enum EcashTxKind {
     SendTip,
     MeltWithdraw,
     TreeMigration,
+    Consolidation,
+    Reclaim,
+    Restored,
+}
+
+/// Lifecycle status of a locally created outgoing bearer `scashA...` token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutgoingTokenStatus {
+    Unclaimed,
+    Claimed,
+    Reclaimed,
+}
+
+/// Persisted outgoing bearer token so users can check claim status, re-copy/QR,
+/// or 1-click cancel & reclaim unclaimed funds back to their Spending balance.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingTokenRecord {
+    pub id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    #[serde(default)]
+    pub memo: String,
+    /// Raw bearer `scashA...` token string (redacted in `Debug` output).
+    pub token: String,
+    pub tree_id: u32,
+    #[serde(default)]
+    pub leaf_indices: Vec<u32>,
+    #[serde(default)]
+    pub nullifiers_hex: Vec<String>,
+    pub created_at: u64,
+    pub status: OutgoingTokenStatus,
+}
+
+impl std::fmt::Debug for OutgoingTokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingTokenRecord")
+            .field("id", &self.id)
+            .field("fed_id", &hex::encode(self.fed_id))
+            .field("amount_grains", &self.amount_grains)
+            .field("status", &self.status)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Bounded replay cache entry for recently completed `receive_token` swaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedReceiveEntry {
+    pub note_id: String,
+    pub amount_grains: u64,
+    pub completed_at: u64,
 }
 
 /// Lightweight persisted eCash activity log entry for `/scruplewallet`.
@@ -236,6 +296,9 @@ pub struct EcashTxRecord {
     pub memo: String,
     #[serde(default)]
     pub reference: Option<String>,
+    /// Optional Nostr hex pubkey of counterparty (populated for `kind:9322` tips).
+    #[serde(default)]
+    pub counterparty_pubkey: Option<String>,
 }
 
 /// Root serializable multi-federation SIP-0002 eCash wallet database.
@@ -260,6 +323,16 @@ pub struct EcashWalletState {
     /// Claimed incoming nullifiers (`hex32`) for Appendix F tip & receive idempotency.
     #[serde(default)]
     pub claimed_nullifiers: BTreeSet<String>,
+    /// Active deterministic SQIsign account-2 index for P2PK / Nostr tip receiving.
+    /// Historical indices `0..active_lock_key_index` remain spendable for `pubkey_prev`.
+    #[serde(default)]
+    pub active_lock_key_index: u32,
+    /// Outgoing bearer tokens tracked for status polling, QR re-display, and 1-click reclaim.
+    #[serde(default)]
+    pub outgoing_tokens: Vec<OutgoingTokenRecord>,
+    /// Bounded replay cache (`<= 128` entries) keyed by pending receive key.
+    #[serde(default)]
+    pub completed_receives: BTreeMap<String, CompletedReceiveEntry>,
     /// Bounded recent activity log (newest entries kept up to 250).
     #[serde(default)]
     pub tx_history: Vec<EcashTxRecord>,
@@ -282,6 +355,9 @@ impl EcashWalletState {
             pending_receives: BTreeMap::new(),
             mint_claim_counters: BTreeMap::new(),
             claimed_nullifiers: BTreeSet::new(),
+            active_lock_key_index: 0,
+            outgoing_tokens: Vec::new(),
+            completed_receives: BTreeMap::new(),
             tx_history: Vec::new(),
             next_local_seq: 1,
         }
@@ -294,9 +370,48 @@ impl EcashWalletState {
     }
 
     pub fn push_tx_history(&mut self, record: EcashTxRecord) {
+        self.push_tx_history_dedup(record);
+    }
+
+    /// Insert or update an activity row by deterministic `id`, keeping newest-first order
+    /// bounded to 250 entries so restores never produce duplicate activity entries.
+    pub fn push_tx_history_dedup(&mut self, record: EcashTxRecord) {
+        self.tx_history.retain(|r| r.id != record.id);
         self.tx_history.insert(0, record);
+        self.tx_history
+            .sort_by_key(|a| std::cmp::Reverse(a.timestamp));
         if self.tx_history.len() > 250 {
             self.tx_history.truncate(250);
         }
+    }
+
+    /// Keep ALL unclaimed outgoing tokens plus at most 50 most recent resolved tokens.
+    pub fn prune_outgoing_tokens(&mut self) {
+        let mut unclaimed = Vec::new();
+        let mut resolved = Vec::new();
+        for tok in self.outgoing_tokens.drain(..) {
+            if tok.status == OutgoingTokenStatus::Unclaimed {
+                unclaimed.push(tok);
+            } else {
+                resolved.push(tok);
+            }
+        }
+        resolved.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        resolved.truncate(50);
+        unclaimed.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        self.outgoing_tokens = unclaimed;
+        self.outgoing_tokens.extend(resolved);
+    }
+
+    /// Keep at most 128 most recent `completed_receives` replay entries.
+    pub fn prune_completed_receives(&mut self) {
+        if self.completed_receives.len() <= 128 {
+            return;
+        }
+        let mut entries: Vec<(String, CompletedReceiveEntry)> =
+            self.completed_receives.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.completed_at));
+        entries.truncate(128);
+        self.completed_receives = entries.into_iter().collect();
     }
 }

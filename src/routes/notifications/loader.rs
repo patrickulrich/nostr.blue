@@ -86,6 +86,8 @@ pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
         NotificationType::Nutzap(e) => e,
         #[cfg(feature = "scruple")]
         NotificationType::ScrupleTip(e) => e,
+        #[cfg(feature = "bch")]
+        NotificationType::BchTip(e) => e,
     }
 }
 
@@ -98,7 +100,52 @@ pub(super) fn extract_actor_pubkey(notification: &NotificationType) -> Option<St
             matches!(dip03::classify_anon(&req), dip03::AnonKind::None)
                 .then(|| req.pubkey.to_hex())
         }),
+        #[cfg(feature = "bch")]
+        NotificationType::BchTip(e) => Some(e.pubkey.to_hex()),
         other => Some(get_event(other).pubkey.to_hex()),
+    }
+}
+
+/// Classify a candidate Bitcoin Cash tip event (`kind:9323` or legacy `kind:9735` `#bch-tip`)
+/// fail-closed against cached recipient addresses & Fulcrum on-chain verification.
+fn classify_bch_tip_notification(
+    event: &NostrEvent,
+    my_pubkey: &str,
+) -> Option<NotificationType> {
+    #[cfg(feature = "bch")]
+    {
+        let parsed = nostrblue_protocol::bch_tips::parse_bch_tip_event(event).ok()?;
+        if !parsed.recipient_pubkey.eq_ignore_ascii_case(my_pubkey) {
+            return None;
+        }
+        // Skip self-tips.
+        if event.pubkey.to_hex().eq_ignore_ascii_case(my_pubkey) {
+            return None;
+        }
+        let Some(info) = crate::stores::bch::peek_recipient_info(my_pubkey) else {
+            crate::stores::bch::queue_bch_address_request(my_pubkey.to_string());
+            return None;
+        };
+        if info.addresses.is_empty() {
+            return None;
+        }
+        if let Some(rec) = crate::stores::bch::get_verified_bch_tip(
+            &parsed.txid,
+            my_pubkey,
+            parsed.target_event_id.as_deref(),
+        ) {
+            if rec.paid_sats >= nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS {
+                return Some(NotificationType::BchTip(event.clone()));
+            }
+            return None;
+        }
+        crate::stores::bch::enqueue_bch_tip_verification(&[(event.clone(), info.addresses)]);
+        None
+    }
+    #[cfg(not(feature = "bch"))]
+    {
+        let _ = (event, my_pubkey);
+        None
     }
 }
 
@@ -140,6 +187,11 @@ pub(super) fn classify_notification(
         Kind::Reaction => Some(NotificationType::Reaction(event.clone())),
         Kind::Repost | Kind::GenericRepost => Some(NotificationType::Repost(event.clone())),
         Kind::ZapReceipt => {
+            // Legacy BCH tips reuse kind:9735 with `["t", "bch-tip"]` and NO `bolt11`.
+            // Never let them fall through as Lightning `NotificationType::Zap`!
+            if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event) {
+                return classify_bch_tip_notification(event, my_pubkey);
+            }
             // Skip self-zaps where the zap request sender is the viewer.
             if let Some(req) = crate::utils::nips::dip03::parse_description_event(event)
                 && matches!(
@@ -160,7 +212,10 @@ pub(super) fn classify_notification(
             // is primed, the event matches it, and at least one note commitment is verified.
             #[cfg(feature = "scruple")]
             {
-                let cfg = crate::stores::scruple::peek_tip_config(my_pubkey)?;
+                let Some(cfg) = crate::stores::scruple::peek_tip_config(my_pubkey) else {
+                    crate::stores::scruple::queue_tip_config_request(my_pubkey.to_string());
+                    return None;
+                };
                 let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
                     std::slice::from_ref(event),
                     &cfg,
@@ -172,6 +227,12 @@ pub(super) fn classify_notification(
                 if tally.tip_count > 0 && has_verified_cm {
                     Some(NotificationType::ScrupleTip(event.clone()))
                 } else {
+                    if tally.tip_count > 0 {
+                        crate::stores::scruple::enqueue_mode2_tip_verification(&[(
+                            event.clone(),
+                            cfg,
+                        )]);
+                    }
                     None
                 }
             }
@@ -179,6 +240,9 @@ pub(super) fn classify_notification(
             {
                 None
             }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+            classify_bch_tip_notification(event, my_pubkey)
         }
         Kind::BadgeAward => {
             if crate::utils::nip58::badge_award_is_authentic(event) {
@@ -389,6 +453,8 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
             NotificationType::Nutzap(e) => e,
             #[cfg(feature = "scruple")]
             NotificationType::ScrupleTip(e) => e,
+            #[cfg(feature = "bch")]
+            NotificationType::BchTip(e) => e,
             _ => continue,
         };
         for tag in event.tags.iter() {

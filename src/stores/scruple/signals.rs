@@ -8,13 +8,14 @@ use dioxus_stores::{GlobalStore, Store};
 use nostrblue_protocol::scruple_tips::{
     ScrupleTipConfig, DEFAULT_SCRUPLE_ELECTRUM_URL,
 };
-use nostrblue_scruple::ecash::{EcashTxRecord, FederationBalance};
+use nostrblue_scruple::ecash::{EcashTxRecord, FederationBalance, MaxAmountQuote, OutgoingTokenStatus};
 use nostrblue_scruple::onchain::{
-    AddressHistoryEntry, DoubleSpendProofSummary, SpendableUtxo,
+    AddressHistoryEntry, DoubleSpendProofSummary, FeeRatePresets, PendingBroadcastTx, SpendableUtxo,
 };
-use nostrblue_scruple::onchain::state::PendingBroadcastTx;
+use nostrblue_scruple::{MeltState, MintQuoteState};
 use serde::{Deserialize, Serialize};
 
+use super::pending_monitor::BlockedMintQuoteEntry;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 
 /// Current lifecycle state of the active account's Scruple wallet.
@@ -28,6 +29,27 @@ pub enum ScrupleWalletStatus {
     Needs24WordUpgrade,
     Ready,
     Error(String),
+}
+
+/// Live connectivity mode of the `scruple-electrum` transport layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElectrumTransportMode {
+    LiveWebSocket,
+    LiveWebSocketTor,
+    #[default]
+    HttpPolling,
+    ProxiedHttpPolling,
+    Offline,
+}
+
+/// User-preferred Scruple balance display unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrupleDisplayUnit {
+    #[default]
+    Xsl,
+    Grains,
 }
 
 /// Synced non-secret Scruple wallet preferences stored encrypted inside `UserPrefsBlob` (kind 30078).
@@ -52,6 +74,13 @@ pub struct ScruplePrefsData {
     pub tips_enabled: bool,
     /// Whether incoming `kind:9322` tips should automatically swap-on-receipt when online.
     pub tips_auto_claim: bool,
+    /// Set when the user explicitly leaves the default mainnet federation so startup
+    /// does not forcibly re-join it.
+    pub default_mint_dismissed: bool,
+    /// Preferred balance display unit (`Xsl` or `Grains`).
+    pub display_unit: ScrupleDisplayUnit,
+    /// Digest of the last published `kind:10022` configuration to avoid redundant republishes.
+    pub last_published_tip_config_sig: Option<String>,
 }
 
 impl Default for ScruplePrefsData {
@@ -66,6 +95,9 @@ impl Default for ScruplePrefsData {
             prev_tip_pks: Vec::new(),
             tips_enabled: true,
             tips_auto_claim: true,
+            default_mint_dismissed: false,
+            display_unit: ScrupleDisplayUnit::Xsl,
+            last_published_tip_config_sig: None,
         }
     }
 }
@@ -94,6 +126,123 @@ pub struct PendingScrupleTip {
     pub status: PendingTipStatus,
 }
 
+/// Pending L1 -> eCash deposit quote projected into `/scruplewallet`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMintQuoteSummary {
+    pub quote_id: String,
+    pub fed_id: String,
+    pub deposit_address: String,
+    pub amount_grains: u64,
+    pub credited_grains: u64,
+    pub state: MintQuoteState,
+    pub confirmations: u64,
+    pub required_confirmations: u64,
+    pub l1_txid: Option<String>,
+    pub expiry_unix: u64,
+    pub monitor_until_unix: u64,
+    pub created_at: u64,
+    pub blocked_failure: Option<BlockedMintQuoteEntry>,
+    pub locally_paid_txid: Option<String>,
+    pub dismissed_unpaid: bool,
+}
+
+impl PendingMintQuoteSummary {
+    /// Whether L1 funds are known to be in flight for this deposit quote.
+    /// Unfunded `Unpaid` quotes are never counted toward the user's balance.
+    pub fn is_funded_in_flight(&self) -> bool {
+        matches!(
+            self.state,
+            MintQuoteState::SeenMempool | MintQuoteState::Paid
+        ) || (self.state == MintQuoteState::Unpaid && self.locally_paid_txid.is_some())
+    }
+
+    pub fn effective_grains(&self) -> u64 {
+        if self.credited_grains > 0 {
+            self.credited_grains
+        } else {
+            self.amount_grains
+        }
+    }
+}
+
+/// Pending eCash -> L1 withdrawal quote projected into `/scruplewallet`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMeltSummary {
+    pub quote_id: String,
+    pub fed_id: String,
+    pub target_address: String,
+    pub amount_grains: u64,
+    pub fee_reserve_grains: u64,
+    pub state: MeltState,
+    pub submitted: bool,
+    pub l1_txid: Option<String>,
+    pub created_at: u64,
+}
+
+/// Pending write-ahead send/migration/consolidation operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSendSummary {
+    pub request_id: String,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub is_migration: bool,
+    pub is_consolidation: bool,
+}
+
+/// Metadata-only projection of a locally created outgoing bearer `scashA...` token.
+/// Raw bearer token secrets stay inside the encrypted engine and are retrieved on demand
+/// via `get_outgoing_token_secret(id)` for Copy / QR display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingTokenSummary {
+    pub id: String,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub created_at: u64,
+    pub status: OutgoingTokenStatus,
+}
+
+/// Maximum sendable and withdrawable quotes per joined federation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FedMaxQuotes {
+    pub send_max: MaxAmountQuote,
+    pub withdraw_batched_max: MaxAmountQuote,
+    pub withdraw_immediate_max: MaxAmountQuote,
+}
+
+/// Persisted stranded Nostr Scruple Tip whose P2PK token was minted locally before
+/// relay publishing failed (B12 recovery surface).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentScrupleTip {
+    pub id: String,
+    pub recipient_pubkey: String,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    pub comment: String,
+    pub locktime: u64,
+    pub created_at: u64,
+    pub last_error: String,
+    pub target_event_id: Option<String>,
+    pub target_coordinate: Option<String>,
+    pub target_kind: Option<u16>,
+}
+
+/// Summary of a full 24-word Scruple wallet restore (eCash mints + L1 + Nostr tips).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleRestoreReport {
+    pub completed_at: u64,
+    pub mints_scanned: usize,
+    pub mints_failed: Vec<(String, String)>,
+    pub ecash_notes_restored: usize,
+    pub ecash_grains_restored: u64,
+    pub l1_utxos_found: usize,
+    pub l1_spendable_grains: u64,
+    pub tips_recovered: usize,
+}
+
 /// Fine-grained reactive store backing `/scruplewallet`, payment rails, and `ZapModal`.
 #[derive(Clone, Debug, Default, PartialEq, Store)]
 pub struct ScrupleWalletStore {
@@ -106,17 +255,28 @@ pub struct ScrupleWalletStore {
     pub onchain_frozen_grains: u64,
     pub onchain_pending_out_grains: u64,
     pub federations: Vec<FederationBalance>,
+    pub pending_mint_quotes: Vec<PendingMintQuoteSummary>,
+    pub pending_melts: Vec<PendingMeltSummary>,
+    pub pending_sends: Vec<PendingSendSummary>,
+    pub outgoing_tokens: Vec<OutgoingTokenSummary>,
+    pub max_quotes: BTreeMap<String, FedMaxQuotes>,
     pub current_l1_address: Option<String>,
     pub l1_utxos: Vec<SpendableUtxo>,
     pub l1_frozen_outpoints: Vec<String>,
     pub l1_pending_txs: Vec<PendingBroadcastTx>,
     pub l1_dsproofs: Vec<DoubleSpendProofSummary>,
+    pub l1_network_dsproof_count: usize,
+    pub l1_fee_presets: FeeRatePresets,
+    pub l1_utxo_labels: BTreeMap<String, String>,
+    pub electrum_transport_mode: ElectrumTransportMode,
     pub l1_chain_height: u64,
     pub l1_history: Vec<AddressHistoryEntry>,
     pub ecash_history: Vec<EcashTxRecord>,
     pub tip_sqisign_pk: Option<String>,
     pub my_tip_config: Option<ScrupleTipConfig>,
     pub pending_tips: Vec<PendingScrupleTip>,
+    pub unsent_tips: Vec<UnsentScrupleTip>,
+    pub restore_report: Option<ScrupleRestoreReport>,
     pub active_operation: Option<String>,
     pub proving_in_progress: bool,
     pub cors_warning: Option<String>,
@@ -126,10 +286,25 @@ pub struct ScrupleWalletStore {
 }
 
 impl ScrupleWalletStore {
+    /// Total funded in-flight balance across active deposits and pending eCash sends/melts.
+    /// Excludes unfunded `Unpaid` deposit quotes so users never see phantom balance inflation.
+    pub fn in_flight_funded_grains(&self) -> u64 {
+        let funded_deposits: u64 = self
+            .pending_mint_quotes
+            .iter()
+            .filter(|q| q.is_funded_in_flight())
+            .fold(0u64, |acc, q| acc.saturating_add(q.effective_grains()));
+        self.ecash_pending_grains.saturating_add(funded_deposits)
+    }
+
+    /// Total user funds across Spending (eCash), Saving (L1 spendable + immature + frozen),
+    /// and funded in-flight transfers.
     pub fn total_balance_grains(&self) -> u64 {
         self.ecash_balance_grains
             .saturating_add(self.onchain_spendable_grains)
             .saturating_add(self.onchain_immature_grains)
+            .saturating_add(self.onchain_frozen_grains)
+            .saturating_add(self.in_flight_funded_grains())
     }
 }
 

@@ -81,7 +81,15 @@ pub fn evaluate(
         };
 
         let total_needed = required.saturating_add(best.swap_fee_grains);
-        let readiness = if best.unspent_grains >= total_needed && required > best.swap_fee_grains {
+        let readiness = if required <= best.swap_fee_grains {
+            RailReadiness::Incompatible {
+                reason: format!(
+                    "Amount ({}) must exceed federation swap fee ({}).",
+                    format_scruple_auto(required),
+                    format_scruple_auto(best.swap_fee_grains)
+                ),
+            }
+        } else if best.unspent_grains >= total_needed {
             RailReadiness::Ready {
                 balance: Some(AssetAmount::grains(best.unspent_grains)),
                 subtitle: format!(

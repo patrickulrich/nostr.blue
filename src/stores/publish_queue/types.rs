@@ -38,6 +38,7 @@ pub enum QueueEventType {
     Calendar,
     Shop,
     Cashu,
+    Bch,
     Community,
     Channel,
     Group,

@@ -347,6 +347,45 @@ pub async fn enqueue_builder_to_relays_and_outbox(
     Ok(event)
 }
 
+/// Enqueue a best-effort silent event (e.g., optional legacy interop receipt) to
+/// `extra_relays ∪ user_write_relays`. Permanent relay rejections abort quietly
+/// instead of pinning red failure indicators in the UI.
+#[cfg_attr(not(feature = "bch"), allow(dead_code))]
+pub async fn enqueue_best_effort_silent_to_relays_and_outbox(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> String {
+    let mut metadata = HashMap::new();
+    metadata.insert(processor::BEST_EFFORT_SILENT.to_string(), "1".to_string());
+    match merge_extra_relays_with_write_outbox(extra_relays).await {
+        Some(targets) => {
+            metadata.insert(processor::ALLOW_WRITE_FALLBACK.to_string(), "1".to_string());
+            enqueue(event, event_type, Some(targets), metadata).await
+        }
+        None => enqueue(event, event_type, None, metadata).await,
+    }
+}
+
+/// Sign `builder` (session-generation guarded) and enqueue as best-effort silent.
+#[cfg_attr(not(feature = "bch"), allow(dead_code))]
+pub async fn enqueue_builder_best_effort_silent_to_relays_and_outbox(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_best_effort_silent_to_relays_and_outbox(event.clone(), event_type, extra_relays).await;
+    Ok(event)
+}
+
 /// [`enqueue_builder`], with the queue entry's id too — for a caller that
 /// reports the entry.
 pub async fn enqueue_builder_tracked(
@@ -553,6 +592,14 @@ pub fn get_pending_count() -> usize {
         .read()
         .iter()
         .filter(|e| {
+            let silent = e
+                .metadata
+                .get(processor::BEST_EFFORT_SILENT)
+                .map(String::as_str)
+                == Some("1");
+            if silent {
+                return false;
+            }
             matches!(
                 e.status,
                 QueueEventStatus::Pending

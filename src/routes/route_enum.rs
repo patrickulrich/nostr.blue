@@ -515,6 +515,9 @@ mod route_def {
     #[cfg(feature = "scruple")]
     #[route("/scruplewallet?:tab")]
     ScrupleWallet { tab: Option<String> },
+    #[cfg(feature = "bch")]
+    #[route("/bchwallet?:tab")]
+    BchWallet { tab: Option<String> },
     #[route("/notes/new?:quote")]
     NoteNew { quote: Option<String> },
     #[route("/articles/new?:edit")]
@@ -860,6 +863,9 @@ pub enum Section {
     /// The Scruple dual-layer wallet (SIP-0002 eCash + L1 on-chain).
     #[cfg_attr(not(feature = "scruple"), allow(dead_code))]
     ScrupleWallet,
+    /// The Bitcoin Cash self-custodial L1 wallet.
+    #[cfg_attr(not(feature = "bch"), allow(dead_code))]
+    BchWallet,
     Lists,
     Blossom,
     Sites,
@@ -893,6 +899,7 @@ impl Section {
                 | Self::VideosLive
                 | Self::Wallet
                 | Self::ScrupleWallet
+                | Self::BchWallet
                 | Self::Music
                 | Self::Podcast
                 | Self::Radio
@@ -1049,6 +1056,8 @@ impl Route {
         Route::CashuWallet { .. } => Section::Wallet,
         #[cfg(feature = "scruple")]
         Route::ScrupleWallet { .. } => Section::ScrupleWallet,
+        #[cfg(feature = "bch")]
+        Route::BchWallet { .. } => Section::BchWallet,
         Route::Lists { .. }
         | Route::ListsQuietFollows { .. }
         | Route::ListDetail { .. } => Section::Lists,
@@ -1304,6 +1313,7 @@ impl Route {
             | Section::DMs
             | Section::Wallet
             | Section::ScrupleWallet
+            | Section::BchWallet
             | Section::Blossom => return None,
         };
         (root != *self).then_some(root)
@@ -1441,6 +1451,10 @@ impl Route {
         }
         #[cfg(feature = "scruple")]
         if matches!(self, Route::ScrupleWallet { .. }) {
+            return true;
+        }
+        #[cfg(feature = "bch")]
+        if matches!(self, Route::BchWallet { .. }) {
             return true;
         }
         #[cfg(feature = "scripture")]

@@ -17,6 +17,7 @@ pub mod event;
 pub mod fitness_insights;
 pub mod format;
 pub mod games;
+pub mod games_registry;
 pub mod hidden_words;
 pub mod ics_rrule;
 pub mod identicon;
@@ -57,8 +58,8 @@ pub mod zeroize_string;
 
 pub use nips::chess;
 pub use nips::{
-    nip06, nip101e, nip15, nip17_media, nip19, nip36, nip48, nip49, nip52, nip53, nip54,
-    nip57_private, nip66, nip73, nip99_commerce, scruple_tips, zap_poll,
+    bch_tips, bch_uri, nip06, nip101e, nip15, nip17_media, nip19, nip36, nip48, nip49, nip52,
+    nip53, nip54, nip57_private, nip66, nip73, nip99_commerce, scruple_tips, scruple_uri, zap_poll,
 };
 pub use nkbips::{nkbip03, nkbip04, nkbip06, nkbip08};
 pub use audio::{blip10, opml, pc20_favorites, podcast};

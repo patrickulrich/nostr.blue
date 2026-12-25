@@ -32,7 +32,26 @@ pub async fn acquire_operation(label: impl Into<String>) -> OperationGuard {
     OperationGuard { _guard: guard }
 }
 
+/// Non-blocking attempt to acquire exclusive access for background monitors.
+/// Returns `None` if a user-initiated or sibling wallet operation is already running.
+pub fn try_acquire_operation(label: impl Into<String>) -> Option<OperationGuard> {
+    let guard = WALLET_OP_LOCK.clone().try_lock_owned().ok()?;
+    SCRUPLE_WALLET
+        .resolve()
+        .active_operation()
+        .set(Some(label.into()));
+    Some(OperationGuard { _guard: guard })
+}
+
 /// Update the STARK proving progress indicator without losing the current operation label.
 pub fn set_proving_in_progress(active: bool) {
     SCRUPLE_WALLET.resolve().proving_in_progress().set(active);
+}
+
+/// Update the visible operation label while already holding an [`OperationGuard`].
+pub fn update_operation_label(label: impl Into<String>) {
+    SCRUPLE_WALLET
+        .resolve()
+        .active_operation()
+        .set(Some(label.into()));
 }

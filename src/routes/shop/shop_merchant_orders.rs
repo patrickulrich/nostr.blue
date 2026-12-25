@@ -6,10 +6,10 @@ use crate::components::{
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
 use crate::stores::shop_store::{send_seller_payment_request, update_order_status};
-#[cfg(feature = "scruple")]
+#[cfg(any(feature = "scruple", feature = "bch"))]
 use crate::stores::shop_store::send_seller_payment_options;
 use crate::utils::format::truncate_id;
-#[cfg(feature = "scruple")]
+#[cfg(any(feature = "scruple", feature = "bch"))]
 use crate::utils::nip99::OrderPaymentOption;
 use crate::utils::nip99::{OrderStatus, ShippingStatus, ShopOrder};
 use dioxus::prelude::*;
@@ -62,6 +62,10 @@ pub fn ShopMerchantOrders() -> Element {
     let mut scruple_verify_busy = use_signal(|| false);
     #[cfg(feature = "scruple")]
     let mut scruple_verify_status = use_signal(|| None::<Result<String, String>>);
+    #[cfg(feature = "bch")]
+    let mut bch_verify_busy = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let mut bch_verify_status = use_signal(|| None::<Result<String, String>>);
 
     let shown: Vec<ShopOrder> = shop_orders
         .orders
@@ -197,6 +201,8 @@ pub fn ShopMerchantOrders() -> Element {
                         selected_order.set(None);
                         #[cfg(feature = "scruple")]
                         scruple_verify_status.set(None);
+                        #[cfg(feature = "bch")]
+                        bch_verify_status.set(None);
                     };
                     rsx! {
                         OrderDetailsModal { order: order.clone(), on_close,
@@ -230,17 +236,21 @@ pub fn ShopMerchantOrders() -> Element {
                                     let oid_for_scruple_opts = order.order_id.clone();
                                     #[cfg(feature = "scruple")]
                                     let is_scruple_order = order.is_scruple();
+                                    #[cfg(feature = "bch")]
+                                    let oid_for_bch_opts = order.order_id.clone();
+                                    #[cfg(feature = "bch")]
+                                    let is_bch_order = order.is_bch();
                                     rsx! {
                                         div { class: "border-t border-border pt-4 space-y-2",
                                             h3 { class: "font-medium text-sm", "Send Payment Request (Kind 16)" }
                                             p { class: "text-xs text-muted-foreground",
-                                                "Paste a BOLT11 Lightning invoice, Cashu request, or Scruple L1 address (xsl1...) for this Pay-Later order."
+                                                "Paste a BOLT11 Lightning invoice, Cashu request, Bitcoin Cash CashAddr (bitcoincash:q...), or Scruple L1 address (xsl1...) for this Pay-Later order."
                                             }
                                             div { class: "flex gap-2",
                                                 input {
                                                     r#type: "text",
                                                     class: "flex-1 px-3 py-2 rounded-lg border border-border bg-background text-xs font-mono",
-                                                    placeholder: "lnbc1..., creq..., or xsl1p...",
+                                                    placeholder: "lnbc1..., creq..., bitcoincash:q..., or xsl1p...",
                                                     value: "{payment_req_input}",
                                                     oninput: move |e| payment_req_input.set(e.value()),
                                                 }
@@ -258,6 +268,8 @@ pub fn ShopMerchantOrders() -> Element {
                                                             "cashu"
                                                         } else if low.starts_with("xsl1") || low.starts_with("scruple:") {
                                                             "scruple"
+                                                        } else if nostrblue_protocol::bch_tips::normalize_cashaddr(&req).is_ok() {
+                                                            "bch"
                                                         } else {
                                                             "lightning"
                                                         };
@@ -335,6 +347,45 @@ pub fn ShopMerchantOrders() -> Element {
                                                     rsx! {}
                                                 }
                                             }
+                                            {
+                                                #[cfg(feature = "bch")]
+                                                {
+                                                    let bch_ready = crate::stores::bch::is_wallet_ready();
+                                                    if is_bch_order && bch_ready {
+                                                        rsx! {
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: *sending_payment_req.read(),
+                                                                class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let oid = oid_for_bch_opts.clone();
+                                                                    sending_payment_req.set(true);
+                                                                    spawn(async move {
+                                                                        if let Ok(fresh_addr) = crate::stores::bch::allocate_receive_address().await {
+                                                                            let opts = vec![OrderPaymentOption {
+                                                                                medium: "bch".to_string(),
+                                                                                reference: "onchain".to_string(),
+                                                                                detail: Some(fresh_addr),
+                                                                            }];
+                                                                            if send_seller_payment_options(&oid, opts).await.is_ok() {
+                                                                                reload_cb.call(());
+                                                                            }
+                                                                        }
+                                                                        sending_payment_req.set(false);
+                                                                    });
+                                                                },
+                                                                "Send My BCH Payment Address (Fresh HD Receive)"
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rsx! {}
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "bch"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -404,6 +455,15 @@ pub fn ShopMerchantOrders() -> Element {
                                                         if *scruple_verify_busy.read() { "Claiming..." } else { "Claim Scruple eCash Token" }
                                                     }
                                                 } else if is_l1_txid {
+                                                    div { class: "flex flex-wrap items-center gap-2",
+                                                        a {
+                                                            href: "{nostrblue_protocol::scruple_uri::explorer_tx_url(&proof)}",
+                                                            target: "_blank",
+                                                            rel: "noopener noreferrer",
+                                                            class: "text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
+                                                            "View on Scruple Explorer ↗"
+                                                        }
+                                                    }
                                                     if let Some(target_addr) = verify_l1_addr {
                                                         button {
                                                             r#type: "button",
@@ -415,12 +475,22 @@ pub fn ShopMerchantOrders() -> Element {
                                                                 scruple_verify_busy.set(true);
                                                                 scruple_verify_status.set(None);
                                                                 spawn(async move {
-                                                                    match crate::stores::scruple::verify_l1_payment(&txid, &addr, expected_grains).await {
-                                                                        Ok(Some((paid_grains, confirmed))) => {
-                                                                            let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(paid_grains);
-                                                                            let conf_txt = if confirmed { "confirmed on-chain" } else { "seen in mempool (unconfirmed)" };
+                                                                    match crate::stores::scruple::verify_l1_payment_detailed(&txid, &addr, expected_grains).await {
+                                                                        Ok(Some(v)) if v.double_spend_detected => {
+                                                                            scruple_verify_status.set(Some(Err(format!(
+                                                                                "DANGER — DOUBLE-SPEND DETECTED (DSProof) on 0-conf tx {}! DO NOT ship or approve this order.",
+                                                                                &v.txid[..v.txid.len().min(14)]
+                                                                            ))));
+                                                                        }
+                                                                        Ok(Some(v)) => {
+                                                                            let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains);
+                                                                            let conf_txt = if v.confirmed {
+                                                                                format!("confirmed ({} conf)", v.confirmations)
+                                                                            } else {
+                                                                                "0-conf mempool — wait for 1+ block before shipping high-value items".to_string()
+                                                                            };
                                                                             scruple_verify_status.set(Some(Ok(format!(
-                                                                                "Verified ℈ {amt} to your L1 address ({conf_txt})."
+                                                                                "Verified {amt} to your L1 address ({conf_txt})."
                                                                             ))));
                                                                         }
                                                                         Ok(None) => scruple_verify_status.set(Some(Err(
@@ -448,6 +518,118 @@ pub fn ShopMerchantOrders() -> Element {
                                             }
                                         }
                                         #[cfg(not(feature = "scruple"))]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
+                                    {
+                                        #[cfg(feature = "bch")]
+                                        {
+                                            let is_bch_txid = order.is_bch()
+                                                && proof.len() == 64
+                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
+                                            let proof_for_bch_verify = proof.clone();
+                                            let expected_bch_sats = order.amount_bch_sats.unwrap_or(0);
+                                            let verify_bch_addrs: Vec<String> = {
+                                                use crate::stores::bch::{BchWalletStoreStoreExt, BCH_WALLET};
+                                                let mut addrs = Vec::new();
+                                                if let Some(opt_addr) = order.bch_onchain_option() {
+                                                    addrs.push(opt_addr);
+                                                }
+                                                if addrs.is_empty() {
+                                                    let store = BCH_WALLET.resolve();
+                                                    if let Some(pub_addr) = store.published_tip_address().read().clone() {
+                                                        addrs.push(pub_addr);
+                                                    }
+                                                    if let Some(cur_addr) = store.current_receive_address().read().clone()
+                                                        && !addrs.contains(&cur_addr)
+                                                    {
+                                                        addrs.push(cur_addr);
+                                                    }
+                                                }
+                                                addrs
+                                            };
+                                            rsx! {
+                                                if is_bch_txid {
+                                                    div { class: "flex flex-wrap items-center gap-2",
+                                                        a {
+                                                            href: "{nostrblue_protocol::bch_uri::explorer_tx_url(proof)}",
+                                                            target: "_blank",
+                                                            rel: "noopener noreferrer",
+                                                            class: "text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline",
+                                                            "View on BCH Block Explorer ↗"
+                                                        }
+                                                    }
+                                                    if !verify_bch_addrs.is_empty() {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *bch_verify_busy.read(),
+                                                            class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let txid = proof_for_bch_verify.clone();
+                                                                let addrs = verify_bch_addrs.clone();
+                                                                bch_verify_busy.set(true);
+                                                                bch_verify_status.set(None);
+                                                                spawn(async move {
+                                                                    match crate::stores::bch::verify_bch_payment(
+                                                                        &txid,
+                                                                        &addrs,
+                                                                        expected_bch_sats,
+                                                                        true,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(v) if v.double_spend_detected => {
+                                                                            bch_verify_status.set(Some(Err(format!(
+                                                                                "DANGER — DOUBLE-SPEND DETECTED (DSProof) on 0-conf tx {}! DO NOT ship or approve this order.",
+                                                                                &v.txid[..v.txid.len().min(14)]
+                                                                            ))));
+                                                                        }
+                                                                        Ok(v) if v.paid_sats < expected_bch_sats => {
+                                                                            bch_verify_status.set(Some(Err(format!(
+                                                                                "UNDERPAID — Received {} but expected {} (shortfall of {} sats).",
+                                                                                nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats),
+                                                                                nostrblue_protocol::bch_tips::format_bch_auto(expected_bch_sats),
+                                                                                expected_bch_sats.saturating_sub(v.paid_sats),
+                                                                            ))));
+                                                                        }
+                                                                        Ok(v) => {
+                                                                            let amt = nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats);
+                                                                            let conf_txt = if v.confirmed {
+                                                                                if v.spv_merkle_verified {
+                                                                                    format!("{} confirmations (SPV Merkle verified)", v.confirmations)
+                                                                                } else {
+                                                                                    format!("{} confirmations", v.confirmations)
+                                                                                }
+                                                                            } else {
+                                                                                "0-conf mempool (no DSProof) — wait for 1+ block before shipping high-value items".to_string()
+                                                                            };
+                                                                            bch_verify_status.set(Some(Ok(format!(
+                                                                                "Verified {amt} to your BCH address ({conf_txt})."
+                                                                            ))));
+                                                                        }
+                                                                        Err(e) => bch_verify_status.set(Some(Err(e))),
+                                                                    }
+                                                                    bch_verify_busy.set(false);
+                                                                });
+                                                            },
+                                                            if *bch_verify_busy.read() { "Verifying on Fulcrum..." } else { "Verify BCH Payment on Fulcrum" }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref res) = *bch_verify_status.read() {
+                                                    match res {
+                                                        Ok(msg) => rsx! {
+                                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 p-2 rounded-lg", "{msg}" }
+                                                        },
+                                                        Err(err) => rsx! {
+                                                            p { class: "text-xs font-semibold text-destructive bg-destructive/10 border border-destructive/30 p-2.5 rounded-lg", "{err}" }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(feature = "bch"))]
                                         {
                                             rsx! {}
                                         }

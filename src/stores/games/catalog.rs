@@ -1,18 +1,26 @@
-//! NIP-89 `kind 31990` Game Directory & `kind 31989` Endorsements store.
+//! Unified Nostr Games Directory & Endorsements store.
 //!
-//! Queries both the local DB, `wss://relay.gamestr.io` (`GOSSIP`-only), user pool
-//! relays, AND discovered NIP-5D game napplets so playable in-app napplets surface
-//! automatically alongside NIP-89 web games.
+//! Combines all three Nostr game discovery sources cleanly:
+//! 1. **Gamestr live score discovery (`kind 30762` + `kind 5555`)** enriched with the
+//!    curated Gamestr metadata registry (staged: `wss://relay.gamestr.io` Stage 1 →
+//!    score mirrors + user pool Stage 2), plus automatic fallback listings for newly
+//!    discovered unknown games.
+//! 2. **NIP-89 `kind 31990`** game listings (tag-filtered so non-game handlers never
+//!    saturate the limit) & `kind 31989` endorsements.
+//! 3. **NIP-5D / NIP-5A playable in-app game napplets** (`kind 15129`/`35129`).
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Filter, Kind, RelayUrl, Tag};
+use nostr_sdk::prelude::{Event, EventBuilder, Filter, Kind, RelayUrl, SingleLetterTag, Tag};
 use nostrblue_protocol::games::{
-    parse_game_endorsement, parse_game_listing, GameListing, KIND_GAME_LISTING,
-    KIND_GAME_RECOMMENDATION,
+    build_games_from_scores, parse_game_endorsement, parse_game_listing, parse_game_score,
+    GameListing, GameScore, KIND_GAMESTR_SCORE, KIND_GAME_LISTING, KIND_GAME_RECOMMENDATION,
+    KIND_NIP133_SCORE,
 };
 
+use super::leaderboards::{build_global_score_filters, store_scores};
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::enqueue_builder;
 use crate::stores::publish_queue::types::QueueEventType;
@@ -22,7 +30,7 @@ use crate::stores::{nostr_client, nsite, relay};
 pub static GAME_LISTINGS: GlobalEntityStore<String, GameListing> =
     Global::new(|| EntityMap::new(512));
 
-/// Ordered list of canonical game coordinates (sorted by endorsements + recency).
+/// Ordered list of canonical game coordinates.
 pub static GAMES_ORDER: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 
 /// Loading indicator for `/games` catalog discovery.
@@ -57,9 +65,97 @@ pub fn list_all_game_listings() -> Vec<GameListing> {
         .collect()
 }
 
-/// Fetch `kind 31990` game listings, `kind 31989` endorsements, and playable
-/// NIP-5D game napplets across local DB, `wss://relay.gamestr.io`, and user relays.
-pub async fn fetch_games_catalog() -> Result<Vec<GameListing>, String> {
+fn publish_directory_snapshot(
+    scores: &[GameScore],
+    extra_listings: &HashMap<String, GameListing>,
+    endorsements: &HashMap<String, HashSet<String>>,
+) -> Vec<GameListing> {
+    let extra_vec: Vec<GameListing> = extra_listings.values().cloned().collect();
+    let mut list = build_games_from_scores(scores, &extra_vec);
+
+    // Preserve endorsement boost alongside live score activity.
+    if !endorsements.is_empty() {
+        let end_store = ENDORSEMENTS_BY_GAME.resolve();
+        for (coord, pks) in endorsements {
+            end_store.insert_entry(coord.clone(), pks.iter().cloned().collect());
+        }
+        list.sort_by(|a, b| {
+            let ea = endorsements.get(&a.coordinate).map(HashSet::len).unwrap_or(0);
+            let eb = endorsements.get(&b.coordinate).map(HashSet::len).unwrap_or(0);
+            b.featured
+                .cmp(&a.featured)
+                .then_with(|| (b.score_count > 0).cmp(&(a.score_count > 0)))
+                .then_with(|| b.latest_score_at.cmp(&a.latest_score_at))
+                .then_with(|| b.score_count.cmp(&a.score_count))
+                .then_with(|| eb.cmp(&ea))
+                .then_with(|| b.nsite_address.is_some().cmp(&a.nsite_address.is_some()))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+    }
+
+    let order: Vec<String> = list.iter().map(|g| g.coordinate.clone()).collect();
+    {
+        let store = GAME_LISTINGS.resolve();
+        for g in &list {
+            store.insert_entry(g.coordinate.clone(), g.clone());
+        }
+    }
+    *GAMES_ORDER.write() = order;
+    list
+}
+
+fn build_tagged_nip89_game_filters() -> Vec<Filter> {
+    vec![
+        Filter::new()
+            .kind(Kind::Custom(KIND_GAME_LISTING))
+            .custom_tags(
+                SingleLetterTag::from_char('t').expect("valid tag"),
+                vec![
+                    "game".to_string(),
+                    "games".to_string(),
+                    "gaming".to_string(),
+                    "gamestr".to_string(),
+                    "arcade".to_string(),
+                ],
+            )
+            .limit(100),
+        Filter::new()
+            .kind(Kind::Custom(KIND_GAME_LISTING))
+            .custom_tags(
+                SingleLetterTag::from_char('k').expect("valid tag"),
+                vec![
+                    KIND_GAMESTR_SCORE.to_string(),
+                    KIND_NIP133_SCORE.to_string(),
+                ],
+            )
+            .limit(100),
+    ]
+}
+
+fn parse_and_dedup_scores(
+    raw_events: impl IntoIterator<Item = Event>,
+    seen_ids: &mut HashSet<nostr::event::EventId>,
+    extra_listings: &HashMap<String, GameListing>,
+) -> Vec<GameScore> {
+    let listings_slice: Vec<GameListing> = extra_listings.values().cloned().collect();
+    let mut parsed = Vec::new();
+    for ev in raw_events {
+        if seen_ids.insert(ev.id)
+            && let Some(score) = parse_game_score(&ev, &listings_slice)
+        {
+            parsed.push(score);
+        }
+    }
+    parsed
+}
+
+/// Unified staged `/games` hub loader:
+/// - **Phase 0**: instant paint from curated Gamestr registry + local SDK DB + cached NIP-5D napplets.
+/// - **Stage 1**: single unified `kind 30762` + `kind 5555` score query to `wss://relay.gamestr.io`
+///   (`FetchProfile::Std`, 10s deadline) → updates Arcade grid, ScoreTicker, and Leaderboards immediately.
+/// - **Stage 2**: parallel fan-out to Gamestr score mirrors + user pool (`30762`/`5555`/`33334`),
+///   tag-filtered NIP-89 `31990` listings + `31989` endorsements, and NIP-5D `discover_sites(40)`.
+pub async fn fetch_games_hub_feed() -> Result<Vec<GameListing>, String> {
     *GAMES_LOADING.write() = true;
 
     let Some(client) = nostr_client::get_client() else {
@@ -67,30 +163,28 @@ pub async fn fetch_games_catalog() -> Result<Vec<GameListing>, String> {
         return Err("Nostr client not initialized".to_string());
     };
 
-    let mut gamestr_relays = Vec::new();
-    if let Some(url) = relay::specialty::ensure_games_relay_connected(&client).await {
-        gamestr_relays.push(url);
-    }
-
-    let listings_filter = Filter::new()
-        .kind(Kind::Custom(KIND_GAME_LISTING))
-        .limit(150);
+    let score_filters = build_global_score_filters(1000, 500);
+    let nip89_filters = build_tagged_nip89_game_filters();
     let endorsements_filter = Filter::new()
         .kind(Kind::Custom(KIND_GAME_RECOMMENDATION))
         .limit(200);
 
-    let mut merged: HashMap<String, GameListing> = HashMap::new();
+    let mut extra_listings: HashMap<String, GameListing> = HashMap::new();
     let mut endorsements: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut seen_score_ids: HashSet<nostr::event::EventId> = HashSet::new();
+    let mut all_scores: Vec<GameScore> = Vec::new();
 
-    // 1. Local DB warm hit
-    if let Ok(db_evs) = client.database().query(listings_filter.clone()).await {
-        for ev in db_evs {
-            if let Some(g) = parse_game_listing(&ev)
-                && merged
-                    .get(&g.coordinate)
-                    .is_none_or(|prev| g.created_at > prev.created_at)
-            {
-                merged.insert(g.coordinate.clone(), g);
+    // ── Phase 0: Instant paint from curated registry + local DB + cached NIP-5D napplets ──
+    for f in &nip89_filters {
+        if let Ok(db_evs) = client.database().query(f.clone()).await {
+            for ev in db_evs {
+                if let Some(g) = parse_game_listing(&ev)
+                    && extra_listings
+                        .get(&g.coordinate)
+                        .is_none_or(|prev| g.created_at > prev.created_at)
+                {
+                    extra_listings.insert(g.coordinate.clone(), g);
+                }
             }
         }
     }
@@ -101,109 +195,154 @@ pub async fn fetch_games_catalog() -> Result<Vec<GameListing>, String> {
             }
         }
     }
+    for manifest in nsite::DISCOVERED_SITES.peek().clone() {
+        if let Some(listing) = GameListing::from_game_nsite(&manifest) {
+            extra_listings
+                .entry(listing.coordinate.clone())
+                .or_insert(listing);
+        }
+    }
+    let mut db_score_events = Vec::new();
+    for f in &score_filters {
+        if let Ok(evs) = client.database().query(f.clone()).await {
+            db_score_events.extend(evs);
+        }
+    }
+    let db_parsed_scores =
+        parse_and_dedup_scores(db_score_events, &mut seen_score_ids, &extra_listings);
+    if !db_parsed_scores.is_empty() {
+        store_scores(db_parsed_scores.clone());
+        all_scores.extend(db_parsed_scores);
+    }
+    // Paint Phase 0 immediately so `/games` is never blank while relays respond.
+    publish_directory_snapshot(&all_scores, &extra_listings, &endorsements);
 
-    // 2. Network fetch (Gamestr GOSSIP relay + general pool)
-    let mut fetched_listings = nostr_client::fetch(
-        listings_filter.clone(),
-        nostr_client::FetchProfile::Discovery,
-    )
-    .await
-    .unwrap_or_default();
-    if let Some(url) = gamestr_relays.first().and_then(|u| RelayUrl::parse(u).ok())
-        && let Ok(extra) = nostr_client::fetch_with_client(
+    // ── Stage 1: Primary Gamestr relay (single unified score REQ, 10s deadline) ──
+    if let Some(gamestr_url) = relay::specialty::ensure_games_relay_connected(&client)
+        .await
+        .and_then(|u| RelayUrl::parse(&u).ok())
+        && let Ok(stage1_evs) = nostr_client::fetch_with_client(
             &client,
-            nostr_client::FetchTarget::Targeted(vec![(url, vec![listings_filter])]),
-            nostr_client::FetchProfile::Fast,
+            nostr_client::FetchTarget::Targeted(vec![(gamestr_url, score_filters.clone())]),
+            nostr_client::FetchProfile::Std,
         )
         .await
     {
-        fetched_listings.extend(extra);
-    }
-
-    for ev in fetched_listings {
-        if let Some(g) = parse_game_listing(&ev)
-            && merged
-                .get(&g.coordinate)
-                .is_none_or(|prev| g.created_at > prev.created_at)
-        {
-            merged.insert(g.coordinate.clone(), g);
+        let stage1_scores =
+            parse_and_dedup_scores(stage1_evs, &mut seen_score_ids, &extra_listings);
+        if !stage1_scores.is_empty() {
+            store_scores(stage1_scores.clone());
+            all_scores.extend(stage1_scores);
+            publish_directory_snapshot(&all_scores, &extra_listings, &endorsements);
         }
     }
 
-    let mut fetched_endorsements = nostr_client::fetch(
-        endorsements_filter.clone(),
-        nostr_client::FetchProfile::Fast,
-    )
-    .await
-    .unwrap_or_default();
-    if let Some(url) = gamestr_relays.first().and_then(|u| RelayUrl::parse(u).ok())
-        && let Ok(extra) = nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Targeted(vec![(url, vec![endorsements_filter])]),
-            nostr_client::FetchProfile::Fast,
-        )
-        .await
-    {
-        fetched_endorsements.extend(extra);
+    // ── Stage 2: Score mirrors + user pool + tag-filtered NIP-89 + NIP-5D napplets in parallel ──
+    if *nostr_client::HAS_SIGNER.peek() {
+        relay::wait_for_user_relays(Duration::from_secs(3), "games::fetch_games_hub_feed").await;
     }
 
-    for ev in fetched_endorsements {
+    let mirror_scores_fut = async {
+        let mirrors = relay::specialty::ensure_games_score_mirrors_connected(
+            &client,
+            Duration::from_secs(3),
+        )
+        .await;
+        if mirrors.is_empty() {
+            return Vec::new();
+        }
+        let mirror_filters = build_global_score_filters(500, 300);
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = mirrors
+            .into_iter()
+            .map(|url| (url, mirror_filters.clone()))
+            .collect();
+        nostr_client::fetch_with_client(
+            &client,
+            nostr_client::FetchTarget::Targeted(targets),
+            nostr_client::FetchProfile::Ui,
+        )
+        .await
+        .unwrap_or_default()
+    };
+
+    let pool_scores_fut = async {
+        let pool_filters = build_global_score_filters(300, 200);
+        nostr_client::fetch_with_client(
+            &client,
+            nostr_client::FetchTarget::Auto(pool_filters),
+            nostr_client::FetchProfile::Ui,
+        )
+        .await
+        .unwrap_or_default()
+    };
+
+    let nip89_fut = async {
+        nostr_client::fetch_with_client(
+            &client,
+            nostr_client::FetchTarget::Auto(nip89_filters.clone()),
+            nostr_client::FetchProfile::Discovery,
+        )
+        .await
+        .unwrap_or_default()
+    };
+
+    let endorsements_fut = async {
+        nostr_client::fetch(endorsements_filter.clone(), nostr_client::FetchProfile::Fast)
+            .await
+            .unwrap_or_default()
+    };
+
+    let nsite_fut = async { nsite::discover_sites(40).await.unwrap_or_default() };
+
+    let (mirror_evs, pool_evs, nip89_evs, end_evs, sites) = futures::future::join5(
+        mirror_scores_fut,
+        pool_scores_fut,
+        nip89_fut,
+        endorsements_fut,
+        nsite_fut,
+    )
+    .await;
+
+    for ev in nip89_evs {
+        if let Some(g) = parse_game_listing(&ev)
+            && extra_listings
+                .get(&g.coordinate)
+                .is_none_or(|prev| g.created_at > prev.created_at)
+        {
+            extra_listings.insert(g.coordinate.clone(), g);
+        }
+    }
+    for ev in end_evs {
         if let Some((coord, pk)) = parse_game_endorsement(&ev) {
             endorsements.entry(coord).or_default().insert(pk);
         }
     }
-
-    // 3. Merge playable NIP-5D / NIP-5A game napplets discovered via Pillar 2
-    let existing_nsites: HashSet<String> = merged
-        .values()
-        .filter_map(|g| g.nsite_address.clone())
-        .collect();
-    let sites_snap = nsite::DISCOVERED_SITES.peek().clone();
-    let sites = if sites_snap.is_empty() {
-        nsite::discover_sites(40).await.unwrap_or_default()
-    } else {
-        sites_snap
-    };
     for manifest in sites {
-        if let Some(listing) = GameListing::from_game_nsite(&manifest)
-            && !listing
-                .nsite_address
-                .as_ref()
-                .is_some_and(|addr| existing_nsites.contains(addr))
-        {
-            merged
+        if let Some(listing) = GameListing::from_game_nsite(&manifest) {
+            extra_listings
                 .entry(listing.coordinate.clone())
                 .or_insert(listing);
         }
     }
 
-    // Write endorsements into GlobalEntityStore
-    {
-        let end_store = ENDORSEMENTS_BY_GAME.resolve();
-        for (coord, pks) in &endorsements {
-            end_store.insert_entry(coord.clone(), pks.iter().cloned().collect());
-        }
+    let stage2_scores = parse_and_dedup_scores(
+        mirror_evs.into_iter().chain(pool_evs),
+        &mut seen_score_ids,
+        &extra_listings,
+    );
+    if !stage2_scores.is_empty() {
+        store_scores(stage2_scores.clone());
+        all_scores.extend(stage2_scores);
     }
 
-    let mut list: Vec<GameListing> = merged.into_values().collect();
-    list.sort_by(|a, b| {
-        let ea = endorsements.get(&a.coordinate).map(HashSet::len).unwrap_or(0);
-        let eb = endorsements.get(&b.coordinate).map(HashSet::len).unwrap_or(0);
-        eb.cmp(&ea)
-            .then_with(|| b.nsite_address.is_some().cmp(&a.nsite_address.is_some()))
-            .then_with(|| b.created_at.cmp(&a.created_at))
-    });
-
-    let order: Vec<String> = list.iter().map(|g| g.coordinate.clone()).collect();
-    {
-        let store = GAME_LISTINGS.resolve();
-        for g in &list {
-            store.insert_entry(g.coordinate.clone(), g.clone());
-        }
-    }
-    *GAMES_ORDER.write() = order;
+    let final_list = publish_directory_snapshot(&all_scores, &extra_listings, &endorsements);
     *GAMES_LOADING.write() = false;
-    Ok(list)
+    Ok(final_list)
+}
+
+/// Backward-compatible alias calling [`fetch_games_hub_feed`].
+pub async fn fetch_games_catalog() -> Result<Vec<GameListing>, String> {
+    fetch_games_hub_feed().await
 }
 
 /// Publish a NIP-89 `kind 31989` endorsement for a game listing.

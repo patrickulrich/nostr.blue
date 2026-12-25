@@ -224,3 +224,33 @@ fn d_tag_constants_are_stable() {
     );
     assert_eq!(MAX_RECENT_TRADES, 50);
 }
+
+#[test]
+fn user_prefs_blob_migrates_legacy_wallet_ids_to_cashu_on_roundtrip() {
+    let legacy_json = r#"{
+        "version": 1,
+        "sidebar": {
+            "items_order": ["home", "wallet", "explore"],
+            "items_per_page": 8,
+            "version": 2
+        },
+        "fast_pass": {
+            "items": ["photos", "wallet", "music"],
+            "max_slots": 8
+        }
+    }"#;
+    let mut blob: UserPrefsBlob =
+        serde_json::from_str(legacy_json).expect("legacy UserPrefsBlob deserializes");
+    assert_eq!(
+        blob.sidebar.items_order[1],
+        crate::stores::ui::sidebar_store::SidebarItem::Cashu
+    );
+    blob.sidebar = blob.sidebar.migrate_to_latest();
+    blob.fast_pass = blob.fast_pass.migrate_legacy_ids();
+
+    assert_eq!(blob.sidebar.version, crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION);
+    assert_eq!(blob.fast_pass.items, vec!["photos", "cashu", "music"]);
+    let reserialized = serde_json::to_string(&blob).expect("serialize migrated blob");
+    assert!(!reserialized.contains("\"wallet\""));
+    assert!(reserialized.contains("\"cashu\""));
+}

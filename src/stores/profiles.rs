@@ -36,6 +36,8 @@ pub struct Profile {
     pub nip05: Option<String>,
     pub lud16: Option<String>,
     pub lud06: Option<String>,
+    /// Optional Bitcoin Cash CashAddr from custom `kind:0` `bch_address` (bare or prefixed).
+    pub bch_address: Option<String>,
     pub website: Option<String>,
     /// Whether this account is a bot (NIP-24)
     pub bot: Option<bool>,
@@ -69,6 +71,7 @@ impl PartialEq for Profile {
             && self.nip05 == other.nip05
             && self.lud16 == other.lud16
             && self.lud06 == other.lud06
+            && self.bch_address == other.bch_address
             && self.website == other.website
             && self.bot == other.bot
             && self.birthday == other.birthday
@@ -528,6 +531,15 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
     if let Some(lud06) = &profile.lud06 {
         metadata = metadata.lud06(lud06);
     }
+    if let Some(bch_addr) = &profile.bch_address
+        && !bch_addr.trim().is_empty()
+    {
+        let bare = nostrblue_protocol::bch_tips::strip_cashaddr_prefix(bch_addr)
+            .unwrap_or_else(|_| bch_addr.trim().to_string());
+        metadata
+            .custom
+            .insert("bch_address".to_string(), serde_json::Value::String(bare));
+    }
     metadata
 }
 
@@ -709,6 +721,7 @@ fn empty_profile(pubkey: &str) -> Profile {
         nip05: None,
         lud16: None,
         lud06: None,
+        bch_address: None,
         website: None,
         bot: None,
         birthday: None,
@@ -838,6 +851,7 @@ pub fn parse_profile_event(event: &Event) -> Result<Profile, String> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from),
+        bch_address: nostrblue_protocol::bch_tips::parse_kind0_bch_address(content),
         website: metadata
             .get("website")
             .and_then(|v| v.as_str())
@@ -1229,6 +1243,10 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned(),
+        bch_address: ["bch_address", "bch", "bitcoincash"]
+            .iter()
+            .find_map(|k| metadata.custom.get(*k).and_then(|v| v.as_str()))
+            .and_then(|raw| nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok()),
         website: metadata
             .website
             .as_ref()

@@ -90,10 +90,9 @@ pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
 pub const MAX_RECENT_TRADES: usize = 50;
 
 /// Sidebar schema version written into new blobs. Matches
-/// `SidebarPreferencesData::default()` / `migrate_to_v2` (the v2 format
-/// lists every sidebar item); the snapshot previously copied the unrelated
-/// app-settings version here.
-pub const SIDEBAR_SCHEMA_VERSION: u32 = 2;
+/// `SidebarPreferencesData::default()` / `migrate_to_latest` (v3 migrates
+/// legacy `"wallet"` wire IDs to `"cashu"`).
+pub const SIDEBAR_SCHEMA_VERSION: u32 = 3;
 
 /// localStorage key prefix (namespaced with pubkey at runtime).
 pub const PREFS_CACHE_PREFIX: &str = "nostr.blue/prefs/";

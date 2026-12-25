@@ -1,7 +1,7 @@
 use crate::components::SensitiveGuard;
 use crate::components::UserAvatar;
 use crate::components::icons::{
-    AlertTriangleIcon, BlueskyIcon, BookmarkIcon, ExternalLinkIcon, GlobeIcon, LockIcon,
+    AlertTriangleIcon, BchIcon, BlueskyIcon, BookmarkIcon, ExternalLinkIcon, GlobeIcon, LockIcon,
     MastodonIcon, MessageCircleIcon, Repeat2Icon, RssIcon, ScrupleIcon, ZapIcon,
 };
 use crate::components::{
@@ -42,6 +42,7 @@ pub(crate) enum NoteModal {
     None,
     Reply,
     Zap,
+    ZapBch,
     UndoRepostConfirm,
 }
 
@@ -301,6 +302,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
     let mut zap_amount_sats = use_signal(|| 0u64);
     let mut scruple_tip_grains = use_signal(|| 0u64);
     let mut is_scruple_tipped = use_signal(|| false);
+    let mut bch_tip_sats = use_signal(|| 0u64);
+    let mut is_bch_tipped = use_signal(|| false);
     let reaction = use_reaction_with_batch(
         event_id_like.clone(),
         author_pubkey_like.clone(),
@@ -416,6 +419,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                     repost_count.set(counts.reposts);
                     zap_amount_sats.set(counts.zap_amount_sats);
                     scruple_tip_grains.set(counts.scruple_tip_grains);
+                    bch_tip_sats.set(counts.bch_tip_sats);
                 } else {
                     // Monotonic until the first paint: every count source
                     // is an under-count of relay reality, so a later
@@ -434,6 +438,9 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                     if counts.scruple_tip_grains > *scruple_tip_grains.peek() {
                         scruple_tip_grains.set(counts.scruple_tip_grains);
                     }
+                    if counts.bch_tip_sats > *bch_tip_sats.peek() {
+                        bch_tip_sats.set(counts.bch_tip_sats);
+                    }
                     counts_painted.set(true);
                 }
                 // User-state prefers an explicit `Some` (including
@@ -450,6 +457,9 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                 }
                 if let Some(v) = counts.user_scruple_tipped {
                     is_scruple_tipped.set(v);
+                }
+                if let Some(v) = counts.user_bch_tipped {
+                    is_bch_tipped.set(v);
                 }
             }
         },
@@ -492,10 +502,12 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                 repost_count,
                 zap_amount_sats,
                 scruple_tip_grains,
+                bch_tip_sats,
                 is_reposted,
                 user_repost_id,
                 is_zapped,
                 is_scruple_tipped,
+                is_bch_tipped,
                 is_liked: reaction.is_liked,
                 like_count: reaction.like_count,
                 user_reaction: reaction.user_reaction,
@@ -881,10 +893,12 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             repost_count,
                             zap_amount_sats,
                             scruple_tip_grains,
+                            bch_tip_sats,
                             is_reposted,
                             user_repost_id,
                             is_zapped,
                             is_scruple_tipped,
+                            is_bch_tipped,
                             is_reposting,
                             is_bookmarking,
                             author_metadata,
@@ -918,10 +932,12 @@ struct LocalCounts {
     reposts: usize,
     zap_amount_sats: u64,
     scruple_tip_grains: u64,
+    bch_tip_sats: u64,
     is_reposted: bool,
     user_repost_id: Option<String>,
     is_zapped: bool,
     is_scruple_tipped: bool,
+    is_bch_tipped: bool,
 }
 
 /// One equality-guarded write planned for the card's local signals.
@@ -931,10 +947,12 @@ enum CountWrite {
     Repost(usize),
     Zap(u64),
     ScrupleTip(u64),
+    BchTip(u64),
     Reposted(bool),
     RepostId(Option<String>),
     Zapped(bool),
     ScrupleTipped(bool),
+    BchTipped(bool),
 }
 
 /// Diff the fetched row — or the zero-fallback when neither the counts map
@@ -968,6 +986,9 @@ fn plan_count_writes(
             if current.scruple_tip_grains != c.scruple_tip_grains {
                 writes.push(CountWrite::ScrupleTip(c.scruple_tip_grains));
             }
+            if current.bch_tip_sats != c.bch_tip_sats {
+                writes.push(CountWrite::BchTip(c.bch_tip_sats));
+            }
             // User-state flags (`user_reposted`, `user_repost_id`, `user_zapped`)
             // are only written when the incoming row explicitly checked them
             // (`Some(...)`). A `None` (unchecked batch/local count) must NOT
@@ -993,6 +1014,11 @@ fn plan_count_writes(
             {
                 writes.push(CountWrite::ScrupleTipped(tipped));
             }
+            if let Some(tipped) = c.user_bch_tipped
+                && current.is_bch_tipped != tipped
+            {
+                writes.push(CountWrite::BchTipped(tipped));
+            }
         }
         None => {
             if current.replies != 0 {
@@ -1004,11 +1030,17 @@ fn plan_count_writes(
             if current.scruple_tip_grains != 0 {
                 writes.push(CountWrite::ScrupleTip(0));
             }
+            if current.bch_tip_sats != 0 {
+                writes.push(CountWrite::BchTip(0));
+            }
             if current.is_zapped {
                 writes.push(CountWrite::Zapped(false));
             }
             if current.is_scruple_tipped {
                 writes.push(CountWrite::ScrupleTipped(false));
+            }
+            if current.is_bch_tipped {
+                writes.push(CountWrite::BchTipped(false));
             }
             if current.user_repost_id.is_none() {
                 if current.reposts != 0 {
@@ -1036,10 +1068,12 @@ fn NoteGlobalCountsSync(
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
     scruple_tip_grains: Signal<u64>,
+    bch_tip_sats: Signal<u64>,
     is_reposted: Signal<bool>,
     user_repost_id: Signal<Option<String>>,
     is_zapped: Signal<bool>,
     is_scruple_tipped: Signal<bool>,
+    is_bch_tipped: Signal<bool>,
     is_liked: Signal<bool>,
     like_count: Signal<usize>,
     user_reaction: Signal<Option<ReactionEmoji>>,
@@ -1048,10 +1082,12 @@ fn NoteGlobalCountsSync(
     let mut repost_count = repost_count;
     let mut zap_amount_sats = zap_amount_sats;
     let mut scruple_tip_grains = scruple_tip_grains;
+    let mut bch_tip_sats = bch_tip_sats;
     let mut is_reposted = is_reposted;
     let mut user_repost_id = user_repost_id;
     let mut is_zapped = is_zapped;
     let mut is_scruple_tipped = is_scruple_tipped;
+    let mut is_bch_tipped = is_bch_tipped;
     let mut is_liked = is_liked;
     let mut like_count = like_count;
     let mut user_reaction = user_reaction;
@@ -1064,10 +1100,12 @@ fn NoteGlobalCountsSync(
             reposts: *repost_count.peek(),
             zap_amount_sats: *zap_amount_sats.peek(),
             scruple_tip_grains: *scruple_tip_grains.peek(),
+            bch_tip_sats: *bch_tip_sats.peek(),
             is_reposted: *is_reposted.peek(),
             user_repost_id: user_repost_id.peek().clone(),
             is_zapped: *is_zapped.peek(),
             is_scruple_tipped: *is_scruple_tipped.peek(),
+            is_bch_tipped: *is_bch_tipped.peek(),
         };
         for write in plan_count_writes(&current, fetched.as_ref()) {
             match write {
@@ -1075,10 +1113,12 @@ fn NoteGlobalCountsSync(
                 CountWrite::Repost(v) => repost_count.set(v),
                 CountWrite::Zap(v) => zap_amount_sats.set(v),
                 CountWrite::ScrupleTip(v) => scruple_tip_grains.set(v),
+                CountWrite::BchTip(v) => bch_tip_sats.set(v),
                 CountWrite::Reposted(v) => is_reposted.set(v),
                 CountWrite::RepostId(v) => user_repost_id.set(v),
                 CountWrite::Zapped(v) => is_zapped.set(v),
                 CountWrite::ScrupleTipped(v) => is_scruple_tipped.set(v),
+                CountWrite::BchTipped(v) => is_bch_tipped.set(v),
             }
         }
         if let Some(c) = &fetched {
@@ -1264,7 +1304,8 @@ fn NoteModals(
                 },
             }
         },
-        NoteModal::Zap => {
+        NoteModal::Zap | NoteModal::ZapBch => {
+            let open_bch = *active_modal.read() == NoteModal::ZapBch;
             let meta = author_metadata.read();
             let zap_display_name = meta
                 .as_ref()
@@ -1280,6 +1321,8 @@ fn NoteModals(
                     lud16,
                     lud06,
                     event_id: Some(event_id.clone()),
+                    target_kind: Some(event.kind.as_u16()),
+                    initial_asset: open_bch.then_some(crate::services::payments::asset::PaymentAsset::BchSats),
                     zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
                     zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                     zapraiser_raised_sats: *zap_amount_sats.read(),
@@ -1538,10 +1581,12 @@ fn NoteActionBar(
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
     scruple_tip_grains: Signal<u64>,
+    bch_tip_sats: Signal<u64>,
     is_reposted: Signal<bool>,
     user_repost_id: Signal<Option<String>>,
     is_zapped: Signal<bool>,
     is_scruple_tipped: Signal<bool>,
+    is_bch_tipped: Signal<bool>,
     is_reposting: Signal<bool>,
     is_bookmarking: Signal<bool>,
     author_metadata: Signal<Option<nostr::nips::nip01::Metadata>>,
@@ -1778,6 +1823,37 @@ fn NoteActionBar(
                             ScrupleIcon { class: "h-4 w-4".to_string() }
                             span { class: "text-xs font-mono",
                                 "{nostrblue_protocol::scruple_tips::format_scruple_auto(scruple_grains)}"
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
+            {
+                #[cfg(feature = "bch")]
+                let bch_sats = *bch_tip_sats.read();
+                #[cfg(not(feature = "bch"))]
+                let bch_sats = 0u64;
+                if bch_sats > 0 {
+                    let bch_cls = if *is_bch_tipped.read() {
+                        "flex items-center gap-1 text-emerald-600 dark:text-emerald-400 transition px-2 py-1.5 rounded"
+                    } else {
+                        "flex items-center gap-1 text-emerald-600/85 dark:text-emerald-400/85 hover:text-emerald-500 hover:bg-emerald-500/10 transition px-2 py-1.5 rounded"
+                    };
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            aria_label: "Bitcoin Cash tips on this note",
+                            title: "Bitcoin Cash Tips",
+                            class: "{bch_cls}",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                active_modal.set(NoteModal::ZapBch);
+                            },
+                            BchIcon { class: "h-4 w-4".to_string() }
+                            span { class: "text-xs font-mono",
+                                "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)}"
                             }
                         }
                     }

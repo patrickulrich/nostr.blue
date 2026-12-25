@@ -280,6 +280,24 @@ pub(super) fn run_post_login_init() {
                         }
                     }
                 }
+                #[cfg(feature = "bch")]
+                {
+                    if !session_current(generation) {
+                        return;
+                    }
+                    use crate::stores::bch::BchWalletStoreStoreExt;
+                    let auto_load = crate::stores::bch::BCH_WALLET
+                        .resolve()
+                        .prefs()
+                        .peek()
+                        .auto_load;
+                    if auto_load && crate::stores::bch::check_terms_accepted() {
+                        log::info!("Auto-loading opted-in Bitcoin Cash wallet...");
+                        if let Err(e) = crate::stores::bch::init_wallet().await {
+                            log::warn!("Failed to auto-load Bitcoin Cash wallet: {e}");
+                        }
+                    }
+                }
             },
         );
         superseded!();

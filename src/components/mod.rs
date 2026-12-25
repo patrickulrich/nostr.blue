@@ -50,6 +50,8 @@ pub use bookmark_item_card::{classify_bookmark_event, BookmarkCategory, Bookmark
 pub mod cashu;
 #[cfg(feature = "scruple")]
 pub mod scruple;
+#[cfg(feature = "bch")]
+pub mod bch;
 pub mod scruple_token_card;
 pub use scruple_token_card::ScrupleTokenCard;
 #[cfg(feature = "chess")]
@@ -90,7 +92,7 @@ pub mod load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
 pub mod new_items_notice;
 pub use new_items_notice::NewItemsNotice;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_job_runner_sheet;
@@ -178,6 +180,8 @@ pub mod report_modal;
 pub mod routstr_settings_panel;
 pub mod rich_content;
 pub mod right_discovery_sidebar;
+pub mod sanitized_markdown;
+pub use sanitized_markdown::SanitizedMarkdown;
 #[cfg(feature = "scripture")]
 pub mod scripture;
 pub mod search_input;

@@ -37,6 +37,9 @@ pub struct PaymentTarget {
     /// Expected amount in Scruple grains (when `asset == PaymentAsset::ScrupleGrains`).
     #[allow(dead_code)]
     pub amount_grains: Option<u64>,
+    /// Expected amount in Bitcoin Cash satoshis (when `asset == PaymentAsset::BchSats`).
+    #[allow(dead_code)]
+    pub amount_bch_sats: Option<u64>,
     /// Optional pre-generated BOLT11 Lightning invoice.
     pub bolt11: Option<String>,
     /// Optional recipient hex pubkey (for P2PK Cashu lock / Scruple tip context / NIP-A3 lookup).
@@ -59,6 +62,9 @@ pub struct PaymentTarget {
     /// Recipient Scruple L1 Bech32m address (`xsl1p...` / `xsl1z...`).
     #[allow(dead_code)]
     pub recipient_scruple_l1_address: Option<String>,
+    /// Recipient Bitcoin Cash CashAddr (`bitcoincash:q...`).
+    #[allow(dead_code)]
+    pub recipient_bch_address: Option<String>,
     /// Recipient NIP-A3 `payto` targets.
     pub recipient_payto: Vec<PayToTarget>,
     /// Whether "Pay Later / Request Invoice" is permitted for this flow.
@@ -73,6 +79,12 @@ impl PaymentTarget {
     #[allow(dead_code)]
     pub fn expected_grains(&self) -> u64 {
         self.amount_grains.unwrap_or(0)
+    }
+
+    /// Expected Bitcoin Cash satoshis when `asset == PaymentAsset::BchSats`.
+    #[allow(dead_code)]
+    pub fn expected_bch_sats(&self) -> u64 {
+        self.amount_bch_sats.unwrap_or(0)
     }
 }
 
@@ -176,6 +188,9 @@ pub fn evaluate_available_rails(target: &PaymentTarget) -> Vec<AvailableRailOpti
             (PaymentAsset::ScrupleGrains, rail_ids::SCRUPLE_ONCHAIN) => {
                 rails::scruple_onchain::evaluate(spec, target)
             }
+            (PaymentAsset::BchSats, rail_ids::BCH_ONCHAIN) => {
+                rails::bch_onchain::evaluate(spec, target)
+            }
             (_, rail_ids::NIP_A3_PAYTO) => rails::payto::evaluate(spec, target),
             _ => None,
         };
@@ -218,6 +233,7 @@ pub async fn pay_via_rail(
             (spec.asset, target.asset),
             (PaymentAssetKind::BtcSats, PaymentAsset::BtcSats)
                 | (PaymentAssetKind::ScrupleGrains, PaymentAsset::ScrupleGrains)
+                | (PaymentAssetKind::BchSats, PaymentAsset::BchSats)
                 | (PaymentAssetKind::MultiAsset, _)
         );
         if !asset_matches {
@@ -248,6 +264,13 @@ pub async fn pay_via_rail(
                 reason: "Refusing to execute zero-grain Scruple payment.".to_string(),
             };
         }
+        PaymentAsset::BchSats if target.expected_bch_sats() == 0 => {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: true,
+                reason: "Refusing to execute zero-sat Bitcoin Cash payment.".to_string(),
+            };
+        }
         _ => {}
     }
     match rail_id {
@@ -261,6 +284,7 @@ pub async fn pay_via_rail(
         }
         rail_ids::SCRUPLE_ECASH => rails::scruple_ecash::pay(target, selected_mint).await,
         rail_ids::SCRUPLE_ONCHAIN => rails::scruple_onchain::pay(target).await,
+        rail_ids::BCH_ONCHAIN => rails::bch_onchain::pay(target).await,
         other => CoordinatorPayOutcome::Failed {
             rail_id: other.to_string(),
             before_publish: true,

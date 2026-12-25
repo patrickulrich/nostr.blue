@@ -707,6 +707,150 @@ pub(super) async fn fetch_radio_events_once(
     Ok(dedup.into_values().collect())
 }
 
+/// Split raw event batch returned by [`fetch_radio_events_split`].
+///
+/// Keeping dedicated radio relay events (`wss://relay.wavefunc.live`) separate
+/// from general `READ` pool events prevents a sparse general relay's older
+/// timestamps from poisoning the WaveFunc pagination cursor.
+#[derive(Debug, Default)]
+pub struct SplitRadioEvents {
+    /// `Some(events)` when the dedicated radio relay succeeded (`None` if skipped or transiently failed).
+    pub radio_relay: Option<Vec<nostr::event::Event>>,
+    /// `Some(events)` when the general `READ` pool succeeded (`None` if skipped or transiently failed).
+    pub pool: Option<Vec<nostr::event::Event>>,
+    /// Whether the dedicated radio relay was actually queried on this call.
+    pub radio_relay_attempted: bool,
+    /// Whether the general `READ` pool was actually queried on this call.
+    pub pool_attempted: bool,
+}
+
+/// Fetch radio station events with independent per-source filters so each source
+/// maintains its own pagination cursor and raw-event exhaustion state.
+pub async fn fetch_radio_events_split(
+    radio_filter: Option<Filter>,
+    pool_filter: Option<Filter>,
+    timeout: Duration,
+) -> std::result::Result<SplitRadioEvents, String> {
+    if radio_filter.is_none() && pool_filter.is_none() {
+        return Ok(SplitRadioEvents::default());
+    }
+    let mut last_err = String::new();
+    for _attempt in 0..2 {
+        let Some(client) = get_client() else {
+            return Err("Client not initialized".to_string());
+        };
+        match fetch_radio_events_split_once(&client, radio_filter.clone(), pool_filter.clone(), timeout).await {
+            Ok(split) => return Ok(split),
+            Err(e) => {
+                let stale = get_client()
+                    .as_ref()
+                    .map(|current| !std::sync::Arc::ptr_eq(current, &client))
+                    .unwrap_or(false);
+                if !stale {
+                    return Err(e);
+                }
+                log::info!(
+                    "fetch_radio_events_split: client rebuilt mid-flight ({}), retrying on current client",
+                    e
+                );
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_radio_events_split_once(
+    client: &std::sync::Arc<Client>,
+    radio_filter: Option<Filter>,
+    pool_filter: Option<Filter>,
+    timeout: Duration,
+) -> std::result::Result<SplitRadioEvents, String> {
+    if client.relays().all().await.is_empty() {
+        return Err("relay pool is empty (client shut down?)".to_string());
+    }
+
+    let radio_url = if radio_filter.is_some() {
+        relay::ensure_radio_relay_connected(client).await
+    } else {
+        None
+    };
+    let is_e2e = relay::e2e_override::active_e2e_relay().is_some();
+
+    let targeted_profile = if timeout <= Duration::from_secs(3) {
+        super::facade::FetchProfile::Fast
+    } else if timeout <= Duration::from_secs(5) {
+        super::facade::FetchProfile::Ui
+    } else {
+        super::facade::FetchProfile::Std
+    };
+
+    let parsed_radio_url = radio_url.as_deref().and_then(|u| RelayUrl::parse(u).ok());
+    let run_targeted = radio_filter.is_some() && parsed_radio_url.is_some();
+    let run_auto = pool_filter.is_some() && (!is_e2e || !run_targeted);
+
+    if !run_targeted && !run_auto {
+        return Ok(SplitRadioEvents::default());
+    }
+
+    let targeted_fut = async {
+        let (Some(url), Some(filter)) = (parsed_radio_url, radio_filter) else {
+            return None;
+        };
+        Some(
+            super::facade::fetch_with_client(
+                client,
+                super::facade::FetchTarget::Targeted(vec![(url, vec![filter])]),
+                targeted_profile,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+        )
+    };
+    let auto_fut = async {
+        if !run_auto {
+            return None;
+        }
+        let filter = pool_filter?;
+        Some(
+            super::facade::fetch_with_client(
+                client,
+                super::facade::FetchTarget::Auto(vec![filter]),
+                super::facade::FetchProfile::Ui,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+        )
+    };
+
+    let (targeted_res, auto_res) = futures::future::join(targeted_fut, auto_fut).await;
+    let targeted_ok = matches!(targeted_res, Some(Ok(_)));
+    let auto_ok = matches!(auto_res, Some(Ok(_)));
+    if !targeted_ok && !auto_ok {
+        let err = match (targeted_res, auto_res) {
+            (Some(Err(e)), _) | (_, Some(Err(e))) => e,
+            _ => "Radio relay fetch failed".to_string(),
+        };
+        return Err(err);
+    }
+
+    let dedup_events = |events: Vec<nostr::event::Event>| -> Vec<nostr::event::Event> {
+        let mut by_id: std::collections::HashMap<EventId, nostr::event::Event> =
+            std::collections::HashMap::with_capacity(events.len());
+        for ev in events {
+            by_id.insert(ev.id, ev);
+        }
+        by_id.into_values().collect()
+    };
+
+    Ok(SplitRadioEvents {
+        radio_relay: targeted_res.and_then(|r| r.ok()).map(dedup_events),
+        pool: auto_res.and_then(|r| r.ok()).map(dedup_events),
+        radio_relay_attempted: run_targeted,
+        pool_attempted: run_auto,
+    })
+}
+
 /// Fetch radio-domain events exclusively from the dedicated radio relay
 /// (`wss://relay.wavefunc.live`, or the local E2E relay when active).
 ///

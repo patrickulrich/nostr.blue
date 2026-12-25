@@ -14,7 +14,7 @@ type StdResult<T, E> = std::result::Result<T, E>;
 pub const STARTER_PACK_KIND: u16 = 39089;
 
 /// Cache size for packs
-const PACK_CACHE_SIZE: usize = 100;
+const PACK_CACHE_SIZE: usize = 500;
 
 /// A parsed starter pack
 #[derive(Clone, Debug, PartialEq)]
@@ -196,27 +196,252 @@ fn dedupe_and_filter_packs(
     packs
 }
 
-/// Fetch recent starter packs (global discovery)
-pub async fn fetch_starter_packs(limit: usize) -> StdResult<Vec<StarterPack>, String> {
-    let filter = Filter::new()
-        .kind(Kind::Custom(STARTER_PACK_KIND))
-        .limit(limit.saturating_mul(2).max(limit));
+/// Per-relay pagination cursor for `/packs` ("All Packs") directory browsing.
+///
+/// Tracks each relay's own inclusive `until` timestamp and raw-count exhaustion
+/// independently so a fast relay with 0 packs never short-circuits slower
+/// content-rich relays and dropping 0-member spam packs never triggers premature
+/// end-of-feed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PacksBrowseCursor {
+    /// Per-relay inclusive `until` timestamp (`normalized_url -> secs`).
+    pub per_relay_until: std::collections::HashMap<String, u64>,
+    /// Relays whose last raw response returned fewer than `request_limit` events.
+    pub exhausted_relays: std::collections::HashSet<String>,
+}
 
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
+/// Paginated starter-pack browse response.
+#[derive(Clone, Debug)]
+pub struct StarterPackPage {
+    pub packs: Vec<StarterPack>,
+    pub next_cursor: PacksBrowseCursor,
+    pub has_more: bool,
+}
 
-    match result {
-        Ok(events) => {
-            let packs = dedupe_and_filter_packs(events, Some(limit));
-            cache_packs(&packs);
-            log::info!("Fetched {} starter packs", packs.len());
-            Ok(packs)
+/// One relay's summary from a `PerRelayFetchReport` window (pure; unit-testable).
+#[derive(Clone, Debug)]
+struct PackRelayWindowSummary {
+    relay_key: String,
+    raw_count: usize,
+    oldest_ts: Option<u64>,
+    completed_cleanly: bool,
+    had_new_unique_packs: bool,
+}
+
+/// Advance per-relay pagination cursors from raw relay counts and outcomes.
+fn advance_packs_cursor_from_summaries(
+    summaries: &[PackRelayWindowSummary],
+    prev: &PacksBrowseCursor,
+    request_limit: usize,
+) -> (PacksBrowseCursor, bool) {
+    let mut next = prev.clone();
+    let mut any_remaining = false;
+
+    for s in summaries {
+        if !s.completed_cleanly && s.raw_count == 0 {
+            // Transient timeout/disconnect with zero events: leave cursor as-is
+            // without falsely marking exhausted, unless every relay fails.
+            continue;
         }
-        Err(e) => {
-            log::error!("Failed to fetch starter packs: {}", e);
-            Err(e)
+        if s.raw_count < request_limit {
+            next.exhausted_relays.insert(s.relay_key.clone());
+            if let Some(ts) = s.oldest_ts {
+                next.per_relay_until.insert(s.relay_key.clone(), ts);
+            }
+            continue;
+        }
+        match s.oldest_ts {
+            None => {
+                next.exhausted_relays.insert(s.relay_key.clone());
+            }
+            Some(ts) => {
+                let prev_until = prev.per_relay_until.get(&s.relay_key).copied();
+                let next_ts = if !s.had_new_unique_packs && prev_until == Some(ts) {
+                    if ts == 0 {
+                        next.exhausted_relays.insert(s.relay_key.clone());
+                        continue;
+                    }
+                    ts.saturating_sub(1)
+                } else {
+                    ts
+                };
+                next.per_relay_until.insert(s.relay_key.clone(), next_ts);
+                next.exhausted_relays.remove(&s.relay_key);
+                any_remaining = true;
+            }
         }
     }
+
+    (next, any_remaining)
+}
+
+/// Query locally cached starter packs from the SDK database for instant first
+/// paint while the live relay directory fetch runs in the foreground.
+pub async fn query_cached_starter_packs(limit: usize) -> Vec<StarterPack> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(STARTER_PACK_KIND))
+        .limit(limit.saturating_mul(2).max(100));
+    let Ok(events) = crate::stores::nostr_client::query_db(filter).await else {
+        return Vec::new();
+    };
+    let packs = dedupe_and_filter_packs(events, Some(limit));
+    cache_packs(&packs);
+    packs
+}
+
+/// Fetch one live paginated page of starter packs across the user's connected
+/// `READ` relays merged with public `PACKS_DISCOVERY` fallback relays using
+/// per-relay cursors (`fetch_events_per_relay_report`).
+pub async fn fetch_starter_packs_page(
+    limit: usize,
+    cursor: Option<&PacksBrowseCursor>,
+    existing_coords: &std::collections::HashSet<(String, String)>,
+) -> StdResult<StarterPackPage, String> {
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    crate::stores::nostr_client::ensure_relays_ready(&client).await;
+
+    // Collect connected user READ relays + public PACKS_DISCOVERY fallback relays.
+    let mut target_urls: Vec<RelayUrl> = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for url in crate::stores::nostr_client::connected_read_relay_urls(
+        &client,
+        "packs_store::fetch_starter_packs_page",
+    )
+    .await
+    {
+        let key = url.to_string().trim_end_matches('/').to_ascii_lowercase();
+        if seen_urls.insert(key) {
+            target_urls.push(url);
+        }
+    }
+    let discovery_urls = crate::stores::relay::specialty::ensure_packs_discovery_relays_connected(
+        &client,
+        Duration::from_secs(3),
+    )
+    .await;
+    for url in discovery_urls {
+        let key = url.to_string().trim_end_matches('/').to_ascii_lowercase();
+        if seen_urls.insert(key) {
+            target_urls.push(url);
+        }
+    }
+
+    if target_urls.is_empty() {
+        return Err("No connected relays available to load starter packs".to_string());
+    }
+
+    let request_limit = limit.max(60);
+    let mut cur = cursor.cloned().unwrap_or_default();
+    let mut seen_coords = existing_coords.clone();
+    let mut accumulated_events: Vec<nostr::event::Event> = Vec::new();
+    let mut any_relay_responded = false;
+    let mut has_more = false;
+
+    for _window in 0..2 {
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = target_urls
+            .iter()
+            .filter_map(|url| {
+                let key = url.to_string().trim_end_matches('/').to_ascii_lowercase();
+                if cur.exhausted_relays.contains(&key) {
+                    return None;
+                }
+                let mut filter = Filter::new()
+                    .kind(Kind::Custom(STARTER_PACK_KIND))
+                    .limit(request_limit);
+                if let Some(until_secs) = cur.per_relay_until.get(&key).copied() {
+                    filter = filter.until(Timestamp::from_secs(until_secs));
+                }
+                Some((url.clone(), vec![filter]))
+            })
+            .collect();
+
+        if targets.is_empty() {
+            has_more = false;
+            break;
+        }
+
+        let report = crate::stores::nostr_client::fetch_events_per_relay_report(
+            &client,
+            targets,
+            Duration::from_secs(8),
+        )
+        .await;
+
+        let mut summaries = Vec::with_capacity(report.relays.len());
+        let mut window_new_coords = 0usize;
+
+        for res in &report.relays {
+            let key = res
+                .relay_url
+                .to_string()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let completed_cleanly = matches!(
+                res.outcome,
+                crate::stores::nostr_client::RelayPageOutcome::Eose
+            );
+            if completed_cleanly || !res.events.is_empty() {
+                any_relay_responded = true;
+            }
+            let parsed_from_relay = dedupe_and_filter_packs(res.events.clone(), None);
+            let relay_had_new = parsed_from_relay
+                .iter()
+                .any(|p| !seen_coords.contains(&(p.author_pubkey.clone(), p.d_tag.clone())));
+            summaries.push(PackRelayWindowSummary {
+                relay_key: key,
+                raw_count: res.events.len(),
+                oldest_ts: res.oldest_ts,
+                completed_cleanly,
+                had_new_unique_packs: relay_had_new,
+            });
+        }
+
+        let deduped_window = report.all_events_deduped();
+        for pack in dedupe_and_filter_packs(deduped_window.clone(), None) {
+            if seen_coords.insert((pack.author_pubkey, pack.d_tag)) {
+                window_new_coords += 1;
+            }
+        }
+        accumulated_events.extend(deduped_window);
+
+        let (next_cur, remaining) =
+            advance_packs_cursor_from_summaries(&summaries, &cur, request_limit);
+        cur = next_cur;
+        has_more = remaining;
+
+        if window_new_coords > 0 || !has_more {
+            break;
+        }
+    }
+
+    if !any_relay_responded && accumulated_events.is_empty() {
+        return Err("Starter pack relays did not respond in time".to_string());
+    }
+
+    let packs = dedupe_and_filter_packs(accumulated_events, None);
+    cache_packs(&packs);
+    log::info!(
+        "Fetched {} starter packs across {} target relays (has_more={})",
+        packs.len(),
+        target_urls.len(),
+        has_more
+    );
+    Ok(StarterPackPage {
+        packs,
+        next_cursor: cur,
+        has_more,
+    })
+}
+
+/// Fetch recent starter packs (global discovery — live relay fetch across user
+/// `READ` relays + `PACKS_DISCOVERY`, never short-circuiting on stale DB hits).
+pub async fn fetch_starter_packs(limit: usize) -> StdResult<Vec<StarterPack>, String> {
+    let page = fetch_starter_packs_page(limit, None, &std::collections::HashSet::new()).await?;
+    let mut packs = page.packs;
+    if packs.len() > limit {
+        packs.truncate(limit);
+    }
+    Ok(packs)
 }
 
 /// Fetch packs by a specific author
@@ -231,7 +456,7 @@ pub async fn fetch_packs_by_author(
         .limit(limit.saturating_mul(2).max(limit));
 
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
             .await?;
 
     let packs = dedupe_and_filter_packs(events, Some(limit));
@@ -250,7 +475,7 @@ pub async fn fetch_packs_containing_pubkey(
         .limit(limit.saturating_mul(2).max(limit));
 
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
             .await?;
 
     let packs = dedupe_and_filter_packs(events, Some(limit));
@@ -282,7 +507,7 @@ pub async fn fetch_packs_from_following(
         .limit(limit.saturating_mul(2).max(limit));
 
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15))
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15))
             .await?;
 
     let packs = dedupe_and_filter_packs(events, Some(limit));
@@ -305,7 +530,7 @@ pub async fn fetch_pack_by_naddr(naddr: &str) -> StdResult<Option<StarterPack>, 
         .identifier(&coord.identifier);
 
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
             .await?;
 
     if let Some(event) = events
@@ -539,4 +764,91 @@ pub async fn follow_all_pack_members(pack: &StarterPack) -> StdResult<usize, Str
         return Ok(0);
     }
     crate::stores::nostr_client::follow_users_batch(member_pubkeys).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pack_event(
+        keys: &Keys,
+        d_tag: &str,
+        title: &str,
+        member_keys: &[PublicKey],
+        ts: u64,
+    ) -> nostr::event::Event {
+        let mut tags = vec![
+            Tag::identifier(d_tag),
+            Tag::custom("title", vec![title]),
+        ];
+        for pk in member_keys {
+            tags.push(Tag::public_key(*pk));
+        }
+        EventBuilder::new(Kind::Custom(STARTER_PACK_KIND), "")
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(ts))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn dedupe_and_filter_packs_keeps_newest_and_drops_empty_spam() {
+        let author = Keys::generate();
+        let member = Keys::generate().public_key();
+        let old_ev = build_pack_event(&author, "dev-pack", "Old Title", &[member], 100);
+        let new_ev = build_pack_event(&author, "dev-pack", "New Title", &[member], 200);
+        let spam_ev = build_pack_event(&author, "empty-pack", "Empty Spam", &[], 300);
+        let other_ev = build_pack_event(&author, "btc-pack", "Bitcoiners", &[member], 150);
+
+        let packs = dedupe_and_filter_packs(vec![old_ev, spam_ev, other_ev, new_ev], None);
+        assert_eq!(packs.len(), 2);
+        assert_eq!(packs[0].name, "New Title");
+        assert_eq!(packs[1].name, "Bitcoiners");
+    }
+
+    #[test]
+    fn advance_packs_cursor_tracks_per_relay_exhaustion_and_collisions() {
+        let prev = PacksBrowseCursor::default();
+        // Fast empty relay returns 0 < 60 (exhausted), while rich relay returns 60 raw events
+        // (even if many were 0-member spam, raw_count == 60 keeps pagination alive!).
+        let summaries = vec![
+            PackRelayWindowSummary {
+                relay_key: "wss://fast.empty".to_string(),
+                raw_count: 0,
+                oldest_ts: None,
+                completed_cleanly: true,
+                had_new_unique_packs: false,
+            },
+            PackRelayWindowSummary {
+                relay_key: "wss://relay.damus.io".to_string(),
+                raw_count: 60,
+                oldest_ts: Some(1_750_000_000),
+                completed_cleanly: true,
+                had_new_unique_packs: true,
+            },
+        ];
+        let (next, has_more) = advance_packs_cursor_from_summaries(&summaries, &prev, 60);
+        assert!(has_more);
+        assert!(next.exhausted_relays.contains("wss://fast.empty"));
+        assert!(!next.exhausted_relays.contains("wss://relay.damus.io"));
+        assert_eq!(
+            next.per_relay_until.get("wss://relay.damus.io").copied(),
+            Some(1_750_000_000)
+        );
+
+        // Same-second collision with 0 new unique packs steps cursor strictly backward by 1s.
+        let collision = vec![PackRelayWindowSummary {
+            relay_key: "wss://relay.damus.io".to_string(),
+            raw_count: 60,
+            oldest_ts: Some(1_750_000_000),
+            completed_cleanly: true,
+            had_new_unique_packs: false,
+        }];
+        let (stepped, has_more2) = advance_packs_cursor_from_summaries(&collision, &next, 60);
+        assert!(has_more2);
+        assert_eq!(
+            stepped.per_relay_until.get("wss://relay.damus.io").copied(),
+            Some(1_749_999_999)
+        );
+    }
 }

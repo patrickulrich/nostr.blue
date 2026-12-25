@@ -49,6 +49,7 @@ const KEY_FUNDS_MNEMONIC: &str = "funds_mnemonic";
 const KEY_SCRUPLE_MNEMONIC: &str = "scruple_mnemonic";
 const KEY_LEGACY_P2PK_PRIVKEYS: &str = "legacy_cashu_p2pk_privkeys";
 const KEY_LEGACY_SEEDS: &str = "legacy_cashu_seeds";
+const KEY_LEGACY_BCH_MNEMONICS: &str = "legacy_bch_mnemonics";
 const KEY_FUNDS_SCHEMA_VERSION: &str = "funds_schema_version";
 const KEY_CONVERSION_STAGE: &str = "cashu_conversion_stage";
 const KEY_UNSWEPT_LEGACY_SECRETS: &str = "cashu_unswept_legacy_secrets";
@@ -91,6 +92,12 @@ pub const CURATED_PACK_CATEGORIES: &[CuratedPackCategory] = &[
         label: "Bitcoin & Lightning",
         description: "Bitcoiners, Lightning builders, Cashu & P2P sovereignty educators.",
         keywords: &["bitcoin", "btc", "lightning", "cashu", "ecash", "sat", "freedom"],
+    },
+    CuratedPackCategory {
+        id: "bch",
+        label: "Bitcoin Cash",
+        description: "Bitcoin Cash builders, peer-to-peer electronic cash communities, and CashTokens creators.",
+        keywords: &["bch", "bitcoincash", "bitcoin cash", "cashaddr", "cashtokens"],
     },
     CuratedPackCategory {
         id: "news",
@@ -229,6 +236,17 @@ pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
         *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() =
             Some(crate::stores::mostro::nip78::P2P_TERMS_VERSION);
     }
+    #[cfg(feature = "bch")]
+    {
+        use crate::stores::bch::BchWalletStoreStoreExt;
+        crate::stores::bch::BCH_WALLET
+            .resolve()
+            .terms_accepted()
+            .set(Some(true));
+        if let Some(ref pk_str) = pk {
+            let _ = storage::set(&format!("bch_terms_accepted/{pk_str}"), &true);
+        }
+    }
 }
 
 /// Record app-wide terms acceptance locally and immediately publish the
@@ -317,6 +335,7 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
     let _ = secure_storage::delete_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SEEDS, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk)));
     let _ = storage::delete(&app_terms_storage_key(Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_FUNDS_SCHEMA_VERSION, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_CONVERSION_STAGE, Some(&pk)));
@@ -458,6 +477,9 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
         })?;
         let old_p2pk = ZeroizeString(derive_cashu_p2pk_privkey_hex(prev)?);
         archive_legacy_cashu_keys(Some(&old_p2pk), Some(&old_seed_hex))?;
+        // Preserve any prior Funding Key phrase so a 12-word -> 24-word upgrade
+        // (or cross-device V3 collision) never orphans Bitcoin Cash BIP-44 funds.
+        archive_legacy_bch_mnemonic(prev)?;
 
         // Preserve any prior 24-word Scruple phrase into the standalone Scruple slot
         // if that slot is still empty so a cross-device V3 collision cannot orphan Scruple keys.
@@ -647,6 +669,53 @@ pub fn load_legacy_cashu_seeds() -> Vec<[u8; 64]> {
         .collect()
 }
 
+/// Archive a superseded Funding Key BIP-39 phrase in per-account `secure_storage`
+/// (deduplicated, append-only) so 12w -> 24w upgrades never orphan BCH BIP-44 funds.
+pub fn archive_legacy_bch_mnemonic(mnemonic: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(mnemonic)?;
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    let key = scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk));
+    let mut list: Vec<String> = secure_storage::get_secret(&key)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !list.iter().any(|existing| existing == &*valid) {
+        list.push(valid.0.clone());
+        let json = serde_json::to_string(&list)
+            .map_err(|e| format!("Failed to serialize archived BCH phrases: {e}"))?;
+        secure_storage::set_secret(&key, &json)
+            .map_err(|e| format!("Failed to archive legacy BCH phrase: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Load archived superseded Funding Key phrases for BCH recovery, failing closed on storage error.
+pub fn try_load_legacy_bch_mnemonics() -> Result<Vec<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(Vec::new());
+    };
+    let key = scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk));
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy BCH mnemonics: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => {
+            Err(format!("Failed reading legacy BCH mnemonics from secure storage: {e}"))
+        }
+    }
+}
+
+/// Load archived superseded Funding Key phrases for BCH sweeping.
+pub fn load_legacy_bch_mnemonics() -> Vec<ZeroizeString> {
+    try_load_legacy_bch_mnemonics().unwrap_or_default()
+}
+
 // ── Unswept Legacy Proofs Ledger (Zero-Fee Roll-on-Spend Tracking) ─────────
 
 /// Persist a set of proof secrets carried over from a legacy seed on fee-charging
@@ -708,6 +777,9 @@ pub struct OnboardingDiscovery {
     pub has_legacy_mostro_mnemonic: bool,
     pub has_cashu_wallet_event: bool,
     pub has_scruple_tip_config: bool,
+    pub has_bch_address: bool,
+    pub discovered_bch_address: Option<String>,
+    pub has_legacy_bch_wallet_event: bool,
     pub follow_count: usize,
     pub has_nip65_relays: bool,
     pub has_dm_relays: bool,
@@ -750,11 +822,11 @@ impl OnboardingDiscovery {
     /// wallet features are enabled) either an existing Funding Key/wallet or an
     /// unverified backup check (fail-closed: never push a duplicate generator).
     pub fn is_fully_set_up(&self) -> bool {
-        #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
+        #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
         {
             self.follow_count > 0 && !self.funds_key_status.is_confirmed_absent()
         }
-        #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple")))]
+        #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch")))]
         {
             self.follow_count > 0
         }
@@ -851,7 +923,20 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     }
 
     // Check kind 0 / 10002 / 10050 / 10063 already hydrated by bootstrap.
-    result.has_profile = crate::stores::profiles::get_cached_profile(&pk.to_hex()).is_some();
+    let cached_profile = crate::stores::profiles::get_cached_profile(&pk.to_hex());
+    result.has_profile = cached_profile.is_some();
+    let mut bch_from_kind0: Option<(nostr::types::Timestamp, String)> = cached_profile
+        .as_ref()
+        .and_then(|p| p.bch_address.as_deref())
+        .and_then(|raw| nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok())
+        .map(|addr| {
+            let ts = cached_profile
+                .as_ref()
+                .and_then(|p| p.event_created_at)
+                .map(nostr::types::Timestamp::from_secs)
+                .unwrap_or_else(|| nostr::types::Timestamp::from_secs(0));
+            (ts, addr)
+        });
     result.has_nip65_relays = crate::stores::relay::nip65::USER_RELAY_METADATA
         .peek()
         .as_ref()
@@ -916,9 +1001,21 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             if !auth_store::session_current(generation) {
                 return result;
             }
-            if events.iter().any(|e| e.kind == nostr::event::Kind::Metadata) {
+            if let Some(latest_meta) = events
+                .iter()
+                .filter(|e| e.kind == nostr::event::Kind::Metadata)
+                .max_by_key(|e| e.created_at)
+            {
                 result.has_profile = true;
                 result.profile_status = DiscoveryStatus::Present;
+                if let Some(addr) =
+                    nostrblue_protocol::bch_tips::parse_kind0_bch_address(&latest_meta.content)
+                    && bch_from_kind0
+                        .as_ref()
+                        .is_none_or(|(ts, _)| latest_meta.created_at >= *ts)
+                {
+                    bch_from_kind0 = Some((latest_meta.created_at, addr));
+                }
             }
             if let Some(rl) = events
                 .iter()
@@ -949,11 +1046,13 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         return result;
     }
 
-    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375 / 10022.
+    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375 / 10022 / 10133,
+    // PLUS a separate filter for kind 30078 BCH legacy d-tags so `#d` never ANDs with the other kinds.
     let blossom_kind = nostr::event::Kind::Custom(
         crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
     );
     let scruple_tip_config_kind = nostr::event::Kind::Custom(10022);
+    let payto_kind = nostr::event::Kind::Custom(crate::utils::nips::nipa3::KIND_PAYMENT_TARGETS);
     let combined_filter = nostr_sdk::prelude::Filter::new()
         .author(pk)
         .kinds([
@@ -962,12 +1061,23 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             blossom_kind,
             nostr::event::Kind::CashuWallet,
             scruple_tip_config_kind,
+            payto_kind,
         ])
-        .limit(20);
+        .limit(24);
+    let filter_30078_bch = nostr_sdk::prelude::Filter::new()
+        .author(pk)
+        .kind(nostr::event::Kind::ApplicationSpecificData)
+        .identifiers([
+            nostrblue_protocol::bch_tips::LEGACY_BCH_ADDRESS_D_TAG,
+            nostrblue_protocol::bch_tips::LEGACY_BCH_WALLET_D_TAG,
+        ])
+        .limit(4);
     let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
+    let mut bch_from_10133: Option<String> = None;
+    let mut bch_from_30078: Option<String> = None;
     let relay_fetch_ok = match nostr_client::fetch_with_client(
         &client,
-        nostr_client::FetchTarget::Auto(vec![combined_filter]),
+        nostr_client::FetchTarget::Auto(vec![combined_filter, filter_30078_bch]),
         nostr_client::FetchProfile::Fast,
     )
     .await
@@ -976,9 +1086,64 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             if !auth_store::session_current(generation) {
                 return result;
             }
-            if events.iter().any(|e| e.kind == nostr::event::Kind::Metadata) {
+            if let Some(latest_meta) = events
+                .iter()
+                .filter(|e| e.kind == nostr::event::Kind::Metadata)
+                .max_by_key(|e| e.created_at)
+            {
                 result.has_profile = true;
                 result.profile_status = DiscoveryStatus::Present;
+                if let Some(addr) =
+                    nostrblue_protocol::bch_tips::parse_kind0_bch_address(&latest_meta.content)
+                    && bch_from_kind0
+                        .as_ref()
+                        .is_none_or(|(ts, _)| latest_meta.created_at >= *ts)
+                {
+                    bch_from_kind0 = Some((latest_meta.created_at, addr));
+                }
+            }
+            if let Some(latest_payto) = events
+                .iter()
+                .filter(|e| e.kind == payto_kind)
+                .max_by_key(|e| e.created_at)
+            {
+                for target in crate::utils::nips::nipa3::parse_payto_targets(latest_payto) {
+                    if target.payto_type == "bitcoincash"
+                        && let Ok(norm) =
+                            nostrblue_protocol::bch_tips::normalize_cashaddr(&target.address)
+                    {
+                        bch_from_10133 = Some(norm);
+                        break;
+                    }
+                }
+            }
+            if let Some(latest_bch_30078) = events
+                .iter()
+                .filter(|e| {
+                    e.kind == nostr::event::Kind::ApplicationSpecificData
+                        && e.tags.identifier().as_deref()
+                            == Some(nostrblue_protocol::bch_tips::LEGACY_BCH_ADDRESS_D_TAG)
+                })
+                .max_by_key(|e| e.created_at)
+            {
+                bch_from_30078 =
+                    nostrblue_protocol::bch_tips::parse_legacy_30078_bch_address(latest_bch_30078);
+            }
+            if let Some(latest_legacy_wallet) = events
+                .iter()
+                .filter(|e| {
+                    e.kind == nostr::event::Kind::ApplicationSpecificData
+                        && e.tags.identifier().as_deref()
+                            == Some(nostrblue_protocol::bch_tips::LEGACY_BCH_WALLET_D_TAG)
+                })
+                .max_by_key(|e| e.created_at)
+            {
+                let trimmed = latest_legacy_wallet.content.trim();
+                if !trimmed.is_empty()
+                    && trimmed != nostrblue_protocol::bch_tips::LEGACY_WALLET_DELETED_SENTINEL
+                {
+                    result.has_legacy_bch_wallet_event = true;
+                }
             }
             if let Some(latest_contacts) = events
                 .iter()
@@ -1014,6 +1179,14 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             false
         }
     };
+
+    if let Some(addr) = bch_from_10133
+        .or(bch_from_30078)
+        .or_else(|| bch_from_kind0.map(|(_, addr)| addr))
+    {
+        result.has_bch_address = true;
+        result.discovered_bch_address = Some(addr);
+    }
 
     // Re-check `UserPrefsBlob` + `FUNDS_KEY_READY` in case NIP-78 decryption
     // settled while the relay list query above was in flight.

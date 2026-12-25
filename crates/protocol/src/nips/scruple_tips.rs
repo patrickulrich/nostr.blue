@@ -29,11 +29,12 @@ pub const GRAINS_PER_XSL: u64 = 100_000_000;
 /// Minimum Scruple L1 dust floor (`0.00005 XSL = 5,000 grains`).
 pub const SCRUPLE_L1_DUST_GRAINS: u64 = 5_000;
 
-/// Default public Scruple mainnet federation gateway URL.
-#[cfg(test)]
-pub const DEFAULT_SCRUPLE_FEDERATION_URL: &str = "https://mint.scruple.money";
+/// Default public Scruple mainnet federation gateway URL ("The Nostr Mint").
+pub const DEFAULT_SCRUPLE_FEDERATION_URL: &str = "https://scruple.grownostr.org";
 /// Default public Scruple mainnet Electrum HTTP JSON-RPC endpoint URL.
 pub const DEFAULT_SCRUPLE_ELECTRUM_URL: &str = "https://electrum.scruple.money";
+/// Default public Scruple mainnet Block Explorer URL.
+pub const DEFAULT_SCRUPLE_EXPLORER_URL: &str = "https://explorer.scruple.money";
 
 const TOKEN_PREFIX: &str = "scashA";
 const TOKEN_VERSION_V1: u8 = 0x01;
@@ -473,6 +474,12 @@ pub fn build_tip_config_tags(
             tags.push(Tag::custom("relay", vec![r]));
         }
     }
+
+    // NIP-31 human-readable fallback description for clients unaware of kind:10022.
+    tags.push(Tag::custom(
+        "alt",
+        vec!["Scruple eCash tip configuration".to_string()],
+    ));
 
     Ok(tags)
 }
@@ -1085,7 +1092,32 @@ pub fn build_tip_tags(params: &ScrupleTipTagParams<'_>) -> Result<Vec<Tag>, Stri
     if let Some(k) = params.target_kind {
         tags.push(Tag::custom("k", vec![k.to_string()]));
     }
+    // NIP-31 human-readable fallback description for clients unaware of kind:9322.
+    tags.push(Tag::custom("alt", vec!["Scruple eCash tip".to_string()]));
     Ok(tags)
+}
+
+/// Deduplication record per counted commitment (`cm`) so a later valid `salt`-attributed
+/// `kind:9322` upgrades attribution over an earlier unattributed copy without double-counting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountedNoteRecord {
+    pub event_id: String,
+    pub attributed: bool,
+    pub amount_grains: u64,
+}
+
+/// Canonical observer deduplication key for a note commitment (`cm:<hex>`).
+pub fn note_observer_key(cm: &[u8; 32]) -> String {
+    format!("cm:{}", hex::encode(cm))
+}
+
+/// Canonical wallet claim deduplication key (`nf:<hex>` when nullifier is known,
+/// falling back to `cm:<hex>`).
+pub fn note_claim_key(nullifier: Option<&[u8; 32]>, cm: &[u8; 32]) -> String {
+    match nullifier {
+        Some(nf) => format!("nf:{}", hex::encode(nf)),
+        None => note_observer_key(cm),
+    }
 }
 
 /// Verified offline summary of deduplicated Scruple tips targeting an event or user
@@ -1101,6 +1133,8 @@ pub struct VerifiedScrupleTipTally {
     pub unique_commitments: Vec<[u8; 32]>,
     /// Winning event ID per commitment `cm` (preferring context-attributed `salt` events).
     pub attributed_event_ids: Vec<String>,
+    /// Per-commitment winning attribution records (`cm -> CountedNoteRecord`).
+    pub counted_notes: BTreeMap<[u8; 32], CountedNoteRecord>,
 }
 
 fn collect_tips_inner(
@@ -1172,12 +1206,21 @@ fn collect_tips_inner(
     let mut total_grains = 0u64;
     let mut unique_commitments = Vec::with_capacity(by_cm.len());
     let mut event_ids: Vec<String> = Vec::new();
+    let mut counted_notes: BTreeMap<[u8; 32], CountedNoteRecord> = BTreeMap::new();
     for (cm, win) in by_cm {
         total_grains = total_grains.saturating_add(win.amount);
         unique_commitments.push(cm);
         if !event_ids.contains(&win.event_id) {
-            event_ids.push(win.event_id);
+            event_ids.push(win.event_id.clone());
         }
+        counted_notes.insert(
+            cm,
+            CountedNoteRecord {
+                event_id: win.event_id,
+                attributed: win.attributed,
+                amount_grains: win.amount,
+            },
+        );
     }
 
     VerifiedScrupleTipTally {
@@ -1185,6 +1228,7 @@ fn collect_tips_inner(
         tip_count: event_ids.len(),
         unique_commitments,
         attributed_event_ids: event_ids,
+        counted_notes,
     }
 }
 
@@ -1350,7 +1394,7 @@ mod tests {
         let fed_id = "11".repeat(32);
         let mints = vec![ScrupleMintEntry {
             fed_id: fed_id.clone(),
-            gateway_url: "https://mint.scruple.money/".to_string(),
+            gateway_url: "https://scruple.grownostr.org/".to_string(),
         }];
         let relays = vec!["wss://relay.example.com/".to_string()];
 
@@ -1365,7 +1409,7 @@ mod tests {
         assert_eq!(cfg.active_sqisign_pk, active_pk);
         assert_eq!(cfg.prev_sqisign_pks, vec![prev_pk.clone()]);
         assert_eq!(cfg.mints.len(), 1);
-        assert_eq!(cfg.mints[0].gateway_url, "https://mint.scruple.money");
+        assert_eq!(cfg.mints[0].gateway_url, "https://scruple.grownostr.org");
         assert!(cfg.accepts_receiver_pk(&active_pk));
         assert!(cfg.accepts_receiver_pk(&prev_pk));
         assert!(cfg.accepts_federation(&fed_id));
@@ -1376,7 +1420,7 @@ mod tests {
             std::slice::from_ref(&prev_pk),
             &[ScrupleMintEntry {
                 fed_id,
-                gateway_url: "https://mint.scruple.money".to_string(),
+                gateway_url: "https://scruple.grownostr.org".to_string(),
             }],
             &["wss://relay.example.com".to_string()],
         );
@@ -1547,11 +1591,33 @@ mod tests {
 
         // Offline fallback (no kind:10022 config cached) must STILL dedup by cm and reject locktime > 0.
         let offline = collect_verified_tips_offline(
-            &[thief_no_salt, real_tip.clone(), refundable_tip],
+            &[thief_no_salt.clone(), real_tip.clone(), refundable_tip],
             &recipient.public_key().to_hex(),
         );
         assert_eq!(offline.total_grains, 50_000);
         assert_eq!(offline.tip_count, 1);
         assert_eq!(offline.attributed_event_ids, vec![real_tip.id.to_hex()]);
+        assert_eq!(offline.counted_notes.len(), 1);
+        let cm = tally.unique_commitments[0];
+        let rec = offline.counted_notes.get(&cm).unwrap();
+        assert!(rec.attributed);
+        assert_eq!(rec.event_id, real_tip.id.to_hex());
+        assert_eq!(rec.amount_grains, 50_000);
+
+        // Verify NIP-31 `alt` tag presence on both config and tip events.
+        assert!(cfg_ev
+            .tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("alt")));
+        assert!(real_tip
+            .tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("alt")));
+
+        // Observer key uses cm:<hex>; claim key prefers nf:<hex> and falls back to cm:<hex>.
+        let nf = [0x99u8; 32];
+        assert!(note_observer_key(&cm).starts_with("cm:"));
+        assert!(note_claim_key(Some(&nf), &cm).starts_with("nf:"));
+        assert_eq!(note_claim_key(None, &cm), note_observer_key(&cm));
     }
 }

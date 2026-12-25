@@ -10,6 +10,7 @@
 
 use crate::components::icons::{AlertTriangleIcon, BoltIcon, ClockIcon, WalletIcon};
 use crate::components::{CopyButton, QrCodeSvg, WalletRailPicker};
+use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{
     self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget, RailReadiness,
 };
@@ -493,6 +494,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             WalletRailPicker {
                 options: rail_options.clone(),
                 selected_rail: Some(effective_rail.clone()),
+                asset: Some(PaymentAsset::BtcSats),
                 compact: true,
                 on_select: move |next_rail: String| {
                     pay_error.set(None);

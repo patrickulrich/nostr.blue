@@ -21,8 +21,10 @@ use crate::onchain::coin_selection::{
     outpoint_key, select_coins, select_coins_send_max, SpendableUtxo,
 };
 use crate::onchain::electrum::{
-    AddressHistoryEntry, ChainTipInfo, DoubleSpendProofSummary, ElectrumClient,
+    is_definite_broadcast_rejection, verify_tx_merkle_inclusion, AddressHistoryEntry, ChainTipInfo,
+    DoubleSpendProofSummary, ElectrumClient, L1PaymentVerification,
 };
+use crate::onchain::fees::FeeRatePresets;
 use crate::onchain::hd::{derive_l1_keypair, DerivedL1Address, HD_GAP_LIMIT};
 use crate::onchain::tx::{
     build_and_sign_rbf_bump, build_and_sign_single_sig_tx, Output, SingleSigInputSpec, Transaction,
@@ -77,6 +79,12 @@ pub struct PendingBroadcastTx {
     pub change_addr_hash_hex: Option<String>,
     pub fee_grains: u64,
     pub created_at_secs: u64,
+    #[serde(default)]
+    pub missing_mempool_syncs: u32,
+    #[serde(default)]
+    pub fast_fluff: bool,
+    #[serde(default)]
+    pub recipient_addresses: Vec<String>,
 }
 
 /// Persisted encrypted Scruple L1 on-chain wallet state.
@@ -99,8 +107,17 @@ pub struct OnChainWalletState {
     pub history: Vec<AddressHistoryEntry>,
     /// Locally tracked unconfirmed outgoing transactions eligible for FSS-RBF bump.
     pub pending_outgoing: BTreeMap<String, PendingBroadcastTx>,
-    /// Latest active 0-conf double-spend fraud proofs.
+    /// Latest active 0-conf double-spend fraud proofs scoped to THIS wallet.
     pub dsproofs: Vec<DoubleSpendProofSummary>,
+    /// Total network-wide mempool DSProof count (telemetry only; does not alarm the wallet).
+    #[serde(default)]
+    pub network_dsproof_count: usize,
+    /// Optional user labels keyed by outpoint `"height:tx_index:out_index"`.
+    #[serde(default)]
+    pub utxo_labels: BTreeMap<String, String>,
+    /// Live `Eco / Normal / Priority` fee-rate presets fetched from Electrum.
+    #[serde(default)]
+    pub fee_presets: FeeRatePresets,
     /// Last known chain tip metadata.
     pub chain_tip: Option<ChainTipInfo>,
     /// Last successful Electrum sync timestamp (Unix seconds).
@@ -121,6 +138,9 @@ impl OnChainWalletState {
             history: Vec::new(),
             pending_outgoing: BTreeMap::new(),
             dsproofs: Vec::new(),
+            network_dsproof_count: 0,
+            utxo_labels: BTreeMap::new(),
+            fee_presets: FeeRatePresets::default(),
             chain_tip: None,
             last_sync_secs: 0,
         }
@@ -327,6 +347,51 @@ where
         self.save().await
     }
 
+    /// Set or clear a human-readable label on an individual UTXO outpoint.
+    pub async fn set_utxo_label(&mut self, op_key: &str, label: &str) -> ScrupleResult<()> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            self.state.utxo_labels.remove(op_key);
+        } else {
+            self.state
+                .utxo_labels
+                .insert(op_key.to_string(), trimmed.chars().take(64).collect());
+        }
+        self.save().await
+    }
+
+    /// Escape hatch: clear a stale or evicted unconfirmed `pending_outgoing` transaction
+    /// locally and unlock its `spent_in_mempool` UTXOs. Note: this only releases local locks;
+    /// if the transaction confirms later on-chain, the next sync reconciles it automatically.
+    pub async fn clear_stale_pending(&mut self, txid: &str) -> ScrupleResult<bool> {
+        let norm = txid.trim().to_ascii_lowercase();
+        if self.state.pending_outgoing.remove(&norm).is_none() {
+            return Ok(false);
+        }
+        let still_locked: BTreeSet<String> = self
+            .state
+            .pending_outgoing
+            .values()
+            .flat_map(|tx| tx.inputs.iter().map(|u| outpoint_key(&u.outpoint)))
+            .collect();
+        for u in &mut self.state.utxos {
+            if !still_locked.contains(&outpoint_key(&u.outpoint)) {
+                u.spent_in_mempool = false;
+            }
+        }
+        self.save().await?;
+        Ok(true)
+    }
+
+    /// Return all active derived address hashes (hex) for Electrum WS push subscriptions.
+    pub fn active_addr_hashes(&self) -> Vec<String> {
+        self.state
+            .derived_addresses
+            .values()
+            .map(|a| a.addr_hash_hex.clone())
+            .collect()
+    }
+
     /// Run a full gap-20 HD discovery sync against `scruple-electrum`:
     /// 1. Validates `server.features` network & fetches chain tip info
     /// 2. Scans even receive & odd change chains in gap-20 batches until 20 consecutive unused
@@ -366,23 +431,118 @@ where
 
         let utxos = client.get_utxos(&all_addrs).await?;
         let history = client.get_address_history(&all_hashes, 200, 0).await?;
-        let dsproofs = client.get_double_spend_proofs().await.unwrap_or_default();
+        let all_dsproofs = client.get_double_spend_proofs().await.unwrap_or_default();
+        let fee_presets = client
+            .get_fee_presets(
+                self.min_fee_rate(),
+                self.state
+                    .chain_tip
+                    .as_ref()
+                    .and_then(|t| t.mempool_count)
+                    .unwrap_or(0) as usize,
+            )
+            .await;
 
-        // Prune confirmed txs from pending_outgoing.
+        let now = self.clock.now_secs();
+        let live_keys: BTreeSet<String> = utxos.iter().map(|u| outpoint_key(&u.outpoint)).collect();
         let confirmed_txids: BTreeSet<&str> = history
             .iter()
             .filter(|h| h.confirmed)
             .map(|h| h.txid.as_str())
             .collect();
-        self.state
-            .pending_outgoing
-            .retain(|txid, _| !confirmed_txids.contains(txid.as_str()));
 
-        // Prune frozen_outpoints that are no longer in the UTXO set.
-        let live_keys: BTreeSet<String> = utxos.iter().map(|u| outpoint_key(&u.outpoint)).collect();
+        // Reconcile `pending_outgoing`:
+        // 1. Confirmed on-chain -> prune.
+        // 2. Any spent input disappeared from `listunspent` (spent by confirmed/RBF tx) -> prune.
+        // 3. Check mempool presence via `get_transaction_verbose`:
+        //    - Present -> reset `missing_mempool_syncs = 0`.
+        //    - Not found (`-32001`) -> increment `missing_mempool_syncs`; if missing >= 2 syncs
+        //      and older than 120s, auto-prune so evicted txs never freeze UTXOs forever!
+        let pending_ids: Vec<String> = self.state.pending_outgoing.keys().cloned().collect();
+        let mut to_remove: Vec<String> = Vec::new();
+        for txid in pending_ids {
+            if confirmed_txids.contains(txid.as_str()) {
+                to_remove.push(txid);
+                continue;
+            }
+            let Some(pending) = self.state.pending_outgoing.get(&txid).cloned() else {
+                continue;
+            };
+            let any_input_gone = pending
+                .inputs
+                .iter()
+                .any(|inp| !live_keys.contains(&outpoint_key(&inp.outpoint)));
+            if any_input_gone {
+                to_remove.push(txid);
+                continue;
+            }
+            match client.get_transaction_verbose(&txid).await {
+                Ok(Some(vtx)) if vtx.confirmations > 0 => {
+                    to_remove.push(txid);
+                }
+                Ok(Some(_)) => {
+                    if let Some(p) = self.state.pending_outgoing.get_mut(&txid) {
+                        p.missing_mempool_syncs = 0;
+                    }
+                }
+                Ok(None) => {
+                    let age = now.saturating_sub(pending.created_at_secs);
+                    let next_miss = pending.missing_mempool_syncs.saturating_add(1);
+                    if next_miss >= 2 && age >= 120 {
+                        to_remove.push(txid);
+                    } else if let Some(p) = self.state.pending_outgoing.get_mut(&txid) {
+                        p.missing_mempool_syncs = next_miss;
+                    }
+                }
+                Err(_) => {
+                    // Transient transport error: keep lock conservatively.
+                }
+            }
+        }
+        for txid in to_remove {
+            self.state.pending_outgoing.remove(&txid);
+        }
+
+        // Scope DSProofs strictly to THIS wallet's addresses, UTXOs, history, or pending sends
+        // so unrelated network double-spends never trigger false alarms on the user's wallet.
+        let wallet_addr_set: BTreeSet<String> = self
+            .state
+            .derived_addresses
+            .values()
+            .flat_map(|a| {
+                [
+                    a.addr_hash_hex.to_ascii_lowercase(),
+                    a.address.to_ascii_lowercase(),
+                ]
+            })
+            .collect();
+        let wallet_txid_set: BTreeSet<String> = history
+            .iter()
+            .map(|h| h.txid.to_ascii_lowercase())
+            .chain(self.state.pending_outgoing.keys().cloned())
+            .collect();
+        let wallet_dsproofs: Vec<DoubleSpendProofSummary> = all_dsproofs
+            .iter()
+            .filter(|dsp| {
+                wallet_txid_set.contains(&dsp.original_txid)
+                    || dsp
+                        .conflicting_txid
+                        .as_ref()
+                        .is_some_and(|c| wallet_txid_set.contains(c))
+                    || live_keys.contains(&outpoint_key(&dsp.outpoint))
+                    || dsp
+                        .affected_addresses
+                        .iter()
+                        .any(|addr| wallet_addr_set.contains(addr))
+            })
+            .cloned()
+            .collect();
+
+        // Prune frozen_outpoints and labels that are no longer in the UTXO set.
         self.state
             .frozen_outpoints
             .retain(|k| live_keys.contains(k));
+        self.state.utxo_labels.retain(|k, _| live_keys.contains(k));
 
         // Preserve local `spent_in_mempool` flags for inputs referenced by still-unconfirmed
         // `pending_outgoing` transactions so a lagging Electrum server cannot cause double-spends.
@@ -401,8 +561,10 @@ where
 
         self.state.utxos = utxos;
         self.state.history = history;
-        self.state.dsproofs = dsproofs;
-        self.state.last_sync_secs = self.clock.now_secs();
+        self.state.network_dsproof_count = all_dsproofs.len();
+        self.state.dsproofs = wallet_dsproofs;
+        self.state.fee_presets = fee_presets;
+        self.state.last_sync_secs = now;
         self.save().await?;
 
         Ok(self.balances())
@@ -524,24 +686,7 @@ where
         amount_grains: u64,
         fee_rate_override: Option<u64>,
     ) -> ScrupleResult<OnChainSendResult> {
-        let (dst_ver, dst_hash) = parse_bech32m_for_network(recipient_address, self.state.network)?;
-        let client = self.electrum();
-        let fee_rate = match fee_rate_override {
-            Some(r) => r.max(self.min_fee_rate()),
-            None => client
-                .estimate_fee_rate(1)
-                .await
-                .unwrap_or_else(|_| self.min_fee_rate()),
-        };
-        let dust = self.dust_floor();
-        let sel = select_coins(
-            &self.state.utxos,
-            &self.state.frozen_outpoints,
-            &[amount_grains],
-            fee_rate,
-            dust,
-        )?;
-        self.sign_and_broadcast_selection(dst_ver, dst_hash, sel)
+        self.send_with_options(recipient_address, amount_grains, fee_rate_override, false)
             .await
     }
 
@@ -567,22 +712,103 @@ where
             fee_rate,
             dust,
         )?;
-        self.sign_and_broadcast_selection(dst_ver, dst_hash, sel)
+        self.sign_and_broadcast_selection(
+            vec![(dst_ver, dst_hash, sel.total_output, recipient_address.to_string())],
+            sel,
+            false,
+        )
+        .await
+    }
+
+    /// Send L1 Scruple to one recipient with explicit `fast_fluff` instant-0-conf option.
+    pub async fn send_with_options(
+        &mut self,
+        recipient_address: &str,
+        amount_grains: u64,
+        fee_rate_override: Option<u64>,
+        fast_fluff: bool,
+    ) -> ScrupleResult<OnChainSendResult> {
+        let (dst_ver, dst_hash) = parse_bech32m_for_network(recipient_address, self.state.network)?;
+        let fee_rate = match fee_rate_override {
+            Some(r) => r.max(self.min_fee_rate()),
+            None => self
+                .electrum()
+                .estimate_fee_rate(2)
+                .await
+                .unwrap_or_else(|_| self.min_fee_rate()),
+        };
+        let dust = self.dust_floor();
+        let sel = select_coins(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &[amount_grains],
+            fee_rate,
+            dust,
+        )?;
+        self.sign_and_broadcast_selection(
+            vec![(dst_ver, dst_hash, sel.total_output, recipient_address.to_string())],
+            sel,
+            fast_fluff,
+        )
+        .await
+    }
+
+    /// Multi-recipient L1 batch send (up to `MAX_STANDARD_TX_OUTPUTS` = 64 outputs).
+    pub async fn send_batch(
+        &mut self,
+        recipients: &[(String, u64)],
+        fee_rate_override: Option<u64>,
+        fast_fluff: bool,
+    ) -> ScrupleResult<OnChainSendResult> {
+        if recipients.is_empty() {
+            return Err(ScrupleError::InvalidArgument(
+                "at least one recipient is required".into(),
+            ));
+        }
+        let mut parsed_targets = Vec::with_capacity(recipients.len());
+        let mut amounts = Vec::with_capacity(recipients.len());
+        for (addr, amt) in recipients {
+            let (ver, hash) = parse_bech32m_for_network(addr, self.state.network)?;
+            parsed_targets.push((ver, hash, *amt, addr.clone()));
+            amounts.push(*amt);
+        }
+        let fee_rate = match fee_rate_override {
+            Some(r) => r.max(self.min_fee_rate()),
+            None => self
+                .electrum()
+                .estimate_fee_rate(2)
+                .await
+                .unwrap_or_else(|_| self.min_fee_rate()),
+        };
+        let dust = self.dust_floor();
+        let sel = select_coins(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &amounts,
+            fee_rate,
+            dust,
+        )?;
+        self.sign_and_broadcast_selection(parsed_targets, sel, fast_fluff)
             .await
     }
 
     async fn sign_and_broadcast_selection(
         &mut self,
-        dst_ver: u8,
-        dst_hash: Hash32,
+        targets: Vec<(u8, Hash32, u64, String)>,
         sel: crate::onchain::coin_selection::CoinSelectionResult,
+        fast_fluff: bool,
     ) -> ScrupleResult<OnChainSendResult> {
-        let mut outputs = vec![Output {
-            addr_version: dst_ver,
-            addr_hash: dst_hash,
-            amount: sel.total_output,
-        }];
+        let recipient_addresses: Vec<String> = targets.iter().map(|(_, _, _, a)| a.clone()).collect();
+        let mut outputs: Vec<Output> = targets
+            .into_iter()
+            .map(|(ver, hash, amount, _)| Output {
+                addr_version: ver,
+                addr_hash: hash,
+                amount,
+            })
+            .collect();
 
+        let prev_change_index = self.state.next_change_index;
         let (change_hd_index, change_addr_hash_hex) = if sel.change_grains > 0 {
             let change_addr = self.allocate_change_address()?;
             let change_hash: Hash32 = hex::decode(&change_addr.addr_hash_hex)
@@ -604,6 +830,7 @@ where
             .map_err(ScrupleError::Crypto)?;
         let raw_bytes = tx.to_bytes();
         if raw_bytes.len() > crate::onchain::tx::MAX_TX_SIZE {
+            self.state.next_change_index = prev_change_index;
             return Err(ScrupleError::InvalidArgument(format!(
                 "serialized transaction size {} exceeds MAX_TX_SIZE ({})",
                 raw_bytes.len(),
@@ -612,6 +839,7 @@ where
         }
         let min_required_fee = (raw_bytes.len() as u64).saturating_mul(self.min_fee_rate());
         if actual_fee < min_required_fee {
+            self.state.next_change_index = prev_change_index;
             return Err(ScrupleError::InvalidArgument(format!(
                 "signed transaction fee {actual_fee} grains is below min relay fee {min_required_fee} grains for {} bytes",
                 raw_bytes.len()
@@ -620,19 +848,19 @@ where
         let raw_tx_hex = hex::encode(&raw_bytes);
         let expected_txid = hex::encode(tx.txid());
 
-        let client = self.electrum();
-        let broadcast_txid = client.broadcast_transaction(&raw_tx_hex, false).await?;
-        let txid = if broadcast_txid.len() == 64 {
-            broadcast_txid.to_ascii_lowercase()
-        } else {
-            expected_txid
-        };
-
-        // Mark spent UTXOs as spent_in_mempool optimistically and track pending tx for RBF.
+        // Write-ahead lock: persist spent_in_mempool + pending_outgoing + next_change_index
+        // BEFORE broadcasting so a crash or ambiguous transport timeout cannot trigger a double-spend.
         let spent_keys: BTreeSet<String> = sel
             .selected
             .iter()
             .map(|u| outpoint_key(&u.outpoint))
+            .collect();
+        let prev_spent_flags: Vec<(String, bool)> = self
+            .state
+            .utxos
+            .iter()
+            .filter(|u| spent_keys.contains(&outpoint_key(&u.outpoint)))
+            .map(|u| (outpoint_key(&u.outpoint), u.spent_in_mempool))
             .collect();
         for u in &mut self.state.utxos {
             if spent_keys.contains(&outpoint_key(&u.outpoint)) {
@@ -640,18 +868,64 @@ where
             }
         }
         self.state.pending_outgoing.insert(
-            txid.clone(),
+            expected_txid.clone(),
             PendingBroadcastTx {
-                txid: txid.clone(),
+                txid: expected_txid.clone(),
                 raw_tx_hex: raw_tx_hex.clone(),
-                inputs: sel.selected,
+                inputs: sel.selected.clone(),
                 change_hd_index,
-                change_addr_hash_hex,
+                change_addr_hash_hex: change_addr_hash_hex.clone(),
                 fee_grains: actual_fee,
                 created_at_secs: self.clock.now_secs(),
+                missing_mempool_syncs: 0,
+                fast_fluff,
+                recipient_addresses: recipient_addresses.clone(),
             },
         );
         self.save().await?;
+
+        let client = self.electrum();
+        let broadcast_res = client.broadcast_transaction(&raw_tx_hex, fast_fluff).await;
+        let broadcast = match broadcast_res {
+            Ok(b) => b,
+            Err(err) => {
+                // Roll back ONLY on definite server rejection (-32002 / -32602 / -32006).
+                // Preserve the write-ahead lock on ambiguous network/timeout errors!
+                if is_definite_broadcast_rejection(&err) {
+                    self.state.pending_outgoing.remove(&expected_txid);
+                    let still_locked: BTreeSet<String> = self
+                        .state
+                        .pending_outgoing
+                        .values()
+                        .flat_map(|p| p.inputs.iter().map(|i| outpoint_key(&i.outpoint)))
+                        .collect();
+                    for u in &mut self.state.utxos {
+                        let k = outpoint_key(&u.outpoint);
+                        if let Some((_, was_spent)) = prev_spent_flags.iter().find(|(pk, _)| pk == &k)
+                            && !still_locked.contains(&k)
+                        {
+                            u.spent_in_mempool = *was_spent;
+                        }
+                    }
+                    self.state.next_change_index = prev_change_index;
+                    let _ = self.save().await;
+                }
+                return Err(err);
+            }
+        };
+
+        let txid = if broadcast.txid.len() == 64 {
+            broadcast.txid
+        } else {
+            expected_txid.clone()
+        };
+        if txid != expected_txid
+            && let Some(mut entry) = self.state.pending_outgoing.remove(&expected_txid)
+        {
+            entry.txid = txid.clone();
+            self.state.pending_outgoing.insert(txid.clone(), entry);
+            self.save().await?;
+        }
 
         Ok(OnChainSendResult {
             txid,
@@ -733,11 +1007,7 @@ where
 
         let bump_hex = hex::encode(bump.to_bytes());
         let new_raw_tx_hex = hex::encode(bump.tx.to_bytes());
-        let new_txid = self
-            .electrum()
-            .bump_transaction(&bump_hex)
-            .await?
-            .to_ascii_lowercase();
+        let expected_new_txid = hex::encode(bump.tx.txid());
 
         let new_change = bump
             .tx
@@ -754,23 +1024,56 @@ where
             .map(|o| o.amount)
             .sum();
 
-        self.state.pending_outgoing.remove(&norm_id);
-        self.state.pending_outgoing.insert(
-            new_txid.clone(),
-            PendingBroadcastTx {
-                txid: new_txid.clone(),
-                raw_tx_hex: new_raw_tx_hex.clone(),
-                inputs: pending.inputs,
-                change_hd_index: if new_change > 0 { Some(change_idx) } else { None },
-                change_addr_hash_hex: if new_change > 0 {
-                    pending.change_addr_hash_hex
-                } else {
-                    None
-                },
-                fee_grains: new_fee,
-                created_at_secs: self.clock.now_secs(),
+        // Write-ahead track the replacement txid before broadcasting the RBF bump.
+        let replacement_record = PendingBroadcastTx {
+            txid: expected_new_txid.clone(),
+            raw_tx_hex: new_raw_tx_hex.clone(),
+            inputs: pending.inputs.clone(),
+            change_hd_index: if new_change > 0 { Some(change_idx) } else { None },
+            change_addr_hash_hex: if new_change > 0 {
+                pending.change_addr_hash_hex.clone()
+            } else {
+                None
             },
-        );
+            fee_grains: new_fee,
+            created_at_secs: self.clock.now_secs(),
+            missing_mempool_syncs: 0,
+            fast_fluff: pending.fast_fluff,
+            recipient_addresses: pending.recipient_addresses.clone(),
+        };
+        self.state
+            .pending_outgoing
+            .insert(expected_new_txid.clone(), replacement_record);
+        self.save().await?;
+
+        let bump_res = match self.electrum().bump_transaction(&bump_hex).await {
+            Ok(b) => b,
+            Err(err) => {
+                if is_definite_broadcast_rejection(&err) {
+                    self.state.pending_outgoing.remove(&expected_new_txid);
+                    let _ = self.save().await;
+                }
+                return Err(err);
+            }
+        };
+
+        let new_txid = if bump_res.txid.len() == 64 {
+            bump_res.txid
+        } else {
+            expected_new_txid.clone()
+        };
+        self.state.pending_outgoing.remove(&norm_id);
+        for replaced in &bump_res.replaced_txids {
+            self.state
+                .pending_outgoing
+                .remove(&replaced.to_ascii_lowercase());
+        }
+        if new_txid != expected_new_txid
+            && let Some(mut rec) = self.state.pending_outgoing.remove(&expected_new_txid)
+        {
+            rec.txid = new_txid.clone();
+            self.state.pending_outgoing.insert(new_txid.clone(), rec);
+        }
         self.save().await?;
 
         Ok(OnChainSendResult {
@@ -783,7 +1086,7 @@ where
     }
 
     /// Verify on-chain via `scruple-electrum` that `txid` pays at least `min_amount_grains`
-    /// to `expected_address` (used by Marketplace merchants verifying Kind-17 L1 payment receipts).
+    /// to `expected_address`, failing closed on 0-conf whenever `double_spend_detected` is true.
     ///
     /// Returns `Ok(Some((paid_grains, confirmed)))` when verified, or `Ok(None)` if not found / insufficient.
     pub async fn verify_payment_to_address(
@@ -792,39 +1095,105 @@ where
         expected_address: &str,
         min_amount_grains: u64,
     ) -> ScrupleResult<Option<(u64, bool)>> {
-        let (expected_ver, expected_hash) =
-            parse_bech32m_for_network(expected_address, self.state.network)?;
-        let client = self.electrum();
-        let Some(raw_hex) = client.get_raw_transaction(txid.trim()).await? else {
+        let Some(detail) = self
+            .verify_payment_detailed(txid, expected_address, min_amount_grains, false)
+            .await?
+        else {
             return Ok(None);
         };
-        let raw_bytes = hex::decode(raw_hex.trim())
-            .map_err(|e| ScrupleError::InvalidResponse(format!("invalid tx hex: {e}")))?;
-        let tx = Transaction::from_bytes(&raw_bytes).map_err(ScrupleError::InvalidResponse)?;
-        let actual_txid = hex::encode(tx.txid());
-        if !actual_txid.eq_ignore_ascii_case(txid.trim()) {
-            return Err(ScrupleError::InvalidResponse(
-                "fetched raw transaction txid does not match requested txid".into(),
-            ));
+        if detail.double_spend_detected && !detail.confirmed {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "0-conf double-spend fraud proof detected on transaction {}",
+                detail.txid
+            )));
         }
-        let paid: u64 = tx
-            .outputs
-            .iter()
-            .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
-            .map(|o| o.amount)
-            .sum();
-        if paid < min_amount_grains {
+        Ok(Some((detail.paid_grains, detail.confirmed)))
+    }
+
+    /// Full L1 payment verification checking verbose `double_spend_detected`, exact raw
+    /// transaction deserialization, and optional Scruple dual-root SPV Merkle inclusion proof.
+    pub async fn verify_payment_detailed(
+        &self,
+        txid: &str,
+        expected_address: &str,
+        min_amount_grains: u64,
+        verify_spv_merkle: bool,
+    ) -> ScrupleResult<Option<L1PaymentVerification>> {
+        let (expected_ver, expected_hash) =
+            parse_bech32m_for_network(expected_address, self.state.network)?;
+        let expected_hash_hex = hex::encode(expected_hash);
+        let client = self.electrum();
+        let trimmed_txid = txid.trim().to_ascii_lowercase();
+
+        // Fetch verbose tx for confirmation depth & 0-conf double_spend_detected status.
+        let verbose_opt = client.get_transaction_verbose(&trimmed_txid).await?;
+        let (paid_grains, confirmations, double_spend_detected, block_height) =
+            if let Some(vtx) = verbose_opt {
+                let paid: u64 = vtx
+                    .outputs
+                    .iter()
+                    .filter(|o| {
+                        (o.addr_version == 0 || o.addr_version == expected_ver)
+                            && o.addr_hash.trim().eq_ignore_ascii_case(&expected_hash_hex)
+                    })
+                    .map(|o| o.amount)
+                    .sum();
+                (
+                    paid,
+                    vtx.confirmations,
+                    vtx.double_spend_detected,
+                    vtx.block_height,
+                )
+            } else {
+                // Fallback to raw tx lookup if verbose returned None.
+                let Some(raw_hex) = client.get_raw_transaction(&trimmed_txid).await? else {
+                    return Ok(None);
+                };
+                let raw_bytes = hex::decode(raw_hex.trim())
+                    .map_err(|e| ScrupleError::InvalidResponse(format!("invalid tx hex: {e}")))?;
+                let tx = Transaction::from_bytes(&raw_bytes).map_err(ScrupleError::InvalidResponse)?;
+                let actual_txid = hex::encode(tx.txid());
+                if !actual_txid.eq_ignore_ascii_case(&trimmed_txid) {
+                    return Err(ScrupleError::InvalidResponse(
+                        "fetched raw transaction txid does not match requested txid".into(),
+                    ));
+                }
+                let paid: u64 = tx
+                    .outputs
+                    .iter()
+                    .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
+                    .map(|o| o.amount)
+                    .sum();
+                (paid, 0, false, None)
+            };
+
+        if paid_grains < min_amount_grains {
             return Ok(None);
         }
-        let hist = client
-            .get_address_history(&[hex::encode(expected_hash)], 50, 0)
-            .await
-            .unwrap_or_default();
-        let confirmed = hist
-            .iter()
-            .find(|h| h.txid.eq_ignore_ascii_case(&actual_txid))
-            .map(|h| h.confirmed)
-            .unwrap_or(false);
-        Ok(Some((paid, confirmed)))
+        let confirmed = confirmations > 0;
+        let mut spv_merkle_verified = false;
+        if verify_spv_merkle
+            && confirmed
+            && let Some(height) = block_height
+        {
+            let proof = client.get_transaction_merkle(&trimmed_txid, height).await?;
+            let header = client.get_block_header(height).await?;
+            if !verify_tx_merkle_inclusion(&trimmed_txid, &proof, &header.merkle_root) {
+                return Err(ScrupleError::InvalidResponse(format!(
+                    "SPV dual-root Merkle inclusion proof failed for tx {trimmed_txid} at height {height}"
+                )));
+            }
+            spv_merkle_verified = true;
+        }
+
+        Ok(Some(L1PaymentVerification {
+            txid: trimmed_txid,
+            paid_grains,
+            confirmations,
+            confirmed,
+            double_spend_detected,
+            block_height,
+            spv_merkle_verified,
+        }))
     }
 }

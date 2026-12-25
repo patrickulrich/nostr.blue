@@ -28,9 +28,13 @@ use std::collections::{HashMap, HashSet};
 use dioxus::prelude::*;
 
 use crate::components::BlossomServerManager;
+#[cfg(feature = "bch")]
+use crate::components::icons::BchIcon;
+#[cfg(feature = "scruple")]
+use crate::components::icons::ScrupleIcon;
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, CloudIcon, RefreshIcon,
-    SettingsIcon, SparklesIcon, SpinnerIcon, UploadIcon, UserIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BitcoinIcon, CheckCircleIcon, CheckIcon, CloudIcon,
+    GlobeIcon, KeyIcon, RefreshIcon, SettingsIcon, SparklesIcon, SpinnerIcon, UploadIcon, UserIcon,
 };
 use crate::components::login_section::{AuthCompleted, AuthSignInCard};
 use crate::hooks::use_file_picker::{use_file_picker, FileSpec};
@@ -40,9 +44,7 @@ use crate::stores::onboarding::{
     self, OnboardingDiscovery, CURATED_PACK_CATEGORIES, CURATED_STARTER_PACK_NADDRS,
 };
 use crate::stores::social::packs_store::{self, StarterPack};
-#[cfg(feature = "scripture")]
-use crate::stores::ui::settings_store;
-use crate::stores::ui::settings_store::FaithTradition;
+use crate::stores::ui::settings_store::{self, FaithTradition, PaymentPreferences};
 use crate::stores::ui::sidebar_store::{self, SidebarItem};
 use crate::stores::{auth_store, blossom_store, nostr_client, profiles, relay};
 
@@ -100,7 +102,7 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         title: "Cashu Ecash Wallet",
         description: "Self-custodial ecash mints, Lightning zaps, and NIP-61 nutzaps",
         default_on: true,
-        items: &[SidebarItem::Wallet],
+        items: &[SidebarItem::Cashu],
     },
     #[cfg(feature = "mostro")]
     FeatureHubPreset {
@@ -117,6 +119,14 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         description: "Opt-in post-quantum SIP-0002 eCash + L1 on-chain wallet and Nostr Scruple Tips",
         default_on: false,
         items: &[SidebarItem::ScrupleWallet],
+    },
+    #[cfg(feature = "bch")]
+    FeatureHubPreset {
+        id: "bch",
+        title: "Bitcoin Cash Wallet (BCH)",
+        description: "Opt-in self-custodial L1 Bitcoin Cash wallet, sub-cent Nostr tips & marketplace",
+        default_on: false,
+        items: &[SidebarItem::BchWallet],
     },
     FeatureHubPreset {
         id: "media",
@@ -181,36 +191,19 @@ pub fn Welcome() -> Element {
 
     // Step 3 payments & unified funds key state
     let mut welcome_payments_enabled = use_signal(|| true);
-    #[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(unused_mut))]
     let mut welcome_selected_rails = use_signal(|| {
-        use nostrblue_protocol::wallet_keys::rail_ids;
-        #[cfg_attr(
-            not(any(
-                feature = "web",
-                feature = "external_payment_uris",
-                feature = "cashu"
-            )),
-            allow(unused_mut)
-        )]
-        let mut rails = vec![
-            rail_ids::NWC.to_string(),
-            rail_ids::EXTERNAL_QR.to_string(),
-        ];
-        #[cfg(feature = "web")]
-        {
-            rails.insert(1, rail_ids::WEBLN.to_string());
-        }
+        use nostrblue_protocol::wallet_keys::PaymentAssetKind;
+        #[cfg_attr(not(feature = "external_payment_uris"), allow(unused_mut))]
+        let mut rails = PaymentPreferences::default_build_rails_for_asset(PaymentAssetKind::BtcSats);
         #[cfg(feature = "external_payment_uris")]
         {
-            rails.push(rail_ids::NIP_A3_PAYTO.to_string());
-        }
-        #[cfg(feature = "cashu")]
-        {
-            rails.insert(0, rail_ids::CASHU_LIGHTNING.to_string());
-            rails.insert(0, rail_ids::CASHU_DIRECT.to_string());
+            rails.push(nostrblue_protocol::wallet_keys::rail_ids::NIP_A3_PAYTO.to_string());
         }
         rails
     });
+    let mut welcome_payments_hydrated = use_signal(|| false);
+    let welcome_asset_memory =
+        use_signal(HashMap::<nostrblue_protocol::wallet_keys::PaymentAssetKind, Vec<String>>::new);
     let mut show_welcome_nwc_modal = use_signal(|| false);
     let mut funds_mode = use_signal(|| "generate"); // "generate" | "import"
     let mut generated_funds_phrase = use_signal(|| {
@@ -223,6 +216,8 @@ pub fn Welcome() -> Element {
     let mut funds_copied = use_signal(|| false);
     let mut funds_busy = use_signal(|| false);
     let mut funds_error = use_signal(|| Option::<String>::None);
+    #[cfg(feature = "bch")]
+    let mut welcome_publish_bch_address = use_signal(|| true);
 
     // Top-level reactive guard watching `FUNDS_KEY_READY` & `USER_PREFS_STATE`:
     // if a returning user's synced Funding Key finishes decrypting while they are
@@ -234,6 +229,19 @@ pub fn Welcome() -> Element {
         let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
         if !on_funds_step {
             return;
+        }
+        // Hydrate Step 3 from synced returning-user preferences once before manual edits.
+        if !*welcome_payments_hydrated.peek() {
+            let settings_snap = settings_store::SETTINGS.peek().clone();
+            if settings_snap.payments.configured {
+                welcome_payments_enabled.set(settings_snap.payments.enabled);
+                welcome_selected_rails.set(
+                    settings_snap
+                        .payments
+                        .effective_ordered_rails(&settings_snap),
+                );
+                welcome_payments_hydrated.set(true);
+            }
         }
         if key_ready {
             if let Ok(mut g) = generated_funds_phrase.try_write() {
@@ -313,6 +321,8 @@ pub fn Welcome() -> Element {
     let mut quick_profile_name = use_signal(String::new);
     let mut quick_profile_bio = use_signal(String::new);
     let mut quick_profile_picture = use_signal(String::new);
+    #[cfg(feature = "bch")]
+    let mut quick_profile_bch_address = use_signal(String::new);
     let avatar_uploading = use_signal(|| false);
     let avatar_error = use_signal(|| Option::<String>::None);
     let avatar_picker = use_file_picker();
@@ -356,9 +366,22 @@ pub fn Welcome() -> Element {
                 );
             }
             discovery.set(info.clone());
+            #[cfg(feature = "bch")]
+            if info.has_bch_address {
+                // D7 non-clobbering: preserve discovered remote BCH address by default.
+                welcome_publish_bch_address.set(false);
+                if !settings_store::SETTINGS.peek().payments.configured {
+                    let bch_id = nostrblue_protocol::wallet_keys::rail_ids::BCH_ONCHAIN;
+                    let mut list = welcome_selected_rails.write();
+                    if !list.iter().any(|r| r == bch_id) {
+                        list.push(bch_id.to_string());
+                    }
+                    enabled_hubs.write().insert("bch".to_string());
+                }
+            }
             if info.is_fully_set_up() {
                 step.set(WelcomeStep::WelcomeBack);
-            } else if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple"))
+            } else if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))
                 && info.funds_key_status.is_confirmed_absent()
             {
                 step.set(WelcomeStep::FundsKey);
@@ -605,7 +628,7 @@ pub fn Welcome() -> Element {
                                             "Unverified".to_string()
                                         },
                                     }
-                                    if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple")) {
+                                    if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch")) {
                                         HealthTile {
                                             title: "Funding Key Backup",
                                             ready: *onboarding::FUNDS_KEY_READY.read()
@@ -624,9 +647,29 @@ pub fn Welcome() -> Element {
                                             },
                                         }
                                     }
+                                    if cfg!(feature = "bch") {
+                                        HealthTile {
+                                            title: "Bitcoin Cash (BCH)",
+                                            ready: d.has_bch_address,
+                                            status: if d.has_bch_address {
+                                                "Tip address synced".to_string()
+                                            } else {
+                                                "Not configured".to_string()
+                                            },
+                                        }
+                                    }
                                 }
 
-                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple"))
+                                if cfg!(feature = "bch") && d.has_legacy_bch_wallet_event {
+                                    div { class: "p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 flex items-start gap-2 text-xs text-emerald-700 dark:text-emerald-300",
+                                        SparklesIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                        span {
+                                            "An encrypted legacy BCH tip-wallet backup was spotted on your Nostr relays. You can inspect or sweep it anytime inside /bchwallet."
+                                        }
+                                    }
+                                }
+
+                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))
                                     && !*onboarding::FUNDS_KEY_READY.read()
                                     && d.funds_key_status == onboarding::DiscoveryStatus::FetchFailed
                                 {
@@ -705,9 +748,12 @@ pub fn Welcome() -> Element {
                         }
                     }
 
-                    // ── STEP 3: Payments & Unified 12-Word BIP-39 Funds Recovery Phrase ──
+                    // ── STEP 3: Asset-First Currencies, Providers & 24-Word Funding Key ──
                     WelcomeStep::FundsKey => {
-                        use nostrblue_protocol::wallet_keys::{any_rail_requires_funding_key, rail_ids};
+                        use nostrblue_protocol::wallet_keys::{
+                            any_rail_requires_funding_key, asset_for_rail, rail_ids,
+                            PaymentAssetKind,
+                        };
                         let words: Vec<String> = generated_funds_phrase
                             .read()
                             .split_whitespace()
@@ -733,13 +779,95 @@ pub fn Welcome() -> Element {
                                     | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
                             );
                         let nwc_connected = crate::stores::nwc_store::is_connected();
+
+                        let selected_btc_rails: Vec<String> = selected_rails_snap
+                            .iter()
+                            .filter(|r| asset_for_rail(r) == Some(PaymentAssetKind::BtcSats))
+                            .cloned()
+                            .collect();
+                        let btc_on = !selected_btc_rails.is_empty();
+                        #[cfg(feature = "scruple")]
+                        let selected_scruple_rails: Vec<String> = selected_rails_snap
+                            .iter()
+                            .filter(|r| asset_for_rail(r) == Some(PaymentAssetKind::ScrupleGrains))
+                            .cloned()
+                            .collect();
+                        #[cfg(feature = "scruple")]
+                        let scruple_on = !selected_scruple_rails.is_empty();
+                        #[cfg(feature = "bch")]
+                        let selected_bch_rails: Vec<String> = selected_rails_snap
+                            .iter()
+                            .filter(|r| asset_for_rail(r) == Some(PaymentAssetKind::BchSats))
+                            .cloned()
+                            .collect();
+                        #[cfg(feature = "bch")]
+                        let bch_on = !selected_bch_rails.is_empty();
+
+                        let funding_key_targets = {
+                            let mut parts: Vec<&'static str> = Vec::new();
+                            if selected_rails_snap.iter().any(|r| {
+                                r == rail_ids::CASHU_DIRECT || r == rail_ids::CASHU_LIGHTNING
+                            }) {
+                                parts.push("Bitcoin (Cashu)");
+                            }
+                            if selected_rails_snap.iter().any(|r| {
+                                r == rail_ids::SCRUPLE_ECASH || r == rail_ids::SCRUPLE_ONCHAIN
+                            }) {
+                                parts.push("Scruple");
+                            }
+                            if selected_rails_snap.iter().any(|r| r == rail_ids::BCH_ONCHAIN) {
+                                parts.push("Bitcoin Cash");
+                            }
+                            match parts.len() {
+                                0 => "Built-in self-custodial wallets".to_string(),
+                                1 => format!("Recovers: {}", parts[0]),
+                                2 => format!("Recovers: {} & {}", parts[0], parts[1]),
+                                _ => {
+                                    let last = parts.pop().unwrap_or_default();
+                                    format!("Recovers: {}, & {}", parts.join(", "), last)
+                                }
+                            }
+                        };
+
                         let toggle_welcome_rail = move |rail: &'static str| {
+                            let mut hydrated = welcome_payments_hydrated;
+                            hydrated.set(true);
                             let mut sig = welcome_selected_rails;
                             let mut list = sig.write();
                             if list.iter().any(|r| r == rail) {
                                 list.retain(|r| r != rail);
                             } else {
                                 list.push(rail.to_string());
+                            }
+                        };
+                        let toggle_welcome_asset = move |asset: PaymentAssetKind, turn_on: bool| {
+                            let mut hydrated = welcome_payments_hydrated;
+                            hydrated.set(true);
+                            let mut mem = welcome_asset_memory;
+                            let mut sig = welcome_selected_rails;
+                            let mut list = sig.write();
+                            if !turn_on {
+                                let current: Vec<String> = list
+                                    .iter()
+                                    .filter(|r| asset_for_rail(r) == Some(asset))
+                                    .cloned()
+                                    .collect();
+                                if !current.is_empty() {
+                                    mem.write().insert(asset, current);
+                                }
+                                list.retain(|r| asset_for_rail(r) != Some(asset));
+                            } else {
+                                let saved = mem.peek().get(&asset).cloned().unwrap_or_default();
+                                let restore = if saved.is_empty() {
+                                    PaymentPreferences::default_build_rails_for_asset(asset)
+                                } else {
+                                    saved
+                                };
+                                for id in restore {
+                                    if !list.contains(&id) {
+                                        list.push(id);
+                                    }
+                                }
                             }
                         };
                         let skip_to_next = move || {
@@ -755,17 +883,13 @@ pub fn Welcome() -> Element {
                                 div { class: "flex items-start justify-between gap-3",
                                     div { class: "space-y-1",
                                         h2 { class: "text-lg font-bold",
-                                            if cfg!(any(feature = "cashu", feature = "scruple")) {
-                                                "Payments & 24-Word Funds Recovery Phrase"
-                                            } else {
-                                                "Payments & Connected Wallets"
-                                            }
+                                            "Currencies & Payment Providers"
                                         }
                                         p { class: "text-xs text-muted-foreground",
-                                            if cfg!(any(feature = "cashu", feature = "scruple")) {
-                                                "Choose which payment wallets to enable (mix several, pick one, or turn payments off). One 24-word post-quantum BIP-39 phrase recovers Cashu, Mostro, Scruple, and future wallets."
+                                            if cfg!(any(feature = "cashu", feature = "scruple", feature = "bch")) {
+                                                "Choose which currencies to use and how you want to send and receive payments. Enable any combination of providers or turn payments off."
                                             } else {
-                                                "Choose how you want to send Lightning zaps (connect NWC, use external QR/copy invoices, or turn payments off)."
+                                                "Choose how you want to send Bitcoin Lightning zaps (connect NWC, use QR/copy invoices, or turn payments off)."
                                             }
                                         }
                                     }
@@ -775,6 +899,7 @@ pub fn Welcome() -> Element {
                                             class: "rounded border-border",
                                             checked: payments_on,
                                             onchange: move |evt| {
+                                                welcome_payments_hydrated.set(true);
                                                 welcome_payments_enabled.set(evt.checked());
                                                 funds_error.set(None);
                                             },
@@ -783,91 +908,273 @@ pub fn Welcome() -> Element {
                                     }
                                 }
 
-                                // Multi-select wallet picker (never locks into a single wallet)
+                                // Asset-First Currencies -> Nested Providers
                                 if payments_on {
-                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
-                                        {
-                                            #[cfg(feature = "cashu")]
-                                            {
-                                                let cashu_on = selected_rails_snap.iter().any(|r| {
-                                                    r == rail_ids::CASHU_DIRECT || r == rail_ids::CASHU_LIGHTNING
-                                                });
-                                                rsx! {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: if cashu_on {
-                                                            "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-0.5 transition cursor-pointer"
-                                                        } else {
-                                                            "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-0.5 transition cursor-pointer"
-                                                        },
-                                                        onclick: move |_| {
-                                                            let mut list = welcome_selected_rails.write();
-                                                            if cashu_on {
-                                                                list.retain(|r| {
-                                                                    r != rail_ids::CASHU_DIRECT
-                                                                        && r != rail_ids::CASHU_LIGHTNING
-                                                                });
-                                                            } else {
-                                                                if !list.iter().any(|r| r == rail_ids::CASHU_DIRECT) {
-                                                                    list.push(rail_ids::CASHU_DIRECT.to_string());
-                                                                }
-                                                                if !list.iter().any(|r| r == rail_ids::CASHU_LIGHTNING) {
-                                                                    list.push(rail_ids::CASHU_LIGHTNING.to_string());
-                                                                }
+                                    div { class: "space-y-3",
+                                        // ── Bitcoin Asset Container ──
+                                        div {
+                                            class: if btc_on {
+                                                "rounded-xl border border-orange-500/35 bg-muted/15 p-4 space-y-3"
+                                            } else {
+                                                "rounded-xl border border-border bg-background/60 p-4 space-y-2.5"
+                                            },
+                                            div { class: "flex items-start justify-between gap-3",
+                                                div { class: "flex items-start gap-2.5 min-w-0",
+                                                    div { class: "w-9 h-9 rounded-xl bg-orange-500/12 border border-orange-500/25 flex items-center justify-center shrink-0",
+                                                        BitcoinIcon { class: "w-4.5 h-4.5 text-orange-500" }
+                                                    }
+                                                    div { class: "min-w-0",
+                                                        div { class: "flex flex-wrap items-center gap-2",
+                                                            span { class: "text-sm font-bold text-foreground", "Bitcoin" }
+                                                            span { class: "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300",
+                                                                "BTC · sats"
                                                             }
-                                                        },
-                                                        div { class: "flex items-center justify-between gap-2",
-                                                            span { class: "text-xs font-semibold text-foreground", "Cashu Ecash (Direct + LN)" }
-                                                            span { class: "text-[10px] font-medium text-primary",
-                                                                if cashu_on { "Enabled" } else { "Off" }
+                                                            span { class: "text-[10px] font-medium text-muted-foreground",
+                                                                if btc_on {
+                                                                    "{selected_btc_rails.len()} active"
+                                                                } else {
+                                                                    "Off"
+                                                                }
                                                             }
                                                         }
-                                                        p { class: "text-[11px] text-muted-foreground", "Uses your 24-word Funding Key" }
+                                                        p { class: "text-[11px] text-muted-foreground mt-0.5",
+                                                            "Send zaps, pay Lightning invoices, and shop on Marketplace. Choose how you want to interact with Bitcoin:"
+                                                        }
+                                                    }
+                                                }
+                                                label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        class: "sr-only peer",
+                                                        checked: btc_on,
+                                                        onchange: move |evt| {
+                                                            toggle_welcome_asset(PaymentAssetKind::BtcSats, evt.checked());
+                                                        },
+                                                    }
+                                                    div { class: "w-9 h-5 bg-muted rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary" }
+                                                }
+                                            }
+
+                                            if btc_on {
+                                                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
+                                                    {
+                                                        #[cfg(feature = "cashu")]
+                                                        {
+                                                            let cashu_on = selected_rails_snap.iter().any(|r| {
+                                                                r == rail_ids::CASHU_DIRECT || r == rail_ids::CASHU_LIGHTNING
+                                                            });
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if cashu_on {
+                                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| {
+                                                                        welcome_payments_hydrated.set(true);
+                                                                        let mut list = welcome_selected_rails.write();
+                                                                        if cashu_on {
+                                                                            list.retain(|r| {
+                                                                                r != rail_ids::CASHU_DIRECT
+                                                                                    && r != rail_ids::CASHU_LIGHTNING
+                                                                            });
+                                                                        } else {
+                                                                            if !list.iter().any(|r| r == rail_ids::CASHU_DIRECT) {
+                                                                                list.push(rail_ids::CASHU_DIRECT.to_string());
+                                                                            }
+                                                                            if !list.iter().any(|r| r == rail_ids::CASHU_LIGHTNING) {
+                                                                                list.push(rail_ids::CASHU_LIGHTNING.to_string());
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "Cashu eCash" }
+                                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                                                            if cashu_on { "24-word key" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Direct ecash, nutzaps & Lightning melt" }
+                                                                }
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "cashu"))]
+                                                        {
+                                                            rsx! {}
+                                                        }
+                                                    }
+                                                    {
+                                                        let nwc_on = selected_rails_snap.iter().any(|r| r == rail_ids::NWC);
+                                                        rsx! {
+                                                            div {
+                                                                class: if nwc_on {
+                                                                    "p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition"
+                                                                } else {
+                                                                    "p-3 rounded-xl border border-border bg-background space-y-1 transition"
+                                                                },
+                                                                div { class: "flex items-center justify-between gap-2",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "text-left text-xs font-semibold text-foreground flex-1 cursor-pointer",
+                                                                        onclick: move |_| toggle_welcome_rail(rail_ids::NWC),
+                                                                        "Nostr Wallet Connect (NIP-47)"
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "text-[10px] font-semibold px-2 py-0.5 rounded bg-muted hover:bg-accent text-foreground cursor-pointer",
+                                                                        onclick: move |_| show_welcome_nwc_modal.set(true),
+                                                                        if nwc_connected { "Connected" } else { "Connect" }
+                                                                    }
+                                                                }
+                                                                p { class: "text-[11px] text-muted-foreground", "Connect Alby, Coinos, Primal, Zeus, or your node" }
+                                                            }
+                                                        }
+                                                    }
+                                                    {
+                                                        #[cfg(feature = "web")]
+                                                        {
+                                                            let webln_on = selected_rails_snap.iter().any(|r| r == rail_ids::WEBLN);
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if webln_on {
+                                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_welcome_rail(rail_ids::WEBLN),
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "WebLN Extension" }
+                                                                        span { class: "text-[10px] font-medium text-primary",
+                                                                            if webln_on { "Enabled" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Pay via browser wallet extension" }
+                                                                }
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "web"))]
+                                                        {
+                                                            rsx! {}
+                                                        }
+                                                    }
+                                                    {
+                                                        let qr_on = selected_rails_snap.iter().any(|r| r == rail_ids::EXTERNAL_QR);
+                                                        rsx! {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: if qr_on {
+                                                                    "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                } else {
+                                                                    "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                },
+                                                                onclick: move |_| toggle_welcome_rail(rail_ids::EXTERNAL_QR),
+                                                                div { class: "flex items-center justify-between gap-2",
+                                                                    span { class: "text-xs font-semibold text-foreground", "External Wallet (QR / Copy)" }
+                                                                    span { class: "text-[10px] font-medium text-primary",
+                                                                        if qr_on { "Enabled" } else { "Off" }
+                                                                    }
+                                                                }
+                                                                p { class: "text-[11px] text-muted-foreground",
+                                                                    if cfg!(feature = "external_payment_uris") {
+                                                                        "Scan QR, copy BOLT11 invoice, or open wallet app"
+                                                                    } else {
+                                                                        "Scan QR code or copy BOLT11 invoice manually"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            #[cfg(not(feature = "cashu"))]
-                                            {
-                                                rsx! {}
-                                            }
                                         }
+
+                                        // ── Scruple Asset Container (Opt-in; omitted on Play Store) ──
                                         {
                                             #[cfg(feature = "scruple")]
                                             {
-                                                let scruple_on = selected_rails_snap.iter().any(|r| {
-                                                    r == rail_ids::SCRUPLE_ECASH || r == rail_ids::SCRUPLE_ONCHAIN
-                                                });
+                                                let ecash_on = selected_rails_snap.iter().any(|r| r == rail_ids::SCRUPLE_ECASH);
+                                                let onchain_on = selected_rails_snap.iter().any(|r| r == rail_ids::SCRUPLE_ONCHAIN);
                                                 rsx! {
-                                                    button {
-                                                        r#type: "button",
+                                                    div {
                                                         class: if scruple_on {
-                                                            "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-0.5 transition cursor-pointer"
+                                                            "rounded-xl border border-teal-500/35 bg-muted/15 p-4 space-y-3"
                                                         } else {
-                                                            "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-0.5 transition cursor-pointer"
+                                                            "rounded-xl border border-border bg-background/60 p-4 space-y-2.5"
                                                         },
-                                                        onclick: move |_| {
-                                                            let mut list = welcome_selected_rails.write();
-                                                            if scruple_on {
-                                                                list.retain(|r| {
-                                                                    r != rail_ids::SCRUPLE_ECASH
-                                                                        && r != rail_ids::SCRUPLE_ONCHAIN
-                                                                });
-                                                            } else {
-                                                                if !list.iter().any(|r| r == rail_ids::SCRUPLE_ECASH) {
-                                                                    list.push(rail_ids::SCRUPLE_ECASH.to_string());
+                                                        div { class: "flex items-start justify-between gap-3",
+                                                            div { class: "flex items-start gap-2.5 min-w-0",
+                                                                div { class: "w-9 h-9 rounded-xl bg-teal-500/12 border border-teal-500/25 flex items-center justify-center shrink-0",
+                                                                    ScrupleIcon { class: "w-4.5 h-4.5 text-teal-600 dark:text-teal-400" }
                                                                 }
-                                                                if !list.iter().any(|r| r == rail_ids::SCRUPLE_ONCHAIN) {
-                                                                    list.push(rail_ids::SCRUPLE_ONCHAIN.to_string());
+                                                                div { class: "min-w-0",
+                                                                    div { class: "flex flex-wrap items-center gap-2",
+                                                                        span { class: "text-sm font-bold text-foreground", "Scruple" }
+                                                                        span { class: "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300",
+                                                                            "XSL · ℈"
+                                                                        }
+                                                                        span { class: "text-[10px] font-medium text-muted-foreground",
+                                                                            if scruple_on {
+                                                                                "{selected_scruple_rails.len()} active"
+                                                                            } else {
+                                                                                "Opt-in"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground mt-0.5",
+                                                                        "Opt-in post-quantum currency. Enable to configure Scruple eCash & L1 on-chain:"
+                                                                    }
                                                                 }
                                                             }
-                                                        },
-                                                        div { class: "flex items-center justify-between gap-2",
-                                                            span { class: "text-xs font-semibold text-foreground", "Scruple (eCash + L1)" }
-                                                            span { class: "text-[10px] font-medium text-primary",
-                                                                if scruple_on { "Enabled" } else { "Opt-in" }
+                                                            label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
+                                                                input {
+                                                                    r#type: "checkbox",
+                                                                    class: "sr-only peer",
+                                                                    checked: scruple_on,
+                                                                    onchange: move |evt| {
+                                                                        toggle_welcome_asset(PaymentAssetKind::ScrupleGrains, evt.checked());
+                                                                    },
+                                                                }
+                                                                div { class: "w-9 h-5 bg-muted rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary" }
                                                             }
                                                         }
-                                                        p { class: "text-[11px] text-muted-foreground", "Post-quantum ℈ / XSL · 24-word Funding Key" }
+
+                                                        if scruple_on {
+                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if ecash_on {
+                                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_welcome_rail(rail_ids::SCRUPLE_ECASH),
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "Scruple eCash (SIP-0002)" }
+                                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-teal-500/12 text-teal-700 dark:text-teal-300",
+                                                                            if ecash_on { "24-word key" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Instant private tips & Marketplace checkout" }
+                                                                }
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if onchain_on {
+                                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_welcome_rail(rail_ids::SCRUPLE_ONCHAIN),
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "Scruple On-Chain (L1)" }
+                                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-teal-500/12 text-teal-700 dark:text-teal-300",
+                                                                            if onchain_on { "24-word key" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Self-custodial post-quantum L1 wallet" }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -876,79 +1183,137 @@ pub fn Welcome() -> Element {
                                                 rsx! {}
                                             }
                                         }
+
+                                        // ── Bitcoin Cash Asset Container (Opt-in; omitted on Play Store) ──
                                         {
-                                            let nwc_on = selected_rails_snap.iter().any(|r| r == rail_ids::NWC);
-                                            rsx! {
-                                                div {
-                                                    class: if nwc_on {
-                                                        "p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition"
-                                                    } else {
-                                                        "p-3 rounded-xl border border-border bg-background space-y-1 transition"
-                                                    },
-                                                    div { class: "flex items-center justify-between gap-2",
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "text-left text-xs font-semibold text-foreground flex-1 cursor-pointer",
-                                                            onclick: move |_| toggle_welcome_rail(rail_ids::NWC),
-                                                            "NWC Lightning (NIP-47)"
-                                                        }
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "text-[10px] font-semibold px-2 py-0.5 rounded bg-muted hover:bg-accent text-foreground cursor-pointer",
-                                                            onclick: move |_| show_welcome_nwc_modal.set(true),
-                                                            if nwc_connected { "Connected" } else { "Connect" }
-                                                        }
-                                                    }
-                                                    p { class: "text-[11px] text-muted-foreground", "Connect any NIP-47 compatible Lightning wallet" }
-                                                }
-                                            }
-                                        }
-                                        {
-                                            #[cfg(feature = "web")]
+                                            #[cfg(feature = "bch")]
                                             {
-                                                let webln_on = selected_rails_snap.iter().any(|r| r == rail_ids::WEBLN);
+                                                let bch_onchain_on = selected_rails_snap.iter().any(|r| r == rail_ids::BCH_ONCHAIN);
+                                                let disc_bch = discovery.read().discovered_bch_address.clone();
+                                                let publish_bch_checked = *welcome_publish_bch_address.read();
                                                 rsx! {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: if webln_on {
-                                                            "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-0.5 transition cursor-pointer"
+                                                    div {
+                                                        class: if bch_on {
+                                                            "rounded-xl border border-emerald-500/35 bg-muted/15 p-4 space-y-3"
                                                         } else {
-                                                            "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-0.5 transition cursor-pointer"
+                                                            "rounded-xl border border-border bg-background/60 p-4 space-y-2.5"
                                                         },
-                                                        onclick: move |_| toggle_welcome_rail(rail_ids::WEBLN),
-                                                        div { class: "flex items-center justify-between gap-2",
-                                                            span { class: "text-xs font-semibold text-foreground", "WebLN Extension" }
-                                                            span { class: "text-[10px] font-medium text-primary",
-                                                                if webln_on { "Enabled" } else { "Off" }
+                                                        div { class: "flex items-start justify-between gap-3",
+                                                            div { class: "flex items-start gap-2.5 min-w-0",
+                                                                div { class: "w-9 h-9 rounded-xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center shrink-0",
+                                                                    BchIcon { class: "w-4.5 h-4.5 text-emerald-600 dark:text-emerald-400" }
+                                                                }
+                                                                div { class: "min-w-0",
+                                                                    div { class: "flex flex-wrap items-center gap-2",
+                                                                        span { class: "text-sm font-bold text-foreground", "Bitcoin Cash" }
+                                                                        span { class: "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                                                            "BCH · sats"
+                                                                        }
+                                                                        span { class: "text-[10px] font-medium text-muted-foreground",
+                                                                            if bch_on {
+                                                                                "{selected_bch_rails.len()} active"
+                                                                            } else {
+                                                                                "Opt-in"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground mt-0.5",
+                                                                        "Opt-in peer-to-peer L1 electronic cash. Enable for self-custodial /bchwallet & sub-cent Nostr tips:"
+                                                                    }
+                                                                }
+                                                            }
+                                                            label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
+                                                                input {
+                                                                    r#type: "checkbox",
+                                                                    class: "sr-only peer",
+                                                                    checked: bch_on,
+                                                                    onchange: move |evt| {
+                                                                        toggle_welcome_asset(PaymentAssetKind::BchSats, evt.checked());
+                                                                    },
+                                                                }
+                                                                div { class: "w-9 h-5 bg-muted rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary" }
                                                             }
                                                         }
-                                                        p { class: "text-[11px] text-muted-foreground", "Pay via browser wallet extension" }
+
+                                                        if bch_on {
+                                                            div { class: "space-y-2.5 pt-1",
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if bch_onchain_on {
+                                                                        "w-full text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "w-full text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_welcome_rail(rail_ids::BCH_ONCHAIN),
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "Bitcoin Cash Wallet (L1)" }
+                                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                                                            if bch_onchain_on { "12 / 24-word key" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Self-custodial BIP-44 L1 wallet & sub-cent Nostr tips" }
+                                                                }
+                                                                if let Some(ref existing_addr) = disc_bch {
+                                                                    div { class: "p-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 space-y-1.5 text-[11px]",
+                                                                        p { class: "text-emerald-700 dark:text-emerald-300 font-medium truncate",
+                                                                            "Keeping existing BCH address: {existing_addr}"
+                                                                        }
+                                                                        label { class: "flex items-center gap-2 text-muted-foreground cursor-pointer",
+                                                                            input {
+                                                                                r#type: "checkbox",
+                                                                                class: "rounded border-border",
+                                                                                checked: publish_bch_checked,
+                                                                                onchange: move |evt| welcome_publish_bch_address.set(evt.checked()),
+                                                                            }
+                                                                            span { "Replace with my new /bchwallet address on Step 5" }
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    label { class: "flex items-start gap-2 px-2.5 py-2 rounded-lg border border-border/70 bg-background/70 text-[11px] text-foreground cursor-pointer",
+                                                                        input {
+                                                                            r#type: "checkbox",
+                                                                            class: "mt-0.5 rounded border-border shrink-0",
+                                                                            checked: publish_bch_checked,
+                                                                            onchange: move |evt| welcome_publish_bch_address.set(evt.checked()),
+                                                                        }
+                                                                        span {
+                                                                            "Publish my BCH receiving address so others can tip me right away (NIP-A3 + legacy kind:30078 & kind:0)"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            #[cfg(not(feature = "web"))]
+                                            #[cfg(not(feature = "bch"))]
                                             {
                                                 rsx! {}
                                             }
                                         }
+
+                                        // ── Cross-Asset Multi-Asset PayTo Row ──
                                         {
-                                            let qr_on = selected_rails_snap.iter().any(|r| r == rail_ids::EXTERNAL_QR);
+                                            let payto_on = selected_rails_snap.iter().any(|r| r == rail_ids::NIP_A3_PAYTO);
                                             rsx! {
-                                                button {
-                                                    r#type: "button",
-                                                    class: if qr_on {
-                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-0.5 transition cursor-pointer"
-                                                    } else {
-                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-0.5 transition cursor-pointer"
-                                                    },
-                                                    onclick: move |_| toggle_welcome_rail(rail_ids::EXTERNAL_QR),
-                                                    div { class: "flex items-center justify-between gap-2",
-                                                        span { class: "text-xs font-semibold text-foreground", "BYO Lightning (QR / Copy)" }
-                                                        span { class: "text-[10px] font-medium text-primary",
-                                                            if qr_on { "Enabled" } else { "Off" }
+                                                label { class: "flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-border/80 bg-background/60 cursor-pointer",
+                                                    div { class: "flex items-center gap-2.5 min-w-0",
+                                                        GlobeIcon { class: "w-4 h-4 text-sky-500 shrink-0" }
+                                                        div { class: "min-w-0",
+                                                            span { class: "text-xs font-semibold text-foreground block",
+                                                                "Multi-Asset Payment Targets (NIP-A3 PayTo)"
+                                                            }
+                                                            span { class: "text-[11px] text-muted-foreground block",
+                                                                "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, Scruple & BIP-353 payto targets."
+                                                            }
                                                         }
                                                     }
-                                                    p { class: "text-[11px] text-muted-foreground", "Scan or paste invoices in any wallet" }
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        class: "rounded border-border shrink-0",
+                                                        checked: payto_on,
+                                                        onchange: move |_| toggle_welcome_rail(rail_ids::NIP_A3_PAYTO),
+                                                    }
                                                 }
                                             }
                                         }
@@ -956,154 +1321,167 @@ pub fn Welcome() -> Element {
                                 }
 
                                 if needs_funding_key {
-                                    if funds_key_already_ready {
-                                        div { class: "p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-2.5 text-xs text-emerald-700 dark:text-emerald-300",
-                                            CheckCircleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
-                                            div { class: "space-y-0.5",
-                                                p { class: "font-semibold",
-                                                    "Existing {existing_word_count}-word Funding Key synced from your account"
+                                    div { class: "rounded-xl border border-border bg-muted/20 p-4 space-y-3",
+                                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2",
+                                                KeyIcon { class: "w-4 h-4 text-primary shrink-0" }
+                                                h3 { class: "text-sm font-bold text-foreground",
+                                                    "24-Word Funds Recovery Phrase"
                                                 }
-                                                p { class: "text-emerald-700/85 dark:text-emerald-300/85",
-                                                    "Your existing recovery phrase was found and preserved — no new phrase needs to be generated."
-                                                }
+                                            }
+                                            span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-primary/10 text-primary",
+                                                "{funding_key_targets}"
                                             }
                                         }
-                                    } else {
-                                        if returning_prefs_unverified {
-                                            div { class: "p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
-                                                div { class: "flex items-start gap-2 text-amber-700 dark:text-amber-300",
-                                                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
-                                                    span {
-                                                        "Your encrypted Nostr backup hasn't been verified yet. Check for an existing backup or import your 12/24 words before generating a new phrase."
+                                        if funds_key_already_ready {
+                                            div { class: "p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-2.5 text-xs text-emerald-700 dark:text-emerald-300",
+                                                CheckCircleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                div { class: "space-y-0.5",
+                                                    p { class: "font-semibold",
+                                                        "Existing {existing_word_count}-word Funding Key synced from your account"
                                                     }
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    disabled: *funds_backup_retrying.read(),
-                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 transition cursor-pointer",
-                                                    onclick: move |_| {
-                                                        funds_backup_retrying.set(true);
-                                                        funds_error.set(None);
-                                                        spawn(async move {
-                                                            crate::stores::user_prefs::migration::load_preferences().await;
-                                                            onboarding::init_for_active_account();
-                                                            funds_backup_retrying.set(false);
-                                                        });
-                                                    },
-                                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                                                    if *funds_backup_retrying.read() { "Checking..." } else { "Check Encrypted Backup" }
-                                                }
-                                            }
-                                        }
-                                        div { class: "flex gap-2 p-1 rounded-lg bg-muted",
-                                            button {
-                                                r#type: "button",
-                                                class: if *funds_mode.read() == "generate" {
-                                                    "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
-                                                } else {
-                                                    "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
-                                                },
-                                                onclick: move |_| {
-                                                    funds_mode.set("generate");
-                                                    funds_error.set(None);
-                                                },
-                                                "Generate New 24 Words"
-                                            }
-                                            button {
-                                                r#type: "button",
-                                                class: if *funds_mode.read() == "import" {
-                                                    "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
-                                                } else {
-                                                    "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
-                                                },
-                                                onclick: move |_| {
-                                                    funds_mode.set("import");
-                                                    funds_error.set(None);
-                                                },
-                                                "Import 12 / 24 Words"
-                                            }
-                                        }
-
-                                        if *funds_mode.read() == "generate" {
-                                            if returning_prefs_unverified && !*funds_unverified_override.read() {
-                                                label { class: "flex items-start gap-2 p-3 rounded-xl bg-muted/40 border border-border text-xs text-foreground cursor-pointer",
-                                                    input {
-                                                        r#type: "checkbox",
-                                                        class: "mt-0.5 rounded border-border",
-                                                        checked: *funds_unverified_override.read(),
-                                                        onchange: move |evt| funds_unverified_override.set(evt.checked()),
-                                                    }
-                                                    span {
-                                                        "I'm sure I don't have an existing Funding Key on another device and want to generate a brand-new 24-word phrase."
-                                                    }
-                                                }
-                                            } else {
-                                                div { class: "space-y-3",
-                                                    div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
-                                                        for (idx, word) in words.iter().enumerate() {
-                                                            div {
-                                                                key: "{idx}",
-                                                                class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
-                                                                span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
-                                                                span { class: "font-semibold", "{word}" }
-                                                            }
-                                                        }
-                                                    }
-                                                    div { class: "flex items-center gap-2",
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
-                                                            onclick: move |_| {
-                                                                let p = generated_funds_phrase.read().clone();
-                                                                spawn(async move {
-                                                                    if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
-                                                                        funds_copied.set(true);
-                                                                        crate::platform::timer::sleep_ms(2000).await;
-                                                                        funds_copied.set(false);
-                                                                    }
-                                                                });
-                                                            },
-                                                            if *funds_copied.read() { "Copied!" } else { "Copy 24 Words" }
-                                                        }
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
-                                                            onclick: move |_| {
-                                                                if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
-                                                                    generated_funds_phrase.set(fresh);
-                                                                    funds_backup_checked.set(false);
-                                                                }
-                                                            },
-                                                            "Regenerate"
-                                                        }
-                                                    }
-                                                    label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
-                                                        input {
-                                                            r#type: "checkbox",
-                                                            "data-testid": "welcome-funds-confirm-checkbox",
-                                                            class: "mt-0.5 rounded border-border",
-                                                            checked: *funds_backup_checked.read(),
-                                                            onchange: move |evt| funds_backup_checked.set(evt.checked()),
-                                                        }
-                                                        span { "I have safely backed up my 24-word Funds Recovery Phrase." }
+                                                    p { class: "text-emerald-700/85 dark:text-emerald-300/85",
+                                                        "Your existing recovery phrase was found and preserved — no new phrase needs to be generated."
                                                     }
                                                 }
                                             }
                                         } else {
-                                            textarea {
-                                                class: "w-full h-24 p-3 text-xs font-mono rounded-lg border border-border bg-background resize-none",
-                                                placeholder: "Enter your existing 12 or 24 BIP-39 words separated by spaces...",
-                                                value: "{import_funds_input}",
-                                                oninput: move |evt| import_funds_input.set(crate::utils::zeroize_string::ZeroizeString(evt.value())),
+                                            if returning_prefs_unverified {
+                                                div { class: "p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
+                                                    div { class: "flex items-start gap-2 text-amber-700 dark:text-amber-300",
+                                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                        span {
+                                                            "Your encrypted Nostr backup hasn't been verified yet. Check for an existing backup or import your 12/24 words before generating a new phrase."
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *funds_backup_retrying.read(),
+                                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            funds_backup_retrying.set(true);
+                                                            funds_error.set(None);
+                                                            spawn(async move {
+                                                                crate::stores::user_prefs::migration::load_preferences().await;
+                                                                onboarding::init_for_active_account();
+                                                                funds_backup_retrying.set(false);
+                                                            });
+                                                        },
+                                                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                                        if *funds_backup_retrying.read() { "Checking..." } else { "Check Encrypted Backup" }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex gap-2 p-1 rounded-lg bg-muted",
+                                                button {
+                                                    r#type: "button",
+                                                    class: if *funds_mode.read() == "generate" {
+                                                        "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
+                                                    } else {
+                                                        "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        funds_mode.set("generate");
+                                                        funds_error.set(None);
+                                                    },
+                                                    "Generate New 24 Words"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if *funds_mode.read() == "import" {
+                                                        "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm cursor-pointer"
+                                                    } else {
+                                                        "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        funds_mode.set("import");
+                                                        funds_error.set(None);
+                                                    },
+                                                    "Import 12 / 24 Words"
+                                                }
+                                            }
+
+                                            if *funds_mode.read() == "generate" {
+                                                if returning_prefs_unverified && !*funds_unverified_override.read() {
+                                                    label { class: "flex items-start gap-2 p-3 rounded-xl bg-muted/40 border border-border text-xs text-foreground cursor-pointer",
+                                                        input {
+                                                            r#type: "checkbox",
+                                                            class: "mt-0.5 rounded border-border",
+                                                            checked: *funds_unverified_override.read(),
+                                                            onchange: move |evt| funds_unverified_override.set(evt.checked()),
+                                                        }
+                                                        span {
+                                                            "I'm sure I don't have an existing Funding Key on another device and want to generate a brand-new 24-word phrase."
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "space-y-3",
+                                                        div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
+                                                            for (idx, word) in words.iter().enumerate() {
+                                                                div {
+                                                                    key: "{idx}",
+                                                                    class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
+                                                                    span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
+                                                                    span { class: "font-semibold", "{word}" }
+                                                                }
+                                                            }
+                                                        }
+                                                        div { class: "flex items-center gap-2",
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let p = generated_funds_phrase.read().clone();
+                                                                    spawn(async move {
+                                                                        if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
+                                                                            funds_copied.set(true);
+                                                                            crate::platform::timer::sleep_ms(2000).await;
+                                                                            funds_copied.set(false);
+                                                                        }
+                                                                    });
+                                                                },
+                                                                if *funds_copied.read() { "Copied!" } else { "Copy 24 Words" }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
+                                                                        generated_funds_phrase.set(fresh);
+                                                                        funds_backup_checked.set(false);
+                                                                    }
+                                                                },
+                                                                "Regenerate"
+                                                            }
+                                                        }
+                                                        label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                "data-testid": "welcome-funds-confirm-checkbox",
+                                                                class: "mt-0.5 rounded border-border",
+                                                                checked: *funds_backup_checked.read(),
+                                                                onchange: move |evt| funds_backup_checked.set(evt.checked()),
+                                                            }
+                                                            span { "I have safely backed up my 24-word Funds Recovery Phrase." }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                textarea {
+                                                    class: "w-full h-24 p-3 text-xs font-mono rounded-lg border border-border bg-background resize-none",
+                                                    placeholder: "Enter your existing 12 or 24 BIP-39 words separated by spaces...",
+                                                    value: "{import_funds_input}",
+                                                    oninput: move |evt| import_funds_input.set(crate::utils::zeroize_string::ZeroizeString(evt.value())),
+                                                }
                                             }
                                         }
                                     }
                                 } else {
                                     div { class: "p-3 rounded-xl bg-muted/40 border border-border/70 text-xs text-muted-foreground",
                                         if payments_on {
-                                            "External / BYO wallets don't require a built-in recovery phrase. You can adjust wallets anytime in Settings → Payments & Wallets."
+                                            "External / BYO providers don't require a built-in recovery phrase. You can adjust currencies and providers anytime in Settings → Payments & Wallets."
                                         } else {
-                                            "Payments are off. You can browse freely and enable any combination of wallets anytime in Settings → Payments & Wallets."
+                                            "Payments are off. You can browse freely and enable Bitcoin or Scruple providers anytime in Settings → Payments & Wallets."
                                         }
                                     }
                                 }
@@ -1181,16 +1559,64 @@ pub fn Welcome() -> Element {
                                                     generated_funds_phrase.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                     import_funds_input.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                 }
-                                                let mut pay_prefs = crate::stores::settings_store::SETTINGS
-                                                    .peek()
-                                                    .payments
-                                                    .clone();
-                                                pay_prefs.enabled = pay_on;
-                                                pay_prefs.configured = true;
-                                                pay_prefs.enabled_rails = rails_to_save.clone();
-                                                pay_prefs.spend_priority = rails_to_save;
-                                                crate::stores::settings_store::update_payment_preferences(pay_prefs)
-                                                    .await;
+                                                // Sync Step 5 Feature Hubs to match Step 3 provider selections.
+                                                {
+                                                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+                                                    let mut hubs = enabled_hubs.write();
+                                                    #[cfg(feature = "cashu")]
+                                                    {
+                                                        let has_cashu = pay_on
+                                                            && rails_to_save.iter().any(|r| {
+                                                                r == rail_ids::CASHU_DIRECT
+                                                                    || r == rail_ids::CASHU_LIGHTNING
+                                                            });
+                                                        if has_cashu {
+                                                            hubs.insert("cashu".to_string());
+                                                        } else {
+                                                            hubs.remove("cashu");
+                                                        }
+                                                    }
+                                                    #[cfg(feature = "scruple")]
+                                                    {
+                                                        let has_scruple = pay_on
+                                                            && rails_to_save.iter().any(|r| {
+                                                                r == rail_ids::SCRUPLE_ECASH
+                                                                    || r == rail_ids::SCRUPLE_ONCHAIN
+                                                            });
+                                                        if has_scruple {
+                                                            hubs.insert("scruple".to_string());
+                                                        } else {
+                                                            hubs.remove("scruple");
+                                                        }
+                                                    }
+                                                    #[cfg(feature = "bch")]
+                                                    {
+                                                        let has_bch = pay_on
+                                                            && rails_to_save
+                                                                .iter()
+                                                                .any(|r| r == rail_ids::BCH_ONCHAIN);
+                                                        if has_bch {
+                                                            hubs.insert("bch".to_string());
+                                                            if *welcome_publish_bch_address.peek()
+                                                                && quick_profile_bch_address.peek().trim().is_empty()
+                                                                && let Some(active_phrase) = onboarding::load_funds_mnemonic()
+                                                                && let Ok(first_addr) = nostrblue_bch::derive_first_receive_address(
+                                                                    &active_phrase,
+                                                                    nostrblue_bch::BchNetwork::Mainnet,
+                                                                )
+                                                            {
+                                                                quick_profile_bch_address.set(first_addr);
+                                                            }
+                                                        } else {
+                                                            hubs.remove("bch");
+                                                        }
+                                                    }
+                                                }
+                                                settings_store::merge_welcome_payment_selection(
+                                                    pay_on,
+                                                    rails_to_save,
+                                                )
+                                                .await;
                                                 crate::platform::spawn::spawn_forever_catch_unwind(
                                                     "welcome_publish_payments",
                                                     async move {
@@ -1729,9 +2155,115 @@ pub fn Welcome() -> Element {
                                             placeholder: "Short bio (optional)",
                                             class: "w-full px-3 py-2 text-xs rounded-lg border border-border bg-background text-foreground",
                                         }
+                                        {
+                                            #[cfg(feature = "bch")]
+                                            {
+                                                let bch_raw = quick_profile_bch_address.read().clone();
+                                                let bch_trimmed = bch_raw.trim();
+                                                let bch_check = if bch_trimmed.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(nostrblue_protocol::bch_tips::normalize_cashaddr(bch_trimmed))
+                                                };
+                                                if enabled_hubs.read().contains("bch") || !bch_trimmed.is_empty() {
+                                                    rsx! {
+                                                        div { class: "space-y-1.5 pt-1",
+                                                            label { class: "inline-flex items-center gap-1.5 text-[11px] font-semibold text-foreground",
+                                                                BchIcon { class: "w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" }
+                                                                "BCH Tip Receiving Address (auto-derived or paste external CashAddr)"
+                                                            }
+                                                            input {
+                                                                r#type: "text",
+                                                                value: "{quick_profile_bch_address}",
+                                                                oninput: move |e| quick_profile_bch_address.set(e.value()),
+                                                                placeholder: "bitcoincash:q...",
+                                                                class: "w-full px-3 py-2 text-xs font-mono rounded-lg border border-border bg-background text-foreground",
+                                                            }
+                                                            if let Some(ref res) = bch_check {
+                                                                match res {
+                                                                    Ok(canon) => rsx! {
+                                                                        p { class: "text-[11px] text-emerald-600 dark:text-emerald-400 font-mono truncate",
+                                                                            "Valid CashAddr: {canon}"
+                                                                        }
+                                                                    },
+                                                                    Err(err) => rsx! {
+                                                                        p { class: "text-[11px] text-destructive",
+                                                                            "Invalid CashAddr: {err}"
+                                                                        }
+                                                                    },
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    rsx! {}
+                                                }
+                                            }
+                                            #[cfg(not(feature = "bch"))]
+                                            {
+                                                rsx! {}
+                                            }
+                                        }
                                         if let Some(ref err) = *avatar_error.read() {
                                             p { class: "text-[11px] text-destructive", "{err}" }
                                         }
+                                    }
+                                }
+                                {
+                                    #[cfg(feature = "bch")]
+                                    {
+                                        if d.has_profile
+                                            && *welcome_publish_bch_address.read()
+                                            && enabled_hubs.read().contains("bch")
+                                        {
+                                            let bch_raw = quick_profile_bch_address.read().clone();
+                                            let bch_trimmed = bch_raw.trim();
+                                            let bch_check = if bch_trimmed.is_empty() {
+                                                None
+                                            } else {
+                                                Some(nostrblue_protocol::bch_tips::normalize_cashaddr(bch_trimmed))
+                                            };
+                                            rsx! {
+                                                div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-2",
+                                                    div { class: "flex items-center gap-2",
+                                                        BchIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" }
+                                                        h3 { class: "text-xs font-bold text-foreground",
+                                                            "BCH Tip Receiving Address"
+                                                        }
+                                                    }
+                                                    p { class: "text-[11px] text-muted-foreground",
+                                                        "Pre-filled from your Funding Key (m/44'/145'/0'/0/0). Edit to paste an external wallet CashAddr instead, or clear to skip publishing."
+                                                    }
+                                                    input {
+                                                        r#type: "text",
+                                                        value: "{quick_profile_bch_address}",
+                                                        oninput: move |e| quick_profile_bch_address.set(e.value()),
+                                                        placeholder: "bitcoincash:q...",
+                                                        class: "w-full px-3 py-2 text-xs font-mono rounded-lg border border-border bg-background text-foreground",
+                                                    }
+                                                    if let Some(ref res) = bch_check {
+                                                        match res {
+                                                            Ok(canon) => rsx! {
+                                                                p { class: "text-[11px] text-emerald-600 dark:text-emerald-400 font-mono truncate",
+                                                                    "Valid CashAddr: {canon}"
+                                                                }
+                                                            },
+                                                            Err(err) => rsx! {
+                                                                p { class: "text-[11px] text-destructive",
+                                                                    "Invalid CashAddr: {err}"
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                    #[cfg(not(feature = "bch"))]
+                                    {
+                                        rsx! {}
                                     }
                                 }
 
@@ -1780,6 +2312,28 @@ pub fn Welcome() -> Element {
                                             let prof_name = quick_profile_name.read().trim().to_string();
                                             let prof_bio = quick_profile_bio.read().trim().to_string();
                                             let prof_pic = quick_profile_picture.read().trim().to_string();
+                                            #[cfg(feature = "bch")]
+                                            let prof_bch_raw = quick_profile_bch_address.read().trim().to_string();
+                                            #[cfg(feature = "bch")]
+                                            let want_publish_bch = *welcome_publish_bch_address.read()
+                                                && chosen.contains("bch");
+                                            #[cfg(feature = "bch")]
+                                            let prof_bch_valid = if want_publish_bch && !prof_bch_raw.is_empty() {
+                                                match nostrblue_protocol::bch_tips::normalize_cashaddr(&prof_bch_raw) {
+                                                    Ok(canon) => Some(canon),
+                                                    Err(e) => {
+                                                        finish_error.set(Some(format!(
+                                                            "Invalid Bitcoin Cash address: {e}"
+                                                        )));
+                                                        finish_busy.set(false);
+                                                        return;
+                                                    }
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            #[cfg(feature = "bch")]
+                                            let bch_hub_enabled = chosen.contains("bch");
                                             spawn(async move {
                                                 // Persist Faith & Scripture preference from Step 5.
                                                 #[cfg(feature = "scripture")]
@@ -1878,10 +2432,21 @@ pub fn Welcome() -> Element {
                                                                 let _ = blossom_store::publish_user_servers().await;
                                                             }
                                                         }
+                                                        #[cfg(feature = "bch")]
+                                                        if bch_hub_enabled {
+                                                            crate::stores::bch::update_bch_prefs(|p| {
+                                                                p.auto_load = true;
+                                                            });
+                                                        }
+                                                        #[cfg(feature = "bch")]
+                                                        let has_prof_bch = prof_bch_valid.is_some();
+                                                        #[cfg(not(feature = "bch"))]
+                                                        let has_prof_bch = false;
                                                         if disc.profile_status.is_confirmed_absent()
                                                             && (!prof_name.is_empty()
                                                                 || !prof_bio.is_empty()
-                                                                || !prof_pic.is_empty())
+                                                                || !prof_pic.is_empty()
+                                                                || has_prof_bch)
                                                         {
                                                             let mut meta = nostr_sdk::prelude::Metadata::new();
                                                             if !prof_name.is_empty() {
@@ -1895,7 +2460,24 @@ pub fn Welcome() -> Element {
                                                             {
                                                                 meta = meta.picture(url);
                                                             }
+                                                            #[cfg(feature = "bch")]
+                                                            if let Some(ref bch_canon) = prof_bch_valid
+                                                                && let Ok(bare) = nostrblue_protocol::bch_tips::strip_cashaddr_prefix(bch_canon)
+                                                            {
+                                                                meta.custom.insert(
+                                                                    "bch_address".to_string(),
+                                                                    serde_json::Value::String(bare),
+                                                                );
+                                                            }
                                                             let _ = nostr_client::publish_metadata(meta).await;
+                                                        }
+                                                        #[cfg(feature = "bch")]
+                                                        if let Some(ref bch_canon) = prof_bch_valid {
+                                                            let _ = crate::stores::bch::publish_my_bch_address(
+                                                                bch_canon,
+                                                                Some(true),
+                                                            )
+                                                            .await;
                                                         }
                                                         let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
                                                     },

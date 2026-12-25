@@ -86,6 +86,8 @@ pub mod cashu;
 pub mod cashu_cdk_bridge;
 #[cfg(feature = "scruple")]
 pub mod scruple;
+#[cfg(feature = "bch")]
+pub mod bch;
 pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;

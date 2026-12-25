@@ -1,17 +1,17 @@
 use crate::components::icons;
 use crate::components::{PublishQueueIndicator, RadioCard, RadioCardSkeleton, WotTogglePill};
-use crate::hooks::use_infinite_scroll_with_generation;
+use crate::hooks::use_infinite_scroll_gated;
 use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
 use crate::routes::{MobileMenuAvatarTrigger, Route};
 use crate::stores::audio::radio_cache;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::radio::{
-    fetch_featured_station_lists, fetch_radio_station_count, fetch_radio_stations,
+    fetch_featured_station_lists, fetch_radio_station_count, fetch_radio_stations_page,
     fetch_station_ranking_charts, fetch_stations_by_coordinates, search_radio_stations,
-    FeaturedStationList, RadioStation as RadioStationData, ResolvedStationChart,
+    FeaturedStationList, RadioBrowseCursor, RadioStation as RadioStationData, ResolvedStationChart,
 };
 use dioxus::prelude::*;
-use nostr::types::time::Timestamp;
+use std::collections::HashSet;
 /// Common radio genres for filtering
 const GENRES: &[&str] = &[
     "all",
@@ -145,31 +145,48 @@ async fn resolve_favorites(favorites: &std::collections::HashSet<String>) -> Vec
     resolved.sort_by_key(|s| std::cmp::Reverse(s.created_at));
     resolved
 }
-/// Apply a completed page to the list signals: `has_more` policy, the
-/// pagination cursor, and the station list itself. Callers additionally
-/// store the page in the session cache.
+/// Apply a completed browse/search/favorites page to the list signals.
+#[allow(clippy::too_many_arguments)]
 fn apply_station_page(
     fetched: Vec<RadioStationData>,
     disable_pagination: bool,
+    cursor: Option<RadioBrowseCursor>,
+    page_has_more: bool,
     stations: &mut Signal<Vec<RadioStationData>>,
-    oldest_timestamp: &mut Signal<Option<u64>>,
+    browse_cursor: &mut Signal<RadioBrowseCursor>,
     has_more: &mut Signal<bool>,
+    scroll_ready: &mut Signal<bool>,
 ) {
-    if disable_pagination {
+    let effective_has_more = if disable_pagination {
         // Favorites and NIP-50 search are single resolved views (search is
         // relevance-ordered, not `until`-chronological). Force `has_more` false
         // so the scroll sentinel never fires spurious `load_more` loops.
-        has_more.set(false);
+        false
     } else {
-        has_more.set(fetched.len() >= PAGE_SIZE);
-    }
-    let next_cursor = if disable_pagination {
-        None
-    } else {
-        compute_next_until_cursor(&fetched, None, true)
+        page_has_more
     };
-    oldest_timestamp.set(next_cursor);
+    has_more.set(effective_has_more);
+    if disable_pagination {
+        browse_cursor.set(RadioBrowseCursor {
+            radio_relay_until: None,
+            radio_relay_exhausted: true,
+            pool_until: None,
+            pool_exhausted: true,
+        });
+    } else if let Some(cur) = cursor {
+        browse_cursor.set(cur);
+    } else {
+        let oldest = compute_next_until_cursor(&fetched, None, true);
+        browse_cursor.set(RadioBrowseCursor {
+            radio_relay_until: oldest,
+            radio_relay_exhausted: !effective_has_more,
+            pool_until: oldest,
+            pool_exhausted: !effective_has_more,
+        });
+    }
+    let has_items = !fetched.is_empty();
     stations.set(fetched);
+    scroll_ready.set(!disable_pagination && has_items);
 }
 /// Parameters for one asynchronous /radio list load.
 struct RadioFetchTask {
@@ -186,13 +203,15 @@ struct RadioFetchTask {
 }
 /// The shared fetch task used by both the cache-miss (skeleton) path and
 /// the stale-while-revalidate background refresh.
+#[allow(clippy::too_many_arguments)]
 async fn run_radio_fetch(
     task: RadioFetchTask,
     mut stations: Signal<Vec<RadioStationData>>,
     mut is_loading: Signal<bool>,
     mut error: Signal<Option<String>>,
-    mut oldest_timestamp: Signal<Option<u64>>,
+    mut browse_cursor: Signal<RadioBrowseCursor>,
     mut has_more: Signal<bool>,
+    mut scroll_ready: Signal<bool>,
     fetch_gen: StaleGuard,
 ) {
     let RadioFetchTask {
@@ -205,10 +224,10 @@ async fn run_radio_fetch(
         cache_key,
     } = task;
 
-    // DB-first instant paint (list modes, foreground only): station events
-    // persist in the SDK database, so a warm app paints the newest page
-    // immediately while the network fetch runs; the network result below
-    // replaces it when it lands (unless the network returns an empty flake).
+    // DB-first instant paint (list modes, foreground only): paint stations
+    // immediately to avoid skeleton flash, but keep `scroll_ready = false` and
+    // do not clobber `has_more` until the live network page returns its real
+    // per-source `RadioBrowseCursor`.
     let mut painted_from_db = false;
     if !background && !in_search_mode && !in_favorites_mode {
         let genre_filter = if genre.as_str() == "all" {
@@ -222,13 +241,7 @@ async fn run_radio_fetch(
             && fetch_gen.current() == generation
         {
             painted_from_db = !db_stations.is_empty();
-            apply_station_page(
-                db_stations,
-                false,
-                &mut stations,
-                &mut oldest_timestamp,
-                &mut has_more,
-            );
+            stations.set(db_stations);
             is_loading.set(false);
         }
     }
@@ -236,6 +249,8 @@ async fn run_radio_fetch(
     // The favorites coordinate set the resolved page is based on (cache
     // snapshot — keeps the entry consistent with what was rendered).
     let mut favorites_snapshot: Option<std::collections::HashSet<String>> = None;
+    let mut fetched_cursor: Option<RadioBrowseCursor> = None;
+    let mut fetched_has_more = false;
     let result = if in_search_mode {
         search_radio_stations(&query, 100, None).await
     } else if in_favorites_mode {
@@ -259,7 +274,13 @@ async fn run_radio_fetch(
         } else {
             Some(genre.clone())
         };
-        fetch_radio_stations(genre_filter.as_deref(), PAGE_SIZE, None).await
+        fetch_radio_stations_page(genre_filter.as_deref(), PAGE_SIZE, None, &HashSet::new())
+            .await
+            .map(|page| {
+                fetched_has_more = page.has_more;
+                fetched_cursor = Some(page.next_cursor);
+                page.stations
+            })
     };
 
     if fetch_gen.current() != generation {
@@ -272,15 +293,55 @@ async fn run_radio_fetch(
                 // Never wipe an already-painted cached or DB-first page with an
                 // empty network flake, and do not cache `[]` for 2 minutes.
                 log::debug!("Radio fetch returned empty; keeping painted list");
+                if painted_from_db && !disable_pagination {
+                    let current = stations.peek().clone();
+                    let oldest = compute_next_until_cursor(&current, None, true);
+                    browse_cursor.set(RadioBrowseCursor {
+                        radio_relay_until: oldest,
+                        radio_relay_exhausted: oldest.is_none(),
+                        pool_until: oldest,
+                        pool_exhausted: oldest.is_none(),
+                    });
+                    has_more.set(oldest.is_some());
+                    scroll_ready.set(!current.is_empty());
+                }
                 is_loading.set(false);
                 return;
             }
+
+            // If this is a background stale-while-revalidate refresh on a list
+            // that the user already paginated past page 1, prepend any brand-new
+            // stations at the top without discarding loaded pages or resetting
+            // the active pagination cursor.
+            if background && !disable_pagination && stations.peek().len() > PAGE_SIZE {
+                let mut current = stations.peek().clone();
+                let existing: HashSet<String> =
+                    current.iter().map(|s| s.coordinate.clone()).collect();
+                let mut newer: Vec<RadioStationData> = fetched_stations
+                    .into_iter()
+                    .filter(|s| !existing.contains(&s.coordinate))
+                    .collect();
+                if !newer.is_empty() {
+                    newer.extend(current);
+                    current = newer;
+                    stations.set(current.clone());
+                    let cur = browse_cursor.peek().clone();
+                    let hm = *has_more.peek();
+                    radio_cache::store_with_cursor(&cache_key, current, None, Some(cur), hm);
+                }
+                is_loading.set(false);
+                return;
+            }
+
             apply_station_page(
                 fetched_stations.clone(),
                 disable_pagination,
+                fetched_cursor.clone(),
+                fetched_has_more,
                 &mut stations,
-                &mut oldest_timestamp,
+                &mut browse_cursor,
                 &mut has_more,
+                &mut scroll_ready,
             );
             #[cfg(feature = "android_auto")]
             if !fetched_stations.is_empty() && !in_search_mode {
@@ -308,13 +369,35 @@ async fn run_radio_fetch(
                 }
             }
             if !fetched_stations.is_empty() || in_favorites_mode || in_search_mode {
-                radio_cache::store(&cache_key, fetched_stations, favorites_snapshot);
+                if disable_pagination {
+                    radio_cache::store(&cache_key, fetched_stations, favorites_snapshot);
+                } else {
+                    radio_cache::store_with_cursor(
+                        &cache_key,
+                        fetched_stations,
+                        None,
+                        fetched_cursor,
+                        fetched_has_more,
+                    );
+                }
             }
         }
         Err(e) => {
             if background || painted_from_db {
-                // Keep the cached/DB paint; the next effect run retries.
+                // Keep the cached/DB paint; enable pagination from oldest DB item if DB-painted.
                 log::warn!("Radio refresh failed (keeping painted list): {e}");
+                if painted_from_db && !disable_pagination {
+                    let current = stations.peek().clone();
+                    let oldest = compute_next_until_cursor(&current, None, true);
+                    browse_cursor.set(RadioBrowseCursor {
+                        radio_relay_until: oldest,
+                        radio_relay_exhausted: oldest.is_none(),
+                        pool_until: oldest,
+                        pool_exhausted: oldest.is_none(),
+                    });
+                    has_more.set(oldest.is_some());
+                    scroll_ready.set(!current.is_empty());
+                }
                 is_loading.set(false);
                 return;
             }
@@ -329,6 +412,7 @@ async fn run_radio_fetch(
             // The sentinel rests: there is no pagination to attempt
             // behind a failed load.
             has_more.set(false);
+            scroll_ready.set(false);
         }
     }
     is_loading.set(false);
@@ -346,7 +430,8 @@ pub fn RadioHome() -> Element {
     let fetch_gen = use_stale_guard();
     let discovery_guard = use_stale_guard();
     let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
+    let mut browse_cursor = use_signal(RadioBrowseCursor::default);
+    let mut scroll_ready = use_signal(|| false);
     let mut loading_more = use_signal(|| false);
     let mut load_more_failures = use_signal(|| 0u32);
     let feed_reset_generation = use_stale_guard();
@@ -498,6 +583,7 @@ pub fn RadioHome() -> Element {
             // Featured tab is driven by the discovery effect above.
             is_loading.set(false);
             has_more.set(false);
+            scroll_ready.set(false);
             return;
         }
         let generation = fetch_gen.bump();
@@ -513,6 +599,7 @@ pub fn RadioHome() -> Element {
         error.set(None);
         loading_more.set(false);
         load_more_failures.set(0);
+        scroll_ready.set(false);
         selected_country.set(String::new());
         selected_language.set(String::new());
 
@@ -520,8 +607,9 @@ pub fn RadioHome() -> Element {
             // Only show loading spinner while an authenticated signing session is still
             // attaching its signer; unauthenticated sessions stop immediately.
             is_loading.set(auth_store::is_authenticated() && !is_read_only);
-            oldest_timestamp.set(None);
+            browse_cursor.set(RadioBrowseCursor::default());
             has_more.set(false);
+            scroll_ready.set(false);
             return;
         }
 
@@ -539,12 +627,16 @@ pub fn RadioHome() -> Element {
         };
         if let Some(entry) = radio_cache::peek(&cache_key) {
             let usable = entry.usable_without_refresh(current_favorites.as_ref());
+            let disable_pagination = in_favorites_mode || in_search_mode;
             apply_station_page(
                 entry.stations.clone(),
-                in_favorites_mode || in_search_mode,
+                disable_pagination,
+                entry.cursor.clone(),
+                entry.has_more,
                 &mut stations,
-                &mut oldest_timestamp,
+                &mut browse_cursor,
                 &mut has_more,
+                &mut scroll_ready,
             );
             is_loading.set(false);
             if usable {
@@ -565,8 +657,9 @@ pub fn RadioHome() -> Element {
                     stations,
                     is_loading,
                     error,
-                    oldest_timestamp,
+                    browse_cursor,
                     has_more,
+                    scroll_ready,
                     fetch_gen,
                 )
                 .await;
@@ -575,7 +668,7 @@ pub fn RadioHome() -> Element {
         }
 
         is_loading.set(true);
-        oldest_timestamp.set(None);
+        browse_cursor.set(RadioBrowseCursor::default());
         has_more.set(!(in_favorites_mode || in_search_mode));
         let task = RadioFetchTask {
             generation,
@@ -592,14 +685,20 @@ pub fn RadioHome() -> Element {
                 stations,
                 is_loading,
                 error,
-                oldest_timestamp,
+                browse_cursor,
                 has_more,
+                scroll_ready,
                 fetch_gen,
             )
             .await;
         });
     });
-    let load_more = move || {
+    let trigger_load_more = move || {
+        let mut loading_more = loading_more;
+        let mut has_more = has_more;
+        let mut browse_cursor = browse_cursor;
+        let mut stations = stations;
+        let mut load_more_failures = load_more_failures;
         if *loading_more.read() || !*has_more.read() {
             return;
         }
@@ -611,11 +710,17 @@ pub fn RadioHome() -> Element {
         {
             return;
         }
-        let until = match *oldest_timestamp.read() {
-            Some(ts) => ts,
-            None => return,
-        };
+        let cur = browse_cursor.read().clone();
+        if !cur.has_more() {
+            has_more.set(false);
+            return;
+        }
         let generation = fetch_gen.current();
+        let existing_coords: HashSet<String> = stations
+            .peek()
+            .iter()
+            .map(|s| s.coordinate.clone())
+            .collect();
         loading_more.set(true);
         spawn(async move {
             let genre_filter = if genre.as_str() == "all" {
@@ -623,67 +728,44 @@ pub fn RadioHome() -> Element {
             } else {
                 Some(genre.clone())
             };
-            let result = fetch_radio_stations(
+            let result = fetch_radio_stations_page(
                 genre_filter.as_deref(),
                 PAGE_SIZE,
-                Some(Timestamp::from_secs(until)),
+                Some(&cur),
+                &existing_coords,
             )
             .await;
             if fetch_gen.current() != generation {
                 return;
             }
             match result {
-                Ok(mut new_stations) => {
-                    let existing: std::collections::HashSet<String> =
-                        stations.read().iter().map(|s| s.coordinate.clone()).collect();
-                    let mut unique: Vec<RadioStationData> = new_stations
+                Ok(page) => {
+                    let current_existing: HashSet<String> = stations
+                        .read()
                         .iter()
-                        .filter(|s| !existing.contains(&s.coordinate))
+                        .map(|s| s.coordinate.clone())
+                        .collect();
+                    let unique: Vec<RadioStationData> = page
+                        .stations
+                        .iter()
+                        .filter(|s| !current_existing.contains(&s.coordinate))
                         .cloned()
                         .collect();
 
-                    // Bulk-migration collision guard: if a full page returned
-                    // zero new stations at the same inclusive `until` second,
-                    // step past that second once before concluding end-of-feed.
-                    if unique.is_empty() && new_stations.len() >= PAGE_SIZE {
-                        let next_ts = compute_next_until_cursor(&new_stations, Some(until), false);
-                        if let Some(stepped_ts) = next_ts
-                            && stepped_ts < until
-                            && let Ok(stepped_page) = fetch_radio_stations(
-                                genre_filter.as_deref(),
-                                PAGE_SIZE,
-                                Some(Timestamp::from_secs(stepped_ts)),
-                            )
-                            .await
-                        {
-                            if fetch_gen.current() != generation {
-                                return;
-                            }
-                            unique = stepped_page
-                                .iter()
-                                .filter(|s| !existing.contains(&s.coordinate))
-                                .cloned()
-                                .collect();
-                            new_stations = stepped_page;
-                        }
-                    }
-
-                    if !new_stations.is_empty() {
-                        let next_cursor = compute_next_until_cursor(
-                            &new_stations,
-                            Some(until),
-                            !unique.is_empty(),
-                        );
-                        oldest_timestamp.set(next_cursor);
-                    }
-                    has_more.set(new_stations.len() >= PAGE_SIZE && !unique.is_empty());
+                    browse_cursor.set(page.next_cursor.clone());
+                    has_more.set(page.has_more);
                     if !unique.is_empty() {
                         let mut updated = stations.read().clone();
                         updated.extend(unique);
                         stations.set(updated);
-                        let cache_key = radio_cache::genre_key(&genre);
-                        radio_cache::append_page(&cache_key, &new_stations);
                     }
+                    let cache_key = radio_cache::genre_key(&genre);
+                    radio_cache::append_page_with_cursor(
+                        &cache_key,
+                        &page.stations,
+                        page.next_cursor,
+                        page.has_more,
+                    );
                     loading_more.set(false);
                     load_more_failures.set(0);
                 }
@@ -699,8 +781,13 @@ pub fn RadioHome() -> Element {
             }
         });
     };
-    let sentinel_id =
-        use_infinite_scroll_with_generation(load_more, has_more, loading_more, feed_reset_generation);
+    let sentinel_id = use_infinite_scroll_gated(
+        trigger_load_more,
+        has_more,
+        loading_more,
+        scroll_ready,
+        feed_reset_generation,
+    );
     let on_search_submit = move |e: Event<FormData>| {
         e.prevent_default();
         let query = search_input.read().trim().to_string();
@@ -1132,6 +1219,24 @@ pub fn RadioHome() -> Element {
                                     if *loading_more.read() {
                                         span { class: "animate-pulse text-muted-foreground text-sm",
                                             "Loading more stations..."
+                                        }
+                                    } else if *has_more.read() && *scroll_ready.read() {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-4 py-2 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer",
+                                            onclick: move |_| trigger_load_more(),
+                                            "Load more stations"
+                                        }
+                                    } else if *load_more_failures.read() > 0 {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-4 py-2 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-foreground transition cursor-pointer",
+                                            onclick: move |_| {
+                                                load_more_failures.set(0);
+                                                has_more.set(true);
+                                                trigger_load_more();
+                                            },
+                                            "Retry loading more stations"
                                         }
                                     }
                                 }

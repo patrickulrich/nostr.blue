@@ -11,6 +11,12 @@ use nostrblue_scruple::{ScrupleResult, StarkProveRequest, StarkProverBackend};
 
 use super::operation_gate::set_proving_in_progress;
 
+/// Canonical Web Worker IPC contract shared with `src/js/scruple-prover-worker.js`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const PROVER_WORKER_ACTION_PROVE: &str = "prove_swap_melt";
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const PROVER_WORKER_FIELD_PAYLOAD: &str = "payloadJson";
+
 /// Platform-dispatched SIP-0002 Winterfell FRI STARK prover.
 #[derive(Debug, Clone, Default)]
 pub struct PlatformStarkProver;
@@ -184,11 +190,11 @@ mod web_worker {
             let _ = Reflect::set(
                 &msg,
                 &JsValue::from_str("action"),
-                &JsValue::from_str("prove"),
+                &JsValue::from_str(super::PROVER_WORKER_ACTION_PROVE),
             );
             let _ = Reflect::set(
                 &msg,
-                &JsValue::from_str("requestJson"),
+                &JsValue::from_str(super::PROVER_WORKER_FIELD_PAYLOAD),
                 &JsValue::from_str(&request_json),
             );
             st.worker.post_message(&msg).map_err(|e| {
@@ -202,5 +208,30 @@ mod web_worker {
             .await
             .map_err(|_| ScrupleError::Prover("prover worker dropped response channel".into()))?;
         worker_res.map_err(ScrupleError::Prover)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROVER_WORKER_ACTION_PROVE, PROVER_WORKER_FIELD_PAYLOAD};
+
+    /// Contract test: guarantees the Rust Web Worker caller (`prover.rs`) and JS worker
+    /// (`src/js/scruple-prover-worker.js`) never drift on action or payload field names again.
+    #[test]
+    fn prover_worker_ipc_contract_matches_js_worker() {
+        let js_src = include_str!("../../js/scruple-prover-worker.js");
+        assert!(
+            js_src.contains(&format!("\"{PROVER_WORKER_ACTION_PROVE}\""))
+                || js_src.contains(&format!("'{PROVER_WORKER_ACTION_PROVE}'")),
+            "JS worker missing action constant {PROVER_WORKER_ACTION_PROVE}"
+        );
+        assert!(
+            js_src.contains(PROVER_WORKER_FIELD_PAYLOAD),
+            "JS worker missing payload field {PROVER_WORKER_FIELD_PAYLOAD}"
+        );
+        assert!(
+            js_src.contains("proofB64"),
+            "JS worker must validate proofB64 from WASM prover result"
+        );
     }
 }

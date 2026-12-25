@@ -260,8 +260,9 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                         }
                                                     }
 
-                                                    p { class: "text-xl sm:text-2xl font-medium text-foreground leading-relaxed whitespace-pre-wrap",
-                                                        "{step_text}"
+                                                    crate::components::SanitizedMarkdown {
+                                                        content: step_text.clone(),
+                                                        class: "text-xl sm:text-2xl font-medium text-foreground min-w-0 max-w-full overflow-hidden [overflow-wrap:anywhere] [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2 [&_a]:[overflow-wrap:anywhere] [&_p]:leading-relaxed [&_p+p]:mt-3".to_string(),
                                                     }
 
                                                     if !timers.is_empty() {

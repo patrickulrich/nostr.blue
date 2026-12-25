@@ -6,7 +6,8 @@
 //! Radio stations contain stream URLs, metadata, and genre tags
 //! for live internet radio playback.
 use crate::stores::nostr_client::{
-    fetch_radio_events, fetch_radio_events_targeted_only, fetch_radio_search_events, FetchProfile,
+    fetch_radio_events, fetch_radio_events_split, fetch_radio_events_targeted_only,
+    fetch_radio_search_events, FetchProfile,
 };
 use crate::utils::event::{build_naddr, tag_value};
 use nostr_sdk::prelude::*;
@@ -480,25 +481,189 @@ async fn fetch_genre_via_fallback(
     Ok(matched)
 }
 
-/// Fetch radio stations with optional genre filter
+/// Independent per-source pagination cursors for `/radio` browse tabs.
 ///
-/// Genres are matched via a relay-side `#c` filter (WaveFunc's `c`-tag
-/// convention) with a client-side verification pass (relays are untrusted).
-/// If a `#c` page comes back empty — e.g. a relay that indexes `t` but not
-/// `c` — the genre is remembered for the session and later pages go
-/// straight to [`fetch_genre_via_fallback`] (unfiltered windows +
-/// client-side genre filtering), so genre pages never dead-end.
-///
-/// Pass `until = Some(ts)` to page backwards in time (events older than `ts`).
-pub async fn fetch_radio_stations(
+/// Keeping `wss://relay.wavefunc.live` and the general `READ` pool on separate
+/// `until` cursors prevents a sparse general relay's older events (e.g. 2023)
+/// from dragging WaveFunc's cursor backward and skipping tens of thousands of
+/// newer stations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RadioBrowseCursor {
+    pub radio_relay_until: Option<u64>,
+    pub radio_relay_exhausted: bool,
+    pub pool_until: Option<u64>,
+    pub pool_exhausted: bool,
+}
+
+impl RadioBrowseCursor {
+    /// True while at least one source may still have older pages.
+    pub fn has_more(&self) -> bool {
+        !self.radio_relay_exhausted || !self.pool_exhausted
+    }
+}
+
+/// Paginated radio browse response carrying deduplicated, sorted stations and
+/// the updated per-source cursor.
+#[derive(Clone, Debug)]
+pub struct RadioStationPage {
+    pub stations: Vec<RadioStation>,
+    pub next_cursor: RadioBrowseCursor,
+    pub has_more: bool,
+}
+
+/// Deduplicate addressable kind-31237 stations by `coordinate` (keeping the
+/// newest `created_at`, tie-breaking on lowest `event_id` per NIP-01) and sort
+/// deterministically newest-first so Dioxus `key: "{station.coordinate}"` is
+/// always unique and list order is stable.
+pub(crate) fn dedupe_and_sort_stations(
+    stations: impl IntoIterator<Item = RadioStation>,
+) -> Vec<RadioStation> {
+    let mut by_coord: HashMap<String, RadioStation> = HashMap::new();
+    for station in stations {
+        by_coord
+            .entry(station.coordinate.clone())
+            .and_modify(|existing| {
+                if station.created_at > existing.created_at
+                    || (station.created_at == existing.created_at
+                        && station.event_id < existing.event_id)
+                {
+                    *existing = station.clone();
+                }
+            })
+            .or_insert(station);
+    }
+    let mut merged: Vec<RadioStation> = by_coord.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.coordinate.cmp(&b.coordinate))
+    });
+    merged
+}
+
+/// Advance one radio source's pagination cursor using **raw relay event count**
+/// (never parsed count, so non-station squatters cannot prematurely terminate
+/// pagination).
+pub(crate) fn advance_source_cursor(
+    raw_events: Option<&[Event]>,
+    prev_until: Option<u64>,
+    limit: usize,
+    had_new_unique_stations: bool,
+    was_attempted: bool,
+) -> (Option<u64>, bool) {
+    if !was_attempted {
+        return (prev_until, true);
+    }
+    let Some(raw) = raw_events else {
+        // Transient error on this source while the other source succeeded:
+        // keep this source retryable without losing its cursor.
+        return (prev_until, false);
+    };
+    let exhausted = raw.len() < limit;
+    let min_ts = raw.iter().map(|e| e.created_at.as_secs()).min();
+    if exhausted {
+        return (min_ts.or(prev_until), true);
+    }
+    match min_ts {
+        None => (prev_until, true),
+        Some(ts) => {
+            if !had_new_unique_stations && prev_until == Some(ts) {
+                if ts == 0 {
+                    (Some(0), true)
+                } else {
+                    (Some(ts.saturating_sub(1)), false)
+                }
+            } else {
+                (Some(ts), false)
+            }
+        }
+    }
+}
+
+/// Parse and merge one split fetch window from the dedicated radio relay and
+/// general `READ` pool while updating each source's cursor independently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_split_station_window(
+    radio_events: Option<&[Event]>,
+    pool_events: Option<&[Event]>,
+    prev_cursor: &RadioBrowseCursor,
+    limit: usize,
+    existing_coords: &HashSet<String>,
+    genre_filter: Option<&str>,
+    radio_attempted: bool,
+    pool_attempted: bool,
+) -> (Vec<RadioStation>, RadioBrowseCursor) {
+    let filter_genre = |stations: Vec<RadioStation>| -> Vec<RadioStation> {
+        match genre_filter {
+            Some(g) => stations
+                .into_iter()
+                .filter(|s| s.genres.iter().any(|sg| sg == g))
+                .collect(),
+            None => stations,
+        }
+    };
+
+    let radio_parsed = radio_events
+        .map(|evs| filter_genre(parse_station_events(evs)))
+        .unwrap_or_default();
+    let pool_parsed = pool_events
+        .map(|evs| filter_genre(parse_station_events(evs)))
+        .unwrap_or_default();
+
+    let radio_has_new = radio_parsed
+        .iter()
+        .any(|s| !existing_coords.contains(&s.coordinate));
+    let pool_has_new = pool_parsed
+        .iter()
+        .any(|s| !existing_coords.contains(&s.coordinate));
+
+    let (next_radio_until, next_radio_exhausted) = if prev_cursor.radio_relay_exhausted {
+        (prev_cursor.radio_relay_until, true)
+    } else {
+        advance_source_cursor(
+            radio_events,
+            prev_cursor.radio_relay_until,
+            limit,
+            radio_has_new,
+            radio_attempted,
+        )
+    };
+    let (next_pool_until, next_pool_exhausted) = if prev_cursor.pool_exhausted {
+        (prev_cursor.pool_until, true)
+    } else {
+        advance_source_cursor(
+            pool_events,
+            prev_cursor.pool_until,
+            limit,
+            pool_has_new,
+            pool_attempted,
+        )
+    };
+
+    let stations = dedupe_and_sort_stations(radio_parsed.into_iter().chain(pool_parsed));
+    let next_cursor = RadioBrowseCursor {
+        radio_relay_until: next_radio_until,
+        radio_relay_exhausted: next_radio_exhausted,
+        pool_until: next_pool_until,
+        pool_exhausted: next_pool_exhausted,
+    };
+    (stations, next_cursor)
+}
+
+/// Paginated radio browse fetch with independent per-source cursors, raw-count
+/// EOF semantics, addressable coordinate deduplication, and bounded collision
+/// stepping (up to 3 windows when a non-exhausted window yields zero new unique
+/// stations).
+pub async fn fetch_radio_stations_page(
     genre: Option<&str>,
     limit: usize,
-    until: Option<Timestamp>,
-) -> Result<Vec<RadioStation>, String> {
+    cursor: Option<&RadioBrowseCursor>,
+    existing_coords: &HashSet<String>,
+) -> Result<RadioStationPage, String> {
     let genre_lower = genre
         .map(|g| g.trim().to_lowercase())
         .filter(|g| !g.is_empty());
-    let base_filter = |genre_filter: Option<&str>| {
+    let build_filter = |genre_filter: Option<&str>, until_secs: Option<u64>| {
         let mut filter = Filter::new()
             .kind(Kind::Custom(KIND_RADIO_STATION))
             .limit(limit);
@@ -507,64 +672,151 @@ pub async fn fetch_radio_stations(
             // relays index the single-letter tag, so filter on #c.
             filter = filter.custom_tag(SingleLetterTag::from_char('c').unwrap(), g.to_string());
         }
-        if let Some(ts) = until {
-            filter = filter.until(ts);
+        if let Some(ts) = until_secs {
+            filter = filter.until(Timestamp::from_secs(ts));
         }
         filter
     };
 
-    if let Some(g) = genre_lower.as_deref() {
-        let verified: Vec<RadioStation> = if genre_fallback_active(g) {
-            Vec::new()
-        } else {
-            let events =
-                fetch_radio_events(base_filter(Some(g)), Duration::from_secs(10)).await?;
-            parse_station_events(&events)
-                .into_iter()
-                .filter(|s| s.genres.iter().any(|genre| genre == g))
-                .collect()
+    if let Some(g) = genre_lower.as_deref()
+        && genre_fallback_active(g)
+    {
+        let fallback_until = cursor
+            .and_then(|c| c.radio_relay_until.or(c.pool_until))
+            .map(Timestamp::from_secs);
+        let stations = dedupe_and_sort_stations(fetch_genre_via_fallback(g, limit, fallback_until).await?);
+        let oldest = stations.iter().map(|s| s.created_at).min();
+        let has_more = stations.len() >= limit && oldest.is_some();
+        let next_until = match (oldest, fallback_until.map(|t| t.as_secs())) {
+            (Some(ts), Some(prev)) if ts >= prev => Some(ts.saturating_sub(1)),
+            (Some(ts), _) => Some(ts),
+            (None, prev) => prev,
         };
-        if !verified.is_empty() {
-            return Ok(verified);
-        }
-        // Empty `#c` page: remember for the session, then fall back to
-        // unfiltered windows + client-side filter (picks up legacy `t`-tag
-        // genres and relays that don't index `c`).
-        log::info!("Genre '#c:{g}' page empty; falling back to unfiltered walk");
-        mark_genre_fallback(g);
-        return fetch_genre_via_fallback(g, limit, until).await;
+        let next_cursor = RadioBrowseCursor {
+            radio_relay_until: next_until,
+            radio_relay_exhausted: !has_more,
+            pool_until: next_until,
+            pool_exhausted: true,
+        };
+        return Ok(RadioStationPage {
+            stations,
+            next_cursor,
+            has_more,
+        });
     }
 
-    let mut cursor = until;
-    let mut best_stations = Vec::new();
+    let mut cur = cursor.cloned().unwrap_or_default();
+    let mut accumulated: Vec<RadioStation> = Vec::new();
+    let mut seen_coords = existing_coords.clone();
+
     for _window in 0..3 {
-        let mut filter = base_filter(None);
-        if let Some(ts) = cursor {
-            filter = filter.until(ts);
-        }
-        let events = fetch_radio_events(filter, Duration::from_secs(10)).await?;
-        if events.is_empty() {
+        if !cur.has_more() {
             break;
         }
-        let parsed = parse_station_events(&events);
-        if !parsed.is_empty() {
-            best_stations = parsed;
-            break;
+        let radio_filter = (!cur.radio_relay_exhausted)
+            .then(|| build_filter(genre_lower.as_deref(), cur.radio_relay_until));
+        let pool_filter =
+            (!cur.pool_exhausted).then(|| build_filter(genre_lower.as_deref(), cur.pool_until));
+
+        let split = fetch_radio_events_split(radio_filter, pool_filter, Duration::from_secs(10)).await?;
+        let (window_stations, next_cur) = process_split_station_window(
+            split.radio_relay.as_deref(),
+            split.pool.as_deref(),
+            &cur,
+            limit,
+            &seen_coords,
+            genre_lower.as_deref(),
+            split.radio_relay_attempted,
+            split.pool_attempted,
+        );
+        let newly_unique_count = window_stations
+            .iter()
+            .filter(|s| !seen_coords.contains(&s.coordinate))
+            .count();
+        for s in &window_stations {
+            seen_coords.insert(s.coordinate.clone());
         }
-        // Every event in this window was a non-station kind-31237 squatter
-        // (e.g., general relays while the dedicated radio relay was down):
-        // step strictly past the oldest timestamp and try an older window.
-        match events.iter().map(|e| e.created_at.as_secs()).min() {
-            Some(ts) if ts > 0 => cursor = Some(Timestamp::from_secs(ts - 1)),
-            _ => break,
+        accumulated.extend(window_stations);
+        cur = next_cur;
+
+        if newly_unique_count > 0 || !cur.has_more() {
+            break;
         }
     }
-    if best_stations.is_empty() && until.is_none()
+
+    let stations = dedupe_and_sort_stations(accumulated);
+
+    // Genre `#c` fallback: if page 1 of a genre comes back completely empty,
+    // remember for the session and fall back to unfiltered walk.
+    if let Some(g) = genre_lower.as_deref()
+        && stations.is_empty()
+        && cursor.is_none()
+    {
+        log::info!("Genre '#c:{g}' page empty; falling back to unfiltered walk");
+        mark_genre_fallback(g);
+        let fallback_stations = dedupe_and_sort_stations(fetch_genre_via_fallback(g, limit, None).await?);
+        let oldest = fallback_stations.iter().map(|s| s.created_at).min();
+        let has_more = fallback_stations.len() >= limit && oldest.is_some();
+        let next_cursor = RadioBrowseCursor {
+            radio_relay_until: oldest,
+            radio_relay_exhausted: !has_more,
+            pool_until: oldest,
+            pool_exhausted: true,
+        };
+        return Ok(RadioStationPage {
+            stations: fallback_stations,
+            next_cursor,
+            has_more,
+        });
+    }
+
+    if stations.is_empty()
+        && genre_lower.is_none()
+        && cursor.is_none()
         && let Some(cached) = fetch_radio_stations_from_db(None, limit).await
     {
-        return Ok(cached);
+        let cached_sorted = dedupe_and_sort_stations(cached);
+        let oldest = cached_sorted.iter().map(|s| s.created_at).min();
+        let fallback_cursor = RadioBrowseCursor {
+            radio_relay_until: oldest,
+            radio_relay_exhausted: cached_sorted.len() < limit,
+            pool_until: oldest,
+            pool_exhausted: cached_sorted.len() < limit,
+        };
+        let has_more = fallback_cursor.has_more();
+        return Ok(RadioStationPage {
+            stations: cached_sorted,
+            next_cursor: fallback_cursor,
+            has_more,
+        });
     }
-    Ok(best_stations)
+
+    let has_more = cur.has_more();
+    Ok(RadioStationPage {
+        stations,
+        next_cursor: cur,
+        has_more,
+    })
+}
+
+/// Fetch radio stations with optional genre filter
+///
+/// Compatibility wrapper over [`fetch_radio_stations_page`] for callers that
+/// only need a flat station list from a single timestamp.
+#[allow(dead_code)]
+pub async fn fetch_radio_stations(
+    genre: Option<&str>,
+    limit: usize,
+    until: Option<Timestamp>,
+) -> Result<Vec<RadioStation>, String> {
+    let cursor = until.map(|ts| RadioBrowseCursor {
+        radio_relay_until: Some(ts.as_secs()),
+        radio_relay_exhausted: false,
+        pool_until: Some(ts.as_secs()),
+        pool_exhausted: false,
+    });
+    let page = fetch_radio_stations_page(genre, limit, cursor.as_ref(), &HashSet::new()).await?;
+    Ok(page.stations)
 }
 /// Classify a `RadioStation::from_event` rejection into a stable shape
 /// key for [`note_rejection`]. Pure; testable without a relay.

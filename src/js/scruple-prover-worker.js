@@ -6,7 +6,15 @@ let wasmModulePromise = null;
 async function ensureProverLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
-      const mod = await import('/scruple-prover/nostrblue_scruple_prover_wasm.js');
+      let mod;
+      try {
+        mod = await import('/scruple-prover/nostrblue_scruple_prover_wasm.js');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Scruple STARK prover WASM asset could not be loaded (run npm run scruple-prover:build): ${msg}`
+        );
+      }
       await mod.default('/scruple-prover/nostrblue_scruple_prover_wasm_bg.wasm');
       return mod;
     })().catch((err) => {
@@ -24,9 +32,25 @@ self.onmessage = async (event) => {
   try {
     const prover = await ensureProverLoaded();
     if (action === 'prove_swap_melt') {
+      if (typeof payloadJson !== 'string' || payloadJson.length === 0) {
+        self.postMessage({
+          id,
+          ok: false,
+          error: 'Missing or invalid payloadJson for prove_swap_melt',
+        });
+        return;
+      }
       const result = prover.prove_swap_melt_json(payloadJson);
       self.postMessage({ id, ok: true, result });
     } else if (action === 'verify_swap_melt') {
+      if (typeof payloadJson !== 'string' || typeof proofB64 !== 'string') {
+        self.postMessage({
+          id,
+          ok: false,
+          error: 'Missing payloadJson or proofB64 for verify_swap_melt',
+        });
+        return;
+      }
       const result = prover.verify_swap_melt_json(payloadJson, proofB64);
       self.postMessage({ id, ok: true, result });
     } else if (action === 'warmup') {

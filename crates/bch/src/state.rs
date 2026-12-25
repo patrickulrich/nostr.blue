@@ -1,0 +1,1925 @@
+//! Encrypted Bitcoin Cash wallet state & high-level engine (`BchWalletEngine`).
+//!
+//! Guarantees:
+//! - Encrypted hydration from `NBB1` (ChaCha20-Poly1305) immediately on load
+//! - Atomic `sync()`: commits new UTXO state ONLY when all Fulcrum batches succeed
+//! - Defense-in-depth CashTokens quarantine (`token_data` AND raw `scriptPubKey[0] == 0xef`)
+//! - Write-ahead pending spend locks + synthetic 0-conf HD change materialization for instant
+//!   chained tipping + 1x safe refresh-and-retry strictly on definite pre-mempool conflicts
+//! - Local-only encrypted `tx_memos` and `utxo_labels` (never published on Nostr)
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use nostrblue_protocol::bch_tips::{
+    parse_cashaddr_with_default_network, BCH_DUST_FLOOR_SATS,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::coin_selection::{
+    estimate_tx_bytes, outpoint_key, select_coins,
+    select_coins_for_consolidation, select_coins_send_max, validate_fee_ceiling, SpendableUtxo,
+    DEFAULT_MIN_FEE_PER_BYTE, MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE,
+    UTXO_CONSOLIDATION_HINT_THRESHOLD,
+};
+use crate::crypto_envelope::{open_json, seal_json};
+use crate::error::{BchError, BchResult};
+use crate::fulcrum::{
+    verify_spv_merkle_inclusion, BchDsProof, BlockHeaderInfo, FulcrumClient,
+    CURATED_FULCRUM_MAINNET_SERVERS,
+};
+use crate::hd::{
+    decode_wif, derive_account_xpub, derive_bch_address, derive_bch_signing_key, mnemonic_to_seed,
+    BchChain, BchDerivationScheme, BchNetwork, DerivedBchAddress, HD_GAP_LIMIT,
+};
+use crate::traits::{BchClock, BchFulcrumTransport, BchStorage};
+use crate::tx::{
+    build_and_sign_p2pkh_tx, encode_op_return_script, ParsedRawTx, SigningInputSpec, TxOutputSpec,
+};
+
+const BCH_STORAGE_DOMAIN: &str = "bch_state_v1";
+const MAX_TX_CACHE_ENTRIES: usize = 2_000;
+const MAX_HEADER_CACHE_ENTRIES: usize = 1_000;
+const MAX_SYNTHETIC_MISSING_SYNCS: u32 = 3;
+
+/// Aggregated Bitcoin Cash wallet balance summary in satoshis (`1 BCH = 100,000,000 sats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchBalanceSummary {
+    pub confirmed_spendable_sats: u64,
+    pub unconfirmed_spendable_sats: u64,
+    pub spendable_sats: u64,
+    pub frozen_sats: u64,
+    pub cashtokens_quarantined_sats: u64,
+    pub cashtokens_utxo_count: usize,
+    pub pending_outgoing_sats: u64,
+    pub total_sats: u64,
+    pub utxo_count: usize,
+    pub needs_consolidation_hint: bool,
+}
+
+/// Fee estimation preview for a BCH send or send-max transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchFeeEstimate {
+    pub fee_sats: u64,
+    pub fee_rate_per_byte: u64,
+    pub estimated_bytes: usize,
+    pub input_count: usize,
+    pub change_sats: u64,
+    pub sendable_amount_sats: u64,
+}
+
+/// Result of broadcasting a BCH transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchSendResult {
+    pub txid: String,
+    pub recipient_vout: u32,
+    pub amount_sats: u64,
+    pub fee_sats: u64,
+    pub change_sats: u64,
+    pub change_vout: Option<u32>,
+    pub raw_tx_hex: String,
+    pub size_bytes: usize,
+}
+
+/// Deduplicated wallet transaction history entry (newest-first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchHistoryEntry {
+    pub txid: String,
+    pub height: Option<u64>,
+    pub timestamp: Option<u64>,
+    pub net_delta_sats: i64,
+    pub fee_sats: Option<u64>,
+    pub confirmed: bool,
+    /// Strictly local encrypted memo (NEVER broadcast on Nostr).
+    pub memo: Option<String>,
+}
+
+/// Locally broadcast unconfirmed outgoing transaction tracked until Fulcrum indexes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBroadcastBchTx {
+    pub txid: String,
+    pub amount_sats: u64,
+    pub fee_sats: u64,
+    pub recipient_address: String,
+    pub recipient_vout: u32,
+    pub spent_outpoints: Vec<String>,
+    pub synthetic_change: Option<SpendableUtxo>,
+    pub created_at_secs: u64,
+    #[serde(default)]
+    pub local_memo: Option<String>,
+    #[serde(default)]
+    pub missing_sync_count: u32,
+}
+
+/// Broadcast BCH tip whose Nostr receipt event failed to publish (retryable without re-spending).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrandedTipReceipt {
+    pub txid: String,
+    pub vout: u32,
+    pub amount_sats: u64,
+    pub recipient_pubkey: String,
+    pub recipient_address: String,
+    pub target_event_id: Option<String>,
+    pub target_coordinate: Option<String>,
+    pub target_kind: Option<u16>,
+    pub comment: String,
+    pub created_at_secs: u64,
+}
+
+/// Result of verifying an on-chain BCH payment via Fulcrum raw-tx + DSProof + optional SPV Merkle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchPaymentVerification {
+    pub txid: String,
+    pub matched_vout: u32,
+    pub paid_sats: u64,
+    pub confirmations: u32,
+    pub confirmed: bool,
+    pub block_height: Option<u64>,
+    pub double_spend_detected: bool,
+    pub spv_merkle_verified: bool,
+    pub op_return_data: Option<Vec<u8>>,
+}
+
+/// Persisted encrypted Bitcoin Cash wallet state (sealed inside `NBB1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BchWalletState {
+    pub version: u32,
+    pub network: BchNetwork,
+    pub server_url: String,
+    /// Next unused external receive index (`m/44'/145'/0'/0/{index}`).
+    pub next_receive_index: u32,
+    /// Next unused internal change index (`m/44'/145'/0'/1/{index}`).
+    pub next_change_index: u32,
+    /// External receive index currently advertised on Nostr (`kind:10133` / `30078` / `0`).
+    pub published_tip_index: u32,
+    /// Derived public addresses (receive + change) up through gap limit.
+    pub derived_addresses: Vec<DerivedBchAddress>,
+    /// Latest synced UTXO set (plus synthetic 0-conf change outputs until indexed).
+    pub utxos: Vec<SpendableUtxo>,
+    /// Write-ahead locked outpoints `"<txid>:<vout>"` to prevent rapid-send mempool conflicts.
+    #[serde(default)]
+    pub pending_spent_outpoints: BTreeSet<String>,
+    /// Locally broadcast outgoing transactions awaiting Fulcrum confirmation/indexing.
+    #[serde(default)]
+    pub pending_outgoing: BTreeMap<String, PendingBroadcastBchTx>,
+    /// Cached parsed raw transactions keyed by lowercase 64-hex txid (bounded at 2,000).
+    #[serde(default)]
+    pub tx_cache: BTreeMap<String, ParsedRawTx>,
+    /// Cached decoded 80-byte block headers keyed by block height (bounded at 1,000).
+    #[serde(default)]
+    pub block_headers: BTreeMap<u64, BlockHeaderInfo>,
+    /// User-frozen outpoint keys `"<txid>:<vout>"`.
+    #[serde(default)]
+    pub frozen_outpoints: BTreeSet<String>,
+    /// Strictly local encrypted labels keyed by outpoint `"<txid>:<vout>"`.
+    #[serde(default)]
+    pub utxo_labels: BTreeMap<String, String>,
+    /// Strictly local encrypted send/receive memos keyed by txid (NEVER published on Nostr).
+    #[serde(default)]
+    pub tx_memos: BTreeMap<String, String>,
+    /// Deduplicated transaction history (newest-first).
+    #[serde(default)]
+    pub history: Vec<BchHistoryEntry>,
+    /// Active 0-conf Double-Spend Proofs affecting this wallet's transactions.
+    #[serde(default)]
+    pub dsproofs: Vec<BchDsProof>,
+    /// Tips broadcast on-chain whose Nostr receipt still needs retry.
+    #[serde(default)]
+    pub stranded_receipts: Vec<StrandedTipReceipt>,
+    pub chain_tip: u64,
+    pub fee_rate_sat_per_byte: u64,
+    pub last_sync_secs: u64,
+}
+
+impl BchWalletState {
+    pub fn new(network: BchNetwork, server_url: impl Into<String>) -> Self {
+        Self {
+            version: 1,
+            network,
+            server_url: server_url.into(),
+            next_receive_index: 0,
+            next_change_index: 0,
+            published_tip_index: 0,
+            derived_addresses: Vec::new(),
+            utxos: Vec::new(),
+            pending_spent_outpoints: BTreeSet::new(),
+            pending_outgoing: BTreeMap::new(),
+            tx_cache: BTreeMap::new(),
+            block_headers: BTreeMap::new(),
+            frozen_outpoints: BTreeSet::new(),
+            utxo_labels: BTreeMap::new(),
+            tx_memos: BTreeMap::new(),
+            history: Vec::new(),
+            dsproofs: Vec::new(),
+            stranded_receipts: Vec::new(),
+            chain_tip: 0,
+            fee_rate_sat_per_byte: DEFAULT_MIN_FEE_PER_BYTE,
+            last_sync_secs: 0,
+        }
+    }
+
+    /// Compute the current balance breakdown cleanly separating spendable, frozen,
+    /// CashTokens-quarantined, and pending outgoing satoshis.
+    pub fn balance_summary(&self) -> BchBalanceSummary {
+        let mut confirmed_spendable = 0u64;
+        let mut unconfirmed_spendable = 0u64;
+        let mut frozen_sats = 0u64;
+        let mut cashtokens_sats = 0u64;
+        let mut cashtokens_count = 0usize;
+        let mut spendable_count = 0usize;
+
+        for u in &self.utxos {
+            let key = u.outpoint_key();
+            if self.pending_spent_outpoints.contains(&key) {
+                continue;
+            }
+            if u.has_cashtokens {
+                cashtokens_sats = cashtokens_sats.saturating_add(u.value_sats);
+                cashtokens_count += 1;
+                continue;
+            }
+            if self.frozen_outpoints.contains(&key) {
+                frozen_sats = frozen_sats.saturating_add(u.value_sats);
+                continue;
+            }
+            if !u.is_mature(self.chain_tip) {
+                continue;
+            }
+            spendable_count += 1;
+            if u.is_confirmed() {
+                confirmed_spendable = confirmed_spendable.saturating_add(u.value_sats);
+            } else {
+                unconfirmed_spendable = unconfirmed_spendable.saturating_add(u.value_sats);
+            }
+        }
+
+        let spendable_sats = confirmed_spendable.saturating_add(unconfirmed_spendable);
+        let pending_outgoing_sats: u64 = self
+            .pending_outgoing
+            .values()
+            .map(|p| p.amount_sats.saturating_add(p.fee_sats))
+            .sum();
+        let total_sats = spendable_sats
+            .saturating_add(frozen_sats)
+            .saturating_add(cashtokens_sats);
+
+        BchBalanceSummary {
+            confirmed_spendable_sats: confirmed_spendable,
+            unconfirmed_spendable_sats: unconfirmed_spendable,
+            spendable_sats,
+            frozen_sats,
+            cashtokens_quarantined_sats: cashtokens_sats,
+            cashtokens_utxo_count: cashtokens_count,
+            pending_outgoing_sats,
+            total_sats,
+            utxo_count: spendable_count,
+            needs_consolidation_hint: spendable_count > UTXO_CONSOLIDATION_HINT_THRESHOLD,
+        }
+    }
+}
+
+/// High-level cross-platform Bitcoin Cash wallet engine.
+pub struct BchWalletEngine<S: BchStorage, C: BchClock> {
+    master_seed: Zeroizing<[u8; 64]>,
+    storage_key: String,
+    storage: Arc<S>,
+    clock: Arc<C>,
+    state: BchWalletState,
+}
+
+impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
+    /// Load encrypted wallet state from `storage` (or initialize a fresh BIP-44 `m/44'/145'/0'`
+    /// wallet state) completely offline before opening any Fulcrum connection.
+    pub async fn load_or_create(
+        mnemonic_phrase: &str,
+        network: BchNetwork,
+        storage_key: impl Into<String>,
+        storage: Arc<S>,
+        clock: Arc<C>,
+    ) -> BchResult<Self> {
+        let master_seed = mnemonic_to_seed(mnemonic_phrase)?;
+        let storage_key = storage_key.into();
+        let mut state = match storage.load_blob(&storage_key).await? {
+            Some(blob) => {
+                let loaded: BchWalletState = open_json(&master_seed, BCH_STORAGE_DOMAIN, &blob)?;
+                if loaded.network != network {
+                    return Err(BchError::InvalidArgument(
+                        "persisted BCH state network mismatch".into(),
+                    ));
+                }
+                loaded
+            }
+            None => BchWalletState::new(network, CURATED_FULCRUM_MAINNET_SERVERS[0]),
+        };
+
+        ensure_gap_addresses(&master_seed, &mut state)?;
+        let engine = Self {
+            master_seed,
+            storage_key,
+            storage,
+            clock,
+            state,
+        };
+        engine.persist().await?;
+        Ok(engine)
+    }
+
+    /// Seal and persist the encrypted `NBB1` wallet state blob.
+    pub async fn persist(&self) -> BchResult<()> {
+        let blob = seal_json(&self.master_seed, BCH_STORAGE_DOMAIN, &self.state)?;
+        self.storage.save_blob(&self.storage_key, &blob).await
+    }
+
+    pub fn state(&self) -> &BchWalletState {
+        &self.state
+    }
+
+    pub fn balance_summary(&self) -> BchBalanceSummary {
+        self.state.balance_summary()
+    }
+
+    pub fn account_xpub(&self) -> BchResult<String> {
+        derive_account_xpub(
+            &self.master_seed,
+            self.state.network,
+            BchDerivationScheme::StandardBip44Coin145,
+        )
+    }
+
+    pub fn current_receive_address(&self) -> BchResult<DerivedBchAddress> {
+        find_or_derive(
+            &self.master_seed,
+            &self.state,
+            BchChain::External,
+            self.state.next_receive_index,
+        )
+    }
+
+    pub fn published_tip_address(&self) -> BchResult<DerivedBchAddress> {
+        find_or_derive(
+            &self.master_seed,
+            &self.state,
+            BchChain::External,
+            self.state.published_tip_index,
+        )
+    }
+
+    /// Advance to the next fresh unused receive address and persist.
+    pub async fn next_fresh_receive_address(&mut self) -> BchResult<DerivedBchAddress> {
+        self.state.next_receive_index = self.state.next_receive_index.saturating_add(1);
+        ensure_gap_addresses(&self.master_seed, &mut self.state)?;
+        let addr = self.current_receive_address()?;
+        self.persist().await?;
+        Ok(addr)
+    }
+
+    /// Rotate the dedicated published Nostr tip address to the next unused external index.
+    pub async fn rotate_published_tip_address(&mut self) -> BchResult<DerivedBchAddress> {
+        let next = self
+            .state
+            .next_receive_index
+            .max(self.state.published_tip_index.saturating_add(1));
+        self.state.published_tip_index = next;
+        if self.state.next_receive_index <= next {
+            self.state.next_receive_index = next.saturating_add(1);
+        }
+        ensure_gap_addresses(&self.master_seed, &mut self.state)?;
+        let addr = self.published_tip_address()?;
+        self.persist().await?;
+        Ok(addr)
+    }
+
+    /// Return all watched Electrum scripthashes for `blockchain.scripthash.subscribe`.
+    pub fn watched_scripthashes(&self) -> Vec<String> {
+        self.state
+            .derived_addresses
+            .iter()
+            .map(|a| a.scripthash.clone())
+            .collect()
+    }
+
+    pub async fn set_utxo_frozen(&mut self, outpoint: &str, frozen: bool) -> BchResult<()> {
+        let key = outpoint.trim().to_ascii_lowercase();
+        if frozen {
+            self.state.frozen_outpoints.insert(key);
+        } else {
+            self.state.frozen_outpoints.remove(&key);
+        }
+        self.persist().await
+    }
+
+    pub async fn set_utxo_label(&mut self, outpoint: &str, label: Option<String>) -> BchResult<()> {
+        let key = outpoint.trim().to_ascii_lowercase();
+        match label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(l) => {
+                self.state.utxo_labels.insert(key, l);
+            }
+            None => {
+                self.state.utxo_labels.remove(&key);
+            }
+        }
+        self.persist().await
+    }
+
+    pub async fn set_tx_memo(&mut self, txid: &str, memo: Option<String>) -> BchResult<()> {
+        let key = txid.trim().to_ascii_lowercase();
+        match memo.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                self.state.tx_memos.insert(key.clone(), m);
+            }
+            None => {
+                self.state.tx_memos.remove(&key);
+            }
+        }
+        for h in &mut self.state.history {
+            if h.txid == key {
+                h.memo = self.state.tx_memos.get(&key).cloned();
+            }
+        }
+        self.persist().await
+    }
+
+    pub async fn record_stranded_receipt(&mut self, receipt: StrandedTipReceipt) -> BchResult<()> {
+        if !self.state.stranded_receipts.iter().any(|r| r.txid == receipt.txid) {
+            self.state.stranded_receipts.push(receipt);
+            self.persist().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn clear_stranded_receipt(&mut self, txid: &str) -> BchResult<()> {
+        let norm = txid.trim().to_ascii_lowercase();
+        self.state.stranded_receipts.retain(|r| r.txid != norm);
+        self.persist().await
+    }
+
+    /// Estimate exact multi-input fee for sending `amount_sats` to `recipient_cashaddr`.
+    pub fn estimate_fee(
+        &self,
+        recipient_cashaddr: &str,
+        amount_sats: u64,
+        op_return_data: Option<&[u8]>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchFeeEstimate> {
+        let decoded =
+            parse_cashaddr_with_default_network(recipient_cashaddr, self.state.network.cashaddr_network())
+                .map_err(|e| BchError::InvalidAddress(e.to_string()))?;
+        let mut out_lens = vec![decoded.script_pubkey().len()];
+        if let Some(op) = op_return_data {
+            out_lens.push(encode_op_return_script(op)?.len());
+        }
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+        let sel = select_coins(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &self.state.pending_spent_outpoints,
+            self.state.chain_tip,
+            amount_sats,
+            &out_lens,
+            rate,
+        )?;
+        Ok(BchFeeEstimate {
+            fee_sats: sel.fee_sats,
+            fee_rate_per_byte: rate,
+            estimated_bytes: sel.estimated_bytes,
+            input_count: sel.selected.len(),
+            change_sats: sel.change_sats,
+            sendable_amount_sats: sel.send_amount_sats,
+        })
+    }
+
+    /// Estimate exact multi-input `Send Max` sweeping all spendable non-token UTXOs.
+    pub fn estimate_send_max(
+        &self,
+        recipient_cashaddr: &str,
+        op_return_data: Option<&[u8]>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchFeeEstimate> {
+        let decoded =
+            parse_cashaddr_with_default_network(recipient_cashaddr, self.state.network.cashaddr_network())
+                .map_err(|e| BchError::InvalidAddress(e.to_string()))?;
+        let mut out_lens = vec![decoded.script_pubkey().len()];
+        if let Some(op) = op_return_data {
+            out_lens.push(encode_op_return_script(op)?.len());
+        }
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+        let sel = select_coins_send_max(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &self.state.pending_spent_outpoints,
+            self.state.chain_tip,
+            &out_lens,
+            rate,
+        )?;
+        Ok(BchFeeEstimate {
+            fee_sats: sel.fee_sats,
+            fee_rate_per_byte: rate,
+            estimated_bytes: sel.estimated_bytes,
+            input_count: sel.selected.len(),
+            change_sats: 0,
+            sendable_amount_sats: sel.send_amount_sats,
+        })
+    }
+
+    /// Atomic Fulcrum sync: commits new UTXO/history state ONLY if every Fulcrum batch succeeds.
+    /// Transient errors leave cached encrypted balances intact.
+    pub async fn sync<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+    ) -> BchResult<BchBalanceSummary> {
+        let client = FulcrumClient::new(transport);
+        let handshake = client.handshake(self.state.network).await?;
+        let relay_fee = client
+            .get_relay_fee_sat_per_byte()
+            .await
+            .unwrap_or(DEFAULT_MIN_FEE_PER_BYTE);
+        let supports_v15_tokens = handshake.protocol_version >= (1, 5);
+
+        // Work on a cloned staging copy so partial network failure NEVER clobbers state!
+        let mut next = self.state.clone();
+        next.server_url = transport.server_url().to_string();
+        next.chain_tip = handshake.tip_height.max(next.chain_tip);
+        next.fee_rate_sat_per_byte = relay_fee;
+        ensure_gap_addresses(&self.master_seed, &mut next)?;
+
+        let scripthashes: Vec<String> = next
+            .derived_addresses
+            .iter()
+            .map(|a| a.scripthash.clone())
+            .collect();
+        let unspent_batches = client.batch_list_unspent(&scripthashes).await?;
+        let history_batches = client.batch_get_history(&scripthashes).await?;
+
+        let mut new_utxos: Vec<SpendableUtxo> = Vec::new();
+        let mut seen_outpoints: HashSet<String> = HashSet::new();
+        let mut tx_heights: BTreeMap<String, i64> = BTreeMap::new();
+        let mut tx_fees: BTreeMap<String, u64> = BTreeMap::new();
+        let mut max_used_ext: Option<u32> = None;
+        let mut max_used_chg: Option<u32> = None;
+
+        for ((addr, utxo_rows), hist_rows) in next
+            .derived_addresses
+            .iter()
+            .zip(unspent_batches)
+            .zip(history_batches)
+        {
+            if !hist_rows.is_empty() || !utxo_rows.is_empty() {
+                match addr.chain {
+                    BchChain::External => {
+                        max_used_ext = Some(max_used_ext.map_or(addr.index, |m| m.max(addr.index)));
+                    }
+                    BchChain::Change => {
+                        max_used_chg = Some(max_used_chg.map_or(addr.index, |m| m.max(addr.index)));
+                    }
+                }
+            }
+
+            for hrow in hist_rows {
+                tx_heights
+                    .entry(hrow.txid.clone())
+                    .and_modify(|h| {
+                        if hrow.height > *h {
+                            *h = hrow.height;
+                        }
+                    })
+                    .or_insert(hrow.height);
+                if let Some(f) = hrow.fee_sats {
+                    tx_fees.insert(hrow.txid, f);
+                }
+            }
+
+            for urow in utxo_rows {
+                let key = outpoint_key(&urow.txid, urow.vout);
+                if !seen_outpoints.insert(key) {
+                    continue;
+                }
+                new_utxos.push(SpendableUtxo {
+                    txid: urow.txid,
+                    vout: urow.vout,
+                    value_sats: urow.value_sats,
+                    height: urow.height,
+                    is_coinbase: false,
+                    has_cashtokens: urow.has_token_data,
+                    chain: addr.chain,
+                    hd_index: addr.index,
+                    cashaddr: addr.cashaddr.clone(),
+                    script_pubkey_hex: addr.script_pubkey_hex.clone(),
+                    scripthash: addr.scripthash.clone(),
+                    synthetic_local: false,
+                });
+            }
+        }
+
+        // Advance next_receive_index & next_change_index monotonically past all used indices.
+        if let Some(m) = max_used_ext {
+            next.next_receive_index = next.next_receive_index.max(m.saturating_add(1));
+        }
+        if let Some(m) = max_used_chg {
+            next.next_change_index = next.next_change_index.max(m.saturating_add(1));
+        }
+        ensure_gap_addresses(&self.master_seed, &mut next)?;
+
+        // Fetch missing raw transactions (bounded to most recent 100 uncached txs per sync,
+        // PLUS ALL uncached UTXO funding txs when server < v1.5 for defense-in-depth CashTokens 0xef checks).
+        let mut needed_txids: BTreeSet<String> = BTreeSet::new();
+        for u in &new_utxos {
+            if !next.tx_cache.contains_key(&u.txid) && (!supports_v15_tokens || !u.has_cashtokens) {
+                needed_txids.insert(u.txid.clone());
+            }
+        }
+        for txid in tx_heights.keys().rev().take(100) {
+            if !next.tx_cache.contains_key(txid) {
+                needed_txids.insert(txid.clone());
+            }
+        }
+        for txid in needed_txids {
+            if let Ok(parsed) = client.get_raw_transaction(&txid).await {
+                next.tx_cache.insert(txid, parsed);
+            }
+        }
+
+        // Defense-in-depth CashTokens 0xef check & coinbase detection from parsed raw txs!
+        for u in &mut new_utxos {
+            if let Some(parsed) = next.tx_cache.get(&u.txid) {
+                if let Some(out) = parsed.outputs.iter().find(|o| o.vout == u.vout)
+                    && out.has_cashtokens
+                {
+                    u.has_cashtokens = true;
+                }
+                if parsed.inputs.len() == 1
+                    && parsed.inputs[0].prev_txid == "00".repeat(32)
+                    && parsed.inputs[0].prev_vout == u32::MAX
+                {
+                    u.is_coinbase = true;
+                }
+            }
+        }
+
+        // Reconcile pending outgoing broadcasts & synthetic 0-conf change UTXOs.
+        let mut still_pending: BTreeMap<String, PendingBroadcastBchTx> = BTreeMap::new();
+        let mut new_pending_spent: BTreeSet<String> = BTreeSet::new();
+        for (txid, mut pend) in next.pending_outgoing.into_iter() {
+            let indexed_height = tx_heights.get(&txid).copied();
+            if let Some(h) = indexed_height {
+                if h > 0 {
+                    // Confirmed on-chain: fully reconciled!
+                    continue;
+                }
+                // Indexed in mempool: Fulcrum's listunspent already reflects spent inputs & change.
+                pend.missing_sync_count = 0;
+                still_pending.insert(txid, pend);
+            } else if pend.missing_sync_count < MAX_SYNTHETIC_MISSING_SYNCS {
+                // Not yet visible in Fulcrum index: preserve write-ahead spend locks & synthetic change!
+                pend.missing_sync_count += 1;
+                for op in &pend.spent_outpoints {
+                    new_pending_spent.insert(op.clone());
+                }
+                if let Some(ref synth) = pend.synthetic_change
+                    && !seen_outpoints.contains(&synth.outpoint_key())
+                {
+                    new_utxos.push(synth.clone());
+                }
+                still_pending.insert(txid, pend);
+            }
+        }
+        next.pending_outgoing = still_pending;
+        next.pending_spent_outpoints = new_pending_spent;
+        next.utxos = new_utxos;
+
+        // Fetch missing block headers for confirmed timestamps (bounded to 40 per sync).
+        let mut needed_heights: BTreeSet<u64> = BTreeSet::new();
+        for &h in tx_heights.values() {
+            if h > 0 {
+                let hu = h as u64;
+                if !next.block_headers.contains_key(&hu) {
+                    needed_heights.insert(hu);
+                }
+            }
+        }
+        for h in needed_heights.into_iter().rev().take(40) {
+            if let Ok(hdr) = client.get_block_header(h).await {
+                next.block_headers.insert(h, hdr);
+            }
+        }
+
+        // Check 0-conf DSProofs on unconfirmed transactions affecting our wallet.
+        let mut active_dsproofs = Vec::new();
+        for (txid, &h) in &tx_heights {
+            if h <= 0
+                && let Ok(Some(proof)) = client.get_dsproof(txid).await
+            {
+                active_dsproofs.push(proof);
+            }
+        }
+        next.dsproofs = active_dsproofs;
+
+        // Enforce bounded LRU-style caps on caches so encrypted NBB1 stays compact.
+        while next.tx_cache.len() > MAX_TX_CACHE_ENTRIES {
+            if let Some(first_key) = next.tx_cache.keys().next().cloned() {
+                next.tx_cache.remove(&first_key);
+            }
+        }
+        while next.block_headers.len() > MAX_HEADER_CACHE_ENTRIES {
+            if let Some(first_h) = next.block_headers.keys().next().copied() {
+                next.block_headers.remove(&first_h);
+            }
+        }
+
+        // Build newest-first deduplicated transaction history with exact integer net deltas.
+        let own_scripts: HashSet<&str> = next
+            .derived_addresses
+            .iter()
+            .map(|a| a.script_pubkey_hex.as_str())
+            .collect();
+        let mut history: Vec<BchHistoryEntry> = Vec::with_capacity(tx_heights.len());
+        for (txid, raw_h) in &tx_heights {
+            let confirmed = *raw_h > 0;
+            let height = if confirmed { Some(*raw_h as u64) } else { None };
+            let timestamp = height
+                .and_then(|h| next.block_headers.get(&h))
+                .map(|hdr| hdr.timestamp);
+            let (net_delta_sats, computed_fee) =
+                compute_tx_net_delta(txid, &next.tx_cache, &own_scripts);
+            let fee_sats = tx_fees.get(txid).copied().or(computed_fee);
+            let memo = next.tx_memos.get(txid).cloned();
+            history.push(BchHistoryEntry {
+                txid: txid.clone(),
+                height,
+                timestamp,
+                net_delta_sats,
+                fee_sats,
+                confirmed,
+                memo,
+            });
+        }
+        // Sort newest-first: unconfirmed first, then descending block height, then txid.
+        history.sort_by(|a, b| {
+            a.confirmed
+                .cmp(&b.confirmed)
+                .then_with(|| b.height.unwrap_or(u64::MAX).cmp(&a.height.unwrap_or(u64::MAX)))
+                .then_with(|| b.timestamp.unwrap_or(0).cmp(&a.timestamp.unwrap_or(0)))
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
+        next.history = history;
+        next.last_sync_secs = self.clock.now_secs();
+
+        // Atomic commit & encrypted persist!
+        self.state = next;
+        self.persist().await?;
+        Ok(self.balance_summary())
+    }
+
+    /// Full BIP-44 gap-limit (`20`) discovery rescan across External (`0`) and Change (`1`) chains.
+    pub async fn full_rescan<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+    ) -> BchResult<BchBalanceSummary> {
+        let client = FulcrumClient::new(transport);
+        client.handshake(self.state.network).await?;
+
+        for chain in [BchChain::External, BchChain::Change] {
+            let mut cursor: u32 = 0;
+            let mut last_used: Option<u32> = None;
+            loop {
+                let mut batch_addrs = Vec::with_capacity(HD_GAP_LIMIT as usize);
+                for offset in 0..HD_GAP_LIMIT {
+                    batch_addrs.push(derive_bch_address(
+                        &self.master_seed,
+                        self.state.network,
+                        BchDerivationScheme::StandardBip44Coin145,
+                        chain,
+                        cursor + offset,
+                    )?);
+                }
+                let shs: Vec<String> = batch_addrs.iter().map(|a| a.scripthash.clone()).collect();
+                let hists = client.batch_get_history(&shs).await?;
+                let mut found_any_in_window = false;
+                for (addr, hist) in batch_addrs.iter().zip(hists.iter()) {
+                    if !hist.is_empty() {
+                        found_any_in_window = true;
+                        last_used = Some(addr.index);
+                    }
+                }
+                cursor += HD_GAP_LIMIT;
+                if !found_any_in_window || cursor >= 2_000 {
+                    break;
+                }
+            }
+            if let Some(idx) = last_used {
+                match chain {
+                    BchChain::External => {
+                        self.state.next_receive_index =
+                            self.state.next_receive_index.max(idx.saturating_add(1));
+                    }
+                    BchChain::Change => {
+                        self.state.next_change_index =
+                            self.state.next_change_index.max(idx.saturating_add(1));
+                    }
+                }
+            }
+        }
+        ensure_gap_addresses(&self.master_seed, &mut self.state)?;
+        self.sync(transport).await
+    }
+
+    /// Send exact `amount_sats` to `recipient_cashaddr` with optional 24-byte `OP_RETURN`,
+    /// write-ahead spend locks, synthetic 0-conf change materialization, and 1x pre-mempool
+    /// conflict retry (never auto-retrying `BroadcastAmbiguous`).
+    pub async fn send<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        recipient_cashaddr: &str,
+        amount_sats: u64,
+        op_return_data: Option<&[u8]>,
+        local_memo: Option<String>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .send_once(
+                    transport,
+                    recipient_cashaddr,
+                    amount_sats,
+                    op_return_data,
+                    local_memo.clone(),
+                    fee_rate_override,
+                    false,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if attempt == 0 && e.is_retryable_mempool_conflict() => {
+                    attempt += 1;
+                    self.sync(transport).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Sweep all spendable non-token UTXOs (`Send Max`) to `recipient_cashaddr`.
+    pub async fn send_max<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        recipient_cashaddr: &str,
+        op_return_data: Option<&[u8]>,
+        local_memo: Option<String>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .send_once(
+                    transport,
+                    recipient_cashaddr,
+                    0,
+                    op_return_data,
+                    local_memo.clone(),
+                    fee_rate_override,
+                    true,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if attempt == 0 && e.is_retryable_mempool_conflict() => {
+                    attempt += 1;
+                    self.sync(transport).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Consolidate up to 100 smallest spendable UTXOs into a single clean HD change output.
+    pub async fn consolidate_utxos<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+        let sel = select_coins_for_consolidation(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &self.state.pending_spent_outpoints,
+            self.state.chain_tip,
+            rate,
+        )?;
+        let change_idx = self.state.next_change_index;
+        let dest = derive_bch_address(
+            &self.master_seed,
+            self.state.network,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::Change,
+            change_idx,
+        )?;
+        let dest_addr = dest.cashaddr.clone();
+        let dest_script = hex::decode(&dest.script_pubkey_hex).expect("valid hex");
+        self.execute_selected_tx(
+            transport,
+            sel,
+            &dest_addr,
+            dest_script,
+            None,
+            Some(dest),
+            Some("UTXO consolidation".into()),
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_once<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        recipient_cashaddr: &str,
+        amount_sats: u64,
+        op_return_data: Option<&[u8]>,
+        local_memo: Option<String>,
+        fee_rate_override: Option<u64>,
+        is_send_max: bool,
+    ) -> BchResult<BchSendResult> {
+        let decoded =
+            parse_cashaddr_with_default_network(recipient_cashaddr, self.state.network.cashaddr_network())
+                .map_err(|e| BchError::InvalidAddress(e.to_string()))?;
+        let canonical_recipient = decoded.encode();
+        let recipient_script = decoded.script_pubkey();
+
+        let op_script = match op_return_data {
+            Some(data) => Some(encode_op_return_script(data)?),
+            None => None,
+        };
+        let mut out_lens = vec![recipient_script.len()];
+        if let Some(ref os) = op_script {
+            out_lens.push(os.len());
+        }
+
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+
+        let sel = if is_send_max {
+            select_coins_send_max(
+                &self.state.utxos,
+                &self.state.frozen_outpoints,
+                &self.state.pending_spent_outpoints,
+                self.state.chain_tip,
+                &out_lens,
+                rate,
+            )?
+        } else {
+            select_coins(
+                &self.state.utxos,
+                &self.state.frozen_outpoints,
+                &self.state.pending_spent_outpoints,
+                self.state.chain_tip,
+                amount_sats,
+                &out_lens,
+                rate,
+            )?
+        };
+
+        let change_dest = if sel.change_sats >= BCH_DUST_FLOOR_SATS {
+            Some(derive_bch_address(
+                &self.master_seed,
+                self.state.network,
+                BchDerivationScheme::StandardBip44Coin145,
+                BchChain::Change,
+                self.state.next_change_index,
+            )?)
+        } else {
+            None
+        };
+
+        self.execute_selected_tx(
+            transport,
+            sel,
+            &canonical_recipient,
+            recipient_script,
+            op_script,
+            change_dest,
+            local_memo,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_selected_tx<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        sel: crate::coin_selection::CoinSelectionResult,
+        recipient_cashaddr: &str,
+        recipient_script: Vec<u8>,
+        op_return_script: Option<Vec<u8>>,
+        change_dest: Option<DerivedBchAddress>,
+        local_memo: Option<String>,
+        is_self_consolidation: bool,
+    ) -> BchResult<BchSendResult> {
+        let mut signing_inputs = Vec::with_capacity(sel.selected.len());
+        let mut spent_keys = Vec::with_capacity(sel.selected.len());
+        for utxo in &sel.selected {
+            let (sk, pk_bytes) = derive_bch_signing_key(
+                &self.master_seed,
+                self.state.network,
+                BchDerivationScheme::StandardBip44Coin145,
+                utxo.chain,
+                utxo.hd_index,
+            )?;
+            let prev_script = hex::decode(&utxo.script_pubkey_hex)
+                .map_err(|e| BchError::InvalidTx(format!("corrupt UTXO script hex: {e}")))?;
+            signing_inputs.push(SigningInputSpec {
+                prev_txid: utxo.txid.clone(),
+                prev_vout: utxo.vout,
+                value_sats: utxo.value_sats,
+                prev_script_pubkey: prev_script,
+                secret_key: *sk,
+                pubkey_bytes: pk_bytes,
+            });
+            spent_keys.push(utxo.outpoint_key());
+        }
+
+        let mut outputs = Vec::with_capacity(3);
+        let recipient_vout = 0u32;
+        outputs.push(TxOutputSpec {
+            value_sats: sel.send_amount_sats,
+            script_pubkey: recipient_script,
+        });
+        if let Some(op_s) = op_return_script {
+            outputs.push(TxOutputSpec {
+                value_sats: 0,
+                script_pubkey: op_s,
+            });
+        }
+        let mut change_vout = None;
+        if !is_self_consolidation
+            && let Some(ref chg) = change_dest
+            && sel.change_sats >= BCH_DUST_FLOOR_SATS
+        {
+            change_vout = Some(outputs.len() as u32);
+            outputs.push(TxOutputSpec {
+                value_sats: sel.change_sats,
+                script_pubkey: hex::decode(&chg.script_pubkey_hex)
+                    .map_err(|e| BchError::InvalidTx(format!("corrupt change script hex: {e}")))?,
+            });
+        }
+
+        let lock_time = u32::try_from(self.state.chain_tip).unwrap_or(0);
+        let signed = build_and_sign_p2pkh_tx(&signing_inputs, &outputs, lock_time)?;
+        validate_fee_ceiling(sel.fee_sats, signed.size_bytes)?;
+
+        // Write-ahead lock spent outpoints and advance change index BEFORE broadcast!
+        for key in &spent_keys {
+            self.state.pending_spent_outpoints.insert(key.clone());
+        }
+        if change_dest.is_some() {
+            self.state.next_change_index = self.state.next_change_index.saturating_add(1);
+            ensure_gap_addresses(&self.master_seed, &mut self.state)?;
+        }
+        self.persist().await?;
+
+        let client = FulcrumClient::new(transport);
+        match client.broadcast_transaction(&signed.raw_tx_hex).await {
+            Ok(broadcast_txid) => {
+                // Materialize synthetic 0-conf HD change (or consolidation output) immediately
+                // so rapid back-to-back tipping works without waiting for Fulcrum re-indexing!
+                let synthetic_change = if is_self_consolidation {
+                    change_dest.map(|chg| SpendableUtxo {
+                        txid: broadcast_txid.clone(),
+                        vout: 0,
+                        value_sats: sel.send_amount_sats,
+                        height: 0,
+                        is_coinbase: false,
+                        has_cashtokens: false,
+                        chain: chg.chain,
+                        hd_index: chg.index,
+                        cashaddr: chg.cashaddr,
+                        script_pubkey_hex: chg.script_pubkey_hex,
+                        scripthash: chg.scripthash,
+                        synthetic_local: true,
+                    })
+                } else if let (Some(chg), Some(cvout)) = (change_dest, change_vout) {
+                    Some(SpendableUtxo {
+                        txid: broadcast_txid.clone(),
+                        vout: cvout,
+                        value_sats: sel.change_sats,
+                        height: 0,
+                        is_coinbase: false,
+                        has_cashtokens: false,
+                        chain: chg.chain,
+                        hd_index: chg.index,
+                        cashaddr: chg.cashaddr,
+                        script_pubkey_hex: chg.script_pubkey_hex,
+                        scripthash: chg.scripthash,
+                        synthetic_local: true,
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(ref synth) = synthetic_change {
+                    self.state.utxos.push(synth.clone());
+                }
+                if let Some(ref memo) = local_memo
+                    && !memo.trim().is_empty()
+                {
+                    self.state
+                        .tx_memos
+                        .insert(broadcast_txid.clone(), memo.trim().to_string());
+                }
+                self.state.pending_outgoing.insert(
+                    broadcast_txid.clone(),
+                    PendingBroadcastBchTx {
+                        txid: broadcast_txid.clone(),
+                        amount_sats: sel.send_amount_sats,
+                        fee_sats: sel.fee_sats,
+                        recipient_address: recipient_cashaddr.to_string(),
+                        recipient_vout,
+                        spent_outpoints: spent_keys,
+                        synthetic_change,
+                        created_at_secs: self.clock.now_secs(),
+                        local_memo,
+                        missing_sync_count: 0,
+                    },
+                );
+                self.persist().await?;
+                Ok(BchSendResult {
+                    txid: broadcast_txid,
+                    recipient_vout,
+                    amount_sats: sel.send_amount_sats,
+                    fee_sats: sel.fee_sats,
+                    change_sats: sel.change_sats,
+                    change_vout,
+                    raw_tx_hex: signed.raw_tx_hex,
+                    size_bytes: signed.size_bytes,
+                })
+            }
+            Err(BchError::BroadcastRejected { code, message }) => {
+                // Definite pre-mempool rejection: safely release write-ahead spend locks!
+                for key in &spent_keys {
+                    self.state.pending_spent_outpoints.remove(key);
+                }
+                self.persist().await?;
+                Err(BchError::BroadcastRejected { code, message })
+            }
+            Err(ambiguous) => {
+                // Ambiguous transport outcome: KEEP spend locks active to prevent double-spend!
+                Err(BchError::BroadcastAmbiguous(ambiguous.to_string()))
+            }
+        }
+    }
+
+    /// Sweep all clean (non-CashTokens) BCH UTXOs from a single WIF private key (`5`/`K`/`L`)
+    /// into a fresh HD receive address of this wallet.
+    pub async fn sweep_wif<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        wif: &str,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let decoded_wif = decode_wif(wif, self.state.network)?;
+        let client = FulcrumClient::new(transport);
+        let handshake = client.handshake(self.state.network).await?;
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+
+        let batches = client
+            .batch_list_unspent(std::slice::from_ref(&decoded_wif.scripthash))
+            .await?;
+        let rows = batches.into_iter().next().unwrap_or_default();
+        if rows.is_empty() {
+            return Err(BchError::InsufficientFunds {
+                available: 0,
+                required: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        let mut signing_inputs = Vec::new();
+        let mut total_sats = 0u64;
+        let mut skipped_tokens = 0usize;
+
+        for row in rows.into_iter().take(MAX_CONSOLIDATION_INPUTS) {
+            let mut has_tokens = row.has_token_data;
+            if !has_tokens
+                && let Ok(parsed) = client.get_raw_transaction(&row.txid).await
+                && let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
+                && out.has_cashtokens
+            {
+                has_tokens = true;
+            }
+            if has_tokens {
+                skipped_tokens += 1;
+                continue;
+            }
+            total_sats = total_sats.saturating_add(row.value_sats);
+            signing_inputs.push(SigningInputSpec {
+                prev_txid: row.txid,
+                prev_vout: row.vout,
+                value_sats: row.value_sats,
+                prev_script_pubkey: decoded_wif.script_pubkey.clone(),
+                secret_key: *decoded_wif.secret_key,
+                pubkey_bytes: decoded_wif.pubkey_bytes.clone(),
+            });
+        }
+
+        if signing_inputs.is_empty() {
+            if skipped_tokens > 0 {
+                return Err(BchError::CashTokensProtected(
+                    "All UTXOs on this WIF carry CashTokens and were quarantined to prevent token burn".into(),
+                ));
+            }
+            return Err(BchError::InsufficientFunds {
+                available: 0,
+                required: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        let dest = self.next_fresh_receive_address().await?;
+        let dest_script = hex::decode(&dest.script_pubkey_hex)
+            .map_err(|e| BchError::InvalidTx(format!("corrupt dest script hex: {e}")))?;
+
+        let est_bytes = estimate_tx_bytes(
+            signing_inputs.len(),
+            !decoded_wif.compressed,
+            &[dest_script.len()],
+            false,
+        );
+        let fee = (est_bytes as u64).saturating_mul(rate);
+        validate_fee_ceiling(fee, est_bytes)?;
+        let sweep_amount = total_sats.saturating_sub(fee);
+        if sweep_amount < BCH_DUST_FLOOR_SATS {
+            return Err(BchError::DustOutput {
+                amount: sweep_amount,
+                dust_floor: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        let lock_time = u32::try_from(handshake.tip_height).unwrap_or(0);
+        let signed = build_and_sign_p2pkh_tx(
+            &signing_inputs,
+            &[TxOutputSpec {
+                value_sats: sweep_amount,
+                script_pubkey: dest_script.clone(),
+            }],
+            lock_time,
+        )?;
+        validate_fee_ceiling(fee, signed.size_bytes)?;
+
+        let txid = client.broadcast_transaction(&signed.raw_tx_hex).await?;
+        self.state.utxos.push(SpendableUtxo {
+            txid: txid.clone(),
+            vout: 0,
+            value_sats: sweep_amount,
+            height: 0,
+            is_coinbase: false,
+            has_cashtokens: false,
+            chain: dest.chain,
+            hd_index: dest.index,
+            cashaddr: dest.cashaddr.clone(),
+            script_pubkey_hex: dest.script_pubkey_hex,
+            scripthash: dest.scripthash,
+            synthetic_local: true,
+        });
+        self.state
+            .tx_memos
+            .insert(txid.clone(), format!("Swept WIF {}", decoded_wif.cashaddr));
+        self.persist().await?;
+
+        Ok(BchSendResult {
+            txid,
+            recipient_vout: 0,
+            amount_sats: sweep_amount,
+            fee_sats: fee,
+            change_sats: 0,
+            change_vout: None,
+            raw_tx_hex: signed.raw_tx_hex,
+            size_bytes: signed.size_bytes,
+        })
+    }
+
+    /// Sweep all clean (non-CashTokens) BCH UTXOs from an external 12/24-word BIP-39 phrase
+    /// (supporting BOTH `m/44'/145'/0'` AND legacy `m/44'/0'/0'`) into this wallet's HD address.
+    pub async fn sweep_external_mnemonic<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        external_mnemonic: &str,
+        scheme: BchDerivationScheme,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let ext_seed = mnemonic_to_seed(external_mnemonic)?;
+        let client = FulcrumClient::new(transport);
+        let handshake = client.handshake(self.state.network).await?;
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+
+        let mut signing_inputs = Vec::new();
+        let mut total_sats = 0u64;
+        let mut skipped_tokens = 0usize;
+
+        for chain in [BchChain::External, BchChain::Change] {
+            let mut cursor: u32 = 0;
+            loop {
+                let mut addrs = Vec::with_capacity(HD_GAP_LIMIT as usize);
+                for offset in 0..HD_GAP_LIMIT {
+                    addrs.push(derive_bch_address(
+                        &ext_seed,
+                        self.state.network,
+                        scheme,
+                        chain,
+                        cursor + offset,
+                    )?);
+                }
+                let shs: Vec<String> = addrs.iter().map(|a| a.scripthash.clone()).collect();
+                let hists = client.batch_get_history(&shs).await?;
+                let unspents = client.batch_list_unspent(&shs).await?;
+                let mut used_in_window = false;
+
+                for ((addr, hist), urows) in addrs
+                    .iter()
+                    .zip(hists.iter())
+                    .zip(unspents)
+                {
+                    if !hist.is_empty() || !urows.is_empty() {
+                        used_in_window = true;
+                    }
+                    for row in urows {
+                        if signing_inputs.len() >= MAX_CONSOLIDATION_INPUTS {
+                            break;
+                        }
+                        let mut has_tokens = row.has_token_data;
+                        if !has_tokens
+                            && let Ok(parsed) = client.get_raw_transaction(&row.txid).await
+                            && let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
+                            && out.has_cashtokens
+                        {
+                            has_tokens = true;
+                        }
+                        if has_tokens {
+                            skipped_tokens += 1;
+                            continue;
+                        }
+                        let (sk, pk_bytes) = derive_bch_signing_key(
+                            &ext_seed,
+                            self.state.network,
+                            scheme,
+                            addr.chain,
+                            addr.index,
+                        )?;
+                        total_sats = total_sats.saturating_add(row.value_sats);
+                        signing_inputs.push(SigningInputSpec {
+                            prev_txid: row.txid,
+                            prev_vout: row.vout,
+                            value_sats: row.value_sats,
+                            prev_script_pubkey: hex::decode(&addr.script_pubkey_hex)
+                                .expect("valid script hex"),
+                            secret_key: *sk,
+                            pubkey_bytes: pk_bytes,
+                        });
+                    }
+                }
+                cursor += HD_GAP_LIMIT;
+                if !used_in_window || cursor >= 400 || signing_inputs.len() >= MAX_CONSOLIDATION_INPUTS {
+                    break;
+                }
+            }
+        }
+
+        if signing_inputs.is_empty() {
+            if skipped_tokens > 0 {
+                return Err(BchError::CashTokensProtected(
+                    "All UTXOs on the source phrase carry CashTokens and were quarantined".into(),
+                ));
+            }
+            return Err(BchError::InsufficientFunds {
+                available: 0,
+                required: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        let dest = self.next_fresh_receive_address().await?;
+        let dest_script = hex::decode(&dest.script_pubkey_hex)
+            .map_err(|e| BchError::InvalidTx(format!("corrupt dest script hex: {e}")))?;
+
+        let est_bytes = estimate_tx_bytes(signing_inputs.len(), false, &[dest_script.len()], false);
+        let fee = (est_bytes as u64).saturating_mul(rate);
+        validate_fee_ceiling(fee, est_bytes)?;
+        let sweep_amount = total_sats.saturating_sub(fee);
+        if sweep_amount < BCH_DUST_FLOOR_SATS {
+            return Err(BchError::DustOutput {
+                amount: sweep_amount,
+                dust_floor: BCH_DUST_FLOOR_SATS,
+            });
+        }
+
+        let lock_time = u32::try_from(handshake.tip_height).unwrap_or(0);
+        let signed = build_and_sign_p2pkh_tx(
+            &signing_inputs,
+            &[TxOutputSpec {
+                value_sats: sweep_amount,
+                script_pubkey: dest_script,
+            }],
+            lock_time,
+        )?;
+        validate_fee_ceiling(fee, signed.size_bytes)?;
+
+        let txid = client.broadcast_transaction(&signed.raw_tx_hex).await?;
+        self.state.utxos.push(SpendableUtxo {
+            txid: txid.clone(),
+            vout: 0,
+            value_sats: sweep_amount,
+            height: 0,
+            is_coinbase: false,
+            has_cashtokens: false,
+            chain: dest.chain,
+            hd_index: dest.index,
+            cashaddr: dest.cashaddr,
+            script_pubkey_hex: dest.script_pubkey_hex,
+            scripthash: dest.scripthash,
+            synthetic_local: true,
+        });
+        self.state
+            .tx_memos
+            .insert(txid.clone(), "Swept external BCH recovery phrase".into());
+        self.persist().await?;
+
+        Ok(BchSendResult {
+            txid,
+            recipient_vout: 0,
+            amount_sats: sweep_amount,
+            fee_sats: fee,
+            change_sats: 0,
+            change_vout: None,
+            raw_tx_hex: signed.raw_tx_hex,
+            size_bytes: signed.size_bytes,
+        })
+    }
+}
+
+/// Standalone trust-minimized on-chain BCH payment verifier (shared by feed tip verification
+/// AND Marketplace merchant order verification).
+///
+/// Enforces:
+/// - Block `792,772` checkpoint handshake on mainnet
+/// - Raw transaction fetch (`verbose = false`) + `reverse(SHA256d(raw)) == txid`
+/// - Exact integer satoshi matching against `expected_addresses` (`>= min_sats`)
+/// - Fail-closed DSProof check (`double_spend_detected`)
+/// - Optional SPV Merkle inclusion verification when confirmed
+pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
+    transport: &T,
+    network: BchNetwork,
+    txid: &str,
+    expected_addresses: &[String],
+    min_sats: u64,
+    require_spv_if_confirmed: bool,
+) -> BchResult<BchPaymentVerification> {
+    let norm_txid = txid.trim().to_ascii_lowercase();
+    if norm_txid.len() != 64 || !norm_txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BchError::InvalidTx("txid must be 64 hex characters".into()));
+    }
+
+    let mut target_scripts: Vec<(Vec<u8>, String)> = Vec::new();
+    for raw_addr in expected_addresses {
+        if let Ok(dec) = parse_cashaddr_with_default_network(raw_addr, network.cashaddr_network()) {
+            target_scripts.push((dec.script_pubkey(), dec.electrum_scripthash()));
+        }
+    }
+    if target_scripts.is_empty() {
+        return Err(BchError::InvalidAddress(
+            "no valid expected CashAddr addresses supplied".into(),
+        ));
+    }
+
+    let client = FulcrumClient::new(transport);
+    let handshake = client.handshake(network).await?;
+    let parsed = client.get_raw_transaction(&norm_txid).await?;
+
+    // Find outputs paying any of `expected_addresses` (excluding CashTokens 0xef outputs).
+    let mut best_vout: Option<u32> = None;
+    let mut paid_sats: u64 = 0;
+    let mut matched_scripthash: Option<String> = None;
+    let mut op_return_data: Option<Vec<u8>> = None;
+
+    for out in &parsed.outputs {
+        if op_return_data.is_none() && out.op_return_data.is_some() {
+            op_return_data = out.op_return_data.clone();
+        }
+        if out.has_cashtokens {
+            continue;
+        }
+        if let Some((_, sh)) = target_scripts
+            .iter()
+            .find(|(script, _)| script.as_slice() == out.script_pubkey.as_slice())
+        {
+            if best_vout.is_none() {
+                best_vout = Some(out.vout);
+                matched_scripthash = Some(sh.clone());
+            }
+            paid_sats = paid_sats.saturating_add(out.value_sats);
+        }
+    }
+
+    let Some(matched_vout) = best_vout else {
+        return Err(BchError::InvalidTx(
+            "transaction does not pay any expected recipient CashAddr".into(),
+        ));
+    };
+    if paid_sats < min_sats {
+        return Err(BchError::InvalidTx(format!(
+            "verified on-chain output ({paid_sats} sats) is below minimum ({min_sats} sats)"
+        )));
+    }
+
+    // Check confirmation height via recipient scripthash history.
+    let mut block_height: Option<u64> = None;
+    if let Some(sh) = matched_scripthash
+        && let Ok(mut hists) = client.batch_get_history(&[sh]).await
+        && let Some(rows) = hists.pop()
+        && let Some(row) = rows.into_iter().find(|r| r.txid == norm_txid)
+        && row.height > 0
+    {
+        block_height = Some(row.height as u64);
+    }
+
+    let confirmed = block_height.is_some();
+    let confirmations = match block_height {
+        Some(h) if handshake.tip_height >= h => {
+            u32::try_from(handshake.tip_height.saturating_sub(h).saturating_add(1)).unwrap_or(u32::MAX)
+        }
+        Some(_) => 1,
+        None => 0,
+    };
+
+    // Check DSProof on 0-conf transactions (fail closed if DSProof detected).
+    let double_spend_detected = if !confirmed {
+        client.get_dsproof(&norm_txid).await?.is_some()
+    } else {
+        false
+    };
+
+    // SPV Merkle proof verification for confirmed transactions when requested.
+    let mut spv_merkle_verified = false;
+    if let Some(h) = block_height
+        && require_spv_if_confirmed
+    {
+        let proof = client.get_merkle_proof(&norm_txid, h).await?;
+        let hdr = client.get_block_header(h).await?;
+        spv_merkle_verified =
+            verify_spv_merkle_inclusion(&norm_txid, &proof, &hdr.merkle_root_le_hex)?;
+        if !spv_merkle_verified {
+            return Err(BchError::InvalidTx(
+                "SPV Merkle inclusion proof verification failed".into(),
+            ));
+        }
+    }
+
+    Ok(BchPaymentVerification {
+        txid: norm_txid,
+        matched_vout,
+        paid_sats,
+        confirmations,
+        confirmed,
+        block_height,
+        double_spend_detected,
+        spv_merkle_verified,
+        op_return_data,
+    })
+}
+
+fn ensure_gap_addresses(master_seed: &[u8; 64], state: &mut BchWalletState) -> BchResult<()> {
+    let mut existing: HashMap<(BchChain, u32), DerivedBchAddress> = state
+        .derived_addresses
+        .iter()
+        .cloned()
+        .map(|a| ((a.chain, a.index), a))
+        .collect();
+
+    let ext_end = state
+        .next_receive_index
+        .max(state.published_tip_index)
+        .saturating_add(HD_GAP_LIMIT);
+    let chg_end = state.next_change_index.saturating_add(HD_GAP_LIMIT);
+
+    for idx in 0..ext_end {
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            existing.entry((BchChain::External, idx))
+        {
+            let derived = derive_bch_address(
+                master_seed,
+                state.network,
+                BchDerivationScheme::StandardBip44Coin145,
+                BchChain::External,
+                idx,
+            )?;
+            e.insert(derived);
+        }
+    }
+    for idx in 0..chg_end {
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            existing.entry((BchChain::Change, idx))
+        {
+            let derived = derive_bch_address(
+                master_seed,
+                state.network,
+                BchDerivationScheme::StandardBip44Coin145,
+                BchChain::Change,
+                idx,
+            )?;
+            e.insert(derived);
+        }
+    }
+
+    let mut list: Vec<DerivedBchAddress> = existing.into_values().collect();
+    list.sort_by(|a, b| a.chain.cmp(&b.chain).then_with(|| a.index.cmp(&b.index)));
+    state.derived_addresses = list;
+    Ok(())
+}
+
+fn find_or_derive(
+    master_seed: &[u8; 64],
+    state: &BchWalletState,
+    chain: BchChain,
+    index: u32,
+) -> BchResult<DerivedBchAddress> {
+    if let Some(found) = state
+        .derived_addresses
+        .iter()
+        .find(|a| a.chain == chain && a.index == index)
+    {
+        return Ok(found.clone());
+    }
+    derive_bch_address(
+        master_seed,
+        state.network,
+        BchDerivationScheme::StandardBip44Coin145,
+        chain,
+        index,
+    )
+}
+
+fn compute_tx_net_delta(
+    txid: &str,
+    tx_cache: &BTreeMap<String, ParsedRawTx>,
+    own_scripts: &HashSet<&str>,
+) -> (i64, Option<u64>) {
+    let Some(tx) = tx_cache.get(txid) else {
+        return (0, None);
+    };
+    let mut outputs_to_us: u64 = 0;
+    let mut total_outputs: u64 = 0;
+    for out in &tx.outputs {
+        total_outputs = total_outputs.saturating_add(out.value_sats);
+        let shex = hex::encode(&out.script_pubkey);
+        if own_scripts.contains(shex.as_str()) {
+            outputs_to_us = outputs_to_us.saturating_add(out.value_sats);
+        }
+    }
+
+    let mut inputs_from_us: u64 = 0;
+    let mut total_inputs: u64 = 0;
+    let mut all_inputs_known = !tx.inputs.is_empty();
+    for inp in &tx.inputs {
+        if let Some(prev) = tx_cache.get(&inp.prev_txid)
+            && let Some(prev_out) = prev.outputs.iter().find(|o| o.vout == inp.prev_vout)
+        {
+            total_inputs = total_inputs.saturating_add(prev_out.value_sats);
+            let shex = hex::encode(&prev_out.script_pubkey);
+            if own_scripts.contains(shex.as_str()) {
+                inputs_from_us = inputs_from_us.saturating_add(prev_out.value_sats);
+            }
+        } else {
+            all_inputs_known = false;
+        }
+    }
+
+    let fee = if all_inputs_known && total_inputs >= total_outputs {
+        Some(total_inputs - total_outputs)
+    } else {
+        None
+    };
+    let delta = (outputs_to_us as i128 - inputs_from_us as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    (delta, fee)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    const TEST_MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    struct MemStorage(Mutex<HashMap<String, Vec<u8>>>);
+    #[async_trait(?Send)]
+    impl BchStorage for MemStorage {
+        async fn load_blob(&self, key: &str) -> BchResult<Option<Vec<u8>>> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        async fn save_blob(&self, key: &str, data: &[u8]) -> BchResult<()> {
+            self.0.lock().unwrap().insert(key.to_string(), data.to_vec());
+            Ok(())
+        }
+        async fn delete_blob(&self, key: &str) -> BchResult<()> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    struct FixedClock(u64);
+    impl BchClock for FixedClock {
+        fn now_secs(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct MockFulcrum {
+        fail_listunspent: bool,
+        fail_first_broadcast_conflict: Mutex<bool>,
+        broadcasted: Mutex<Vec<String>>,
+        unspents: Mutex<HashMap<String, Vec<Value>>>,
+        raw_txs: Mutex<HashMap<String, String>>,
+        dsproofs: Mutex<HashSet<String>>,
+    }
+
+    impl MockFulcrum {
+        fn new() -> Self {
+            Self {
+                fail_listunspent: false,
+                fail_first_broadcast_conflict: Mutex::new(false),
+                broadcasted: Mutex::new(Vec::new()),
+                unspents: Mutex::new(HashMap::new()),
+                raw_txs: Mutex::new(HashMap::new()),
+                dsproofs: Mutex::new(HashSet::new()),
+            }
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl BchFulcrumTransport for MockFulcrum {
+        async fn call(&self, method: &str, params: Vec<Value>) -> BchResult<Value> {
+            match method {
+                "server.version" => Ok(json!(["Fulcrum 1.9.1", "1.5"])),
+                "blockchain.headers.subscribe" => Ok(json!({ "height": 880_000, "hex": "00".repeat(80) })),
+                "blockchain.relayfee" => Ok(json!(0.00001)),
+                "blockchain.scripthash.listunspent" => {
+                    if self.fail_listunspent {
+                        return Err(BchError::Transport("simulated outage".into()));
+                    }
+                    let sh = params[0].as_str().unwrap_or("");
+                    let rows = self.unspents.lock().unwrap().get(sh).cloned().unwrap_or_default();
+                    Ok(Value::Array(rows))
+                }
+                "blockchain.scripthash.get_history" => Ok(json!([])),
+                "blockchain.transaction.get" => {
+                    let txid = params[0].as_str().unwrap_or("");
+                    self.raw_txs
+                        .lock()
+                        .unwrap()
+                        .get(txid)
+                        .cloned()
+                        .map(Value::String)
+                        .ok_or_else(|| BchError::Electrum {
+                            method: method.into(),
+                            code: Some(-5),
+                            message: "tx not found".into(),
+                        })
+                }
+                "blockchain.transaction.broadcast" => {
+                    let mut fail_once = self.fail_first_broadcast_conflict.lock().unwrap();
+                    if *fail_once {
+                        *fail_once = false;
+                        return Err(BchError::Electrum {
+                            method: method.into(),
+                            code: Some(18),
+                            message: "txn-mempool-conflict (code 18)".into(),
+                        });
+                    }
+                    let raw_hex = params[0].as_str().unwrap().to_string();
+                    let parsed = crate::tx::parse_raw_tx_hex(&raw_hex, None)?;
+                    self.broadcasted.lock().unwrap().push(parsed.txid.clone());
+                    self.raw_txs.lock().unwrap().insert(parsed.txid.clone(), raw_hex);
+                    Ok(Value::String(parsed.txid))
+                }
+                "blockchain.transaction.dsproof.get" => {
+                    let txid = params[0].as_str().unwrap_or("");
+                    if self.dsproofs.lock().unwrap().contains(txid) {
+                        Ok(json!({ "dspid": "ff".repeat(32), "txid": txid }))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn server_protocol_version(&self) -> (u32, u32) {
+            (1, 5)
+        }
+
+        fn server_url(&self) -> &str {
+            "wss://mock.fulcrum:50004"
+        }
+    }
+
+    #[tokio::test]
+    async fn rapid_chained_0conf_tips_and_atomic_sync_preserve_balance() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        // Use Chipnet in mock so we don't need the real mainnet 792,772 block header bytes
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_test",
+            storage.clone(),
+            clock.clone(),
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let recv1 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            1,
+        )
+        .unwrap();
+
+        let mock = MockFulcrum::new();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "11".repeat(32),
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_990
+            })],
+        );
+
+        let bal = engine.sync(&mock).await.unwrap();
+        assert_eq!(bal.spendable_sats, 50_000);
+
+        // Tip #1: spends confirmed UTXO, materializes synthetic 0-conf change immediately
+        let r1 = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, Some("local memo".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(r1.amount_sats, 5_000);
+        assert!(r1.change_sats > 40_000);
+
+        // Tip #2 immediately after WITHOUT waiting for Fulcrum to re-index change!
+        let r2 = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await
+            .unwrap();
+        assert_ne!(r1.txid, r2.txid);
+        assert_eq!(mock.broadcasted.lock().unwrap().len(), 2);
+
+        // Verify payment via standalone verifier + DSProof fail-closed behavior
+        let verified = verify_payment_to_address(
+            &mock,
+            BchNetwork::Chipnet,
+            &r1.txid,
+            std::slice::from_ref(&recv1.cashaddr),
+            546,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified.paid_sats, 5_000);
+        assert!(!verified.double_spend_detected);
+
+        mock.dsproofs.lock().unwrap().insert(r1.txid.clone());
+        let ds_ver = verify_payment_to_address(
+            &mock,
+            BchNetwork::Chipnet,
+            &r1.txid,
+            std::slice::from_ref(&recv1.cashaddr),
+            546,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(ds_ver.double_spend_detected);
+
+        // Transient Fulcrum outage during sync MUST NOT zero out balance
+        let mut failing_mock = MockFulcrum::new();
+        failing_mock.fail_listunspent = true;
+        let before = engine.balance_summary().spendable_sats;
+        assert!(before > 30_000);
+        assert!(engine.sync(&failing_mock).await.is_err());
+        assert_eq!(engine.balance_summary().spendable_sats, before);
+    }
+}

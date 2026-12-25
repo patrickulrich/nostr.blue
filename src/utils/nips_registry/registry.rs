@@ -71,7 +71,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(referenced.len(), 156, "expected 156 spec markdown files");
+        assert_eq!(referenced.len(), 157, "expected 157 spec markdown files");
 
         let mut on_disk = HashSet::new();
         for entry in std::fs::read_dir(&docs_dir).expect("read assets/docs/nips") {

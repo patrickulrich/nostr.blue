@@ -144,6 +144,8 @@ impl NotificationDisplayItem {
             Self::Single(NotificationType::Zap(_)) => true,
             #[cfg(feature = "scruple")]
             Self::Single(NotificationType::ScrupleTip(_)) => true,
+            #[cfg(feature = "bch")]
+            Self::Single(NotificationType::BchTip(_)) => true,
             #[cfg(feature = "cashu")]
             Self::Single(NotificationType::Nutzap(ev)) => {
                 super::loader::extract_nutzap_amount(ev).is_some()
@@ -226,6 +228,8 @@ pub fn group_notifications(
     }
 
     let mut output: Vec<NotificationDisplayItem> = Vec::with_capacity(items.len());
+    #[cfg(feature = "bch")]
+    let mut seen_bch_txids: HashSet<String> = HashSet::new();
     // `(target_event_id, local_day)` -> mixed reactions, reposts, zaps, nutzaps
     let mut target_buckets: BTreeMap<(String, i64), Vec<NotificationType>> = BTreeMap::new();
     // `(calendar_coordinate, local_day)` -> calendar RSVPs
@@ -249,6 +253,17 @@ pub fn group_notifications(
             #[cfg(feature = "scruple")]
             NotificationType::ScrupleTip(_) => {
                 output.push(NotificationDisplayItem::Single(item.clone()));
+            }
+            #[cfg(feature = "bch")]
+            NotificationType::BchTip(ev) => {
+                // Deduplicate dual-published `kind:9323` + legacy `kind:9735` `#bch-tip`
+                // sharing the same on-chain txid so the user sees one clean notification.
+                let dedup_key = nostrblue_protocol::bch_tips::parse_bch_tip_event(ev)
+                    .map(|p| p.txid.to_ascii_lowercase())
+                    .unwrap_or_else(|_| ev.id.to_hex());
+                if seen_bch_txids.insert(dedup_key) {
+                    output.push(NotificationDisplayItem::Single(item.clone()));
+                }
             }
             NotificationType::EventRsvp(ev) => {
                 if let Ok(rsvp) = crate::utils::nip52::parse_calendar_rsvp(ev)

@@ -731,6 +731,7 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                                 nip05: meta.nip05.clone(),
                                 lud16: None,
                                 lud06: None,
+                                bch_address: None,
                                 website: None,
                                 bot: None,
                                 birthday: None,

@@ -6528,6 +6528,7 @@ dependencies = [
  "nostr-ndb",
  "nostr-sdk",
  "nostr-sqlite",
+ "nostrblue-bch",
  "nostrblue-chess",
  "nostrblue-icons",
  "nostrblue-marmot",
@@ -6558,6 +6559,8 @@ dependencies = [
  "sqlite-wasm-vfs",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-socks",
+ "tokio-tungstenite 0.28.0",
  "universal-time",
  "url",
  "urlencoding",
@@ -6566,6 +6569,27 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "nostrblue-bch"
+version = "0.8.24"
+dependencies = [
+ "async-trait",
+ "bip39",
+ "bitcoin",
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.2.17",
+ "getrandom 0.4.4",
+ "hex",
+ "nostrblue-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
  "zeroize",
 ]
 
@@ -6734,6 +6758,7 @@ dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
  "fips204",
+ "futures",
  "getrandom 0.2.17",
  "hex",
  "rand 0.8.8",
@@ -6741,6 +6766,8 @@ dependencies = [
  "scruple-cash-zk",
  "serde",
  "serde_json",
+ "sqisign-rs",
+ "sqisign-verify",
  "thiserror 2.0.20",
  "tokio",
  "zeroize",

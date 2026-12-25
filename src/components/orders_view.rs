@@ -338,6 +338,7 @@ mod tests {
             amount_sats: 0,
             currency: None,
             amount_grains: None,
+            amount_bch_sats: None,
             status: Default::default(),
             shipping_status: None,
             shipping_option: None,

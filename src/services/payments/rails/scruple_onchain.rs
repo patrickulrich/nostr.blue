@@ -68,8 +68,10 @@ pub fn evaluate(
         }
 
         let spendable = *store.onchain_spendable_grains().read();
-        // Reserve ~500 grains minimum relay fee headroom for readiness estimation.
-        let est_needed = required.saturating_add(500);
+        // Compute dynamic L1 fee headroom from live fee presets (~380 B typical single-sig tx, min 500 gr).
+        let fee_presets = *store.l1_fee_presets().read();
+        let fee_headroom = fee_presets.normal.saturating_mul(380).max(500);
+        let est_needed = required.saturating_add(fee_headroom);
         let readiness = if spendable >= est_needed {
             RailReadiness::Ready {
                 balance: Some(AssetAmount::grains(spendable)),
@@ -135,7 +137,7 @@ pub async fn pay(target: &PaymentTarget) -> CoordinatorPayOutcome {
             };
         }
 
-        match scruple::send_l1(addr, grains, None).await {
+        match scruple::send_l1_with_options(addr, grains, None, true).await {
             Ok(sent) => CoordinatorPayOutcome::Paid {
                 rail_id: rail_ids::SCRUPLE_ONCHAIN.to_string(),
                 proof_medium: "scruple_onchain".to_string(),

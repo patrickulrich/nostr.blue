@@ -187,6 +187,9 @@ pub(crate) fn is_never_broadcast_publicly(event: &nostr::event::Event) -> bool {
 /// Metadata key allowing a non-private targeted event (e.g. poll vote, GIF, DVM)
 /// to fall back to the author's WRITE relays if all hint relays are unreachable.
 pub const ALLOW_WRITE_FALLBACK: &str = "allow_write_fallback";
+/// Metadata key marking optional best-effort interop events whose terminal failure
+/// should abort quietly without surfacing error toasts or failure badges.
+pub const BEST_EFFORT_SILENT: &str = "best_effort_silent";
 
 async fn send_routed(
     client: &nostr_sdk::client::Client,
@@ -1147,6 +1150,11 @@ async fn handle_failure(
         schedule_auto_remove(&event.id, 30);
         return;
     }
+    let best_effort_silent = event
+        .metadata
+        .get(BEST_EFFORT_SILENT)
+        .map(String::as_str)
+        == Some("1");
     if kind == PublishFailureKind::Permanent {
         if has_prior_accepted {
             log::warn!(
@@ -1156,6 +1164,16 @@ async fn handle_failure(
             );
             set_status(&event.id, QueueEventStatus::PartialFailure).await;
             schedule_auto_remove(&event.id, 600);
+            return;
+        }
+        if best_effort_silent {
+            log::debug!(
+                "Best-effort silent event {} rejected by relay(s) ({}); aborting quietly",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::Aborted).await;
+            schedule_auto_remove(&event.id, 5);
             return;
         }
         log::error!(
@@ -1190,6 +1208,16 @@ async fn handle_failure(
             );
             set_status(&event.id, QueueEventStatus::PartialFailure).await;
             schedule_auto_remove(&event.id, 600);
+            return;
+        }
+        if best_effort_silent {
+            log::debug!(
+                "Best-effort silent event {} exhausted retries ({}); aborting quietly",
+                event.event_id,
+                error
+            );
+            set_status(&event.id, QueueEventStatus::Aborted).await;
+            schedule_auto_remove(&event.id, 5);
             return;
         }
         log::error!(

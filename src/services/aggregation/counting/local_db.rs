@@ -1,6 +1,7 @@
 use super::super::*;
 use super::attribution::{
-    apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
+    apply_count_for_reference, attribute_referenced_events, BchTipAccumulator,
+    ScrupleTipAccumulator,
 };
 use super::fetch::resolve_anchor_recipients;
 use crate::stores::nostr_client::get_client;
@@ -77,6 +78,7 @@ pub async fn fetch_local_db_counts(
             Kind::GenericRepost,
             Kind::ZapReceipt,
             Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
+            Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
             Kind::Custom(1010),
         ])
         .events(event_ids.to_vec())
@@ -150,6 +152,7 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
 ) {
     let mut reactions_seen: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
     let mut attributed: HashSet<EventId> = HashSet::new();
     let mut ordered: Vec<Event> = events
         .into_iter()
@@ -165,11 +168,13 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
             result,
             &mut reactions_seen,
             &mut scruple_tips,
+            &mut bch_tips,
             current_user_pk,
             anchor_recipients,
         );
     }
     scruple_tips.finalize_into(result, current_user_pk);
+    bch_tips.finalize_into(result, current_user_pk);
 }
 
 /// Fold one interaction event's attribution into a counts map. Extracted
@@ -177,12 +182,14 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
 /// without a database. Uses the same [`attribute_referenced_events`] /
 /// [`apply_count_for_reference`] pair as the batch backfill, so their
 /// semantics cannot drift.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fold_interaction_event(
     event: &Event,
     requested_ids: &HashSet<String>,
     result: &mut HashMap<String, InteractionCounts>,
     reactions_seen: &mut HashSet<(String, nostr::key::PublicKey)>,
     scruple_tips: &mut ScrupleTipAccumulator,
+    bch_tips: &mut BchTipAccumulator,
     current_user_pk: Option<nostr::key::PublicKey>,
     anchor_recipients: &HashMap<String, Vec<nostr::key::PublicKey>>,
 ) {
@@ -199,6 +206,7 @@ pub(super) fn fold_interaction_event(
             counts,
             reactions_seen,
             scruple_tips,
+            bch_tips,
             &event_key,
             current_user_pk,
             allowed,

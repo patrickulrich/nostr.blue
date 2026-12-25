@@ -22,13 +22,18 @@ pub struct RateTable {
 }
 
 /// CoinGecko simple price response
-/// Returns: { "bitcoin": { "usd": 12345.67, "eur": 11234.56, ... } }
+/// Returns: { "bitcoin": { "usd": ... }, "bitcoin-cash": { "usd": ... } }
 #[derive(Debug, Clone, Deserialize)]
 pub struct CoinGeckoResponse {
+    #[serde(default)]
     pub bitcoin: HashMap<String, f64>,
+    #[serde(default, rename = "bitcoin-cash")]
+    pub bitcoin_cash: HashMap<String, f64>,
 }
 /// Cached BTC prices by currency (USD, EUR, GBP, etc.)
 pub static BTC_PRICES: GlobalStore<RateTable> = Global::new(RateTable::default);
+/// Cached BCH prices by currency (USD, EUR, GBP, etc.) — fetched in the same CoinGecko call.
+pub static BCH_PRICES: GlobalStore<RateTable> = Global::new(RateTable::default);
 /// Last fetch timestamp (unix seconds) for the CoinGecko/HTTP source.
 pub static PRICE_LAST_FETCH: GlobalSignal<u64> = Signal::global(|| 0);
 
@@ -52,10 +57,10 @@ const MOSTRO_RATES_MAX_EVENT_AGE_SECS: u64 = 3600;
 
 /// Supported fiat currencies for CoinGecko
 const SUPPORTED_CURRENCIES: &str = "usd,eur,gbp,cad,jpy,chf,brl,try,ars,aud,mxn,cop";
-/// Fetch BTC prices from CoinGecko (CORS-friendly)
+/// Fetch BTC and BCH prices from CoinGecko in a single CORS-friendly request.
 pub async fn fetch_btc_prices() -> Result<(), String> {
     let url = format!(
-        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies={}",
+        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,bitcoin-cash&vs_currencies={}",
         SUPPORTED_CURRENCIES,
     );
     let response = http_client()
@@ -71,13 +76,22 @@ pub async fn fetch_btc_prices() -> Result<(), String> {
         .json()
         .await
         .map_err(|e| format!("Failed to parse prices: {}", e))?;
-    let mut data_store = BTC_PRICES.resolve().data();
-    let mut prices = data_store.write();
-    for (currency, price) in data.bitcoin {
-        prices.insert(currency.to_uppercase(), price);
+    {
+        let mut data_store = BTC_PRICES.resolve().data();
+        let mut prices = data_store.write();
+        for (currency, price) in data.bitcoin {
+            prices.insert(currency.to_uppercase(), price);
+        }
+    }
+    if !data.bitcoin_cash.is_empty() {
+        let mut bch_store = BCH_PRICES.resolve().data();
+        let mut bch_prices = bch_store.write();
+        for (currency, price) in data.bitcoin_cash {
+            bch_prices.insert(currency.to_uppercase(), price);
+        }
     }
     *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
-    log::debug!("Updated BTC prices: {} currencies", prices.len());
+    log::debug!("Updated BTC + BCH prices from CoinGecko");
     Ok(())
 }
 
@@ -267,6 +281,40 @@ pub fn sats_to_fiat(sats: u64, currency: &str) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
+/// Get cached BCH price for `currency` (from CoinGecko `bitcoin-cash`).
+pub fn get_bch_price(currency: &str) -> Option<f64> {
+    dioxus::prelude::dioxus_core::Runtime::try_current()?;
+    let upper = currency.trim().to_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    let store = BCH_PRICES.resolve().data();
+    let map = store.read();
+    map.get(&upper)
+        .copied()
+        .filter(|&p| p > 0.0 && p.is_finite())
+}
+
+/// Convert a fiat amount into Bitcoin Cash satoshis using cached BCH price.
+pub fn fiat_to_bch_sats(amount: f64, currency: &str) -> Option<u64> {
+    if amount < 0.0 || !amount.is_finite() {
+        return None;
+    }
+    let bch_price = get_bch_price(currency)?;
+    let sats = (amount / bch_price) * 100_000_000.0;
+    if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+        return None;
+    }
+    Some(sats.round() as u64)
+}
+
+/// Convert Bitcoin Cash satoshis into fiat amount using cached BCH price.
+pub fn bch_sats_to_fiat(sats: u64, currency: &str) -> Option<f64> {
+    let bch_price = get_bch_price(currency)?;
+    let val = (sats as f64 / 100_000_000.0) * bch_price;
+    val.is_finite().then_some(val)
+}
+
 /// Format a secondary conversion string for a listing-native price:
 /// - If native is `sats`/`sat`/`btc` -> converts to `display_currency` (default `"USD"`).
 /// - If native is fiat -> converts to exact sats (`≈ 41,200 sats`).
@@ -297,6 +345,21 @@ pub fn format_secondary_price(
     if native == "BTC" {
         let sats = (amount * 100_000_000.0).round() as u64;
         let fiat = sats_to_fiat(sats, preferred)?;
+        return Some(format!(
+            "≈ {}",
+            nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat, preferred)
+        ));
+    }
+    if native == "BCH" {
+        let sats = (amount * 100_000_000.0).round() as u64;
+        let fiat = bch_sats_to_fiat(sats, preferred)?;
+        return Some(format!(
+            "≈ {}",
+            nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat, preferred)
+        ));
+    }
+    if native == "BCH-SAT" || native == "BCH_SAT" {
+        let fiat = bch_sats_to_fiat(amount.round() as u64, preferred)?;
         return Some(format!(
             "≈ {}",
             nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat, preferred)

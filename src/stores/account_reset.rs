@@ -223,6 +223,10 @@ fn reset_account_signals() {
     {
         crate::stores::scruple::reset_scruple_state();
     }
+    #[cfg(feature = "bch")]
+    {
+        crate::stores::bch::reset_bch_state();
+    }
     reset_nip78_preference_signals();
     reset_user_prefs_markers();
     reset_per_account_content();
@@ -414,6 +418,8 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
     let _ = crate::platform::storage::delete(&format!("cashu_terms_accepted/{pk_lower}"));
     let _ = crate::platform::storage::delete(&format!("scruple_terms_accepted/{pubkey}"));
     let _ = crate::platform::storage::delete(&format!("scruple_terms_accepted/{pk_lower}"));
+    let _ = crate::platform::storage::delete(&format!("bch_terms_accepted/{pubkey}"));
+    let _ = crate::platform::storage::delete(&format!("bch_terms_accepted/{pk_lower}"));
     for prefix in [PREFS_CACHE_PREFIX, MOSTRO_PREFS_CACHE_PREFIX] {
         let _ = crate::platform::storage::delete(&format!("{prefix}{pubkey}"));
         let _ = crate::platform::storage::delete(&format!("{prefix}{pk_lower}"));
@@ -457,6 +463,12 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         format!("nb_dm_prefs_v1:{pk_lower}"),
         format!("nostr_blue_group_admins_v2_{pk_lower}"),
         format!("nostrblue_nip_oa_att_v1:{pk_lower}"),
+        format!("nostr_blue_scruple_blocked_quotes_{pk_lower}"),
+        format!("nostr_blue_scruple_paid_deposits_{pk_lower}"),
+        format!("nostr_blue_unsent_scruple_tips_{pk_lower}"),
+        format!("nostr_blue_scruple_tip_cursor_{pk_lower}"),
+        format!("nostr_blue_scruple_verified_cms_{pk_lower}"),
+        format!("nostr_blue_bch_verified_tips_{pk_lower}"),
     ] {
         let _ = crate::platform::storage::delete(&key);
     }
@@ -715,12 +727,17 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/relay/nip65/mod.rs", "TRUSTED_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65/mod.rs", "USER_RELAY_METADATA", "stores/account_reset.rs"),
     ("stores/relay/signals.rs", "USER_RELAYS_APPLIED", "stores/nostr_client/mod.rs"),
+    ("stores/bch/signals.rs", "BCH_ADDRESS_CACHE", "stores/bch/signals.rs"),
+    ("stores/bch/signals.rs", "BCH_WALLET", "stores/bch/signals.rs"),
+    ("stores/bch/verifier.rs", "VERIFIED_BCH_TIPS_VERSION", "stores/bch/verifier.rs"),
     ("stores/scruple/signals.rs", "SCRUPLE_TIP_CONFIG_CACHE", "stores/scruple/signals.rs"),
     ("stores/scruple/signals.rs", "SCRUPLE_WALLET", "stores/scruple/signals.rs"),
+    ("stores/scruple/verifier.rs", "VERIFIED_TIP_COMMITMENTS_VERSION", "stores/scruple/verifier.rs"),
     ("stores/shop_store/mod.rs", "ALL_COLLECTIONS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "BUYER_ORDERS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_DRAWER_OPEN", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_ITEMS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_TOTAL_SATS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "EVENT_MARKETS", "stores/shop_store/mod.rs"),
@@ -862,6 +879,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("components/web_vault_modal.rs", "WEB_VAULT_PASSPHRASE_ENABLED"),
     ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
     ("services/nip05.rs", "NIP05_CACHE"),
+    ("services/payments/btc_price.rs", "BCH_PRICES"),
     ("services/payments/btc_price.rs", "BTC_PRICES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES"),
     ("services/payments/btc_price.rs", "MOSTRO_RATES_EVENT_CREATED_AT"),

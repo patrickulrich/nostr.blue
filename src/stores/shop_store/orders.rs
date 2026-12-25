@@ -165,10 +165,12 @@ impl OrderMessageContent {
             amount_sats,
             None,
             None,
+            None,
             shipping_option,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_order_with_currency(
         order_id: &str,
         items: Vec<OrderItem>,
@@ -176,6 +178,7 @@ impl OrderMessageContent {
         amount_sats: u64,
         currency: Option<&str>,
         amount_grains: Option<u64>,
+        amount_bch_sats: Option<u64>,
         shipping_option: Option<String>,
     ) -> Self {
         let mut payload = serde_json::json!({
@@ -190,6 +193,9 @@ impl OrderMessageContent {
             }
             if let Some(grains) = amount_grains {
                 obj.insert("amount_grains".to_string(), grains.into());
+            }
+            if let Some(bch_sats) = amount_bch_sats {
+                obj.insert("amount_bch_sats".to_string(), bch_sats.into());
             }
         }
         Self {
@@ -240,6 +246,10 @@ impl OrderMessageContent {
             if curr.eq_ignore_ascii_case("grains") {
                 if let Some(amt) = amount_minor {
                     obj.insert("amount_grains".to_string(), amt.into());
+                }
+            } else if curr.eq_ignore_ascii_case("bch-sat") || curr.eq_ignore_ascii_case("bch_sat") {
+                if let Some(amt) = amount_minor {
+                    obj.insert("amount_bch_sats".to_string(), amt.into());
                 }
             } else if let Some(amt) = amount_minor {
                 obj.insert("amount_sats".to_string(), amt.into());
@@ -304,6 +314,17 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                     "amount",
                     vec![grains.to_string(), "grains".to_string()],
                 ));
+            } else if msg
+                .payload
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case("bch-sat") || c.eq_ignore_ascii_case("bch_sat"))
+                && let Some(bch_sats) = msg.payload.get("amount_bch_sats").and_then(|v| v.as_u64())
+            {
+                tags.push(Tag::custom(
+                    "amount",
+                    vec![bch_sats.to_string(), "bch-sat".to_string()],
+                ));
             } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
                 tags.push(Tag::custom("amount", vec![amt.to_string()]));
             }
@@ -361,6 +382,17 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 tags.push(Tag::custom(
                     "amount",
                     vec![grains.to_string(), "grains".to_string()],
+                ));
+            } else if msg
+                .payload
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case("bch-sat") || c.eq_ignore_ascii_case("bch_sat"))
+                && let Some(bch_sats) = msg.payload.get("amount_bch_sats").and_then(|v| v.as_u64())
+            {
+                tags.push(Tag::custom(
+                    "amount",
+                    vec![bch_sats.to_string(), "bch-sat".to_string()],
                 ));
             } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
                 tags.push(Tag::custom("amount", vec![amt.to_string()]));
@@ -445,6 +477,10 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
             if matches!(unit.as_deref(), Some("grains") | Some("grain")) {
                 payload.insert("currency".into(), "grains".into());
                 payload.insert("amount_grains".into(), n.into());
+                payload.insert("amount_sats".into(), 0u64.into());
+            } else if matches!(unit.as_deref(), Some("bch-sat") | Some("bch_sat")) {
+                payload.insert("currency".into(), "bch-sat".into());
+                payload.insert("amount_bch_sats".into(), n.into());
                 payload.insert("amount_sats".into(), 0u64.into());
             } else {
                 payload.insert("amount_sats".into(), n.into());
@@ -591,8 +627,9 @@ fn compute_authoritative_seller_total(
     items: &[OrderItem],
     shipping_option: Option<&str>,
     merchant_pubkey: &str,
-    is_scruple: bool,
+    asset: crate::services::payments::asset::PaymentAsset,
 ) -> Option<u64> {
+    use crate::services::payments::asset::PaymentAsset;
     if items.is_empty() {
         return None;
     }
@@ -619,10 +656,10 @@ fn compute_authoritative_seller_total(
                     })
                     .map(|(_, p)| p.clone())
             })?;
-        let unit_minor = if is_scruple {
-            product.price.to_grains()?
-        } else {
-            product.price.to_sats()?
+        let unit_minor = match asset {
+            PaymentAsset::ScrupleGrains => product.price.to_grains()?,
+            PaymentAsset::BchSats => product.price.to_bch_sats()?,
+            PaymentAsset::BtcSats => product.price.to_sats()?,
         };
         let line_total = unit_minor.checked_mul(item.quantity as u64)?;
         total = total.checked_add(line_total)?;
@@ -630,10 +667,10 @@ fn compute_authoritative_seller_total(
     if let Some(ship_ref) = shipping_option.map(str::trim).filter(|s| !s.is_empty())
         && let Some(shipping) = get_cached_shipping(ship_ref)
     {
-        let ship_cost = if is_scruple {
-            shipping.to_grains()
-        } else {
-            shipping.to_sats()
+        let ship_cost = match asset {
+            PaymentAsset::ScrupleGrains => shipping.to_grains(),
+            PaymentAsset::BchSats => shipping.to_bch_sats(),
+            PaymentAsset::BtcSats => shipping.to_sats(),
         };
         if let Some(cost) = ship_cost {
             total = total.checked_add(cost)?;
@@ -665,7 +702,7 @@ async fn verify_incoming_seller_payment(
     if trimmed.starts_with("cashu") {
         #[cfg(feature = "cashu")]
         {
-            if order.is_scruple() || order.amount_sats == 0 {
+            if order.is_scruple() || order.is_bch() || order.amount_sats == 0 {
                 return false;
             }
             match crate::stores::cashu::receive_tokens(trimmed.to_string()).await {
@@ -791,10 +828,81 @@ async fn verify_incoming_seller_payment(
         }
     }
 
-    // 4. Lightning preimage — verify SHA-256(preimage) == invoice.payment_hash()
+    // 4. Bitcoin Cash L1 on-chain TXID — reject TXIDs already used by another order,
+    //    then confirm on Fulcrum (SPV Merkle + DSProof check) to the merchant's BCH address.
+    let is_bch_l1 = order.is_bch()
+        || matches!(method, Some("bch_onchain") | Some("bch") | Some("bitcoincash"));
+    if is_bch_l1 && trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        #[cfg(feature = "bch")]
+        {
+            let Some(expected_bch_sats) = order.amount_bch_sats.filter(|&s| s > 0) else {
+                return false;
+            };
+            let already_used = SELLER_ORDERS.peek().iter().any(|o| {
+                o.order_id != order.order_id
+                    && o.payment_proof
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+            });
+            if already_used {
+                log::warn!(
+                    "Rejected replayed BCH L1 txid {} on seller order {}",
+                    trimmed,
+                    order.order_id
+                );
+                return false;
+            }
+            let Some(addr) = order.bch_onchain_option() else {
+                return false;
+            };
+            match crate::stores::bch::verify_bch_payment(
+                trimmed,
+                &[addr],
+                expected_bch_sats,
+                true,
+            )
+            .await
+            {
+                Ok(v)
+                    if v.confirmed
+                        && !v.double_spend_detected
+                        && v.paid_sats >= expected_bch_sats =>
+                {
+                    return true;
+                }
+                Ok(v) => {
+                    log::info!(
+                        "Seller BCH L1 tx {} for order {} not auto-confirmed (paid={}, expected={}, conf={}, dsproof={})",
+                        trimmed,
+                        order.order_id,
+                        v.paid_sats,
+                        expected_bch_sats,
+                        v.confirmations,
+                        v.double_spend_detected
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Seller BCH L1 verification error for order {}: {}",
+                        order.order_id,
+                        e
+                    );
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(feature = "bch"))]
+        {
+            return false;
+        }
+    }
+
+    // 5. Lightning preimage — verify SHA-256(preimage) == invoice.payment_hash()
     //    for the exact BOLT11 invoice the merchant issued for this order, and verify
     //    the invoice encodes at least `order.amount_sats`.
     if !order.is_scruple()
+        && !order.is_bch()
         && order.amount_sats > 0
         && trimmed.len() == 64
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
@@ -923,6 +1031,10 @@ pub async fn send_payment_receipt_with_currency(
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
     let amount_label = if currency_unit.eq_ignore_ascii_case("grains") {
         nostrblue_protocol::scruple_tips::format_scruple_auto(amount_minor)
+    } else if currency_unit.eq_ignore_ascii_case("bch-sat")
+        || currency_unit.eq_ignore_ascii_case("bch_sat")
+    {
+        nostrblue_protocol::bch_tips::format_bch_auto(amount_minor)
     } else {
         format!("{amount_minor} sats")
     };
@@ -1044,6 +1156,19 @@ fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<(
                 if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Err(
                         "Invalid Scruple L1 txid: expected 64 hexadecimal characters".to_string(),
+                    );
+                }
+            }
+        }
+        "bch_onchain" | "bch" | "bitcoincash" => {
+            for txid in payment_proof.split(',') {
+                let trimmed = txid.trim();
+                if trimmed == "manual_payment" {
+                    continue;
+                }
+                if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(
+                        "Invalid Bitcoin Cash txid: expected 64 hexadecimal characters".to_string(),
                     );
                 }
             }
@@ -1220,6 +1345,7 @@ pub async fn create_shop_order_with_proofs(
             amount_sats: *merchant_total,
             currency: Some("sat".to_string()),
             amount_grains: None,
+            amount_bch_sats: None,
             status: OrderStatus::Pending,
             shipping_status: None,
             shipping_option: merchant_shipping,
@@ -1314,6 +1440,7 @@ pub async fn create_scruple_shop_order_with_proofs(
             0,
             Some("grains"),
             Some(*subtotal_grains),
+            None,
             shipping_option.clone(),
         );
         send_order_message(merchant_pubkey, order_msg).await?;
@@ -1356,6 +1483,7 @@ pub async fn create_scruple_shop_order_with_proofs(
             amount_sats: 0,
             currency: Some("grains".to_string()),
             amount_grains: Some(*subtotal_grains),
+            amount_bch_sats: None,
             status: OrderStatus::Pending,
             shipping_status: None,
             shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
@@ -1373,6 +1501,146 @@ pub async fn create_scruple_shop_order_with_proofs(
             download_url: None,
             license_key: None,
             payment_method: Some(merchant_medium),
+            payment_proof: Some(merchant_proof),
+            payment_request: None,
+            payment_options: Vec::new(),
+            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
+            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
+            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
+        };
+        add_buyer_order(order).await;
+    }
+    Ok(order_id)
+}
+
+/// Create and place a Bitcoin Cash (`BCH` / `bch-sat`) marketplace order with per-merchant
+/// L1 `txid` proofs and market-spec Kind-17 receipts (`["payment", "bch", "onchain", "<txid>"]`
+/// + `["amount", "<sats>", "bch-sat"]`).
+///
+/// Supports both native BCH listings and fiat-priced listings settled via a locked live BCH
+/// quote (`merchant_amounts` overrides the native subtotal when present).
+pub async fn create_bch_shop_order_with_proofs(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    payment_method: &str,
+    payment_proof: &str,
+    merchant_proofs: HashMap<String, String>,
+    merchant_amounts: HashMap<String, u64>,
+) -> Result<String> {
+    let buyer_pubkey = nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex())
+        .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
+    if items.is_empty() {
+        return Err("Cannot create order with no items".to_string());
+    }
+    validate_payment_proof(payment_method, payment_proof)?;
+    let order_id = crate::utils::format::generate_unique_id();
+    let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
+    for item in &items {
+        let entry = merchants
+            .entry(item.product.pubkey.clone())
+            .or_insert((Vec::new(), 0u64));
+        entry.0.push(OrderItem {
+            product_coordinate: item.product.coordinate.clone(),
+            quantity: item.quantity,
+        });
+        if !merchant_amounts.contains_key(&item.product.pubkey) {
+            let item_bch = calculate_item_total_bch_sats(item)?;
+            entry.1 = entry
+                .1
+                .checked_add(item_bch)
+                .ok_or_else(|| "Arithmetic overflow calculating merchant BCH subtotal".to_string())?;
+        }
+    }
+    for (pk, entry) in &mut merchants {
+        if let Some(&locked) = merchant_amounts.get(pk) {
+            entry.1 = locked;
+        }
+        if entry.1 == 0 {
+            return Err("Invalid zero Bitcoin Cash order subtotal".to_string());
+        }
+    }
+
+    let merchant_count = merchants.len();
+    for (merchant_pubkey, (merchant_items, subtotal_bch_sats)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
+        let order_msg = OrderMessageContent::new_order_with_currency(
+            &merchant_order_id,
+            merchant_items.clone(),
+            shipping_address.clone(),
+            0,
+            Some("bch-sat"),
+            None,
+            Some(*subtotal_bch_sats),
+            shipping_option.clone(),
+        );
+        send_order_message(merchant_pubkey, order_msg).await?;
+        let payment_msg =
+            OrderMessageContent::new_payment(&merchant_order_id, "bch_onchain", &merchant_proof);
+        send_order_message(merchant_pubkey, payment_msg).await?;
+        if let Err(e) = send_payment_receipt_with_currency(
+            merchant_pubkey,
+            &merchant_order_id,
+            *subtotal_bch_sats,
+            "bch-sat",
+            "bch",
+            "onchain",
+            &merchant_proof,
+        )
+        .await
+        {
+            log::warn!("Failed to send Bitcoin Cash payment receipt: {}", e);
+        }
+    }
+    let now = now_secs();
+    for (merchant_pubkey, (merchant_items, subtotal_bch_sats)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
+        let first_item = items
+            .iter()
+            .find(|item| &item.product.pubkey == merchant_pubkey);
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
+        let order = ShopOrder {
+            order_id: merchant_order_id,
+            buyer_pubkey: buyer_pubkey.clone(),
+            merchant_pubkey: merchant_pubkey.clone(),
+            items: merchant_items.clone(),
+            amount_sats: 0,
+            currency: Some("bch-sat".to_string()),
+            amount_grains: None,
+            amount_bch_sats: Some(*subtotal_bch_sats),
+            status: OrderStatus::Pending,
+            shipping_status: None,
+            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_address: shipping_address.clone(),
+            tracking_number: None,
+            carrier: None,
+            email: None,
+            phone: None,
+            created_at: now,
+            updated_at: now,
+            paid_at: Some(now),
+            shipped_at: None,
+            delivered_at: None,
+            note: None,
+            download_url: None,
+            license_key: None,
+            payment_method: Some("bch_onchain".to_string()),
             payment_proof: Some(merchant_proof),
             payment_request: None,
             payment_options: Vec::new(),
@@ -1411,6 +1679,8 @@ pub async fn create_pay_later_order(
                 .unwrap_or_else(|_| item.product.price.to_sats().unwrap_or(0).saturating_mul(item.quantity as u64)),
             PaymentAsset::ScrupleGrains => calculate_item_total_grains(item)
                 .unwrap_or_else(|_| item.product.price.to_grains().unwrap_or(0).saturating_mul(item.quantity as u64)),
+            PaymentAsset::BchSats => calculate_item_total_bch_sats(item)
+                .unwrap_or_else(|_| item.product.price.to_bch_sats().unwrap_or(0).saturating_mul(item.quantity as u64)),
         };
         let entry = groups
             .entry((item.product.pubkey.clone(), asset))
@@ -1429,14 +1699,16 @@ pub async fn create_pay_later_order(
             let suffix = match asset {
                 PaymentAsset::BtcSats => "btc",
                 PaymentAsset::ScrupleGrains => "xsl",
+                PaymentAsset::BchSats => "bch",
             };
             format!("{}-{}-{}", order_id, truncate_pubkey(merchant_pubkey), suffix)
         } else {
             order_id.clone()
         };
-        let (amount_sats, currency, amount_grains) = match asset {
-            PaymentAsset::BtcSats => (*subtotal, Some("sat"), None),
-            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(*subtotal)),
+        let (amount_sats, currency, amount_grains, amount_bch_sats) = match asset {
+            PaymentAsset::BtcSats => (*subtotal, Some("sat"), None, None),
+            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(*subtotal), None),
+            PaymentAsset::BchSats => (0, Some("bch-sat"), None, Some(*subtotal)),
         };
         let order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
@@ -1445,6 +1717,7 @@ pub async fn create_pay_later_order(
             amount_sats,
             currency,
             amount_grains,
+            amount_bch_sats,
             shipping_option.clone(),
         );
         send_order_message(merchant_pubkey, order_msg).await?;
@@ -1460,6 +1733,7 @@ pub async fn create_pay_later_order(
             amount_sats,
             currency: currency.map(str::to_string),
             amount_grains,
+            amount_bch_sats,
             status: OrderStatus::Pending,
             shipping_status: None,
             shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
@@ -1543,6 +1817,8 @@ pub async fn send_seller_payment_options(
         order.updated_at = now_secs();
         let (curr, amt) = if order.is_scruple() {
             (Some("grains"), order.amount_grains)
+        } else if order.is_bch() {
+            (Some("bch-sat"), order.amount_bch_sats)
         } else {
             (Some("sat"), Some(order.amount_sats))
         };
@@ -1562,7 +1838,7 @@ pub async fn record_buyer_order_payment(
     payment_proof: &str,
 ) -> Result<()> {
     validate_payment_proof(payment_method, payment_proof)?;
-    let (merchant_pubkey, is_scruple, amount_minor, updated) = {
+    let (merchant_pubkey, unit, amount_minor, updated) = {
         let mut orders = BUYER_ORDERS.write();
         let order = orders
             .iter_mut()
@@ -1573,18 +1849,20 @@ pub async fn record_buyer_order_payment(
         order.updated_at = now;
         order.payment_method = Some(payment_method.to_string());
         order.payment_proof = Some(payment_proof.to_string());
-        let scruple = order.is_scruple();
-        let amt = if scruple {
-            order.amount_grains.unwrap_or(0)
+        let (u, amt) = if order.is_scruple() {
+            ("grains", order.amount_grains.unwrap_or(0))
+        } else if order.is_bch() {
+            ("bch-sat", order.amount_bch_sats.unwrap_or(0))
         } else {
-            order.amount_sats
+            ("sat", order.amount_sats)
         };
-        (order.merchant_pubkey.clone(), scruple, amt, order.clone())
+        (order.merchant_pubkey.clone(), u, amt, order.clone())
     };
     let (wire_method, medium_ref) = match payment_method {
         "cashu" => ("cashu", "ecash"),
         "lightning" => ("lightning", "lightning"),
         "bitcoin" => ("bitcoin", "bitcoin"),
+        "bch_onchain" | "bch" | "bitcoincash" => ("bch", "onchain"),
         "scruple_ecash" => ("scruple", "ecash"),
         "scruple_onchain" => ("scruple", "onchain"),
         "scruple" => {
@@ -1596,7 +1874,6 @@ pub async fn record_buyer_order_payment(
         }
         other => (other, other),
     };
-    let unit = if is_scruple { "grains" } else { "sat" };
     let _ = send_payment_receipt_with_currency(
         &merchant_pubkey,
         order_id,
@@ -1719,17 +1996,34 @@ pub async fn process_order_message(
                     .payload
                     .get("amount_grains")
                     .and_then(|v| v.as_u64());
+                let mut amount_bch_sats = msg
+                    .payload
+                    .get("amount_bch_sats")
+                    .and_then(|v| v.as_u64());
                 let is_scruple = currency
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("grains") || c.eq_ignore_ascii_case("xsl"))
                     || amount_grains.is_some();
+                let is_bch = !is_scruple
+                    && (currency.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case("bch-sat")
+                            || c.eq_ignore_ascii_case("bch_sat")
+                            || c.eq_ignore_ascii_case("bch")
+                    }) || amount_bch_sats.is_some());
+                let order_asset = if is_scruple {
+                    crate::services::payments::asset::PaymentAsset::ScrupleGrains
+                } else if is_bch {
+                    crate::services::payments::asset::PaymentAsset::BchSats
+                } else {
+                    crate::services::payments::asset::PaymentAsset::BtcSats
+                };
                 let mut note = None;
                 // Recompute authoritative order total from merchant's own catalog listings & shipping.
                 if let Some(authoritative) = compute_authoritative_seller_total(
                     &items,
                     shipping_option.as_deref(),
                     &merchant_pubkey,
-                    is_scruple,
+                    order_asset,
                 ) {
                     if is_scruple {
                         let claimed = amount_grains.unwrap_or(0);
@@ -1743,6 +2037,21 @@ pub async fn process_order_message(
                             amount_grains = Some(authoritative);
                             note = Some(format!(
                                 "Buyer claimed {} grains; enforced catalog total ({} grains).",
+                                claimed, authoritative
+                            ));
+                        }
+                    } else if is_bch {
+                        let claimed = amount_bch_sats.unwrap_or(0);
+                        if claimed < authoritative {
+                            log::warn!(
+                                "Order {} claimed {} bch-sat < authoritative catalog total {} bch-sat; enforcing catalog total",
+                                order_id,
+                                claimed,
+                                authoritative
+                            );
+                            amount_bch_sats = Some(authoritative);
+                            note = Some(format!(
+                                "Buyer claimed {} BCH sats; enforced catalog total ({} BCH sats).",
                                 claimed, authoritative
                             ));
                         }
@@ -1768,6 +2077,7 @@ pub async fn process_order_message(
                     amount_sats: total_sats,
                     currency,
                     amount_grains,
+                    amount_bch_sats,
                     status: OrderStatus::Pending,
                     shipping_status: None,
                     shipping_option,
@@ -2163,6 +2473,10 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
                     amount_grains: msg
                         .payload
                         .get("amount_grains")
+                        .and_then(|v| v.as_u64()),
+                    amount_bch_sats: msg
+                        .payload
+                        .get("amount_bch_sats")
                         .and_then(|v| v.as_u64()),
                     status: OrderStatus::Pending,
                     shipping_status: None,

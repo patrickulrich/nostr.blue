@@ -27,6 +27,9 @@ pub mod derivation_paths {
 
     /// Scruple SIP-0002 eCash BLAKE3 HD derivation + SQIsign P2PK receiving key (account 2).
     pub const SCRUPLE_ECASH_SPEC: &str = "scruple-ecash-hd-v1 (SIP-0002, account 2 P2PK)";
+
+    /// Bitcoin Cash BIP-44 SLIP-44 coin 145 HD derivation (`0` = receive, `1` = change).
+    pub const BCH_BIP44_PATH: &str = "m/44'/145'/0'/{0|1}/{index}";
 }
 
 /// Stable string IDs for payment rails persisted in `UserPrefsBlob`.
@@ -39,6 +42,7 @@ pub mod rail_ids {
     pub const CASHU_LIGHTNING: &str = "cashu_lightning";
     pub const SCRUPLE_ECASH: &str = "scruple_ecash";
     pub const SCRUPLE_ONCHAIN: &str = "scruple_onchain";
+    pub const BCH_ONCHAIN: &str = "bch_onchain";
     pub const NWC: &str = "nwc";
     pub const WEBLN: &str = "webln";
     pub const EXTERNAL_QR: &str = "external_qr";
@@ -54,9 +58,61 @@ pub enum PaymentAssetKind {
     BtcSats,
     /// Scruple (`XSL` / `℈`) settled in grains (`1 XSL = 100,000,000 grains`).
     ScrupleGrains,
+    /// Bitcoin Cash (`BCH`) settled in satoshis (`1 BCH = 100,000,000 sats`).
+    BchSats,
     /// Target-driven rail supporting multiple assets (e.g. NIP-A3 `payto`).
     MultiAsset,
 }
+
+/// Static metadata describing a top-level settlement currency / asset exposed in
+/// the Asset-First payment UI (`/welcome`, `/settings/payments`, `ZapModal`, `WalletRailPicker`).
+///
+/// Adding a new provider for an existing asset (e.g., a future Bitcoin wallet
+/// provider under [`PaymentAssetKind::BtcSats`]) only requires adding its
+/// [`PaymentRailSpec`] entry to [`PAYMENT_RAIL_CATALOG`] with
+/// `asset: PaymentAssetKind::BtcSats`; it automatically inherits asset grouping,
+/// per-asset priority ordering, and Funding Key detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaymentAssetSpec {
+    pub kind: PaymentAssetKind,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub ticker: &'static str,
+    pub unit_label: &'static str,
+    pub description: &'static str,
+    pub default_enabled: bool,
+}
+
+/// Top-level settlement currencies in the Asset-First payment catalog.
+pub const PAYMENT_ASSET_CATALOG: &[PaymentAssetSpec] = &[
+    PaymentAssetSpec {
+        kind: PaymentAssetKind::BtcSats,
+        id: "bitcoin",
+        name: "Bitcoin",
+        ticker: "BTC",
+        unit_label: "sats",
+        description: "Send zaps, pay Lightning invoices, and shop on Marketplace using your preferred Bitcoin providers.",
+        default_enabled: true,
+    },
+    PaymentAssetSpec {
+        kind: PaymentAssetKind::ScrupleGrains,
+        id: "scruple",
+        name: "Scruple",
+        ticker: "XSL",
+        unit_label: "℈ / grains",
+        description: "Opt-in post-quantum currency with instant SIP-0002 private eCash and self-custodial SQIsign L1.",
+        default_enabled: false,
+    },
+    PaymentAssetSpec {
+        kind: PaymentAssetKind::BchSats,
+        id: "bitcoincash",
+        name: "Bitcoin Cash",
+        ticker: "BCH",
+        unit_label: "BCH / sats",
+        description: "Opt-in self-custodial Bitcoin Cash (BCH) L1 wallet for sub-cent Nostr tips and peer-to-peer commerce.",
+        default_enabled: false,
+    },
+];
 
 /// Category grouping for the `/settings/payments` portal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +189,18 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         supports_receive: true,
     },
     PaymentRailSpec {
+        id: rail_ids::BCH_ONCHAIN,
+        label: "Bitcoin Cash (On-Chain)",
+        short_label: "Bitcoin Cash",
+        description: "Send and receive self-custodial Bitcoin Cash (BCH) tips and payments via Fulcrum Electrum.",
+        category: PaymentRailCategory::BuiltInFundingKey,
+        asset: PaymentAssetKind::BchSats,
+        uses_funding_key: true,
+        derivation_path: Some(derivation_paths::BCH_BIP44_PATH),
+        supports_send: true,
+        supports_receive: true,
+    },
+    PaymentRailSpec {
         id: rail_ids::NWC,
         label: "Nostr Wallet Connect (NIP-47)",
         short_label: "NWC Lightning",
@@ -187,6 +255,23 @@ pub fn find_rail_spec(id: &str) -> Option<&'static PaymentRailSpec> {
     PAYMENT_RAIL_CATALOG.iter().find(|r| r.id == id)
 }
 
+/// Look up the top-level asset spec for a [`PaymentAssetKind`].
+pub fn find_asset_spec(kind: PaymentAssetKind) -> Option<&'static PaymentAssetSpec> {
+    PAYMENT_ASSET_CATALOG.iter().find(|a| a.kind == kind)
+}
+
+/// Iterate over every implemented payment rail belonging to `asset`.
+pub fn rails_for_asset(asset: PaymentAssetKind) -> impl Iterator<Item = &'static PaymentRailSpec> {
+    PAYMENT_RAIL_CATALOG
+        .iter()
+        .filter(move |spec| spec.asset == asset)
+}
+
+/// Resolve the settlement asset family for a payment rail ID.
+pub fn asset_for_rail(id: &str) -> Option<PaymentAssetKind> {
+    find_rail_spec(id).map(|spec| spec.asset)
+}
+
 /// Returns true if any rail ID in `enabled_rails` requires the Unified BIP-39 Funding Key.
 pub fn any_rail_requires_funding_key(enabled_rails: &[String]) -> bool {
     enabled_rails
@@ -233,5 +318,54 @@ mod tests {
         assert!(any_rail_requires_funding_key(&[
             rail_ids::SCRUPLE_ONCHAIN.to_string(),
         ]));
+        assert!(any_rail_requires_funding_key(&[
+            rail_ids::BCH_ONCHAIN.to_string(),
+        ]));
+    }
+
+    #[test]
+    fn test_asset_catalog_partitions_rails_without_overlap() {
+        let btc_ids: HashSet<&str> = rails_for_asset(PaymentAssetKind::BtcSats)
+            .map(|r| r.id)
+            .collect();
+        let scruple_ids: HashSet<&str> = rails_for_asset(PaymentAssetKind::ScrupleGrains)
+            .map(|r| r.id)
+            .collect();
+        let bch_ids: HashSet<&str> = rails_for_asset(PaymentAssetKind::BchSats)
+            .map(|r| r.id)
+            .collect();
+        let multi_ids: HashSet<&str> = rails_for_asset(PaymentAssetKind::MultiAsset)
+            .map(|r| r.id)
+            .collect();
+
+        assert!(btc_ids.is_disjoint(&scruple_ids));
+        assert!(btc_ids.is_disjoint(&bch_ids));
+        assert!(btc_ids.is_disjoint(&multi_ids));
+        assert!(scruple_ids.is_disjoint(&bch_ids));
+        assert!(scruple_ids.is_disjoint(&multi_ids));
+        assert!(bch_ids.is_disjoint(&multi_ids));
+
+        assert!(btc_ids.contains(rail_ids::CASHU_DIRECT));
+        assert!(btc_ids.contains(rail_ids::CASHU_LIGHTNING));
+        assert!(btc_ids.contains(rail_ids::NWC));
+        assert!(btc_ids.contains(rail_ids::WEBLN));
+        assert!(btc_ids.contains(rail_ids::EXTERNAL_QR));
+
+        assert!(scruple_ids.contains(rail_ids::SCRUPLE_ECASH));
+        assert!(scruple_ids.contains(rail_ids::SCRUPLE_ONCHAIN));
+        assert!(bch_ids.contains(rail_ids::BCH_ONCHAIN));
+        assert!(multi_ids.contains(rail_ids::NIP_A3_PAYTO));
+
+        for spec in PAYMENT_RAIL_CATALOG {
+            assert_eq!(asset_for_rail(spec.id), Some(spec.asset));
+            if spec.asset != PaymentAssetKind::MultiAsset {
+                assert!(
+                    find_asset_spec(spec.asset).is_some(),
+                    "missing PAYMENT_ASSET_CATALOG entry for {:?}",
+                    spec.asset
+                );
+            }
+        }
+        assert_eq!(asset_for_rail("nonexistent_rail"), None);
     }
 }

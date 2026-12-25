@@ -12,7 +12,9 @@
 //! effect (write → effect → refetch → write …). `peek` opts out of
 //! subscription, the pattern the Dioxus docs prescribe for exactly this.
 
-use crate::utils::radio::{FeaturedStationList, RadioStation, ResolvedStationChart};
+use crate::utils::radio::{
+    FeaturedStationList, RadioBrowseCursor, RadioStation, ResolvedStationChart,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Millisecond clock delegated to the cross-platform timestamp wrapper.
@@ -40,6 +42,11 @@ pub struct CachedRadioList {
     /// and logout (which clears the whole cache via `reset` alongside
     /// `radio_favorites::reset`) are covered.
     pub favorites_snapshot: Option<HashSet<String>>,
+    /// Saved per-source pagination cursor so switching tabs preserves infinite
+    /// scroll progress instead of restarting from page 1.
+    pub cursor: Option<RadioBrowseCursor>,
+    /// Whether more pages were available when this cached list was stored.
+    pub has_more: bool,
 }
 
 impl CachedRadioList {
@@ -94,8 +101,19 @@ pub fn peek(key: &str) -> Option<CachedRadioList> {
         .cloned()
 }
 
-/// Store a completed page.
+/// Store a completed page (without pagination cursor — e.g. favorites/search).
 pub fn store(key: &str, stations: Vec<RadioStation>, favorites_snapshot: Option<HashSet<String>>) {
+    store_with_cursor(key, stations, favorites_snapshot, None, false);
+}
+
+/// Store a completed browse page together with its per-source pagination cursor.
+pub fn store_with_cursor(
+    key: &str,
+    stations: Vec<RadioStation>,
+    favorites_snapshot: Option<HashSet<String>>,
+    cursor: Option<RadioBrowseCursor>,
+    has_more: bool,
+) {
     RADIO_LIST_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -105,15 +123,20 @@ pub fn store(key: &str, stations: Vec<RadioStation>, favorites_snapshot: Option<
                 stations,
                 fetched_at_ms: now_millis(),
                 favorites_snapshot,
+                cursor,
+                has_more,
             },
         );
 }
 
-/// Extend an existing entry with a pagination page (deduped by coordinate).
-/// Entries that don't exist (e.g. the list was painted DB-first and the
-/// network page hasn't landed yet) are left alone — the next completed
-/// fetch stores the full page.
-pub fn append_page(key: &str, more: &[RadioStation]) {
+/// Extend an existing entry with a pagination page (deduped by coordinate) and
+/// advance its cached cursor/EOF state.
+pub fn append_page_with_cursor(
+    key: &str,
+    more: &[RadioStation],
+    cursor: RadioBrowseCursor,
+    has_more: bool,
+) {
     let mut cache = RADIO_LIST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = cache.get_mut(key) else {
         return;
@@ -127,6 +150,8 @@ pub fn append_page(key: &str, more: &[RadioStation]) {
             entry.stations.push(station.clone());
         }
     }
+    entry.cursor = Some(cursor);
+    entry.has_more = has_more;
 }
 
 /// Session cache for Phase 3 radio discovery (featured lists, signal charts,
@@ -218,6 +243,8 @@ mod tests {
             stations: Vec::new(),
             fetched_at_ms,
             favorites_snapshot,
+            cursor: None,
+            has_more: false,
         }
     }
 

@@ -6,13 +6,15 @@
 
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, Kind};
-use nostrblue_protocol::games::{GameScore, KIND_GAMESTR_SCORE, KIND_NIP133_SCORE};
+use nostrblue_protocol::games::{
+    GameScore, KIND_GAMESTR_SCORE, KIND_LEGACY_GAME_SCORE, KIND_NIP133_SCORE,
+};
 
 use crate::components::icons::{AwardIcon, CheckCircleIcon, FlameIcon};
 use crate::hooks::{use_pinned_since, use_relay_subscription_to};
 use crate::routes::Route;
 use crate::stores::games::{ingest_live_score, RECENT_HIGH_SCORES};
-use crate::stores::profiles;
+use crate::stores::{nostr_client, profiles, relay};
 use crate::stores::relay::specialty::urls::GAMES_GAMESTR;
 use crate::utils::format::{format_npub_short, format_relative_time_or};
 
@@ -25,11 +27,24 @@ fn resolve_player_label(pubkey_hex: &str) -> String {
 
 #[component]
 pub fn ScoreTicker() -> Element {
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    use_effect(use_reactive(&client_initialized, move |ready| {
+        if !ready {
+            return;
+        }
+        spawn(async move {
+            if let Some(client) = nostr_client::get_client() {
+                let _ = relay::specialty::ensure_games_relay_connected(&client).await;
+            }
+        });
+    }));
+
     let since = use_pinned_since("games_live_score_ticker");
     let sub_filter = Some(
         Filter::new()
             .kinds([
                 Kind::Custom(KIND_GAMESTR_SCORE),
+                Kind::Custom(KIND_LEGACY_GAME_SCORE),
                 Kind::Custom(KIND_NIP133_SCORE),
             ])
             .since(since)
@@ -67,7 +82,11 @@ pub fn ScoreTicker() -> Element {
                     {
                         let player = resolve_player_label(&score.pubkey);
                         let rel = format_relative_time_or(score.created_at, "now");
-                        let detail_naddr = score.game_id.clone();
+                        let detail_naddr = score
+                            .game_id
+                            .strip_prefix("gamestr:")
+                            .unwrap_or(&score.game_id)
+                            .to_string();
                         let score_str = score.score_display.clone();
                         let game_name = score.game_name.clone();
                         let verified = score.verified_developer;

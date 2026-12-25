@@ -1,3 +1,5 @@
+pub mod bch_tips;
+pub mod bch_uri;
 pub mod chess;
 pub mod nip06;
 pub mod nip101e;
@@ -16,4 +18,5 @@ pub mod nip72;
 pub mod nip73;
 pub mod nip99_commerce;
 pub mod scruple_tips;
+pub mod scruple_uri;
 pub mod zap_poll;

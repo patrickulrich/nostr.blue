@@ -106,6 +106,18 @@ pub fn format_market_price(amount: f64, currency: &str) -> String {
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
         return format!("{trimmed} BTC");
     }
+    if code == "BCH-SAT" || code == "BCH_SAT" {
+        let bch_sats = amount.round() as u64;
+        return if bch_sats == 1 {
+            "1 BCH sat".to_string()
+        } else {
+            format!("{} BCH sats", format_int_commas(bch_sats))
+        };
+    }
+    if code == "BCH" {
+        let bch_sats = (amount * 100_000_000.0).round() as u64;
+        return format!("{} BCH", crate::bch_tips::format_bch_number(bch_sats));
+    }
     if code == "GRAINS" || code == "GRAIN" {
         let grains = amount.round() as u64;
         return if grains == 1 {
@@ -150,6 +162,20 @@ pub fn format_market_price_compact(amount: f64, currency: &str) -> String {
         let formatted = format!("{amount:.8}");
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
         return format!("{trimmed} BTC");
+    }
+    if code == "BCH-SAT" || code == "BCH_SAT" {
+        let bch_sats = amount.round() as u64;
+        return if bch_sats >= crate::bch_tips::BCH_SATS_PER_BCH / 1000 {
+            format!("{} BCH", crate::bch_tips::format_bch_number(bch_sats))
+        } else if bch_sats == 1 {
+            "1 BCH sat".to_string()
+        } else {
+            format!("{} BCH sats", format_int_commas(bch_sats))
+        };
+    }
+    if code == "BCH" {
+        let bch_sats = (amount * 100_000_000.0).round() as u64;
+        return format!("{} BCH", crate::bch_tips::format_bch_number(bch_sats));
     }
     if code == "GRAINS" || code == "GRAIN" {
         let grains = amount.round() as u64;
@@ -1193,5 +1219,15 @@ mod tests {
         assert_eq!(format_market_price(50_000.0, "grains"), "50,000 grains");
         assert_eq!(format_market_price(1.0, "grains"), "1 grain");
         assert_eq!(format_market_price_compact(5_000.0, "GRAINS"), "5,000 grains");
+    }
+
+    #[test]
+    fn test_bch_market_price_formatting() {
+        assert_eq!(format_market_price(0.001, "BCH"), "0.001 BCH");
+        assert_eq!(format_market_price_compact(0.001, "bch"), "0.001 BCH");
+        assert_eq!(format_market_price(1.25, "BCH"), "1.25 BCH");
+        assert_eq!(format_market_price(50_000.0, "bch-sat"), "50,000 BCH sats");
+        assert_eq!(format_market_price(1.0, "bch-sat"), "1 BCH sat");
+        assert_eq!(format_market_price_compact(50_000.0, "bch-sat"), "50,000 BCH sats");
     }
 }

@@ -1,6 +1,7 @@
 use super::super::*;
 use super::attribution::{
-    apply_count_for_reference, attribute_referenced_events, ReferencedEvent, ScrupleTipAccumulator,
+    apply_count_for_reference, attribute_referenced_events, BchTipAccumulator, ReferencedEvent,
+    ScrupleTipAccumulator,
 };
 use super::fetch::enforce_max_total;
 use super::local_db::fold_interaction_events;
@@ -696,12 +697,14 @@ fn unverified_zap_receipt_does_not_increment_zap_count() {
     let mut counts = InteractionCounts::default();
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
     apply_count_for_reference(
         &forged,
         false,
         &mut counts,
         &mut reactions_seen,
         &mut scruple_tips,
+        &mut bch_tips,
         &anchor.to_hex(),
         None,
         &[],
@@ -759,12 +762,14 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
     let mut counts = InteractionCounts::default();
     let mut reactions_seen = HashSet::new();
     let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
     apply_count_for_reference(
         &attacker_receipt,
         false,
         &mut counts,
         &mut reactions_seen,
         &mut scruple_tips,
+        &mut bch_tips,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -795,6 +800,7 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         &mut counts,
         &mut reactions_seen,
         &mut scruple_tips,
+        &mut bch_tips,
         &note.id.to_hex(),
         None,
         &allowed,
@@ -810,6 +816,7 @@ fn attacker_recipient_zap_for_victim_note_is_rejected_and_split_recipient_accept
         &mut uncached_counts,
         &mut reactions_seen,
         &mut scruple_tips,
+        &mut bch_tips,
         &note.id.to_hex(),
         None,
         &[],
@@ -920,4 +927,288 @@ fn zap_poll_votes_tally_across_public_anonymous_and_private_visibilities() {
     assert!(get_cached_zap_poll_report(&poll_event.id).is_some());
     super::zap_polls::invalidate_zap_poll_cache(&poll_event.id);
     assert!(get_cached_zap_poll_report(&poll_event.id).is_none());
+}
+
+#[test]
+fn bch_tip_dual_publish_9323_and_legacy_9735_dedups_by_txid_vout_without_zap_leak() {
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostrblue_protocol::bch_tips::{
+        build_bch_tip_tags, build_legacy_bch_tip_event_parts, BchTipReceiptParams, KIND_BCH_TIP,
+    };
+
+    let author = Keys::generate();
+    let tipper = Keys::generate();
+    let note = EventBuilder::new(Kind::TextNote, "great post")
+        .finalize(&author)
+        .unwrap();
+    let note_hex = note.id.to_hex();
+    let author_hex = author.public_key().to_hex();
+    let txid = "a".repeat(64);
+    let addr = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+
+    let params = BchTipReceiptParams {
+        txid: &txid,
+        vout: 0,
+        amount_sats: 10_000,
+        amount_usd: Some(0.05),
+        recipient_pubkey: &author_hex,
+        recipient_address: addr,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        target_kind: Some(1),
+        is_superchat: false,
+    };
+
+    // Canonical NBIP-05 kind:9323
+    let ev_9323 = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "nice!")
+        .tags(build_bch_tip_tags(&params).unwrap())
+        .finalize(&tipper)
+        .unwrap();
+
+    // Legacy interop kind:9735 `#bch-tip` for the EXACT same `(txid, vout=0)`
+    let (legacy_content, legacy_tags) = build_legacy_bch_tip_event_parts(&params).unwrap();
+    let ev_9735 = EventBuilder::new(Kind::ZapReceipt, legacy_content)
+        .tags(legacy_tags)
+        .finalize(&tipper)
+        .unwrap();
+
+    let allowed = vec![author.public_key()];
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
+
+    for ev in [&ev_9323, &ev_9735] {
+        let counts = counts_map.entry(note_hex.clone()).or_default();
+        apply_count_for_reference(
+            ev,
+            false,
+            counts,
+            &mut reactions_seen,
+            &mut scruple_tips,
+            &mut bch_tips,
+            &note_hex,
+            Some(tipper.public_key()),
+            &allowed,
+        );
+    }
+
+    bch_tips.finalize_with_verifiers(
+        &mut counts_map,
+        Some(tipper.public_key()),
+        |pk| {
+            if pk == author_hex {
+                vec![addr.to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        |t, pk, _| {
+            if t == txid && pk == author_hex {
+                Some((0, 10_000, false))
+            } else {
+                None
+            }
+        },
+    );
+
+    let c = counts_map.get(&note_hex).expect("counts row exists");
+    assert_eq!(c.bch_tips, 1, "dual-published 9323 + 9735 must count strictly once");
+    assert_eq!(c.bch_tip_sats, 10_000);
+    assert_eq!(c.user_bch_tipped, Some(true));
+    assert_eq!(c.zaps, 0, "legacy #bch-tip must NEVER leak into Lightning zaps");
+    assert_eq!(c.zap_amount_sats, 0);
+    assert_eq!(c.user_zapped, None);
+}
+
+#[test]
+fn bch_tip_external_one_percent_fee_credits_verified_actual_paid_sats() {
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostrblue_protocol::bch_tips::{build_legacy_bch_tip_event_parts, BchTipReceiptParams};
+
+    let author = Keys::generate();
+    let tipper = Keys::generate();
+    let note = EventBuilder::new(Kind::TextNote, "post")
+        .finalize(&author)
+        .unwrap();
+    let note_hex = note.id.to_hex();
+    let author_hex = author.public_key().to_hex();
+    let txid = "b".repeat(64);
+    let addr = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+
+    // External client claims 10,000 sats gross while deducting 1% platform fee (net output = 9,900 sats).
+    let params = BchTipReceiptParams {
+        txid: &txid,
+        vout: 0,
+        amount_sats: 10_000,
+        amount_usd: None,
+        recipient_pubkey: &author_hex,
+        recipient_address: addr,
+        target_event_id: Some(&note_hex),
+        target_relay_hint: None,
+        target_coordinate: None,
+        target_kind: Some(1),
+        is_superchat: false,
+    };
+    let (content, tags) = build_legacy_bch_tip_event_parts(&params).unwrap();
+    let ev = EventBuilder::new(Kind::ZapReceipt, content)
+        .tags(tags)
+        .finalize(&tipper)
+        .unwrap();
+
+    let allowed = vec![author.public_key()];
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
+
+    apply_count_for_reference(
+        &ev,
+        false,
+        counts_map.entry(note_hex.clone()).or_default(),
+        &mut reactions_seen,
+        &mut scruple_tips,
+        &mut bch_tips,
+        &note_hex,
+        None,
+        &allowed,
+    );
+
+    bch_tips.finalize_with_verifiers(
+        &mut counts_map,
+        None,
+        |_| vec![addr.to_string()],
+        |_, _, _| Some((0, 9_900, false)),
+    );
+
+    let c = counts_map.get(&note_hex).expect("counts row");
+    assert_eq!(c.bch_tips, 1);
+    assert_eq!(
+        c.bch_tip_sats, 9_900,
+        "must credit verified actual on-chain output (9,900), not gross claimed 10,000"
+    );
+}
+
+#[test]
+fn bch_tip_spoofed_unverified_or_dsproof_fails_closed() {
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+    use nostrblue_protocol::bch_tips::{build_bch_tip_tags, BchTipReceiptParams, KIND_BCH_TIP};
+
+    let author = Keys::generate();
+    let attacker = Keys::generate();
+    let note = EventBuilder::new(Kind::TextNote, "victim")
+        .finalize(&author)
+        .unwrap();
+    let note_hex = note.id.to_hex();
+    let author_hex = author.public_key().to_hex();
+    let attacker_hex = attacker.public_key().to_hex();
+    let addr = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+
+    let tx_c = "c".repeat(64);
+    let tx_d = "d".repeat(64);
+    let tx_e = "e".repeat(64);
+
+    // Case 1: unverified txid (Fulcrum returned None)
+    let ev_unverified = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "")
+        .tags(
+            build_bch_tip_tags(&BchTipReceiptParams {
+                txid: &tx_c,
+                vout: 0,
+                amount_sats: 50_000,
+                amount_usd: None,
+                recipient_pubkey: &author_hex,
+                recipient_address: addr,
+                target_event_id: Some(&note_hex),
+                target_relay_hint: None,
+                target_coordinate: None,
+                target_kind: Some(1),
+                is_superchat: false,
+            })
+            .unwrap(),
+        )
+        .finalize(&attacker)
+        .unwrap();
+
+    // Case 2: DSProof flagged on 0-conf tx
+    let ev_dsproof = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "")
+        .tags(
+            build_bch_tip_tags(&BchTipReceiptParams {
+                txid: &tx_d,
+                vout: 0,
+                amount_sats: 50_000,
+                amount_usd: None,
+                recipient_pubkey: &author_hex,
+                recipient_address: addr,
+                target_event_id: Some(&note_hex),
+                target_relay_hint: None,
+                target_coordinate: None,
+                target_kind: Some(1),
+                is_superchat: false,
+            })
+            .unwrap(),
+        )
+        .finalize(&attacker)
+        .unwrap();
+
+    // Case 3: attacker pays themselves while tagging victim's note
+    let ev_wrong_recipient = EventBuilder::new(Kind::Custom(KIND_BCH_TIP), "")
+        .tags(
+            build_bch_tip_tags(&BchTipReceiptParams {
+                txid: &tx_e,
+                vout: 0,
+                amount_sats: 50_000,
+                amount_usd: None,
+                recipient_pubkey: &attacker_hex,
+                recipient_address: addr,
+                target_event_id: Some(&note_hex),
+                target_relay_hint: None,
+                target_coordinate: None,
+                target_kind: Some(1),
+                is_superchat: false,
+            })
+            .unwrap(),
+        )
+        .finalize(&attacker)
+        .unwrap();
+
+    let allowed = vec![author.public_key()];
+    let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
+    let mut reactions_seen = HashSet::new();
+    let mut scruple_tips = ScrupleTipAccumulator::default();
+    let mut bch_tips = BchTipAccumulator::default();
+
+    for ev in [&ev_unverified, &ev_dsproof, &ev_wrong_recipient] {
+        apply_count_for_reference(
+            ev,
+            false,
+            counts_map.entry(note_hex.clone()).or_default(),
+            &mut reactions_seen,
+            &mut scruple_tips,
+            &mut bch_tips,
+            &note_hex,
+            None,
+            &allowed,
+        );
+    }
+
+    bch_tips.finalize_with_verifiers(
+        &mut counts_map,
+        None,
+        |_| vec![addr.to_string()],
+        |txid, _, _| {
+            if txid == tx_d {
+                Some((0, 50_000, true)) // DSProof flagged!
+            } else {
+                None
+            }
+        },
+    );
+
+    let c = counts_map.get(&note_hex).expect("counts row");
+    assert_eq!(c.bch_tips, 0);
+    assert_eq!(c.bch_tip_sats, 0);
 }

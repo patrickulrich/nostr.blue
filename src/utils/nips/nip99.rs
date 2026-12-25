@@ -368,6 +368,43 @@ impl ProductPrice {
             || self.currency.eq_ignore_ascii_case("grain")
             || self.currency.eq_ignore_ascii_case("grains")
     }
+    /// Check if this price is denominated in Bitcoin Cash (`BCH` or `bch-sat`).
+    pub fn is_bch(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("bch")
+            || self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+    }
+    /// Check if this price is denominated in fiat (not BTC/sats, Scruple, or BCH).
+    pub fn is_fiat(&self) -> bool {
+        !self.is_scruple()
+            && !self.is_bch()
+            && !self.is_sats()
+            && !self.currency.eq_ignore_ascii_case("btc")
+    }
+    /// Get price in Bitcoin Cash satoshis (`1 BCH = 100,000,000 bch-sat`).
+    /// Returns `None` for non-BCH currencies (never silently converts BTC/XSL/fiat to BCH).
+    pub fn to_bch_sats(&self) -> Option<u64> {
+        if self.amount < 0.0 || !self.amount.is_finite() {
+            return None;
+        }
+        if self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+        {
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("bch") {
+            let sats = (self.amount * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(sats as u64);
+        }
+        None
+    }
     /// Maximum safe integer minor-unit amount (21,000,000 BTC/XSL = 2.1e15 sats/grains).
     /// Prevents large/malicious floats from silently saturating to `u64::MAX`.
     const MAX_SAFE_MINOR_UNITS: u64 = 2_100_000_000_000_000;
@@ -399,9 +436,9 @@ impl ProductPrice {
     /// Get price in satoshis
     /// Returns the amount directly if currency is sats/sat or converts BTC directly.
     /// Converts from fiat using exchange rate if available.
-    /// Returns None if currency is Scruple, conversion is not possible (no exchange rate), or amount is invalid.
+    /// Returns None if currency is Scruple or BCH, conversion is not possible (no exchange rate), or amount is invalid.
     pub fn to_sats(&self) -> Option<u64> {
-        if self.amount < 0.0 || !self.amount.is_finite() || self.is_scruple() {
+        if self.amount < 0.0 || !self.amount.is_finite() || self.is_scruple() || self.is_bch() {
             return None;
         }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
@@ -633,6 +670,35 @@ impl ShippingOption {
             || self.currency.eq_ignore_ascii_case("grain")
             || self.currency.eq_ignore_ascii_case("grains")
     }
+    /// Check if this shipping rate is denominated in Bitcoin Cash (`BCH` or `bch-sat`).
+    pub fn is_bch(&self) -> bool {
+        self.currency.eq_ignore_ascii_case("bch")
+            || self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+    }
+    /// Convert shipping price to Bitcoin Cash satoshis.
+    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    pub fn to_bch_sats(&self) -> Option<u64> {
+        if self.base_price < 0.0 || !self.base_price.is_finite() {
+            return None;
+        }
+        if self.base_price == 0.0 {
+            return Some(0);
+        }
+        if self.currency.eq_ignore_ascii_case("bch-sat")
+            || self.currency.eq_ignore_ascii_case("bch_sat")
+        {
+            return Some(self.base_price.round() as u64);
+        }
+        if self.currency.eq_ignore_ascii_case("bch") {
+            let sats = (self.base_price * 100_000_000.0).round();
+            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+                return None;
+            }
+            return Some(sats as u64);
+        }
+        None
+    }
     /// Convert shipping price to Scruple grains.
     /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
     pub fn to_grains(&self) -> Option<u64> {
@@ -665,7 +731,7 @@ impl ShippingOption {
         if self.base_price == 0.0 {
             return Some(0);
         }
-        if self.is_scruple() {
+        if self.is_scruple() || self.is_bch() {
             return None;
         }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
@@ -795,12 +861,15 @@ pub struct ShopOrder {
     pub merchant_pubkey: String,
     pub items: Vec<OrderItem>,
     pub amount_sats: u64,
-    /// Settlement currency minor unit (`None` / `"sat"` for Bitcoin, `"grains"` for Scruple).
+    /// Settlement currency minor unit (`None` / `"sat"` for Bitcoin, `"grains"` for Scruple, `"bch-sat"` for Bitcoin Cash).
     #[serde(default)]
     pub currency: Option<String>,
     /// Order total in Scruple grains when `currency == Some("grains")`.
     #[serde(default)]
     pub amount_grains: Option<u64>,
+    /// Order total in Bitcoin Cash satoshis when `currency == Some("bch-sat")` (never reuses `amount_sats`).
+    #[serde(default)]
+    pub amount_bch_sats: Option<u64>,
     pub status: OrderStatus,
     pub shipping_status: Option<ShippingStatus>,
     pub shipping_option: Option<String>,
@@ -851,6 +920,16 @@ impl ShopOrder {
             })
     }
 
+    /// Returns `true` when this order is denominated in Bitcoin Cash (`bch-sat` / `BCH`).
+    pub fn is_bch(&self) -> bool {
+        self.amount_bch_sats.is_some()
+            || self.currency.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("bch-sat")
+                    || c.eq_ignore_ascii_case("bch_sat")
+                    || c.eq_ignore_ascii_case("bch")
+            })
+    }
+
     /// Format the order total in its native settlement asset.
     pub fn display_total(&self) -> String {
         if self.is_scruple() {
@@ -859,12 +938,38 @@ impl ShopOrder {
                 "℈ {}",
                 nostrblue_protocol::scruple_tips::format_scruple_auto(grains)
             )
+        } else if self.is_bch() {
+            let bch_sats = self.amount_bch_sats.unwrap_or(0);
+            nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)
         } else {
             format!(
                 "⚡{} sats",
                 crate::utils::format::format_sats_with_separator(self.amount_sats)
             )
         }
+    }
+
+    /// Extract a canonical Bitcoin Cash CashAddr from `payment_options` or `payment_request`.
+    pub fn bch_onchain_option(&self) -> Option<String> {
+        for opt in &self.payment_options {
+            let m = opt.medium.to_ascii_lowercase();
+            let r = opt.reference.trim();
+            if m == "bch" && r.eq_ignore_ascii_case("onchain") {
+                if let Some(ref addr) = opt.detail
+                    && let Ok(canon) = nostrblue_protocol::bch_tips::normalize_cashaddr(addr.trim())
+                {
+                    return Some(canon);
+                }
+            } else if matches!(m.as_str(), "bch" | "bch_onchain" | "bitcoincash")
+                && let Ok(canon) = nostrblue_protocol::bch_tips::normalize_cashaddr(r)
+            {
+                return Some(canon);
+            }
+        }
+        self.payment_request.as_deref().and_then(|req| {
+            let head = req.trim().split('?').next().unwrap_or(req.trim()).trim();
+            nostrblue_protocol::bch_tips::normalize_cashaddr(head).ok()
+        })
     }
 
     /// Extract a Scruple L1 address from `payment_options` or `payment_request`.
