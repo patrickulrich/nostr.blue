@@ -106,16 +106,31 @@ export async function gotoAndUnlock(page: Page, routePath: string): Promise<void
 }
 
 export async function switchFeedDropdownToGlobal(page: Page): Promise<void> {
-  const followingTrigger = page.getByRole('button', { name: /following/i }).first();
-  await expect(followingTrigger).toBeVisible({ timeout: 20_000 });
-  await followingTrigger.click();
-  const globalOption = page
-    .getByRole('option', { name: /global/i })
-    .or(page.getByRole('menuitem', { name: /global/i }))
-    .or(page.getByRole('button', { name: /global/i }))
+  const trigger = page.getByRole('button', { name: /^(following|global)/i }).first();
+  await expect(trigger).toBeVisible({ timeout: 20_000 });
+  const directGlobalBtn = page.getByRole('button', { name: /^global$/i }).first();
+  if (await directGlobalBtn.isVisible()) {
+    const pressed = await directGlobalBtn.getAttribute('aria-pressed');
+    const expanded = await directGlobalBtn.getAttribute('aria-expanded');
+    if (pressed === 'true' || expanded !== null) {
+      return;
+    }
+    await directGlobalBtn.click();
+    return;
+  }
+  await trigger.click();
+  const menuItem = page
+    .getByRole('menuitem', { name: /global/i })
+    .or(page.getByRole('option', { name: /global/i }))
+    .or(page.locator('[role="menu"] button', { hasText: /global/i }))
     .first();
-  await expect(globalOption).toBeVisible({ timeout: 5_000 });
-  await globalOption.click();
+  if (await menuItem.isVisible({ timeout: 5_000 }).catch(() => false)) {
+    await menuItem.click();
+    return;
+  }
+  const fallbackBtn = page.getByRole('button', { name: /global/i }).last();
+  await expect(fallbackBtn).toBeVisible({ timeout: 5_000 });
+  await fallbackBtn.click();
 }
 
 export const test = base.extend<{ relay: RelayControl; fatalErrors: string[] }>({

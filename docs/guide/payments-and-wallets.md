@@ -6,7 +6,7 @@ Authoritative guide for `nostr.blue`'s unified BIP-39 Funding Key, multi-asset p
 
 ## 1. Unified 24-Word Post-Quantum BIP-39 Funding Key
 
-`nostr.blue` stores **one per-account BIP-39 Funds Recovery Phrase** (`funds_mnemonic`) in platform secure storage (`src/stores/onboarding.rs`), completely separate from the user's Nostr identity (`nsec` / NIP-49 `ncryptsec` Cloud Backup).
+`nostr.blue` stores **one per-account BIP-39 Funds Recovery Phrase** (`funds_mnemonic`) in platform secure storage (`crates/core/src/stores/onboarding_keys.rs`, re-exported at `src/stores/onboarding.rs`), completely separate from the user's Nostr identity (`nsec` / NIP-49 `ncryptsec` Cloud Backup).
 
 - **Default schema (`FUNDS_SCHEMA_V3 = 3`)**: New funding phrases generate **24 words (256-bit entropy)** so post-quantum wallets (SQIsign Round-3 Level 1, BLAKE3 eCash seeds) and classical wallets share a single high-entropy recovery phrase.
 - **Backward compatibility**: Imported legacy 12-word phrases (`FUNDS_SCHEMA_V2 = 2`) remain valid for Cashu, Bitcoin Cash (`m/44'/145'/0'`), and Mostro P2P. Upgrading 12 words → 24 words automatically archives the prior 12-word phrase in `legacy_bch_mnemonics` (per-account secure storage + encrypted `UserPrefsBlob`) so `/bchwallet` offers a 1-click sweep of any funds remaining on the old phrase. Attempting to initialize the Scruple wallet on a 12-word phrase enters `ScrupleWalletStatus::Needs24WordUpgrade` and offers either upgrading the unified phrase to 24 words or provisioning an isolated 24-word standalone Scruple recovery phrase (preserving any active Mostro trade identity by default).
@@ -25,21 +25,19 @@ Authoritative guide for `nostr.blue`'s unified BIP-39 Funding Key, multi-asset p
 
 ## 2. Multi-Asset Payment Coordinator & Modular Rails
 
-`crates/core/src/services/payments/` defines the asset-neutral types (`asset.rs`, `coordinator.rs` with `PaymentCoordinatorBackend`) plus `btc_price`, `lnurl`, and `yadio`; `src/services/payments/` provides the concrete rail evaluators & executors wired into `nostrblue-core` at boot via `src/lifecycle_wiring.rs`. Bitcoin satoshis and altcoin minor units are separated strictly at the type level so assets are never mixed or silently converted:
+`crates/core/src/services/payments/` defines the asset-neutral types (`asset.rs`, `coordinator.rs` with `PaymentCoordinatorBackend`, `lightning_dispatch.rs`, `lightning_rails.rs`) plus `btc_price`, `lnurl`, and `yadio`; `crates/wallets-ui/src/services/payments/rails/` owns the self-custodial wallet rails (`cashu`, `spark`, `scruple_ecash`, `scruple_onchain`, `bch_onchain` — 100% excluded from `playstore`); and `src/services/payments/` orchestrates them alongside Play-Store-safe rails (`lightning`, `payto`, `pay_later`) wired at boot via `src/lifecycle_wiring.rs`. Bitcoin satoshis and altcoin minor units are separated strictly at the type level so assets are never mixed or silently converted:
 
 ```text
+crates/core/src/services/payments/      # asset.rs, coordinator.rs, lightning_dispatch.rs, lightning_rails.rs, btc_price.rs, lnurl.rs, yadio.rs
+crates/wallets-ui/src/services/payments/rails/  # (excluded from `playstore`)
+├── cashu.rs             # Direct Cashu P2PK (NUT-11/60/61) & Cashu -> Lightning melt
+├── spark.rs             # Self-custodial Spark Bitcoin Lightning
+├── scruple_ecash.rs     # Scruple SIP-0002 eCash (P2PK or bearer scashA... token)
+├── scruple_onchain.rs   # Scruple L1 On-Chain SQIsign payment (min 5,000 grains dust floor)
+└── bch_onchain.rs       # Bitcoin Cash L1 BIP-44 P2PKH payment (546 sat dust floor)
 src/services/payments/
-├── asset.rs                 # PaymentAsset { BtcSats, ScrupleGrains, BchSats }, lossless AssetAmount
-├── coordinator.rs           # Thin orchestrator: evaluate_available_rails() & pay_via_rail()
-└── rails/
-    ├── mod.rs
-    ├── lightning.rs         # NWC (NIP-47 pay_invoice_verified), WebLN, External QR/Copy
-    ├── cashu.rs             # Direct Cashu P2PK (NUT-11/60/61) & Cashu -> Lightning melt
-    ├── scruple_ecash.rs     # Scruple SIP-0002 eCash (P2PK or bearer scashA... token)
-    ├── scruple_onchain.rs   # Scruple L1 On-Chain SQIsign payment (min 5,000 grains dust floor)
-    ├── bch_onchain.rs       # Bitcoin Cash L1 BIP-44 P2PKH payment (546 sat dust floor)
-    ├── payto.rs             # Multi-asset NIP-A3 payto targets (kind 10133)
-    └── pay_later.rs         # Marketplace Pay Later / Request Invoice (Kind-16 Type-1)
+├── coordinator.rs       # Thin orchestrator: evaluate_available_rails() & pay_via_rail()
+└── rails/               # payto.rs (NIP-A3), pay_later.rs (Kind-16), plus re-exports
 ```
 
 ### Core Safety Invariants
@@ -62,8 +60,8 @@ Scruple is `nostr.blue`'s first supported altcoin (`1 XSL = 100,000,000 grains`)
   - **1-Click L1 ↔ eCash Bridge**: deposit (mint quote + L1 broadcast) and withdraw (eCash melt → L1 address with `Batched` or `Immediate` speed).
   - **Encrypted Storage Envelope**: XChaCha20-Poly1305 AEAD encrypted blobs scoped per account (`scruple_ecash_v1::<pk>`, `scruple_l1_v1::<pk>`).
 - **`crates/scruple-prover-wasm/` + `src/js/scruple-prover-worker.js`**: lazy-loaded Web Worker STARK prover built separately into `public/scruple-prover/` (`./scripts/build-scruple-prover.sh`) so Winterfell prover code stays completely out of the main `nostrblue` WASM bundle. Native targets (`scruple_native`) prove directly on a background thread via `NativeStarkProver`.
-- **`src/stores/scruple/`**: Dioxus `GlobalStore` (`SCRUPLE_WALLET`), `GlobalEntityStore` (`SCRUPLE_TIP_CONFIG_CACHE`), single-flight operation gate, platform HTTP/Tor transport (with optional per-federation CORS proxy URL on Web WASM for mints lacking CORS headers), background sync/tip-claim monitors, and logout/account-switch cleanup.
-- **`src/routes/scruple_wallet.rs` + `src/components/scruple/`**: `/scruplewallet?:tab` unified balance hero with `eCash`, `On-Chain L1`, `Bridge`, and `Tips` tabs.
+- **`crates/wallets-ui/src/stores/scruple/`** (re-exported at `src/stores/scruple/`): Dioxus `GlobalStore` (`SCRUPLE_WALLET`), `GlobalEntityStore` (`SCRUPLE_TIP_CONFIG_CACHE`), single-flight operation gate, platform HTTP/Tor transport (with optional per-federation CORS proxy URL on Web WASM for mints lacking CORS headers), background sync/tip-claim monitors, and logout/account-switch cleanup.
+- **`crates/wallets-ui/src/routes/scruple_wallet.rs` + `crates/wallets-ui/src/components/scruple/`**: `/scruplewallet?:tab` unified balance hero with `eCash`, `On-Chain L1`, `Bridge`, and `Tips` tabs.
 
 ---
 
@@ -89,8 +87,8 @@ Bitcoin Cash (`/bchwallet`) is an **opt-in**, self-custodial BIP-44 L1 wallet (`
   - Standard BIP-44 (`m/44'/145'/0'/{0|1}/{i}`) derivation, BIP-143 `SIGHASH_ALL | SIGHASH_FORKID` (`0x41`) + Low-S DER ECDSA signing, and lossless raw-tx hex parsing (`u64` satoshis, never `f64`).
   - Defense-in-depth CashTokens quarantine (`token_data` AND `scriptPubKey[0] == 0xef`), write-ahead pending spend locks + synthetic 0-conf change materialization for rapid chained sends, byte-accurate multi-input fees, `Send Max`, 1-click UTXO consolidation, and compressed/uncompressed WIF + external mnemonic (`coin 145'` & legacy `coin 0'`) sweepers.
   - Electrum Cash / Fulcrum JSON-RPC 1.4/1.5 client with post-fork block `792,772` SHA256d checkpoint verification, 0-conf DSProof detection, SPV Merkle inclusion verification, and ChaCha20-Poly1305 AEAD (`NBB1`) encrypted local persistence.
-- **`src/stores/bch/`**: field-granular Dioxus `GlobalStore` (`BCH_WALLET`), `GlobalEntityStore` (`BCH_ADDRESS_CACHE`), persistent multiplexed Fulcrum WSS transport (`web_sys::WebSocket` on WASM, `tokio-tungstenite` + Tor/SOCKS5h on native), 3-layer CashAddr discovery & interop publishing (`kind:10133` + toggleable legacy `kind:30078` & safe read-modify-write `kind:0.bch_address`), fail-closed Fulcrum tip verifier deduplicated strictly by `(txid, vout)`, and legacy encrypted `kind:30078` tip-wallet sweeper with tombstone protection.
-- **`src/routes/bch_wallet.rs` + `src/components/bch/`**: `/bchwallet?:tab` balance hero, in-flight broadcast recovery strip, and `Home` / `Transfer` / `Activity` / `Settings` tabs plus local camera QR scanner.
+- **`crates/wallets-ui/src/stores/bch/`** (re-exported at `src/stores/bch/`): field-granular Dioxus `GlobalStore` (`BCH_WALLET`), `GlobalEntityStore` (`BCH_ADDRESS_CACHE`), persistent multiplexed Fulcrum WSS transport (`web_sys::WebSocket` on WASM, `tokio-tungstenite` + Tor/SOCKS5h on native), 3-layer CashAddr discovery & interop publishing (`kind:10133` + toggleable legacy `kind:30078` & safe read-modify-write `kind:0.bch_address`), fail-closed Fulcrum tip verifier deduplicated strictly by `(txid, vout)`, and legacy encrypted `kind:30078` tip-wallet sweeper with tombstone protection.
+- **`crates/wallets-ui/src/routes/bch_wallet.rs` + `crates/wallets-ui/src/components/bch/`**: `/bchwallet?:tab` balance hero, in-flight broadcast recovery strip, and `Home` / `Transfer` / `Activity` / `Settings` tabs plus local camera QR scanner.
 - **NBIP-05 Specification (`assets/docs/nips/nbip_05.md`)**: canonical `kind:9323` tip receipts + best-effort silent legacy `kind:9735` `#bch-tip` interop, deduplicated by `(txid, vout)` without contaminating Lightning `zap_amount_sats` or `user_zapped`, verifying actual on-chain paid satoshis (supporting external fee-taking clients) and rejecting spoofed or DSProof-flagged tips fail-closed.
 
 ---

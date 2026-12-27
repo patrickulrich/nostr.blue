@@ -13,7 +13,7 @@ Authoritative guide for building, extending, and auditing the two distinct Andro
 | **Cargo features** | `--no-default-features --features mobile` | `--no-default-features --features playstore` |
 | **Package format** | Signed/debug `.apk` (`nostrblue-release.apk`) | Signed/debug `.aab` (`nostrblue-android-play-store-release.aab`) |
 | **Google Play Services (GMS)** | **ZERO** (no `com.google.android.gms`, no `credentials-play-services-auth`, no `googleid`) | Included (`play-services-auth`, `credentials-play-services-auth`, `googleid`) |
-| **Cashu (`cashu` / `cashu_native`)** | Enabled (`cdk 0.18.8` + `cdk-redb`) | **Compiled out** |
+| **Cashu (`cashu` / `cashu_native`)** | Enabled (`cdk 0.18.8` + `cdk-redb`, `nostrblue-wallets-ui`) | **Compiled out** (zero `nostrblue-wallets-ui` / `cdk`) |
 | **Spark Lightning (`spark` / `spark_native`)** | Enabled opt-in (`nostrblue-spark`, `/sparkwallet`) | **Compiled out** (zero `nostrblue-spark`) |
 | **Bitcoin Cash (`bch` / `bch_native`)** | Enabled opt-in (`nostrblue-bch`, BIP-44 P2PKH + Fulcrum WSS) | **Compiled out** (zero `nostrblue-bch`) |
 | **Scruple (`scruple` / `scruple_native`)** | Enabled opt-in (`nostrblue-scruple`, SIP-0002 eCash + L1 SQIsign) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |
@@ -70,7 +70,7 @@ android/
 ```bash
 # Fast static compliance audit (no Android SDK required):
 # Verifies zero GMS in base/mobile, valid merged XML manifests, and
-# `cargo tree --edges normal --features playstore` excludes cdk/mostro.
+# `cargo tree --edges normal --features playstore` excludes cdk/mostro/nostrblue-mostro-ui/nostrblue-wallets-ui/bch/scruple/spark.
 ./scripts/verify-android-variants.sh --source-only
 
 # Build FOSS debug APK (com.nostr.blue.foss) and audit bytecode + manifest

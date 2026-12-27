@@ -193,16 +193,10 @@ jobs:
 
       - name: Wasm IndexedDB conformance suite
         run: |
-          # jobs=1 for the test binaries: a fully-parallel `cargo test`
-          # runs the crate's big rustc units side by side and their SUMMED
-          # resident peak page-thrashes the 16 GB runner into a watchdog
-          # kill ("lost communication with the server" — measured sum
-          # ~21.5 GB on the desktop feature, ~18.5 GB single-process on
-          # this one). Build the dep tree in parallel first, then the
-          # test binaries serialized.
-          cargo build --target wasm32-unknown-unknown
-          CARGO_BUILD_JOBS=1 cargo test --target wasm32-unknown-unknown --no-run
-          cargo test --target wasm32-unknown-unknown
+          # The browser IndexedDB `WalletDatabase` conformance suite lives in
+          # `crates/wallets-ui` (extracted in Phase 1B), so we target it directly
+          # instead of compiling the full root crate on wasm32.
+          cargo test -p nostrblue-wallets-ui --no-default-features --features web,cashu --target wasm32-unknown-unknown
 
   native-checks:
     name: Native Checks
@@ -350,6 +344,19 @@ jobs:
           cargo clippy -p nostrblue-ui --all-targets -- -D warnings
           cargo clippy -p nostrblue-weather --no-default-features --features desktop --all-targets -- -D warnings
           cargo clippy -p nostrblue-spark --features native --all-targets -- -D warnings
+          cargo clippy -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,spark --all-targets -- -D warnings
+          cargo clippy -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,spark --all-targets -- -D warnings
+          cargo clippy -p nostrblue-faith --no-default-features --features desktop,ai_chat,places --all-targets -- -D warnings
+          cargo clippy -p nostrblue-ai-chat --no-default-features --features desktop,direct_digital_payments,external_payment_uris,cashu --all-targets -- -D warnings
+          cargo clippy -p nostrblue-shop --no-default-features --features desktop,ai_chat,direct_digital_payments,external_payment_uris,cashu,bch,scruple,spark --all-targets -- -D warnings
+          cargo clippy -p nostrblue-knowledge-base --no-default-features --features desktop,ai_chat --all-targets -- -D warnings
+          cargo clippy -p nostrblue-audio --no-default-features --features desktop,podcasts,scripture,cashu,spark,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-code --no-default-features --features desktop,ai_chat,cashu,spark,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-mostro-ui --no-default-features --features desktop,cashu,scruple,bch,spark,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-video-live --no-default-features --features desktop,marketplace,nests,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris --all-targets -- -D warnings
+          cargo clippy -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris --all-targets -- -D warnings
           cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
       - name: Clippy wasm
@@ -370,15 +377,24 @@ jobs:
           cargo test -p nostrblue-ui
           cargo test -p nostrblue-weather --no-default-features --features desktop
           cargo test -p nostrblue-spark --features native
-          # A fully-parallel `cargo test` runs the crate's big rustc units
-          # (lib rlib + lib test binary) side by side: the SUMMED resident
-          # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),
-          # which page-thrashes the 16 GB runner until the watchdog kills
-          # it ("lost communication with the server"). Build the dep tree
-          # and lib in parallel first, then the test binaries serialized
-          # so no two nostrblue compiles overlap.
+          cargo test -p nostrblue-core --no-default-features --features desktop,full,cashu,scruple,bch,spark
+          cargo test -p nostrblue-shared-ui --no-default-features --features desktop,full,cashu,scruple,bch,spark
+          cargo test -p nostrblue-faith --no-default-features --features desktop,ai_chat,places
+          cargo test -p nostrblue-ai-chat --no-default-features --features desktop,direct_digital_payments,external_payment_uris,cashu
+          cargo test -p nostrblue-shop --no-default-features --features desktop,ai_chat,direct_digital_payments,external_payment_uris,cashu,bch,scruple,spark
+          cargo test -p nostrblue-knowledge-base --no-default-features --features desktop,ai_chat
+          cargo test -p nostrblue-audio --no-default-features --features desktop,podcasts,scripture,cashu,spark,external_payment_uris
+          cargo test -p nostrblue-code --no-default-features --features desktop,ai_chat,cashu,spark,external_payment_uris
+          cargo test -p nostrblue-mostro-ui --no-default-features --features desktop,cashu,scruple,bch,spark,external_payment_uris
+          cargo test -p nostrblue-video-live --no-default-features --features desktop,marketplace,nests,external_payment_uris
+          cargo test -p nostrblue-social-spaces --no-default-features --features desktop,external_payment_uris
+          cargo test -p nostrblue-events-places --no-default-features --features desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris
+          cargo test -p nostrblue-wallets-ui --no-default-features --features desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris
+          # After Phase 1A/1B vertical extraction, single-process desktop test
+          # peak RSS dropped from ~15.1 GiB to ~7.35 GiB (measured). Build the
+          # dep tree in parallel first, then cap root test-binary jobs at 2.
           cargo build --no-default-features --features desktop
-          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features desktop --no-run
+          CARGO_BUILD_JOBS=2 cargo test --no-default-features --features desktop --no-run
           cargo test --no-default-features --features desktop
 
       # tests/sdk45_semantics.rs is gated `feature = "web", not(target_arch
@@ -388,11 +404,8 @@ jobs:
       # so both lean-core web and sdk45_semantics are exercised in CI.
       - name: Test (lean-core web feature on native host — runs tests/sdk45_semantics.rs)
         run: |
-          # Same recipe as the desktop Cargo test step above: parallel
-          # dep build, serialized test binaries, no overlapping
-          # nostrblue compiles.
           cargo build --no-default-features --features web
-          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features web --no-run
+          CARGO_BUILD_JOBS=2 cargo test --no-default-features --features web --no-run
           cargo test --no-default-features --features web
 
       # The FOSS / Zapstore Android APK builds with `mobile` (full feature
@@ -415,7 +428,7 @@ jobs:
       - name: Test (playstore — verify wallet/mostro-free build passes tests)
         run: |
           cargo build --no-default-features --features playstore
-          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features playstore --no-run
+          CARGO_BUILD_JOBS=2 cargo test --no-default-features --features playstore --no-run
           cargo test --no-default-features --features playstore
 
   android-build:

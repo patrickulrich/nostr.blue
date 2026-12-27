@@ -18,9 +18,11 @@ use crate::components::icons::ShoppingBagIcon;
 use crate::components::live::chat::LiveZapContribution;
 use crate::components::live::stream_card::{format_stream_duration, format_stream_subtitle};
 use crate::components::live::{LiveClipCard, LiveRaidCard};
+#[cfg(feature = "marketplace")]
+use crate::components::ShopProductCard;
 use crate::components::{
     LiveChat, LiveStreamPlayer, LiveStreamRecipePanel, Modal, SensitiveGuard, ShareModal,
-    ShareTarget, ShopProductCard, StreamStatus, UserAvatar, ZapModal,
+    ShareTarget, StreamStatus, UserAvatar, ZapModal,
 };
 use nostrblue_ui::{DialogTitle, ModalSize};
 use crate::hooks::{
