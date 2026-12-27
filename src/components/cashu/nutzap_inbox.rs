@@ -4,9 +4,12 @@
 use crate::components::icons::{RefreshIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::utils::{format::format_npub_short, shorten_url};
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 #[component]
 pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
@@ -16,6 +19,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
     let mut success_message = use_signal(|| Option::<String>::None);
     let mut is_redeeming_all = use_signal(|| false);
     let mut is_refreshing = use_signal(|| false);
+    let toast = consume_toast();
     let on_refresh = move |_| {
         if *is_refreshing.read() {
             return;
@@ -44,82 +48,133 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         redeeming_ids.write().insert(event_id.clone());
         error_message.set(None);
         success_message.set(None);
-        spawn(async move {
-            match cashu::redeem_nutzap(&event_id_clone).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_redeem_nutzap", async move {
+            let outcome = cashu::redeem_nutzap(&event_id_clone).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(result) => {
-                    success_message.set(Some(format!("Redeemed {} sats!", result.amount)));
+                    let msg = format!("Redeemed {} sats!", result.amount);
+                    let mounted = success_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    if !mounted {
+                        toast_api.success(msg, ToastOptions::new().duration(Duration::from_secs(4)));
+                    }
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Redemption failed: {}", e)));
+                    let msg = format!("Redemption failed: {}", e);
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    if !mounted {
+                        toast_api.error(msg, ToastOptions::new().duration(Duration::from_secs(5)));
+                    }
                 }
             }
-            redeeming_ids.write().remove(&event_id_clone);
+            if let Ok(mut w) = redeeming_ids.try_write() {
+                w.remove(&event_id_clone);
+            }
         });
     };
     let on_redeem_all = move |_| {
         if *is_redeeming_all.peek() {
             return;
         }
-        let pending: Vec<String> = cashu::PENDING_NUTZAPS
+        // Include retryable Failed entries alongside Pending entries so users can
+        // recover transient network failures in one click.
+        let redeemable: Vec<String> = cashu::PENDING_NUTZAPS
             .read()
             .iter()
-            .filter(|n| matches!(n.status, cashu::NutzapStatus::Pending))
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    cashu::NutzapStatus::Pending | cashu::NutzapStatus::Failed(_)
+                )
+            })
             .map(|n| n.event_id.clone())
             .collect();
-        if pending.is_empty() {
+        if redeemable.is_empty() {
             return;
         }
         error_message.set(None);
         success_message.set(None);
         is_redeeming_all.set(true);
-        for event_id in &pending {
+        for event_id in &redeemable {
             redeeming_ids.write().insert(event_id.clone());
         }
-        spawn(async move {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_redeem_all_nutzaps", async move {
             let mut success_count = 0u32;
             let mut error_count = 0u32;
             let mut total_redeemed = 0u64;
-            for event_id in pending {
+            for event_id in redeemable {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 match cashu::redeem_nutzap(&event_id).await {
                     Ok(result) => {
                         success_count += 1;
-                        total_redeemed += result.amount;
+                        total_redeemed = total_redeemed.saturating_add(result.amount);
                     }
                     Err(e) => {
                         log::error!("Failed to redeem {}: {}", event_id, e);
                         error_count += 1;
                     }
                 }
-                redeeming_ids.write().remove(&event_id);
+                if let Ok(mut w) = redeeming_ids.try_write() {
+                    w.remove(&event_id);
+                }
                 crate::platform::timer::sleep_ms(100).await;
             }
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             if error_count == 0 {
-                success_message.set(Some(format!(
+                let msg = format!(
                     "Redeemed {} nutzaps ({} sats total)",
                     success_count, total_redeemed,
-                )));
+                );
+                let mounted = success_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                if !mounted {
+                    toast_api.success(msg, ToastOptions::new().duration(Duration::from_secs(4)));
+                }
             } else {
-                // Use error_message for partial failures
-                error_message.set(Some(format!(
+                let msg = format!(
                     "Redeemed {}/{} nutzaps ({} sats). {} failed.",
                     success_count,
                     success_count + error_count,
                     total_redeemed,
                     error_count,
-                )));
+                );
+                let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                if !mounted {
+                    toast_api.warning(msg, ToastOptions::new().duration(Duration::from_secs(5)));
+                }
             }
-            is_redeeming_all.set(false);
+            if let Ok(mut w) = is_redeeming_all.try_write() {
+                *w = false;
+            }
         });
     };
-    let pending_nutzaps = cashu::PENDING_NUTZAPS.read();
+    let pending_nutzaps = cashu::PENDING_NUTZAPS.read().clone();
     let total_pending: u64 = pending_nutzaps
         .iter()
         .filter(|n| matches!(n.status, cashu::NutzapStatus::Pending))
         .map(|n| n.amount)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let pending_count = pending_nutzaps
         .iter()
         .filter(|n| matches!(n.status, cashu::NutzapStatus::Pending))
+        .count();
+    let redeemable_count = pending_nutzaps
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.status,
+                cashu::NutzapStatus::Pending | cashu::NutzapStatus::Failed(_)
+            )
+        })
         .count();
     rsx! {
         Modal {
@@ -281,7 +336,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                     onclick: move |_| on_close.call(()),
                     "Close"
                 }
-                if pending_count > 1 {
+                if redeemable_count > 1 {
                     button {
                         class: if *is_redeeming_all.read() { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
                         disabled: *is_redeeming_all.read(),
@@ -289,7 +344,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                         if *is_redeeming_all.read() {
                             "Redeeming All..."
                         } else {
-                            "Redeem All ({pending_count})"
+                            "Redeem All ({redeemable_count})"
                         }
                     }
                 }

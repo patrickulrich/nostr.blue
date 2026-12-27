@@ -1,185 +1,276 @@
 //! Shop Product Detail — Immersive 2-Column Storefront Product Page (NIP-99 Kind 30402).
 //!
 //! Features:
-//! - Unified `ShopHeader` (52px frosted + persistent CartSheet)
-//! - Interactive Media Carousel + Specifications + Markdown description
+//! - 3-stage 0ms SWR event resolution via `use_viewer_event` + `document::Title`
+//! - Compact Back `ShopHeader` (`52px` frosted bar)
+//! - Interactive Media Carousel with `SensitiveGuard`, `imeta` alt text, and `MediaLightbox` zoom
+//! - Sanitized Markdown description (`SanitizedMarkdown`), specs, and weight-banded shipping preview
 //! - `ProductVariationSelector` across merchant sibling variations
-//! - Dual-currency `PriceDisplay` (listing-native primary + live secondary conversion)
-//! - `MerchantCard` -> `/marketplace/store/:npub`, `ProfileTrustBadge`/`Sheet`, `NoteFollowReportBanner`
-//! - Google Play compliance: digital goods swap checkout CTA to "Message Seller" when
+//! - Contextual AI assistant via `QuickAiDrawer` (`AiContextKind::Product`, `#[cfg(feature = "ai_chat")]`)
+//! - Pre-filled DM draft on `"Message Seller"` (preserving any existing draft)
+//! - Persistent owner controls (`Edit Listing` + toggle `Mark Sold` / `Relist`)
+//! - Google Play compliance: digital goods swap checkout CTA to `"Message Seller"` when
 //!   `#[cfg(not(feature = "direct_digital_payments"))]`
-//! - WoT-sorted Kind-31555 reviews with Aspect Breakdown Bars + inline `ReviewForm`
-//! - Public Product Q&A via NIP-22 (kind 1111) comments
-//! - "More from this Merchant" discovery row
+//! - WoT-sorted Kind-31555 reviews + Public Product Q&A (NIP-22 kind 1111)
 
+#[cfg(feature = "ai_chat")]
+use crate::components::icons::SparklesIcon;
 use crate::components::icons::{
-    ArrowLeftIcon, DownloadIcon, MailIcon, MapPinIcon, MessageCircleIcon, SendIcon,
-    ShoppingBagIcon, StarFilledIcon, ZapOutlineIcon,
+    DownloadIcon, EditIcon, MailIcon, MapPinIcon, MessageCircleIcon, SendIcon, ShoppingBagIcon,
+    StarFilledIcon, ZapOutlineIcon,
 };
 use crate::components::shop::{
-    ConditionBadge, ImageCarousel, MerchantCard, PriceDisplay, ProductCard,
+    ConditionBadge, ImageCarousel, MerchantCard, PriceDisplay, ProductGridCardRow,
     ProductVariationSelector, QuantitySelector, ReviewCard, ReviewForm,
 };
 use crate::components::viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
 use crate::components::wot::wot_author_tier;
-use crate::components::{NoteFollowReportBanner, PinSaveButton, WotAuthorCue, ZapModal};
-use crate::hooks::use_stale_guard;
+use crate::components::{
+    NoteFollowReportBanner, PinSaveButton, SanitizedMarkdown, WotAuthorCue, ZapModal,
+};
+use crate::hooks::{use_stale_guard, use_viewer_event, ViewerEventRef};
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::{MapQuery, Route};
+#[cfg(feature = "ai_chat")]
+use crate::stores::ui::ai_chat_seed_store::{
+    open_quick_ai, AiContextKind, AiContextPayload, AiQuickPrompt,
+};
 use crate::stores::{auth_store, nostr_client, profiles, shop_store};
-use crate::utils::format::truncate_pubkey;
-use crate::utils::nip99::{Product, ProductReview, ShippingOption};
+use crate::utils::format::format_npub_short;
+use crate::utils::nip99::{parse_product, ListingStatus, Product, ProductReview, ShippingOption};
 use dioxus::prelude::*;
-use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use dioxus::router::Navigator;
 use nostr::prelude::{Event as NostrEvent, EventBuilder, Filter, Kind, SingleLetterTag, Tag};
+use nostrblue_protocol::nip99_commerce::currency_fraction_digits;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+
+fn open_seller_dm_with_context(merchant_pk: &str, prod: &Product, navigator: &Navigator) {
+    if crate::stores::dms::get_dm_draft_peek(merchant_pk)
+        .trim()
+        .is_empty()
+    {
+        let draft = format!(
+            "Hi! I'm interested in \"{}\" ({})\nnostr:{}",
+            prod.title,
+            prod.price.display_compact(),
+            prod.naddr
+        );
+        crate::stores::dms::set_dm_draft(merchant_pk, draft);
+    }
+    crate::stores::dms::open_conversation_with(merchant_pk.to_string());
+    navigator.push(Route::DMs {});
+}
+
+#[cfg(feature = "ai_chat")]
+fn build_product_ai_payload(
+    prod: &Product,
+    merchant_name: &str,
+    shipping_opts: &[ShippingOption],
+    avg_stars: Option<f64>,
+    review_count: usize,
+) -> AiContextPayload {
+    let mut ctx = format!(
+        "Product Listing (NIP-99 Kind 30402)\nTitle: {}\nPrice: {}\nMerchant: {}\nFormat: {:?}\nStatus: {}\n",
+        prod.title,
+        prod.price.display(),
+        merchant_name,
+        prod.format,
+        prod.listing_status().badge_label().unwrap_or("Active"),
+    );
+    if let Some(ref cond) = prod.condition {
+        ctx.push_str(&format!("Condition: {cond}\n"));
+    }
+    if let Some(s) = prod.stock {
+        ctx.push_str(&format!("Stock: {s}\n"));
+    }
+    if let Some(ref loc) = prod.location {
+        ctx.push_str(&format!("Location: {loc}\n"));
+    }
+    if let Some(stars) = avg_stars {
+        ctx.push_str(&format!("Reviews: {stars:.1}/5 across {review_count} reviews\n"));
+    }
+    if !prod.specs.is_empty() {
+        ctx.push_str("Specifications:\n");
+        for sp in prod.specs.iter().take(20) {
+            ctx.push_str(&format!("- {}: {}\n", sp.key, sp.value));
+        }
+    }
+    if !shipping_opts.is_empty() {
+        ctx.push_str("Shipping Options:\n");
+        for opt in shipping_opts.iter().take(8) {
+            ctx.push_str(&format!("- {}: {}\n", opt.title, opt.display_price()));
+        }
+    }
+    if let Some(ref desc) = prod.description {
+        let clipped: String = desc.chars().take(1_600).collect();
+        ctx.push_str(&format!("\nDescription:\n{clipped}\n"));
+    }
+
+    let excerpt = prod
+        .summary
+        .clone()
+        .or_else(|| prod.description.as_ref().map(|d| d.chars().take(180).collect()))
+        .unwrap_or_else(|| format!("{} · {}", prod.price.display(), merchant_name));
+
+    AiContextPayload {
+        kind: AiContextKind::Product,
+        title: prod.title.clone(),
+        subtitle: Some(format!("{} · {}", prod.price.display_compact(), merchant_name)),
+        excerpt,
+        system_context: ctx,
+        source_route: Some(Route::ShopProductDetail {
+            naddr: prod.naddr.clone(),
+        }),
+        suggested_prompts: vec![
+            AiQuickPrompt::new(
+                "Summarize specs & caveats",
+                "Summarize the key specs, condition, shipping details, and any open questions or caveats I should know before buying this listing.",
+            ),
+            AiQuickPrompt::new(
+                "Draft seller question",
+                "Draft a polite, concise Nostr DM to the seller asking about availability, shipping time, and any missing details from this listing.",
+            ),
+            AiQuickPrompt::new(
+                "Check shipping & compatibility",
+                "Review the format, specifications, and shipping options on this listing and highlight anything to verify before checkout.",
+            ),
+        ],
+        auto_prompt: None,
+    }
+}
 
 #[component]
 pub fn ShopProductViewer(naddr: String) -> Element {
     let navigator = use_navigator();
     let toast = consume_toast();
 
-    let mut product = use_signal(|| None::<Product>);
+    // 3-stage 0ms cache + local DB + network SWR resolution
+    let viewer_res = use_viewer_event(Some(ViewerEventRef::Naddr(naddr.clone())), None);
+    let mut product_override = use_signal(|| None::<Product>);
+
     let mut merchant_catalog = use_signal(Vec::<Product>::new);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    let mut quantity = use_signal(|| 1u32);
-    let mut added_to_cart = use_signal(|| false);
     let mut reviews = use_signal(Vec::<ProductReview>::new);
     let mut shipping_opts = use_signal(Vec::<ShippingOption>::new);
     let mut shipping_loading = use_signal(|| false);
-    let mut marking_sold = use_signal(|| false);
+    let mut quantity = use_signal(|| 1u32);
+    let mut added_to_cart = use_signal(|| false);
+    let mut updating_status = use_signal(|| false);
     let mut show_review_form = use_signal(|| false);
     let mut trust_sheet_open = use_signal(|| false);
     let ore_stats = use_signal(|| None);
     let mut show_zap_modal = use_signal(|| false);
 
-    // Public Product Q&A (NIP-22 kind 1111 comments anchored to product coordinate)
+    // Public Product Q&A (NIP-22 kind 1111 comments)
     let mut qa_comments = use_signal(Vec::<NostrEvent>::new);
     let mut qa_input = use_signal(String::new);
     let mut qa_sending = use_signal(|| false);
 
-    let load_guard = use_stale_guard();
+    let secondary_guard = use_stale_guard();
 
-    use_effect(use_reactive(&naddr, move |naddr| {
+    // Reset local state when navigating to a different product naddr
+    use_effect(use_reactive(&naddr, move |_| {
+        product_override.set(None);
+        quantity.set(1);
+        added_to_cart.set(false);
+        show_review_form.set(false);
+    }));
+
+    // Derive current Product from override -> viewer event -> cache
+    let resolved_product: Option<Product> = product_override
+        .read()
+        .clone()
+        .or_else(|| {
+            viewer_res
+                .event
+                .read()
+                .as_ref()
+                .and_then(|ev| parse_product(ev).ok())
+        })
+        .or_else(|| shop_store::get_cached_product(&naddr));
+
+    // Hydrate secondary data (reviews, merchant catalog, shipping options, Q&A, profile)
+    // whenever the resolved product coordinate/revision changes.
+    let active_coord_key = resolved_product
+        .as_ref()
+        .map(|p| (p.coordinate.clone(), p.pubkey.clone(), p.shipping_options.clone(), p.format.is_digital()));
+    use_effect(use_reactive(&active_coord_key, move |opt| {
+        let Some((coord, merchant_pk, shipping_refs, is_digital)) = opt else {
+            return;
+        };
         if !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
         }
-        let stamp = load_guard.bump();
-        product.set(None);
-        merchant_catalog.set(Vec::new());
-        reviews.set(Vec::new());
-        shipping_opts.set(Vec::new());
-        qa_comments.set(Vec::new());
-        quantity.set(1);
-        added_to_cart.set(false);
-        loading.set(true);
-        error.set(None);
+        let stamp = secondary_guard.bump();
+        let need_shipping = !is_digital && !shipping_refs.is_empty();
+        shipping_loading.set(need_shipping);
 
         spawn(async move {
             spawn(async {
                 crate::services::btc_price::ensure_prices_fresh().await;
             });
-            match shop_store::fetch_product_by_naddr(&naddr).await {
-                Ok(Some(p)) => {
-                    if load_guard.is_stale(stamp) {
-                        return;
-                    }
-                    let coord = p.coordinate.clone();
-                    let merchant_pk = p.pubkey.clone();
-                    let need_shipping = !p.format.is_digital() && !p.shipping_options.is_empty();
-                    let shipping_refs = p.shipping_options.clone();
-                    product.set(Some(p));
-                    loading.set(false);
-                    if need_shipping {
-                        shipping_loading.set(true);
-                    }
+            let reviews_fut = shop_store::fetch_product_reviews(&coord);
+            let catalog_fut = shop_store::fetch_products_by_merchant(&merchant_pk, 60);
+            let shipping_fut = async move {
+                if need_shipping {
+                    Some(shop_store::fetch_shipping_options(&shipping_refs).await)
+                } else {
+                    None
+                }
+            };
+            let qa_fut = fetch_product_qa_comments(coord.clone());
+            let profile_fut = profiles::fetch_profile(merchant_pk.clone());
 
-                    let reviews_fut = shop_store::fetch_product_reviews(&coord);
-                    let catalog_fut = shop_store::fetch_products_by_merchant(&merchant_pk, 60);
-                    let shipping_fut = async move {
-                        if need_shipping {
-                            Some(shop_store::fetch_shipping_options(&shipping_refs).await)
-                        } else {
-                            None
-                        }
-                    };
-                    let qa_fut = fetch_product_qa_comments(coord.clone());
-                    let profile_fut = profiles::fetch_profile(merchant_pk.clone());
-
-                    let (reviews_res, catalog_res, shipping_res, qa_res, _) = futures::join!(
-                        reviews_fut,
-                        catalog_fut,
-                        shipping_fut,
-                        qa_fut,
-                        profile_fut
-                    );
-                    if load_guard.is_stale(stamp) {
-                        return;
-                    }
-                    if let Ok(r) = reviews_res {
-                        reviews.set(r);
-                    }
-                    if let Ok(cat) = catalog_res {
-                        merchant_catalog.set(cat);
-                    }
-                    if let Some(Ok(opts)) = shipping_res {
-                        shipping_opts.set(opts);
-                    }
-                    shipping_loading.set(false);
-                    if let Ok(comments) = qa_res {
-                        qa_comments.set(comments);
-                    }
-                }
-                Ok(None) => {
-                    if !load_guard.is_stale(stamp) {
-                        error.set(Some("Product not found".to_string()));
-                        loading.set(false);
-                    }
-                }
-                Err(e) => {
-                    if !load_guard.is_stale(stamp) {
-                        error.set(Some(e));
-                        loading.set(false);
-                    }
-                }
+            let (reviews_res, catalog_res, shipping_res, qa_res, _) = futures::join!(
+                reviews_fut,
+                catalog_fut,
+                shipping_fut,
+                qa_fut,
+                profile_fut
+            );
+            if secondary_guard.is_stale(stamp) {
+                return;
+            }
+            if let Ok(r) = reviews_res {
+                reviews.set(r);
+            }
+            if let Ok(cat) = catalog_res {
+                merchant_catalog.set(cat);
+            }
+            if let Some(Ok(opts)) = shipping_res {
+                shipping_opts.set(opts);
+            }
+            shipping_loading.set(false);
+            if let Ok(comments) = qa_res {
+                qa_comments.set(comments);
             }
         });
     }));
 
     let my_pubkey = auth_store::get_pubkey();
+    let is_loading = *viewer_res.loading.read() && resolved_product.is_none();
+    let viewer_error = viewer_res.error.read().clone();
+
+    let compact_title = resolved_product
+        .as_ref()
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| "Product Listing".to_string());
+    let doc_title = resolved_product
+        .as_ref()
+        .map(|p| format!("{} · Marketplace · nostr.blue", p.title))
+        .unwrap_or_else(|| "Product · Marketplace · nostr.blue".to_string());
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
-            ShopHeader { active_tab: ShopHubTab::Other }
+        document::Title { "{doc_title}" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
+            ShopHeader {
+                active_tab: ShopHubTab::Other,
+                back_to: Some(Route::ShopHome { query: Default::default() }),
+                compact_title: Some(compact_title),
+            }
 
             div { class: "max-w-6xl mx-auto px-4 py-5 space-y-8",
-                // Back breadcrumb
-                div { class: "flex items-center justify-between gap-2",
-                    button {
-                        r#type: "button",
-                        class: "inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer",
-                        onclick: move |_| navigator.go_back(),
-                        ArrowLeftIcon { class: "w-4 h-4" }
-                        "Back"
-                    }
-                    if let Some(prod) = product.read().clone() {
-                        crate::components::content_menu::ContentMenu {
-                            content_type: crate::components::content_menu::ContentMenuType::Product,
-                            author_pubkey: prod.pubkey.clone(),
-                            naddr: prod.naddr.clone(),
-                            event_id: Some(prod.event_id.clone()),
-                            title: Some(prod.title.clone()),
-                            assertion_ref: Some(
-                                nostrblue_protocol::attestations::AssertionRef::Address(
-                                    prod.coordinate.clone(),
-                                ),
-                            ),
-                        }
-                    }
-                }
-
-                if *loading.read() {
+                if is_loading {
                     div { class: "grid lg:grid-cols-12 gap-8 animate-pulse",
                         div { class: "lg:col-span-7 aspect-square rounded-2xl bg-muted/60" }
                         div { class: "lg:col-span-5 space-y-4",
@@ -189,18 +280,20 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                             div { class: "h-12 bg-muted rounded-xl" }
                         }
                     }
-                } else if let Some(err) = error.read().as_ref().cloned() {
+                } else if resolved_product.is_none() {
                     div { class: "rounded-2xl border border-border bg-card p-12 text-center space-y-3",
                         ShoppingBagIcon { class: "w-10 h-10 text-muted-foreground/50 mx-auto" }
                         h2 { class: "text-base font-bold text-foreground", "Could not load product" }
-                        p { class: "text-xs text-muted-foreground", "{err}" }
+                        p { class: "text-xs text-muted-foreground",
+                            {viewer_error.unwrap_or_else(|| "This listing could not be found on connected relays.".to_string())}
+                        }
                         Link {
-                            to: Route::ShopHome {},
+                            to: Route::ShopHome { query: Default::default() },
                             class: "inline-flex px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground",
                             "Return to Marketplace"
                         }
                     }
-                } else if let Some(prod) = product.read().clone() {
+                } else if let Some(prod) = resolved_product {
                     {
                         let variants = shop_store::find_family_variants(&prod, &merchant_catalog.read());
                         let more_from_merchant: Vec<Product> = merchant_catalog
@@ -213,7 +306,8 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                         let is_owner = my_pubkey
                             .as_deref()
                             .is_some_and(|me| me.eq_ignore_ascii_case(&prod.pubkey));
-                        let is_sold_out = !prod.is_in_stock() || prod.is_sold();
+                        let listing_status = prod.listing_status();
+                        let is_purchasable = prod.is_purchasable();
                         let is_digital = prod.format.is_digital();
                         let allow_in_app_checkout = !is_digital || cfg!(feature = "direct_digital_payments");
 
@@ -222,11 +316,10 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                             .as_ref()
                             .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| truncate_pubkey(&prod.pubkey));
+                            .unwrap_or_else(|| format_npub_short(&prod.pubkey));
                         let lud16 = profile.as_ref().and_then(|p| p.lud16.clone());
                         let lud06 = profile.as_ref().and_then(|p| p.lud06.clone());
 
-                        // WoT-sorted reviews + aspect averages
                         let sorted_reviews: Vec<ProductReview> = {
                             let mut list = reviews.read().clone();
                             let me = my_pubkey.as_deref();
@@ -254,7 +347,13 @@ pub fn ShopProductViewer(naddr: String) -> Element {
 
                         let prod_for_cart = prod.clone();
                         let prod_for_buy = prod.clone();
-                        let prod_for_sold = prod.clone();
+                        let prod_for_status = prod.clone();
+                        let prod_for_dm = prod.clone();
+                        let prod_for_dm_digital = prod.clone();
+                        #[cfg(feature = "ai_chat")]
+                        let prod_for_ai = prod.clone();
+                        #[cfg(feature = "ai_chat")]
+                        let merchant_name_for_ai = merchant_name.clone();
                         let dm_pk = prod.pubkey.clone();
                         let dm_pk_digital = prod.pubkey.clone();
                         let coord_for_qa = prod.coordinate.clone();
@@ -271,32 +370,42 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                         rsx! {
                             // ── 2-Column Asymmetric Storefront Detail Layout ──
                             div { class: "grid lg:grid-cols-12 gap-8 items-start",
-                                // Left Column: Gallery, Story, Specs
+                                // Left Column: Gallery, Story (SanitizedMarkdown), Specs
                                 div { class: "lg:col-span-7 space-y-6",
-                                    div { class: "rounded-2xl overflow-hidden border border-border/70 bg-card",
-                                        ImageCarousel {
-                                            images: prod.images.iter().map(|i| i.url.clone()).collect(),
-                                            alt: Some(prod.title.clone()),
-                                        }
+                                    ImageCarousel {
+                                        images: prod.images.iter().map(|i| i.url.clone()).collect(),
+                                        image_alts: prod.images.iter().map(|i| i.alt.clone()).collect(),
+                                        alt: Some(prod.title.clone()),
+                                        content_warning: prod.content_warning.clone(),
                                     }
 
                                     if let Some(ref desc) = prod.description {
                                         section { class: "rounded-2xl border border-border/80 bg-card p-5 space-y-3",
-                                            h2 { class: "text-sm font-bold uppercase tracking-wider text-muted-foreground",
+                                            h2 { class: "text-xs font-bold uppercase tracking-wider text-muted-foreground",
                                                 "About this listing"
                                             }
-                                            p { class: "text-sm text-foreground/90 whitespace-pre-wrap leading-relaxed",
-                                                "{desc}"
-                                            }
+                                            SanitizedMarkdown { content: desc.clone() }
                                         }
                                     }
 
-                                    if !prod.specs.is_empty() {
+                                    if !prod.specs.is_empty() || prod.weight.is_some() || prod.dimensions.is_some() {
                                         section { class: "rounded-2xl border border-border/80 bg-card p-5 space-y-3",
-                                            h2 { class: "text-sm font-bold uppercase tracking-wider text-muted-foreground",
+                                            h2 { class: "text-xs font-bold uppercase tracking-wider text-muted-foreground",
                                                 "Specifications"
                                             }
                                             dl { class: "grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 text-sm",
+                                                if let Some((w, ref unit)) = prod.weight {
+                                                    div { class: "flex items-center justify-between gap-2 py-1.5 border-b border-border/50",
+                                                        dt { class: "text-muted-foreground", "Weight" }
+                                                        dd { class: "font-medium text-foreground text-right tabular-nums", "{w} {unit}" }
+                                                    }
+                                                }
+                                                if let Some((ref dims, ref unit)) = prod.dimensions {
+                                                    div { class: "flex items-center justify-between gap-2 py-1.5 border-b border-border/50",
+                                                        dt { class: "text-muted-foreground", "Dimensions" }
+                                                        dd { class: "font-medium text-foreground text-right tabular-nums", "{dims} {unit}" }
+                                                    }
+                                                }
                                                 for spec in prod.specs.iter() {
                                                     div {
                                                         key: "{spec.key}-{spec.value}",
@@ -310,38 +419,75 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                     }
                                 }
 
-                                // Right Column: Sticky Buy Box & Trust Summary
-                                div { class: "lg:col-span-5 lg:sticky lg:top-28 space-y-4",
+                                // Right Column: Sticky Buy Box & Trust Summary (enabled by overflow-x-clip in Layout)
+                                div { class: "lg:col-span-5 lg:sticky lg:top-20 space-y-4",
                                     NoteFollowReportBanner { event_id: prod.event_id.clone() }
 
                                     div { class: "rounded-2xl border border-border/80 bg-card p-5 space-y-5 shadow-xs",
-                                        // Title & Status badges
+                                        // Top status pills + ContentMenu
                                         div { class: "space-y-2.5",
-                                            div { class: "flex flex-wrap items-center gap-1.5",
-                                                span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-muted text-foreground",
-                                                    if is_digital { "Digital" } else { "Physical" }
-                                                }
-                                                if let Some(ref cond) = prod.condition {
-                                                    ConditionBadge { condition: cond.clone() }
-                                                }
-                                                if is_sold_out {
-                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive",
-                                                        if prod.is_sold() { "Sold" } else { "Out of Stock" }
+                                            div { class: "flex items-start justify-between gap-2",
+                                                div { class: "flex flex-wrap items-center gap-1.5",
+                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-muted text-foreground",
+                                                        if is_digital { "Digital" } else { "Physical" }
                                                     }
-                                                } else if let Some(s) = prod.stock {
-                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-                                                        "{s} in stock"
+                                                    if let Some(ref cond) = prod.condition {
+                                                        ConditionBadge { condition: cond.clone() }
+                                                    }
+                                                    match listing_status {
+                                                        ListingStatus::Sold => rsx! {
+                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive", "Sold" }
+                                                        },
+                                                        ListingStatus::OutOfStock => rsx! {
+                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive", "Out of Stock" }
+                                                        },
+                                                        ListingStatus::PreOrder => rsx! {
+                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-primary/15 text-primary", "Pre-Order" }
+                                                        },
+                                                        ListingStatus::Unlisted
+                                                        | ListingStatus::Ended
+                                                        | ListingStatus::Inactive
+                                                        | ListingStatus::Deleted => rsx! {
+                                                            span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-muted text-muted-foreground",
+                                                                {listing_status.badge_label().unwrap_or("Unavailable")}
+                                                            }
+                                                        },
+                                                        ListingStatus::Active => rsx! {
+                                                            if let Some(s) = prod.stock {
+                                                                span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 tabular-nums",
+                                                                    "{s} in stock"
+                                                                }
+                                                            }
+                                                        },
+                                                    }
+                                                    crate::components::attestations::AttestationSummaryPill {
+                                                        assertion_ref: nostrblue_protocol::attestations::AssertionRef::Address(prod.coordinate.clone()),
+                                                        assertion_kind: 30402,
+                                                        fetch_on_mount: true,
                                                     }
                                                 }
-                                                crate::components::attestations::AttestationSummaryPill {
-                                                    assertion_ref: nostrblue_protocol::attestations::AssertionRef::Address(prod.coordinate.clone()),
-                                                    assertion_kind: 30402,
-                                                    fetch_on_mount: true,
+                                                crate::components::content_menu::ContentMenu {
+                                                    content_type: crate::components::content_menu::ContentMenuType::Product,
+                                                    author_pubkey: prod.pubkey.clone(),
+                                                    naddr: prod.naddr.clone(),
+                                                    event_id: Some(prod.event_id.clone()),
+                                                    title: Some(prod.title.clone()),
+                                                    assertion_ref: Some(
+                                                        nostrblue_protocol::attestations::AssertionRef::Address(
+                                                            prod.coordinate.clone(),
+                                                        ),
+                                                    ),
                                                 }
                                             }
 
                                             h1 { class: "text-xl sm:text-2xl font-bold text-foreground leading-tight",
                                                 "{prod.title}"
+                                            }
+
+                                            if prod.price_evidence_malformed {
+                                                div { class: "rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive",
+                                                    "This listing carries conflicting price tags and cannot be checked out until the seller updates it."
+                                                }
                                             }
 
                                             PriceDisplay {
@@ -351,7 +497,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
-                                        // Product Variation Selector (live sibling switcher)
+                                        // Product Variation Selector
                                         if variants.len() > 1 {
                                             div { class: "pt-4 border-t border-border/60",
                                                 ProductVariationSelector {
@@ -366,8 +512,8 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
-                                        // Primary CTA Stack (with Play Store digital-goods policy gating)
-                                        if !is_sold_out {
+                                        // Primary CTA Stack (with Play Store digital-goods gating)
+                                        if is_purchasable {
                                             div { class: "pt-4 border-t border-border/60 space-y-3",
                                                 if allow_in_app_checkout {
                                                     div { class: "flex items-center justify-between gap-3",
@@ -406,18 +552,16 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                                 shop_store::add_to_cart(prod_for_buy.clone(), qty_now);
                                                                 navigator.push(Route::ShopCheckout {});
                                                             },
-                                                            "Buy Now →"
+                                                            "Buy Now"
                                                         }
                                                     }
                                                 } else {
-                                                    // Google Play build: digital goods swap in-app checkout CTA to Message Seller
                                                     div { class: "space-y-2.5",
                                                         button {
                                                             r#type: "button",
                                                             class: "w-full py-3 px-4 rounded-xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition flex items-center justify-center gap-2 cursor-pointer",
                                                             onclick: move |_| {
-                                                                crate::stores::dms::open_conversation_with(dm_pk_digital.clone());
-                                                                navigator.push(Route::DMs {});
+                                                                open_seller_dm_with_context(&dm_pk_digital, &prod_for_dm_digital, &navigator);
                                                             },
                                                             MailIcon { class: "w-4 h-4" }
                                                             "Message Seller"
@@ -430,7 +574,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
-                                        // Secondary Actions (Message Seller + Wishlist + Zap)
+                                        // Secondary Actions: Wishlist, Ask AI, Message Seller, Zap, Owner Controls
                                         div { class: "pt-3 border-t border-border/60 flex flex-wrap items-center gap-2",
                                             PinSaveButton {
                                                 content_type: crate::stores::pin_boards_store::PinContentType::Product,
@@ -443,13 +587,41 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                 domain_preset: Some(crate::stores::pin_boards_store::BoardDomainId::Wishlist),
                                                 label: Some("Wishlist".to_string()),
                                             }
+                                            {
+                                                #[cfg(feature = "ai_chat")]
+                                                {
+                                                    let p_ai = prod_for_ai.clone();
+                                                    let m_ai = merchant_name_for_ai.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let payload = build_product_ai_payload(
+                                                                    &p_ai,
+                                                                    &m_ai,
+                                                                    &shipping_opts.read(),
+                                                                    avg_stars,
+                                                                    review_count,
+                                                                );
+                                                                open_quick_ai(payload);
+                                                            },
+                                                            SparklesIcon { class: "w-3.5 h-3.5 text-primary" }
+                                                            "Ask AI"
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(not(feature = "ai_chat"))]
+                                                {
+                                                    rsx! {}
+                                                }
+                                            }
                                             if !is_owner {
                                                 button {
                                                     r#type: "button",
                                                     class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",
                                                     onclick: move |_| {
-                                                        crate::stores::dms::open_conversation_with(dm_pk.clone());
-                                                        navigator.push(Route::DMs {});
+                                                        open_seller_dm_with_context(&dm_pk, &prod_for_dm, &navigator);
                                                     },
                                                     MailIcon { class: "w-3.5 h-3.5" }
                                                     "Message Seller"
@@ -464,38 +636,56 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                     }
                                                 }
                                             }
-                                            if is_owner && !prod.is_sold() {
+                                            if is_owner {
                                                 Link {
                                                     to: Route::ShopProductEdit { naddr: prod.naddr.clone() },
-                                                    class: "flex-1 text-center py-2 px-3 rounded-xl text-xs font-semibold border border-border hover:bg-accent transition",
+                                                    class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold border border-border hover:bg-accent transition",
+                                                    EditIcon { class: "w-3.5 h-3.5" }
                                                     "Edit Listing"
                                                 }
-                                                button {
-                                                    r#type: "button",
-                                                    disabled: *marking_sold.read(),
-                                                    class: "py-2 px-3 rounded-xl text-xs font-semibold border border-amber-500/60 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 transition cursor-pointer",
-                                                    onclick: move |_| {
-                                                        marking_sold.set(true);
-                                                        let p = prod_for_sold.clone();
-                                                        let na = naddr.clone();
-                                                        spawn(async move {
-                                                            if shop_store::mark_product_sold(p).await.is_ok()
-                                                                && let Ok(Some(u)) = shop_store::fetch_product_by_naddr(&na).await
-                                                            {
-                                                                product.set(Some(u));
+                                                {
+                                                    let currently_sold = prod.is_sold();
+                                                    let na = prod.naddr.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *updating_status.read(),
+                                                            class: if currently_sold {
+                                                                "py-2 px-3 rounded-xl text-xs font-semibold border border-emerald-500/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 transition cursor-pointer"
+                                                            } else {
+                                                                "py-2 px-3 rounded-xl text-xs font-semibold border border-amber-500/60 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 transition cursor-pointer"
+                                                            },
+                                                            onclick: move |_| {
+                                                                updating_status.set(true);
+                                                                let p = prod_for_status.clone();
+                                                                let na = na.clone();
+                                                                let target_sold = !currently_sold;
+                                                                spawn(async move {
+                                                                    if shop_store::set_product_sold_status(p, target_sold).await.is_ok()
+                                                                        && let Ok(Some(u)) = shop_store::fetch_product_by_naddr(&na).await
+                                                                    {
+                                                                        product_override.set(Some(u));
+                                                                    }
+                                                                    updating_status.set(false);
+                                                                });
+                                                            },
+                                                            if *updating_status.read() {
+                                                                "Updating..."
+                                                            } else if currently_sold {
+                                                                "Relist Active"
+                                                            } else {
+                                                                "Mark Sold"
                                                             }
-                                                            marking_sold.set(false);
-                                                        });
-                                                    },
-                                                    if *marking_sold.read() { "Updating..." } else { "Mark Sold" }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
 
-                                        // Shipping / Digital / Location Cards
+                                        // Digital Delivery Card
                                         if prod.has_digital_delivery() {
-                                            div { class: "rounded-xl border border-sky-500/25 bg-sky-500/8 p-3.5 flex items-start gap-2.5 text-xs",
-                                                DownloadIcon { class: "w-4 h-4 text-sky-500 shrink-0 mt-0.5" }
+                                            div { class: "rounded-xl border border-primary/25 bg-primary/8 p-3.5 flex items-start gap-2.5 text-xs",
+                                                DownloadIcon { class: "w-4 h-4 text-primary shrink-0 mt-0.5" }
                                                 div {
                                                     span { class: "font-semibold text-foreground block", "Digital Delivery" }
                                                     if let Some(info) = prod.get_download_info() {
@@ -505,6 +695,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
+                                        // Shipping Options / Weight-Banded Policy Preview
                                         if !is_digital && (!shipping_opts.read().is_empty() || !prod.shipping_options.is_empty()) {
                                             div { class: "pt-3 border-t border-border/60 space-y-2",
                                                 span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground block",
@@ -517,14 +708,35 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                         for opt in shipping_opts.read().iter() {
                                                             div {
                                                                 key: "{opt.coordinate}",
-                                                                class: "rounded-xl bg-muted/40 border border-border/60 px-3 py-2 flex items-center justify-between gap-2 text-xs",
-                                                                div { class: "min-w-0",
-                                                                    span { class: "font-semibold text-foreground block truncate", "{opt.title}" }
-                                                                    if let Some(dur) = opt.display_duration() {
-                                                                        span { class: "text-[11px] text-muted-foreground", "Est. {dur}" }
+                                                                class: "rounded-xl bg-muted/40 border border-border/60 px-3 py-2 space-y-1 text-xs",
+                                                                div { class: "flex items-center justify-between gap-2",
+                                                                    span { class: "font-semibold text-foreground truncate", "{opt.title}" }
+                                                                    span { class: "font-semibold text-primary shrink-0 tabular-nums",
+                                                                        if opt.is_policy_table() {
+                                                                            "Weight-calculated"
+                                                                        } else {
+                                                                            "{opt.display_price()}"
+                                                                        }
                                                                     }
                                                                 }
-                                                                span { class: "font-semibold text-primary shrink-0", "{opt.display_price()}" }
+                                                                if let Some(ref table) = opt.policy_table {
+                                                                    {
+                                                                        let rule_count = table.domestic.as_ref().map_or(0, |z| z.rules.len())
+                                                                            + table.international.as_ref().map_or(0, |z| z.rules.len());
+                                                                        let free_dom = table.domestic.as_ref().and_then(|z| z.free_shipping_threshold_minor);
+                                                                        let divisor = 10f64.powi(currency_fraction_digits(&table.currency) as i32);
+                                                                        rsx! {
+                                                                            p { class: "text-[11px] text-muted-foreground",
+                                                                                "Ships from {table.origin_country} · {rule_count} destination rule(s)"
+                                                                                if let Some(free) = free_dom {
+                                                                                    {format!(" · Free domestic over {:.2} {}", free as f64 / divisor, table.currency)}
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                } else if let Some(dur) = opt.display_duration() {
+                                                                    p { class: "text-[11px] text-muted-foreground", "Est. {dur}" }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -563,7 +775,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                             Link {
                                                                 to: Route::Maps { query },
                                                                 class: "text-primary font-semibold hover:underline shrink-0",
-                                                                "View on Map →"
+                                                                "View on Map"
                                                             }
                                                         }
                                                     }
@@ -614,19 +826,17 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                 }
 
                                 if *show_review_form.read() {
-                                    div { class: "rounded-2xl border border-border bg-card p-5",
-                                        ReviewForm {
-                                            product_coordinate: coord_for_review.clone(),
-                                            on_submitted: move |_| {
-                                                show_review_form.set(false);
-                                                let coord = coord_for_review.clone();
-                                                spawn(async move {
-                                                    if let Ok(r) = shop_store::fetch_product_reviews(&coord).await {
-                                                        reviews.set(r);
-                                                    }
-                                                });
-                                            },
-                                        }
+                                    ReviewForm {
+                                        product_coordinate: coord_for_review.clone(),
+                                        on_submitted: move |_| {
+                                            show_review_form.set(false);
+                                            let coord = coord_for_review.clone();
+                                            spawn(async move {
+                                                if let Ok(r) = shop_store::fetch_product_reviews(&coord).await {
+                                                    reviews.set(r);
+                                                }
+                                            });
+                                        },
                                     }
                                 }
 
@@ -635,7 +845,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                         div { class: "space-y-1",
                                             div { class: "flex items-center gap-2",
                                                 StarFilledIcon { class: "w-6 h-6 text-amber-500" }
-                                                span { class: "text-3xl font-bold text-foreground", {format!("{stars:.1}")} }
+                                                span { class: "text-3xl font-bold text-foreground tabular-nums", {format!("{stars:.1}")} }
                                                 span { class: "text-sm text-muted-foreground", "/ 5.0 · {review_count} reviews" }
                                             }
                                         }
@@ -655,7 +865,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                                 style: "width: {(s * 100.0).clamp(0.0, 100.0):.0}%;",
                                                             }
                                                         }
-                                                        span { class: "w-8 text-right font-mono font-semibold text-foreground",
+                                                        span { class: "w-8 text-right font-mono font-semibold text-foreground tabular-nums",
                                                             {format!("{:.1}", s * 5.0)}
                                                         }
                                                     }
@@ -733,7 +943,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                 let name = profiles::get_profile_tracked(&pk)
                                                     .and_then(|p| p.display_name.or(p.name))
                                                     .filter(|s| !s.trim().is_empty())
-                                                    .unwrap_or_else(|| truncate_pubkey(&pk));
+                                                    .unwrap_or_else(|| format_npub_short(&pk));
                                                 rsx! {
                                                     div {
                                                         key: "qa-{comment.id}",
@@ -766,7 +976,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                     }
                                     div { class: "grid grid-cols-2 sm:grid-cols-4 gap-4",
                                         for item in more_from_merchant.iter() {
-                                            ProductCard {
+                                            ProductGridCardRow {
                                                 key: "more-{item.coordinate}",
                                                 product: item.clone(),
                                                 show_merchant: false,

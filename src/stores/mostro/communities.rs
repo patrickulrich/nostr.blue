@@ -138,9 +138,12 @@ pub fn default_node_config() -> Option<MostroNodeConfig> {
     .ok()
 }
 
-/// Look up a community by its daemon pubkey.
+/// Look up a community by its daemon pubkey (case-insensitive).
 pub fn find_by_pubkey(pubkey: &str) -> Option<&'static MostroCommunity> {
-    COMMUNITIES.iter().find(|c| c.pubkey == pubkey)
+    let target = pubkey.trim();
+    COMMUNITIES
+        .iter()
+        .find(|c| c.pubkey.eq_ignore_ascii_case(target))
 }
 
 #[cfg(test)]

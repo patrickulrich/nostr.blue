@@ -470,6 +470,20 @@ pub fn is_coordinate_deleted_peek(key: &CoordinateKey, created_at_secs: u64) -> 
         .is_some_and(|deleted_at| created_at_secs <= deleted_at)
 }
 
+/// Reactive O(1) per-key check whether a replaceable/addressable coordinate has
+/// a verified `kind: 5` `"a"`-tag deletion watermark at or after `created_at_secs`.
+/// Subscribes ONLY to `key`'s hashed selector.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
+pub fn is_coordinate_deleted_tracked(key: &CoordinateKey, created_at_secs: u64) -> bool {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return false;
+    }
+    DELETED_COORDINATES
+        .resolve()
+        .get_tracked(key)
+        .is_some_and(|deleted_at| created_at_secs <= deleted_at)
+}
+
 /// Untracked O(1) check whether `author` has vanished at or after
 /// `created_at_secs`. Returns `false` outside a Dioxus runtime.
 pub fn is_author_vanished_peek(author: &PublicKey, created_at_secs: u64) -> bool {

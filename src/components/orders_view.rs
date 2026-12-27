@@ -1,74 +1,80 @@
-//! The orders pages' shared parts: loading a side's orders, the page around
-//! the list, a card in it, and the details dialog's common facts.
+//! Shared Unified Orders Workbench Primitives (`orders_view.rs`).
 //!
-//! The buyer's page and the seller's page differ in what a card says between
-//! its header and its total, and in what the details dialog offers below the
-//! facts (a review, or the status changes) — those are the pages' own.
+//! Provides:
+//! - `use_shop_orders(OrderSide)` gated cleanly on `CLIENT_INITIALIZED` + `HAS_SIGNER` + `USER_RELAYS_APPLIED`
+//! - `OrderListRow`: O(1) active-selection row using Dioxus 0.7 `use_set_compare_equal`
+//! - `OrderTimelineView`: Chronological Kind-16/17 timeline with causal `reopens` markers
+//! - `OrderInlineChatPanel`: Inline encrypted Kind-16 Type-5 chat isolated from `/dms`
+//! - `OrderPickupQrCard`: Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable QR modal
+//! - `OrderDigitalDeliveryCard`: Download link, license key, and SHA-256 verification hash
 
-use crate::components::icons::{ArrowLeftIcon, RefreshIcon, XIcon};
-use crate::components::shop::OrderStatusBadge;
-use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
-use crate::components::Modal;
-use crate::stores::shop_store::{
-    ensure_orders_loaded, fetch_my_orders, fetch_seller_orders, listen_for_order_updates,
+use crate::components::icons::{
+    CheckCircleIcon, ClockIcon, DownloadIcon, MessageCircleIcon, QrCodeIcon, SendIcon, ShieldIcon,
 };
-use crate::utils::format::truncate_id;
-use crate::utils::nip99::{extract_product_name_from_coordinate, ShopOrder};
+use crate::components::modal::{DialogDescription, DialogTitle, ModalSize};
+use crate::components::shop::OrderStatusBadge;
+use crate::components::{CopyButton, Modal, QrCodeSvg};
+use crate::stores::shop_store::{
+    self, ensure_orders_loaded, fetch_my_orders, fetch_seller_orders, listen_for_order_updates,
+};
+use crate::stores::{auth_store, profiles};
+use crate::utils::format::{format_npub_short, truncate_id};
+use crate::utils::nip99::{
+    extract_product_name_from_coordinate, OrderFlowKind, OrderMessageKind, OrderTimelineEntry,
+    ShopOrder,
+};
 use dioxus::prelude::*;
 
-/// Whose orders a page shows.
+/// Whose orders a workbench displays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderSide {
-    /// Bought by the signed-in account.
     Buyer,
-    /// Placed with the signed-in account's shop.
     Seller,
 }
 
 /// A side's orders, as loaded.
 #[derive(Clone, Copy)]
 pub struct ShopOrders {
-    /// Newest first.
     pub orders: Signal<Vec<ShopOrder>>,
     pub loading: Signal<bool>,
     pub error: Signal<Option<String>>,
-    /// Load again — the first time, after a failure, or on refresh.
     pub reload: Callback<()>,
 }
 
-/// The orders of `side`, for the signed-in account. Not signed in: nothing,
-/// and nothing asked for. The orders that arrive are dropped if the account
-/// changed while they were on their way.
+/// The orders of `side`, for the signed-in account.
 pub fn use_shop_orders(side: OrderSide) -> ShopOrders {
     let orders = use_signal(Vec::<ShopOrder>::new);
     let loading = use_signal(|| true);
     let error = use_signal(|| None::<String>);
     let reload = use_callback(move |()| {
-        // Written through copies: this closure is `Fn`.
         let mut orders = orders;
         let mut loading = loading;
         let mut error = error;
-        if !crate::stores::auth_store::is_authenticated() {
+        let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.peek();
+        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.peek();
+        if !client_ready || !has_signer {
             orders.set(Vec::new());
             error.set(None);
             loading.set(false);
             return;
         }
-        let account = crate::stores::auth_store::get_pubkey();
-        let still_that_account = move || crate::stores::auth_store::get_pubkey() == account;
+        let account = auth_store::get_pubkey();
+        let still_that_account = move || auth_store::get_pubkey() == account;
         spawn(async move {
             loading.set(true);
             error.set(None);
-            if side == OrderSide::Buyer
-                && let Err(e) = ensure_orders_loaded().await {
-                    log::warn!("Failed to ensure orders loaded: {}", e);
-                }
-            // What came in since the last load; the fetch below reads the store they update.
+            crate::stores::relay::wait_for_user_relays(
+                std::time::Duration::from_secs(5),
+                "shop::use_shop_orders",
+            )
+            .await;
+            if let Err(e) = ensure_orders_loaded().await {
+                log::warn!("Failed to ensure orders loaded: {e}");
+            }
             if let Err(e) = listen_for_order_updates().await {
-                log::warn!("Failed to fetch order updates: {}", e);
+                log::warn!("Failed to fetch order updates: {e}");
             }
             if !still_that_account() {
-                log::debug!("Account changed during the order fetch, discarding results");
                 loading.set(false);
                 return;
             }
@@ -83,17 +89,34 @@ pub fn use_shop_orders(side: OrderSide) -> ShopOrders {
             match fetched {
                 Ok(fetched) => orders.set(newest_first(fetched)),
                 Err(e) => {
-                    log::error!("Failed to fetch {} orders: {}", if side == OrderSide::Buyer { "my" } else { "seller" }, e);
+                    log::error!(
+                        "Failed to fetch {} orders: {e}",
+                        if side == OrderSide::Buyer { "buyer" } else { "seller" }
+                    );
                     error.set(Some(e));
                 }
             }
             loading.set(false);
         });
     });
-    // First load, once the account is known to the page: the effect re-runs
-    // when the account changes, so a sign-in loads and a sign-out clears.
-    let signed_in = crate::stores::auth_store::is_authenticated();
-    use_effect(use_reactive(&signed_in, move |_| reload.call(())));
+
+    let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+    use_effect(use_reactive(
+        (&client_ready, &has_signer, &relays_applied),
+        move |(c, s, _)| {
+            if c && s {
+                reload.call(());
+            } else {
+                let mut orders_sig = orders;
+                let mut loading_sig = loading;
+                orders_sig.set(Vec::new());
+                loading_sig.set(false);
+            }
+        },
+    ));
+
     ShopOrders {
         orders,
         loading,
@@ -108,218 +131,480 @@ pub fn newest_first(mut orders: Vec<ShopOrder>) -> Vec<ShopOrder> {
     orders
 }
 
-/// When an order was placed, for a line of text.
-pub fn order_date(created_at: u64) -> String {
-    chrono::DateTime::from_timestamp(created_at as i64, 0)
-        .map(|at| at.format("%b %d, %Y at %H:%M").to_string())
+/// Formatted timestamp for an order or timeline entry.
+pub fn order_date(ts: u64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0)
+        .map(|at| at.format("%b %d, %Y · %H:%M").to_string())
         .unwrap_or_else(|| "Unknown".to_string())
 }
 
-/// An order's id, shortened for a card.
-fn short(id: &str) -> String {
-    if id.len() > 8 {
-        format!("{}...", truncate_id(id, 8))
-    } else {
-        id.to_string()
+pub fn flow_kind_badge(flow: OrderFlowKind) -> (&'static str, &'static str) {
+    match flow {
+        OrderFlowKind::Digital => ("Digital", "bg-primary/12 text-primary"),
+        OrderFlowKind::EventPickup => (
+            "Event Pickup",
+            "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+        ),
+        OrderFlowKind::Shipping | OrderFlowKind::Unknown => {
+            ("Shipping", "bg-muted text-muted-foreground")
+        }
     }
 }
 
+fn kind_label(kind: OrderMessageKind) -> &'static str {
+    match kind {
+        OrderMessageKind::Order => "Order Placed",
+        OrderMessageKind::PaymentRequest => "Invoice Sent",
+        OrderMessageKind::StatusUpdate => "Status Update",
+        OrderMessageKind::ShippingUpdate => "Fulfillment Update",
+        OrderMessageKind::Message => "Order Message",
+        OrderMessageKind::PaymentReceipt => "Payment Receipt",
+        OrderMessageKind::FutureMarketReady => "Ready for Event Pickup",
+        OrderMessageKind::FutureMarketRevoked => "Event Pickup Updated",
+        OrderMessageKind::FutureMarketHandedOut => "Picked Up In Person",
+        OrderMessageKind::Unknown => "Order Update",
+    }
+}
+
+/// O(1) reactive workbench list row using `use_set_compare_equal`.
 #[component]
-pub fn OrdersPage(
-    title: String,
-    /// What the title bar offers beside the refresh button.
-    header_extra: Element,
-    loading: bool,
-    error: Option<String>,
-    /// Called to load again after a failure.
-    on_retry: EventHandler<()>,
-    /// Called by the refresh button.
-    on_refresh: EventHandler<()>,
-    /// What the page offers between the title bar and the list (tabs,
-    /// filters); shown whatever state the list is in.
-    below_header: Element,
-    /// How many orders there are to show; when none, `empty` is shown.
-    count: usize,
-    empty: Element,
-    /// The list.
-    children: Element,
+pub fn OrderListRow(
+    order: ShopOrder,
+    side: OrderSide,
+    active_compare: SetCompare<String>,
+    on_select: EventHandler<String>,
 ) -> Element {
+    let is_selected = use_set_compare_equal(order.order_id.clone(), active_compare);
+    let counterparty_pk = match side {
+        OrderSide::Buyer => &order.merchant_pubkey,
+        OrderSide::Seller => &order.buyer_pubkey,
+    };
+    let counterparty_name = profiles::get_profile_tracked(counterparty_pk)
+        .and_then(|p| p.display_name.or(p.name))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format_npub_short(counterparty_pk));
+
+    let first_item = order
+        .items
+        .first()
+        .map(|i| {
+            format!(
+                "{} ×{}",
+                extract_product_name_from_coordinate(&i.product_coordinate),
+                i.quantity
+            )
+        })
+        .unwrap_or_else(|| format!("{} item(s)", order.items.len()));
+    let extra_items = order.items.len().saturating_sub(1);
+    let (flow_lbl, flow_cls) = flow_kind_badge(order.flow_kind());
+    let short_id = if order.order_id.len() > 10 {
+        format!("{}…", truncate_id(&order.order_id, 10))
+    } else {
+        order.order_id.clone()
+    };
+    let oid = order.order_id.clone();
+
+    let row_cls = if *is_selected.read() {
+        "w-full text-left rounded-2xl border-2 border-primary bg-primary/6 p-3.5 space-y-2 transition cursor-pointer"
+    } else {
+        "w-full text-left rounded-2xl border border-border/80 bg-card hover:border-primary/40 p-3.5 space-y-2 transition cursor-pointer"
+    };
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        aria_label: "Back",
-                        onclick: move |_| navigator().go_back(),
-                        ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1", "{title}" }
-                    {header_extra}
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        disabled: loading,
-                        aria_label: "Refresh",
-                        onclick: move |_| on_refresh.call(()),
-                        if loading {
-                            div { class: "w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                        } else {
-                            RefreshIcon { class: "w-5 h-5" }
+        button {
+            r#type: "button",
+            class: "{row_cls}",
+            onclick: move |_| on_select.call(oid.clone()),
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "min-w-0",
+                    div { class: "flex items-center gap-1.5 flex-wrap",
+                        span { class: "text-xs font-mono font-bold text-foreground", "#{short_id}" }
+                        span { class: "text-[10px] font-semibold px-1.5 py-0.5 rounded-full {flow_cls}",
+                            "{flow_lbl}"
                         }
-                    }
-                }
-                {below_header}
-            }
-            div { class: "p-4",
-                if loading {
-                    div { class: "space-y-4",
-                        for i in 0..4 {
-                            div {
-                                key: "{i}",
-                                class: "h-32 bg-muted rounded-lg animate-pulse",
+                        if order.refund_requested {
+                            span { class: "text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300",
+                                "Refund Req"
                             }
                         }
                     }
-                } else if let Some(err) = error.as_ref() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "😢" }
-                        h2 { class: "text-xl font-semibold mb-2", "Failed to load orders" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| on_retry.call(()),
-                            "Try Again"
-                        }
+                    p { class: "text-[11px] text-muted-foreground truncate mt-0.5",
+                        if side == OrderSide::Buyer { "Seller: " } else { "Buyer: " }
+                        span { class: "font-medium text-foreground/85", "{counterparty_name}" }
                     }
-                } else if count == 0 {
-                    {empty}
-                } else {
-                    {children}
+                }
+                OrderStatusBadge { status: order.status }
+            }
+            p { class: "text-xs text-muted-foreground truncate",
+                "{first_item}"
+                if extra_items > 0 {
+                    " +{extra_items} more"
+                }
+            }
+            div { class: "flex items-center justify-between gap-2 pt-1.5 border-t border-border/50 text-xs",
+                span { class: "font-mono font-bold text-foreground tabular-nums",
+                    "{order.display_total()}"
+                }
+                span { class: "text-[11px] text-muted-foreground",
+                    "{order_date(order.created_at)}"
                 }
             }
         }
     }
 }
 
-/// One order in the list: its id and date and status on top, `children` in
-/// the middle (what the page says about it), and the total under that, with
-/// `beside_total` at the other end of that line. Selecting it opens its
-/// details.
+/// Chronological Kind-16/17 order timeline with causal `reopens` markers.
 #[component]
-pub fn OrderCard(
-    order: ShopOrder,
-    on_select: EventHandler<ShopOrder>,
-    #[props(default)]
-    beside_total: Option<Element>,
-    children: Element,
-) -> Element {
-    let order_id = short(&order.order_id);
-    let created = order_date(order.created_at);
-    let is_scruple = order.is_scruple();
-    let total_display = order.display_total();
-    let order_status = order.status;
-    let order_key = order.order_id.clone();
+pub fn OrderTimelineView(order: ShopOrder) -> Element {
+    let entries: Vec<OrderTimelineEntry> = if !order.timeline.is_empty() {
+        let mut list = order.timeline.clone();
+        list.sort_by_key(|e| e.timestamp);
+        list
+    } else {
+        let mut synth = vec![OrderTimelineEntry {
+            event_id: format!("created:{}", order.order_id),
+            timestamp: order.created_at,
+            actor_pubkey: order.buyer_pubkey.clone(),
+            kind: OrderMessageKind::Order,
+            status: Some("pending".into()),
+            summary: format!("Order placed ({})", order.display_total()),
+            reopens_event_id: None,
+            tracking_number: None,
+            carrier: None,
+        }];
+        if let Some(paid_at) = order.paid_at {
+            synth.push(OrderTimelineEntry {
+                event_id: format!("paid:{}", order.order_id),
+                timestamp: paid_at,
+                actor_pubkey: order.buyer_pubkey.clone(),
+                kind: OrderMessageKind::PaymentReceipt,
+                status: None,
+                summary: format!(
+                    "Payment recorded via {}",
+                    order.payment_method.as_deref().unwrap_or("wallet")
+                ),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            });
+        }
+        if let Some(shipped_at) = order.shipped_at {
+            synth.push(OrderTimelineEntry {
+                event_id: format!("shipped:{}", order.order_id),
+                timestamp: shipped_at,
+                actor_pubkey: order.merchant_pubkey.clone(),
+                kind: OrderMessageKind::ShippingUpdate,
+                status: Some("shipped".into()),
+                summary: "Order shipped".into(),
+                reopens_event_id: None,
+                tracking_number: order.tracking_number.clone(),
+                carrier: order.carrier.clone(),
+            });
+        }
+        if let Some(delivered_at) = order.delivered_at {
+            synth.push(OrderTimelineEntry {
+                event_id: format!("delivered:{}", order.order_id),
+                timestamp: delivered_at,
+                actor_pubkey: order.merchant_pubkey.clone(),
+                kind: OrderMessageKind::StatusUpdate,
+                status: Some("completed".into()),
+                summary: "Order completed / delivered".into(),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            });
+        }
+        synth
+    };
+
     rsx! {
-        div {
-            key: "{order_key}",
-            class: "bg-card border border-border rounded-lg p-4 cursor-pointer hover:border-ring transition",
-            onclick: move |_| on_select.call(order.clone()),
-            div { class: "flex items-start justify-between mb-3",
-                div {
-                    p { class: "font-medium text-sm font-mono", "Order #{order_id}" }
-                    p { class: "text-xs text-muted-foreground", "{created}" }
-                }
-                OrderStatusBadge { status: order_status }
+        section { class: "space-y-3",
+            div { class: "flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground",
+                ClockIcon { class: "w-3.5 h-3.5 text-primary" }
+                span { "Order Timeline ({entries.len()})" }
             }
-            {children}
-            div { class: "flex items-center justify-between",
-                span {
-                    class: if is_scruple { "text-teal-500 font-medium" } else { "text-amber-500 font-medium" },
-                    "{total_display}"
+            ol { class: "relative border-l border-border/80 ml-2 pl-4 space-y-3",
+                for entry in entries.iter() {
+                    li { key: "tl-{entry.event_id}", class: "relative text-xs space-y-0.5",
+                        span { class: "absolute -left-[21px] top-1 w-2.5 h-2.5 rounded-full bg-primary/80 ring-2 ring-background" }
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            span { class: "font-semibold text-foreground", "{kind_label(entry.kind)}" }
+                            span { class: "text-[11px] text-muted-foreground tabular-nums", "{order_date(entry.timestamp)}" }
+                        }
+                        if !entry.summary.is_empty() {
+                            p { class: "text-muted-foreground leading-relaxed", "{entry.summary}" }
+                        }
+                        if let Some(ref trk) = entry.tracking_number {
+                            p { class: "font-mono text-[11px] text-foreground",
+                                if let Some(ref c) = entry.carrier { "{c}: " }
+                                "{trk}"
+                            }
+                        }
+                        if entry.reopens_event_id.is_some() {
+                            span { class: "inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                "Reopened after cancellation"
+                            }
+                        }
+                    }
                 }
-                {beside_total}
             }
         }
     }
 }
 
-/// An order's details, as both pages show them: the id, the date, the status,
-/// the total, the items, and the address when it ships. `children` is what
-/// the page adds under them.
+/// Inline encrypted Kind-16 Type-5 order conversation (isolated from `/dms`).
 #[component]
-pub fn OrderDetailsModal(
+pub fn OrderInlineChatPanel(
     order: ShopOrder,
-    on_close: EventHandler<()>,
-    children: Element,
+    is_seller_side: bool,
+    on_updated: EventHandler<()>,
 ) -> Element {
-    let open = use_signal(|| true);
-    let created = order_date(order.created_at);
+    let mut draft = use_signal(String::new);
+    let mut chat_error = use_signal(|| Option::<String>::None);
+    let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    let order_id_for_action = order.order_id.clone();
+
+    let mut send_action = use_action(move |(body, refund_req): (String, bool)| {
+        let oid = order_id_for_action.clone();
+        async move {
+            shop_store::send_order_chat_message(&oid, &body, is_seller_side, refund_req)
+                .await
+                .map_err(std::io::Error::other)
+        }
+    });
+
+    let messages = &order.chat_messages;
+
     rsx! {
-        Modal {
-            open,
-            size: ModalSize::Lg,
-            class: "bg-background max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
-            div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
-                DialogTitle { class: "text-lg font-semibold", "Order Details" }
-                DialogDescription { class: "sr-only", "Order {order.order_id}, placed {created}" }
-                button {
-                    class: "p-2 hover:bg-accent rounded-full transition",
-                    aria_label: "Close",
-                    onclick: move |_| on_close.call(()),
-                    XIcon { class: "w-5 h-5" }
+        section { class: "space-y-3 pt-4 border-t border-border/70",
+            div { class: "flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground",
+                    MessageCircleIcon { class: "w-3.5 h-3.5 text-primary" }
+                    span { "Encrypted Order Chat ({messages.len()})" }
                 }
+                span { class: "text-[10px] text-muted-foreground", "NIP-17 Kind 16 · Isolated from DMs" }
             }
-            div { class: "p-4 space-y-4",
-                div { class: "space-y-2",
-                    div { class: "flex items-center justify-between",
-                        span { class: "text-sm text-muted-foreground", "Order ID" }
-                        span { class: "font-mono text-sm", "{order.order_id}" }
-                    }
-                    div { class: "flex items-center justify-between",
-                        span { class: "text-sm text-muted-foreground", "Date" }
-                        span { class: "text-sm", "{created}" }
-                    }
-                    div { class: "flex items-center justify-between",
-                        span { class: "text-sm text-muted-foreground", "Status" }
-                        OrderStatusBadge { status: order.status }
-                    }
-                    div { class: "flex items-center justify-between",
-                        span { class: "text-sm text-muted-foreground", "Total" }
-                        span {
-                            class: if order.is_scruple() { "text-teal-500 font-medium" } else { "text-amber-500 font-medium" },
-                            "{order.display_total()}"
-                        }
-                    }
+
+            if messages.is_empty() {
+                p { class: "text-xs text-muted-foreground bg-muted/30 rounded-xl px-3 py-2.5",
+                    "No order messages yet. Send shipping updates, delivery questions, or pickup notes directly inside this order."
                 }
-                div { class: "border-t border-border pt-4",
-                    h3 { class: "font-medium mb-3", "Items" }
-                    div { class: "space-y-3",
-                        for item in order.items.iter() {
-                            {
-                                let product_name = extract_product_name_from_coordinate(&item.product_coordinate);
-                                rsx! {
-                                    div { class: "flex items-center gap-3",
-                                        div { class: "w-12 h-12 bg-muted rounded-lg flex items-center justify-center text-lg",
-                                            "📦"
-                                        }
-                                        div { class: "flex-1",
-                                            p { class: "font-medium text-sm", "{product_name}" }
-                                            p { class: "text-xs text-muted-foreground", "Qty: {item.quantity}" }
-                                        }
+            } else {
+                div { class: "space-y-2 max-h-64 overflow-y-auto scrollbar-styled pr-1",
+                    for msg in messages.iter() {
+                        {
+                            let is_mine = !my_pk.is_empty() && msg.sender_pubkey.eq_ignore_ascii_case(&my_pk);
+                            let align_cls = if is_mine { "ml-auto bg-primary/12 border-primary/25" } else { "mr-auto bg-muted/60 border-border/70" };
+                            let sender_label = if is_mine {
+                                "You".to_string()
+                            } else if msg.sender_pubkey.eq_ignore_ascii_case(&order.merchant_pubkey) {
+                                "Seller".to_string()
+                            } else {
+                                "Buyer".to_string()
+                            };
+                            rsx! {
+                                div {
+                                    key: "ochat-{msg.event_id}",
+                                    class: "max-w-[85%] rounded-2xl border px-3 py-2 text-xs space-y-1 {align_cls}",
+                                    div { class: "flex items-center justify-between gap-3 text-[10px] text-muted-foreground",
+                                        span { class: "font-semibold text-foreground", "{sender_label}" }
+                                        span { "{order_date(msg.timestamp)}" }
                                     }
+                                    p { class: "text-foreground whitespace-pre-wrap leading-relaxed", "{msg.body}" }
                                 }
                             }
                         }
                     }
                 }
-                if let Some(address) = order.shipping_address.as_ref() {
-                    div { class: "border-t border-border pt-4",
-                        h3 { class: "font-medium mb-2", "Shipping Address" }
-                        p { class: "text-sm whitespace-pre-wrap", "{address}" }
+            }
+
+            if let Some(ref err) = *chat_error.read() {
+                p { class: "text-xs text-destructive", "{err}" }
+            }
+
+            div { class: "flex gap-2",
+                input {
+                    r#type: "text",
+                    class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground placeholder:text-muted-foreground",
+                    placeholder: "Send an encrypted message on this order...",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                }
+                button {
+                    r#type: "button",
+                    disabled: send_action.pending() || draft.read().trim().is_empty(),
+                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer shrink-0",
+                    onclick: move |_| {
+                        let body = draft.read().trim().to_string();
+                        if body.is_empty() {
+                            return;
+                        }
+                        chat_error.set(None);
+                        draft.set(String::new());
+                        spawn(async move {
+                            send_action.call((body, false));
+                            crate::platform::timer::sleep_ms(300).await;
+                            on_updated.call(());
+                        });
+                    },
+                    SendIcon { class: "w-3.5 h-3.5" }
+                    if send_action.pending() { "Sending..." } else { "Send" }
+                }
+            }
+        }
+    }
+}
+
+/// Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable QR modal.
+#[component]
+pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
+    let mut show_qr_modal = use_signal(|| false);
+    let Some(ref claim_code) = order.pickup_claim_code else {
+        return rsx! {};
+    };
+    let qr_payload = order
+        .pickup_receipt_commitment
+        .clone()
+        .unwrap_or_else(|| format!("nostrblue-pickup:{}:{}", order.order_id, claim_code));
+
+    rsx! {
+        div { class: "rounded-2xl border border-emerald-500/35 bg-emerald-500/8 p-4 space-y-2.5 text-xs",
+            div { class: "flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 font-bold text-emerald-700 dark:text-emerald-300",
+                    ShieldIcon { class: "w-4 h-4 shrink-0" }
+                    span { "Event Pickup Claim Code" }
+                }
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition cursor-pointer",
+                    onclick: move |_| show_qr_modal.set(true),
+                    QrCodeIcon { class: "w-3.5 h-3.5" }
+                    "Show QR"
+                }
+            }
+            div { class: "flex items-center gap-2",
+                code { class: "flex-1 font-mono text-base font-bold tracking-widest text-foreground bg-background px-3 py-2 rounded-xl border border-border text-center",
+                    "{claim_code}"
+                }
+                CopyButton {
+                    value: claim_code.clone(),
+                    icon: true,
+                    label: String::new(),
+                    copied_label: String::new(),
+                    title: "Copy pickup claim code".to_string(),
+                    class: "p-2 hover:bg-accent rounded-xl transition shrink-0".to_string(),
+                }
+            }
+            p { class: "text-[11px] text-muted-foreground",
+                "Show this claim code or QR at the merchant's Event Market booth to verify pickup handoff."
+            }
+        }
+
+        if *show_qr_modal.read() {
+            Modal {
+                open: show_qr_modal,
+                on_close: move |_| show_qr_modal.set(false),
+                size: ModalSize::Sm,
+                div { class: "p-5 space-y-4 text-center",
+                    DialogTitle { "Event Pickup Verification QR" }
+                    DialogDescription { "Present this code to the merchant or organizer at pickup." }
+                    div { class: "flex justify-center",
+                        div { class: "bg-white p-4 rounded-2xl border border-border",
+                            QrCodeSvg {
+                                value: qr_payload,
+                                label: Some("Event Market Pickup Claim QR".to_string()),
+                                class: Some("w-48 h-48".to_string()),
+                            }
+                        }
+                    }
+                    code { class: "block font-mono text-lg font-bold tracking-widest text-foreground",
+                        "{claim_code}"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer",
+                        onclick: move |_| show_qr_modal.set(false),
+                        "Done"
                     }
                 }
-                {children}
+            }
+        }
+    }
+}
+
+/// Digital Goods Delivery Card (download URL, license key, SHA-256 verification hash).
+#[component]
+pub fn OrderDigitalDeliveryCard(order: ShopOrder) -> Element {
+    if order.download_url.is_none()
+        && order.license_key.is_none()
+        && order.digital_content_hash.is_none()
+    {
+        return rsx! {};
+    }
+
+    rsx! {
+        div { class: "rounded-2xl border border-primary/30 bg-primary/8 p-4 space-y-2.5 text-xs",
+            div { class: "flex items-center gap-2 font-bold text-primary",
+                DownloadIcon { class: "w-4 h-4 shrink-0" }
+                span { "Digital Delivery" }
+            }
+            if let Some(ref url) = order.download_url {
+                div { class: "flex items-center gap-2",
+                    a {
+                        href: "{url}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        class: "flex-1 truncate font-medium text-primary hover:underline bg-background px-3 py-2 rounded-xl border border-border",
+                        "{url}"
+                    }
+                    CopyButton {
+                        value: url.clone(),
+                        icon: true,
+                        label: String::new(),
+                        copied_label: String::new(),
+                        title: "Copy download link".to_string(),
+                        class: "p-2 hover:bg-accent rounded-xl transition shrink-0".to_string(),
+                    }
+                }
+            }
+            if let Some(ref key) = order.license_key {
+                div { class: "space-y-1",
+                    span { class: "text-[11px] font-semibold text-muted-foreground", "License Key" }
+                    div { class: "flex items-center gap-2",
+                        code { class: "flex-1 font-mono text-[11px] break-all bg-background px-3 py-2 rounded-xl border border-border",
+                            "{key}"
+                        }
+                        CopyButton {
+                            value: key.clone(),
+                            icon: true,
+                            label: String::new(),
+                            copied_label: String::new(),
+                            title: "Copy license key".to_string(),
+                            class: "p-2 hover:bg-accent rounded-xl transition shrink-0".to_string(),
+                        }
+                    }
+                }
+            }
+            if let Some(ref sha) = order.digital_content_hash {
+                div { class: "space-y-1",
+                    span { class: "text-[11px] font-semibold text-muted-foreground inline-flex items-center gap-1",
+                        CheckCircleIcon { class: "w-3 h-3 text-emerald-500" }
+                        "SHA-256 Verification Hash"
+                    }
+                    div { class: "flex items-center gap-2",
+                        code { class: "flex-1 font-mono text-[10px] break-all bg-background px-3 py-1.5 rounded-xl border border-border text-muted-foreground",
+                            "{sha}"
+                        }
+                        CopyButton {
+                            value: sha.clone(),
+                            icon: true,
+                            label: String::new(),
+                            copied_label: String::new(),
+                            title: "Copy SHA-256".to_string(),
+                            class: "p-2 hover:bg-accent rounded-xl transition shrink-0".to_string(),
+                        }
+                    }
+                }
             }
         }
     }
@@ -332,40 +617,11 @@ mod tests {
     fn order(id: &str, created_at: u64) -> ShopOrder {
         ShopOrder {
             order_id: id.to_string(),
-            buyer_pubkey: String::new(),
-            merchant_pubkey: String::new(),
-            items: Vec::new(),
-            amount_sats: 0,
-            currency: None,
-            amount_grains: None,
-            amount_bch_sats: None,
-            status: Default::default(),
-            shipping_status: None,
-            shipping_option: None,
-            shipping_address: None,
-            tracking_number: None,
-            carrier: None,
-            email: None,
-            phone: None,
             created_at,
-            updated_at: 0,
-            paid_at: None,
-            shipped_at: None,
-            delivered_at: None,
-            note: None,
-            download_url: None,
-            license_key: None,
-            payment_method: None,
-            payment_proof: None,
-            payment_request: None,
-            payment_options: Vec::new(),
-            event_market_coord: None,
-            event_occurrence_coord: None,
-            fulfillment_mode: None,
+            ..Default::default()
         }
     }
 
-    /// The list is newest first, whatever order they arrived in.
     #[test]
     fn orders_are_newest_first() {
         let sorted = newest_first(vec![order("a", 10), order("b", 30), order("c", 20)]);

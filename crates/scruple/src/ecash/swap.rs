@@ -1,0 +1,2189 @@
+//! SIP-0002 swaps: send, receive, reclaim, consolidation, retired-tree migration, and crash recovery (`P3-2`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+use scruple_cash_core::{
+    compute_commitment, compute_htlc_digest, compute_note_id, compute_nullifier, compute_spend_digest,
+    compute_swap_bind_digest,
+    derive_note_secret, sign_message, CompactNote, FederationInfo, Hash32, HtlcWitness, LockAuthorization, LockDescriptor,
+    LockWitness, MeltState, MerkleRootResponse, MintQuoteState,
+    NullifierState, P2pkLock, P2pkWitness,
+    SwapRequest, SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
+    TOKEN_VERSION_V1,
+};
+use zeroize::Zeroizing;
+
+use super::attest::verify_swap_response;
+use super::engine::*;
+use super::state::{
+    CompletedReceiveEntry, EcashNote, EcashNoteState, EcashTxKind, EcashTxRecord, IssuedMintQuoteRef, OutgoingTokenRecord, OutgoingTokenStatus, PendingMintQuoteRecord, PendingReceiveRecord,
+    PendingSendRecord, PersistedCompactNote,
+};
+use super::token::strip_token_uri_prefix;
+use crate::error::{ScrupleError, ScrupleResult};
+use crate::traits::{
+    ScrupleClock, ScrupleStorage, ScrupleTransport, StarkOutputWitnessDto, StarkProveRequest,
+    StarkProverBackend,
+};
+
+impl<T, S, P, C> ScrupleEcashEngine<T, S, P, C>
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    P: StarkProverBackend,
+    C: ScrupleClock,
+{
+
+    // -----------------------------------------------------------------------
+    // Sending Bearer & P2PK eCash (`POST /v1/swap` -> `scashA...`)
+    // -----------------------------------------------------------------------
+
+    /// Send an exact bearer `scashA...` token on `fed_id`.
+    pub async fn send_bearer(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        memo: &str,
+    ) -> ScrupleResult<SendResult> {
+        self.send_internal(fed_id, amount_grains, memo, None, None, EcashTxKind::SendBearer)
+            .await
+    }
+
+    /// Send an exact P2PK-locked `scashA...` token (for `kind:9322` Scruple Tips or
+    /// Marketplace merchant payments) with optional context-bound `secret_override`.
+    pub async fn send_p2pk(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        receiver_pk: [u8; PK_LEN],
+        locktime: u64,
+        secret_override: Option<Hash32>,
+        memo: &str,
+    ) -> ScrupleResult<SendResult> {
+        let refund_pk = if locktime > 0 {
+            self.user_lock_pk
+        } else {
+            [0u8; PK_LEN]
+        };
+        let lock = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk,
+            locktime,
+            refund_pk,
+        });
+        self.send_internal(
+            fed_id,
+            amount_grains,
+            memo,
+            Some(lock),
+            secret_override,
+            EcashTxKind::SendTip,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_internal(
+        &mut self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        memo: &str,
+        lock_descriptor: Option<LockDescriptor>,
+        secret_override: Option<Hash32>,
+        tx_kind: EcashTxKind,
+    ) -> ScrupleResult<SendResult> {
+        if amount_grains == 0 {
+            return Err(ScrupleError::InvalidArgument(
+                "send amount must be >= 1 grain".into(),
+            ));
+        }
+        let _ = self.sync_note_states(fed_id).await;
+        let (info, root_resp) = self.sync_federation(fed_id).await?;
+        let swap_fee = info.fees.swap_fee_grains;
+        if swap_fee > MAX_REASONABLE_SWAP_FEE_GRAINS {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "swap_fee_grains {swap_fee} exceeds safety cap {MAX_REASONABLE_SWAP_FEE_GRAINS}"
+            )));
+        }
+        if amount_grains <= swap_fee {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "amount {amount_grains} grains must exceed swap fee ({swap_fee} grains)"
+            )));
+        }
+        let needed = amount_grains
+            .checked_add(swap_fee)
+            .ok_or_else(|| ScrupleError::InvalidArgument("send amount overflow".into()))?;
+
+        // Transparently auto-consolidate if the federation has enough total balance
+        // across >4 notes or multiple trees so fragmented wallets never fail with InsufficientFunds.
+        let selected = match self.select_unspent_notes(fed_id, needed) {
+            Ok(sel) => sel,
+            Err(ScrupleError::InsufficientFunds { available, .. }) if available >= needed => {
+                let _ = self.consolidate_notes_until(fed_id, needed).await?;
+                self.select_unspent_notes(fed_id, needed)?
+            }
+            Err(e) => return Err(e),
+        };
+        let in_tree_id = selected[0].tree_id;
+        let out_tree_id = info.trees.active_tree_id;
+        let total_in: u64 = selected.iter().map(|n| n.amount).sum();
+        let change_grains = total_in - needed;
+
+        let mut input_nullifiers = Vec::with_capacity(selected.len());
+        let mut input_note_ids = Vec::with_capacity(selected.len());
+        for n in &selected {
+            input_nullifiers.push(n.nullifier()?);
+            input_note_ids.push(n.id.clone());
+        }
+
+        // Put sender HD change FIRST (index 0) so `recovery_hints[0]` aligns with `leaf_indices[0]`.
+        let mut out_commitments = Vec::new();
+        let mut recovery_hints = Vec::new();
+        let mut change_counter = None;
+        if change_grains > 0 {
+            let cc = self.state.counters.allocate_next(fed_id, out_tree_id)?;
+            let derived = self.derive_hd_output(fed_id, out_tree_id, cc, change_grains)?;
+            out_commitments.push(derived.commitment);
+            recovery_hints.push(derived.recovery_hint);
+            change_counter = Some(cc);
+        }
+
+        let mut recip_secret = Zeroizing::new([0u8; 32]);
+        match secret_override {
+            Some(s) => recip_secret.copy_from_slice(&s),
+            None => OsRng.fill_bytes(recip_secret.as_mut()),
+        }
+        let recip_note_id = compute_note_id(&recip_secret);
+        let recip_lock_hash = lock_descriptor
+            .as_ref()
+            .map(LockDescriptor::lock_hash)
+            .unwrap_or(BEARER_LOCK_HASH);
+        let recip_cm = compute_commitment(
+            fed_id,
+            out_tree_id,
+            amount_grains,
+            &recip_lock_hash,
+            &recip_note_id,
+        )?;
+        out_commitments.push(recip_cm);
+
+        let request_id = random_request_id("swap_send");
+        let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
+        let gateway_url = self
+            .federation_rec(fed_id)?
+            .guardian_urls
+            .first()
+            .cloned()
+            .unwrap_or_default();
+
+        // Write-ahead persist BEFORE STARK proving or calling `POST /v1/swap`.
+        let pending = PendingSendRecord {
+            request_id: request_id.clone(),
+            fed_id: *fed_id,
+            suite_id: info.suite_id,
+            gateway_url,
+            in_tree_id,
+            out_tree_id,
+            input_note_ids: input_note_ids.clone(),
+            input_nullifiers,
+            change_counter,
+            change_amount: change_grains,
+            recipient_secret: *recip_secret,
+            recipient_amount: amount_grains,
+            recipient_lock_desc: lock_descriptor.map(|d| d.to_bytes()),
+            out_commitments,
+            bind_digest,
+            recovery_hints,
+            fee_grains: swap_fee,
+            memo: memo.to_string(),
+            is_migration: false,
+            is_consolidation: false,
+            tx_kind,
+        };
+        self.set_notes_state(
+            &input_note_ids,
+            EcashNoteState::PendingSend {
+                request_id: request_id.clone(),
+            },
+        );
+        self.state.pending_sends.insert(request_id.clone(), pending);
+        self.save().await?;
+
+        self.resume_pending_send_inner(&request_id, Some((info, root_resp)), None)
+            .await
+    }
+
+    pub async fn resume_pending_send(&mut self, request_id: &str) -> ScrupleResult<SendResult> {
+        self.resume_pending_send_inner(request_id, None, None).await
+    }
+
+    pub(crate) async fn resume_pending_send_inner(
+        &mut self,
+        request_id: &str,
+        pre_synced: Option<(FederationInfo, MerkleRootResponse)>,
+        tx_kind_override: Option<EcashTxKind>,
+    ) -> ScrupleResult<SendResult> {
+        let mut rec = self
+            .state
+            .pending_sends
+            .get(request_id)
+            .cloned()
+            .ok_or_else(|| ScrupleError::InvalidArgument(format!("unknown pending send {request_id}")))?;
+        let fed_id = rec.fed_id;
+        let (info, synced_root) = match pre_synced {
+            Some(pair) => pair,
+            None => self.sync_federation(&fed_id).await?,
+        };
+
+        let effective_tx_kind = if rec.is_migration {
+            EcashTxKind::TreeMigration
+        } else if rec.is_consolidation {
+            EcashTxKind::Consolidation
+        } else {
+            tx_kind_override.unwrap_or(rec.tx_kind)
+        };
+        let is_internal_self_swap = rec.is_migration || rec.is_consolidation || rec.recipient_amount == 0;
+
+        // Tree-rotation WAL recovery: if the active tree rotated before this send was committed,
+        // confirm all inputs are still UNSPENT via quorum checkstate and re-allocate outputs onto
+        // the new `active_tree_id` so retries don't permanently fail with HTTP 400.
+        if rec.out_tree_id != info.trees.active_tree_id
+            && !rec.input_nullifiers.is_empty()
+            && let Ok(states) = self
+                .checkstate_quorum_agreed(&fed_id, rec.in_tree_id, &rec.input_nullifiers, None)
+                .await
+            && states
+                .iter()
+                .all(|st| matches!(st, Some(NullifierState::Unspent)))
+        {
+            let new_out_tid = info.trees.active_tree_id;
+            let mut new_commitments = Vec::new();
+            let mut new_hints = Vec::new();
+            let mut new_change_counter = None;
+            if rec.change_amount > 0 {
+                let cc = self.state.counters.allocate_next(&fed_id, new_out_tid)?;
+                let derived = self.derive_hd_output(&fed_id, new_out_tid, cc, rec.change_amount)?;
+                new_commitments.push(derived.commitment);
+                new_hints.push(derived.recovery_hint);
+                new_change_counter = Some(cc);
+            }
+            if !is_internal_self_swap {
+                let recip_lock_hash = match &rec.recipient_lock_desc {
+                    Some(bytes) => LockDescriptor::from_bytes(bytes)?.lock_hash(),
+                    None => BEARER_LOCK_HASH,
+                };
+                let recip_cm = compute_commitment(
+                    &fed_id,
+                    new_out_tid,
+                    rec.recipient_amount,
+                    &recip_lock_hash,
+                    &compute_note_id(&rec.recipient_secret),
+                )?;
+                new_commitments.push(recip_cm);
+            }
+            let new_bind = compute_swap_bind_digest(&rec.request_id, &new_hints);
+            rec.out_tree_id = new_out_tid;
+            rec.change_counter = new_change_counter;
+            rec.out_commitments = new_commitments;
+            rec.recovery_hints = new_hints;
+            rec.bind_digest = new_bind;
+            self.state
+                .pending_sends
+                .insert(request_id.to_string(), rec.clone());
+            self.save().await?;
+        }
+
+        let selected = self.load_notes_by_ids(&rec.input_note_ids)?;
+        let (input_dtos, nullifiers, in_lock_hashes, anchor_root) = self
+            .prepare_input_witness_dtos(&fed_id, rec.in_tree_id, &selected, Some(&synced_root))
+            .await?;
+
+        let mut output_dtos = Vec::with_capacity(rec.out_commitments.len());
+        let mut change_secret_opt = None;
+        if let Some(cc) = rec.change_counter {
+            let change_secret = derive_note_secret(&self.master_seed, &fed_id, rec.out_tree_id, cc);
+            output_dtos.push(StarkOutputWitnessDto {
+                out_note_id_hex: hex::encode(compute_note_id(&change_secret)),
+                out_amount: rec.change_amount,
+                out_lock_hash_hex: hex::encode(BEARER_LOCK_HASH),
+            });
+            change_secret_opt = Some(*change_secret);
+        }
+
+        let recip_lock_hash = match &rec.recipient_lock_desc {
+            Some(bytes) => LockDescriptor::from_bytes(bytes)?.lock_hash(),
+            None => BEARER_LOCK_HASH,
+        };
+        let recip_note_id = compute_note_id(&rec.recipient_secret);
+        let recip_output_pos = output_dtos.len();
+        if !is_internal_self_swap {
+            output_dtos.push(StarkOutputWitnessDto {
+                out_note_id_hex: hex::encode(recip_note_id),
+                out_amount: rec.recipient_amount,
+                out_lock_hash_hex: hex::encode(recip_lock_hash),
+            });
+        }
+
+        let prove_req = StarkProveRequest {
+            federation_id_hex: hex::encode(fed_id),
+            in_tree_id: rec.in_tree_id,
+            out_tree_id: rec.out_tree_id,
+            anchor_root_hex: hex::encode(anchor_root),
+            nullifiers_hex: nullifiers.iter().map(hex::encode).collect(),
+            out_commitments_hex: rec.out_commitments.iter().map(hex::encode).collect(),
+            in_lock_hashes_hex: in_lock_hashes.iter().map(hex::encode).collect(),
+            melt_amount: 0,
+            fee: rec.fee_grains,
+            bind_digest_hex: hex::encode(rec.bind_digest),
+            inputs: input_dtos,
+            outputs: output_dtos,
+        };
+        let stark_proof_b64 = self.prover.prove_swap_melt(&prove_req).await?;
+
+        let swap_req = SwapRequest {
+            request_id: rec.request_id.clone(),
+            in_tree_id: rec.in_tree_id,
+            out_tree_id: rec.out_tree_id,
+            anchor_root,
+            nullifiers,
+            out_commitments: rec.out_commitments.clone(),
+            in_lock_hashes,
+            fee: rec.fee_grains,
+            bind_digest: rec.bind_digest,
+            stark_proof_b64,
+            lock_witnesses: Vec::new(),
+            recovery_hints: rec.recovery_hints.clone(),
+        };
+
+        let fed_rec = self.federation_rec(&fed_id)?.clone();
+        let swap_resp: SwapResponse = match self
+            .post_json_failover(
+                &fed_rec.guardian_urls,
+                fed_rec.cors_proxy_url.as_deref(),
+                "/v1/swap",
+                &swap_req,
+                false,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let is_ambiguous_err = matches!(
+                    err,
+                    ScrupleError::Transport(_) | ScrupleError::CorsBlocked { .. }
+                ) || matches!(
+                    err,
+                    ScrupleError::Api { status, .. } if status >= 500 || status == 408 || status == 429
+                );
+                if is_ambiguous_err {
+                    return Err(ScrupleError::OutcomeAmbiguous {
+                        detail: format!(
+                            "Swap submission outcome unknown for {} ({err}); WAL lock preserved for automatic recovery",
+                            rec.request_id
+                        ),
+                        recovery_ref: Some(rec.request_id.clone()),
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let swap_known_root = verify_swap_response(
+            &info,
+            &swap_resp,
+            rec.out_commitments.len(),
+            &rec.request_id,
+            rec.out_tree_id,
+            Some(fed_rec.last_attested_epoch_id),
+            Some(fed_rec.last_attested_epoch_timestamp),
+        )
+        .map_err(|err| ScrupleError::OutcomeAmbiguous {
+            detail: format!(
+                "Swap response verification failed after submit for {} ({err}); WAL lock preserved for recovery",
+                rec.request_id
+            ),
+            recovery_ref: Some(rec.request_id.clone()),
+        })?;
+
+        self.record_attested_epoch(&fed_id, swap_known_root.epoch_id, swap_known_root.epoch_timestamp);
+
+        let recip_leaf_opt = if !is_internal_self_swap {
+            let recip_leaf = *swap_resp
+                .leaf_indices
+                .get(recip_output_pos)
+                .ok_or_else(|| ScrupleError::OutcomeAmbiguous {
+                    detail: format!(
+                        "Swap response missing recipient leaf_index for {}",
+                        rec.request_id
+                    ),
+                    recovery_ref: Some(rec.request_id.clone()),
+                })?;
+            let recip_cm = compute_commitment(
+                &fed_id,
+                rec.out_tree_id,
+                rec.recipient_amount,
+                &recip_lock_hash,
+                &recip_note_id,
+            )?;
+            let _ = self
+                .fetch_verified_subtree_path(
+                    &fed_id,
+                    rec.out_tree_id,
+                    recip_leaf,
+                    &recip_cm,
+                    Some(&swap_known_root),
+                )
+                .await
+                .map_err(|err| ScrupleError::OutcomeAmbiguous {
+                    detail: format!(
+                        "Swap committed on mint for {} but recipient subtree fetch failed ({err}); automatic recovery will finalize",
+                        rec.request_id
+                    ),
+                    recovery_ref: Some(rec.request_id.clone()),
+                })?;
+            Some(recip_leaf)
+        } else {
+            None
+        };
+
+        let verified_change = if let (Some(cc), Some(change_secret)) = (rec.change_counter, change_secret_opt) {
+            let change_leaf = *swap_resp
+                .leaf_indices
+                .first()
+                .ok_or_else(|| ScrupleError::InvalidResponse("missing change leaf_index".into()))?;
+            let change_cm = compute_commitment(
+                &fed_id,
+                rec.out_tree_id,
+                rec.change_amount,
+                &BEARER_LOCK_HASH,
+                &compute_note_id(&change_secret),
+            )?;
+            let (change_path, change_root) = self
+                .fetch_verified_subtree_path(
+                    &fed_id,
+                    rec.out_tree_id,
+                    change_leaf,
+                    &change_cm,
+                    Some(&swap_known_root),
+                )
+                .await?;
+            Some((cc, change_secret, change_leaf, change_path, change_root))
+        } else {
+            None
+        };
+
+        self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
+        if let Some((cc, change_secret, change_leaf, change_path, change_root)) = verified_change {
+            let _ = self.insert_unspent_note_if_absent(
+                fed_id,
+                rec.out_tree_id,
+                change_leaf,
+                rec.change_amount,
+                BEARER_LOCK_HASH,
+                change_secret,
+                Some(cc),
+                change_path,
+                change_root,
+            );
+        }
+
+        self.state.pending_sends.remove(request_id);
+        let logged_amount = if is_internal_self_swap {
+            rec.change_amount
+        } else {
+            rec.recipient_amount
+        };
+        let now_secs = self.clock.now_secs();
+        let token = if let Some(recip_leaf) = recip_leaf_opt {
+            let encoded = TokenV1 {
+                version: TOKEN_VERSION_V1,
+                suite_id: rec.suite_id,
+                fed_id,
+                gateway_url: rec.gateway_url,
+                memo: rec.memo.clone(),
+                notes: vec![CompactNote {
+                    tree_id: rec.out_tree_id,
+                    leaf_index: recip_leaf,
+                    amount: rec.recipient_amount,
+                    secret: rec.recipient_secret,
+                    lock_desc: rec.recipient_lock_desc.clone(),
+                }],
+            }
+            .encode_string()?;
+
+            // Track outgoing bearer tokens so the user can check claim status,
+            // re-copy QR, or 1-click Cancel & Reclaim back to Spending balance.
+            if rec.recipient_lock_desc.is_none() && effective_tx_kind == EcashTxKind::SendBearer {
+                let recip_cm = compute_commitment(
+                    &fed_id,
+                    rec.out_tree_id,
+                    rec.recipient_amount,
+                    &BEARER_LOCK_HASH,
+                    &recip_note_id,
+                )?;
+                let recip_nf =
+                    compute_nullifier(&fed_id, rec.out_tree_id, &recip_cm, &rec.recipient_secret);
+                let out_id = self.state.allocate_local_id("out");
+                self.state.outgoing_tokens.insert(
+                    0,
+                    OutgoingTokenRecord {
+                        id: out_id,
+                        fed_id,
+                        amount_grains: rec.recipient_amount,
+                        fee_grains: rec.fee_grains,
+                        memo: rec.memo.clone(),
+                        token: encoded.clone(),
+                        tree_id: rec.out_tree_id,
+                        leaf_indices: vec![recip_leaf],
+                        nullifiers_hex: vec![hex::encode(recip_nf)],
+                        created_at: now_secs,
+                        status: OutgoingTokenStatus::Unclaimed,
+                    },
+                );
+                self.state.prune_outgoing_tokens();
+            }
+            encoded
+        } else {
+            String::new()
+        };
+
+        self.state.push_tx_history_dedup(EcashTxRecord {
+            id: format!("send:{}", rec.request_id),
+            kind: effective_tx_kind,
+            fed_id_hex: hex::encode(fed_id),
+            amount_grains: logged_amount,
+            fee_grains: rec.fee_grains,
+            timestamp: now_secs,
+            memo: rec.memo,
+            reference: Some(rec.request_id.clone()),
+            counterparty_pubkey: None,
+        });
+        self.save().await?;
+
+        Ok(SendResult {
+            token,
+            amount_grains: logged_amount,
+            fee_grains: rec.fee_grains,
+            change_grains: rec.change_amount,
+            fed_id_hex: hex::encode(fed_id),
+            swap: swap_resp,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Receiving (Mandatory Swap-on-Receipt for Bearer & P2PK `scashA...`)
+    // -----------------------------------------------------------------------
+
+    /// Claim a bearer or P2PK-locked `scashA...` token via mandatory swap-on-receipt
+    /// into a fresh seed-derived HD note with encrypted recovery hint.
+    ///
+    /// Rejects already-claimed tokens by default so payment-settlement callers cannot
+    /// accidentally accept a replayed token; use [`Self::receive_token_with_outcome`] when
+    /// callers want typed `ReceiveOutcome { note, already_claimed_previously }` distinction.
+    pub async fn receive_token(&mut self, raw_token: &str) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        self.receive_token_with_tip_context(raw_token, None).await
+    }
+
+    /// Claim a single `scashA...` token with optional Nostr tip metadata so only ONE
+    /// authoritative Activity row (net amount + actual swap fee + sender + comment) is written (`P1-7`).
+    pub async fn receive_token_with_tip_context(
+        &mut self,
+        raw_token: &str,
+        tip_ctx: Option<TipActivityContext>,
+    ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        let (outcome, swap_opt) = self
+            .receive_token_with_outcome_and_tip(raw_token, true, tip_ctx)
+            .await?;
+        if outcome.already_claimed_previously {
+            return Err(ScrupleError::InvalidArgument(
+                "token has already been claimed by this wallet".into(),
+            ));
+        }
+        let swap = swap_opt.ok_or_else(|| {
+            ScrupleError::InvalidResponse("swap response unavailable (recovered via restore)".into())
+        })?;
+        Ok((outcome.note, swap))
+    }
+
+    /// Claim a `scashA...` token returning typed [`ReceiveOutcome`] (distinguishing fresh swaps
+    /// from idempotent replays) and explicit `bypass_soft_cap` control for bearer/settlement swaps.
+    pub async fn receive_token_with_outcome(
+        &mut self,
+        raw_token: &str,
+        bypass_soft_cap: bool,
+    ) -> ScrupleResult<(ReceiveOutcome, Option<SwapResponse>)> {
+        self.receive_token_with_outcome_and_tip(raw_token, bypass_soft_cap, None)
+            .await
+    }
+
+    pub(crate) async fn receive_token_with_outcome_and_tip(
+        &mut self,
+        raw_token: &str,
+        bypass_soft_cap: bool,
+        tip_ctx: Option<TipActivityContext>,
+    ) -> ScrupleResult<(ReceiveOutcome, Option<SwapResponse>)> {
+        let stripped = strip_token_uri_prefix(raw_token);
+        if let Ok(tok) = TokenV1::decode_string(stripped) {
+            let distinct_trees: BTreeSet<u32> = tok.notes.iter().map(|n| n.tree_id).collect();
+            if tok.notes.len() > MAX_SWAP_INPUTS || distinct_trees.len() > 1 {
+                // Multi-note (>4) or multi-tree token (`P1-5`): partition by `tree_id` and claim
+                // sequentially in `<= MAX_SWAP_INPUTS` chunks instead of failing outright.
+                let mut by_tree: BTreeMap<u32, Vec<CompactNote>> = BTreeMap::new();
+                for n in tok.notes {
+                    by_tree.entry(n.tree_id).or_default().push(n);
+                }
+                let mut last_outcome: Option<ReceiveOutcome> = None;
+                let mut last_swap: Option<SwapResponse> = None;
+                let mut total_claimed = 0u64;
+                let mut any_fresh = false;
+                let mut chunk_idx = 0usize;
+                for (_tid, tree_notes) in by_tree {
+                    for chunk in tree_notes.chunks(MAX_SWAP_INPUTS) {
+                        let sub_tok = TokenV1 {
+                            version: tok.version,
+                            suite_id: tok.suite_id,
+                            fed_id: tok.fed_id,
+                            gateway_url: tok.gateway_url.clone(),
+                            memo: tok.memo.clone(),
+                            notes: chunk.to_vec(),
+                        }
+                        .encode_string()?;
+                        let ctx_slice = (chunk_idx == 0)
+                            .then_some(tip_ctx.as_ref())
+                            .flatten()
+                            .map(std::slice::from_ref);
+                        let (outcome, swap_opt) = self
+                            .receive_tokens_internal(
+                                &[sub_tok.as_str()],
+                                ReceiveLockMode::Plain,
+                                EcashTxKind::Receive,
+                                bypass_soft_cap,
+                                ctx_slice,
+                            )
+                            .await?;
+                        total_claimed = total_claimed.saturating_add(outcome.note.amount);
+                        if !outcome.already_claimed_previously {
+                            any_fresh = true;
+                        }
+                        last_outcome = Some(outcome);
+                        if swap_opt.is_some() {
+                            last_swap = swap_opt;
+                        }
+                        chunk_idx += 1;
+                    }
+                }
+                if let Some(mut outcome) = last_outcome {
+                    outcome.note.amount = total_claimed;
+                    outcome.already_claimed_previously = !any_fresh;
+                    return Ok((outcome, last_swap));
+                }
+            }
+        }
+        let ctx_slice = tip_ctx.as_ref().map(std::slice::from_ref);
+        self.receive_tokens_internal(
+            &[raw_token],
+            ReceiveLockMode::Plain,
+            EcashTxKind::Receive,
+            bypass_soft_cap,
+            ctx_slice,
+        )
+        .await
+    }
+
+    /// Batch-claim multiple `scashA...` tokens belonging to the same federation and tree
+    /// (up to `MAX_SWAP_INPUTS = 4` total notes) in a single STARK swap proof.
+    pub async fn receive_tokens_batch(
+        &mut self,
+        raw_tokens: &[String],
+    ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        self.receive_tokens_batch_with_tip_contexts(raw_tokens, None)
+            .await
+    }
+
+    /// Batch-claim multiple `kind:9322` tip tokens in one STARK swap while writing one
+    /// clean Activity row per tip (`P1-7`).
+    pub async fn receive_tokens_batch_with_tip_contexts(
+        &mut self,
+        raw_tokens: &[String],
+        tip_contexts: Option<&[TipActivityContext]>,
+    ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        let refs: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+        let (outcome, swap_opt) = self
+            .receive_tokens_internal(
+                &refs,
+                ReceiveLockMode::Plain,
+                EcashTxKind::Receive,
+                true,
+                tip_contexts,
+            )
+            .await?;
+        if outcome.already_claimed_previously {
+            return Err(ScrupleError::InvalidArgument(
+                "token has already been claimed by this wallet".into(),
+            ));
+        }
+        let swap = swap_opt.ok_or_else(|| {
+            ScrupleError::InvalidResponse("swap response unavailable (recovered via restore)".into())
+        })?;
+        Ok((outcome.note, swap))
+    }
+
+    /// 1-click cancel & reclaim an unclaimed locally created outgoing bearer token
+    /// back into the wallet's Spending balance.
+    pub async fn reclaim_outgoing(
+        &mut self,
+        outgoing_id: &str,
+    ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        let rec = self
+            .state
+            .outgoing_tokens
+            .iter()
+            .find(|t| t.id == outgoing_id)
+            .cloned()
+            .ok_or_else(|| {
+                ScrupleError::InvalidArgument(format!("unknown outgoing token {outgoing_id}"))
+            })?;
+        if rec.status != OutgoingTokenStatus::Unclaimed {
+            return Err(ScrupleError::InvalidArgument(
+                "outgoing token is already claimed or reclaimed".into(),
+            ));
+        }
+        match self
+            .receive_tokens_internal(
+                &[rec.token.as_str()],
+                ReceiveLockMode::Plain,
+                EcashTxKind::Reclaim,
+                true,
+                None,
+            )
+            .await
+        {
+            Ok((outcome, swap_opt)) => {
+                if let Some(entry) = self
+                    .state
+                    .outgoing_tokens
+                    .iter_mut()
+                    .find(|t| t.id == outgoing_id)
+                {
+                    entry.status = OutgoingTokenStatus::Reclaimed;
+                }
+                self.state.prune_outgoing_tokens();
+                self.save().await?;
+                let swap = swap_opt.unwrap_or_else(|| SwapResponse {
+                    request_id: String::new(),
+                    out_tree_id: outcome.note.tree_id,
+                    leaf_indices: vec![outcome.note.leaf_index],
+                    new_root: outcome.note.cached_anchor_root.unwrap_or([0u8; 32]),
+                    epoch_id: 0,
+                    epoch_timestamp: 0,
+                    guardian_sigs: Vec::new(),
+                });
+                Ok((outcome.note, swap))
+            }
+            Err(err) => {
+                if matches!(
+                    &err,
+                    ScrupleError::Api { status: 409, .. } | ScrupleError::Api { code: 4002, .. }
+                ) {
+                    if let Some(entry) = self
+                        .state
+                        .outgoing_tokens
+                        .iter_mut()
+                        .find(|t| t.id == outgoing_id)
+                    {
+                        entry.status = OutgoingTokenStatus::Claimed;
+                    }
+                    self.state.prune_outgoing_tokens();
+                    let _ = self.save().await;
+                    return Err(ScrupleError::InvalidArgument(
+                        "this token was already claimed by its recipient".into(),
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Reclaim an expired P2PK-locked token (e.g., an unclaimed or failed tip) using
+    /// `P2pkWitness::Refund` once attested federation `epoch_timestamp >= locktime`.
+    pub async fn reclaim_expired_p2pk(
+        &mut self,
+        raw_token: &str,
+    ) -> ScrupleResult<(EcashNote, SwapResponse)> {
+        let (outcome, swap_opt) = self
+            .receive_tokens_internal(
+                &[raw_token],
+                ReceiveLockMode::P2pkRefund,
+                EcashTxKind::Reclaim,
+                true,
+                None,
+            )
+            .await?;
+        let swap = swap_opt.unwrap_or_else(|| SwapResponse {
+            request_id: String::new(),
+            out_tree_id: outcome.note.tree_id,
+            leaf_indices: vec![outcome.note.leaf_index],
+            new_root: outcome.note.cached_anchor_root.unwrap_or([0u8; 32]),
+            epoch_id: 0,
+            epoch_timestamp: 0,
+            guardian_sigs: Vec::new(),
+        });
+        Ok((outcome.note, swap))
+    }
+
+    pub(crate) async fn receive_tokens_internal(
+        &mut self,
+        raw_tokens: &[&str],
+        lock_mode: ReceiveLockMode,
+        activity_kind: EcashTxKind,
+        bypass_soft_cap: bool,
+        tip_contexts: Option<&[TipActivityContext]>,
+    ) -> ScrupleResult<(ReceiveOutcome, Option<SwapResponse>)> {
+        if raw_tokens.is_empty() {
+            return Err(ScrupleError::InvalidArgument(
+                "at least one token is required".into(),
+            ));
+        }
+
+        let mut decoded_tokens = Vec::with_capacity(raw_tokens.len());
+        let mut stripped_tokens = Vec::with_capacity(raw_tokens.len());
+        for raw in raw_tokens {
+            let stripped = strip_token_uri_prefix(raw);
+            let tok = TokenV1::decode_string(stripped)?;
+            if tok.suite_id != SUITE_PQ_STARK_BLAKE3 {
+                return Err(ScrupleError::InvalidArgument(format!(
+                    "unsupported token suite_id 0x{:02x}",
+                    tok.suite_id
+                )));
+            }
+            if tok.notes.is_empty() {
+                return Err(ScrupleError::InvalidArgument("token contains no notes".into()));
+            }
+            stripped_tokens.push(stripped);
+            decoded_tokens.push(tok);
+        }
+
+        let fed_id = decoded_tokens[0].fed_id;
+        let fed_key = hex::encode(fed_id);
+        if !self.state.federations.contains_key(&fed_key) {
+            return Err(ScrupleError::UnknownFederation(fed_key));
+        }
+        if decoded_tokens.iter().any(|t| t.fed_id != fed_id) {
+            return Err(ScrupleError::InvalidArgument(
+                "all batched tokens must belong to the same federation".into(),
+            ));
+        }
+
+        let in_tree_id = decoded_tokens[0].notes[0].tree_id;
+        let all_notes: Vec<CompactNote> = decoded_tokens
+            .iter()
+            .flat_map(|t| t.notes.iter().cloned())
+            .collect();
+        if all_notes.is_empty() || all_notes.len() > MAX_SWAP_INPUTS {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "token note count {} outside 1..={MAX_SWAP_INPUTS}",
+                all_notes.len()
+            )));
+        }
+        if all_notes.iter().any(|n| n.tree_id != in_tree_id) {
+            return Err(ScrupleError::InvalidArgument(
+                "all notes in a swap must belong to one tree_id".into(),
+            ));
+        }
+
+        // C8 Gate 1 (Preimage-Reveal Safety): HTLC claim MUST contain exactly 1 note in 1 token
+        // so an attacker cannot bundle an underpaid HTLC with decoy notes to leak the preimage!
+        if matches!(lock_mode, ReceiveLockMode::HtlcClaim(_))
+            && (decoded_tokens.len() != 1 || all_notes.len() != 1)
+        {
+            return Err(ScrupleError::Htlc(format!(
+                "refusing to reveal HTLC preimage: HTLC claim requires exactly 1 note, got {}",
+                all_notes.len()
+            )));
+        }
+
+        // Track parsed input locks so refund/claim locktimes are strictly verified against
+        // ML-DSA-65 attested `synced_root.epoch_timestamp` after sync!
+        enum LockSpendKind {
+            P2pkReceiver,
+            P2pkRefund { locktime: u64 },
+            HtlcClaim { preimage: Hash32, locktime: u64 },
+            HtlcRefund { locktime: u64 },
+        }
+        struct ParsedLockInput {
+            input_index: usize,
+            descriptor: LockDescriptor,
+            sk: Zeroizing<Vec<u8>>,
+            kind: LockSpendKind,
+        }
+        let mut parsed_locks: Vec<ParsedLockInput> = Vec::new();
+        let mut note_lock_hashes = Vec::with_capacity(all_notes.len());
+        let mut pre_nullifiers = Vec::with_capacity(all_notes.len());
+        let mut seen_nfs = BTreeSet::new();
+        let mut total_in = 0u64;
+
+        for (idx, cn) in all_notes.iter().enumerate() {
+            let lock_hash = match &cn.lock_desc {
+                Some(raw) => {
+                    let desc = LockDescriptor::from_bytes(raw)?;
+                    match (&desc, lock_mode) {
+                        (LockDescriptor::P2pk(p), ReceiveLockMode::Plain) => {
+                            let sk = self.find_user_lock_sk(&p.receiver_pk).ok_or_else(|| {
+                                ScrupleError::Crypto(
+                                    "P2PK token receiver_pk does not match this wallet's lock key"
+                                        .into(),
+                                )
+                            })?;
+                            parsed_locks.push(ParsedLockInput {
+                                input_index: idx,
+                                descriptor: desc.clone(),
+                                sk,
+                                kind: LockSpendKind::P2pkReceiver,
+                            });
+                        }
+                        (LockDescriptor::P2pk(p), ReceiveLockMode::P2pkRefund) => {
+                            if let Some(sk) = self.find_user_lock_sk(&p.receiver_pk) {
+                                parsed_locks.push(ParsedLockInput {
+                                    input_index: idx,
+                                    descriptor: desc.clone(),
+                                    sk,
+                                    kind: LockSpendKind::P2pkReceiver,
+                                });
+                            } else if let Some(sk) = self.find_user_lock_sk(&p.refund_pk) {
+                                if p.locktime == 0 {
+                                    return Err(ScrupleError::InvalidArgument(
+                                        "P2PK token has no refund locktime (locktime == 0)".into(),
+                                    ));
+                                }
+                                parsed_locks.push(ParsedLockInput {
+                                    input_index: idx,
+                                    descriptor: desc.clone(),
+                                    sk,
+                                    kind: LockSpendKind::P2pkRefund {
+                                        locktime: p.locktime,
+                                    },
+                                });
+                            } else {
+                                return Err(ScrupleError::Crypto(
+                                    "P2PK token does not match this wallet's lock or refund keys"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        (LockDescriptor::Htlc(h), ReceiveLockMode::HtlcClaim(preimage)) => {
+                            // C8 Gate 2: preimage digest match + stored HtlcSecretRecord amount & fed_id match!
+                            if compute_htlc_digest(&preimage) != h.htlc_digest {
+                                return Err(ScrupleError::Htlc(
+                                    "refusing to reveal HTLC preimage: supplied preimage does not match HTLC digest"
+                                        .into(),
+                                ));
+                            }
+                            let digest_hex = hex::encode(h.htlc_digest);
+                            if let Some(secret_rec) = self.state.htlc_secrets.get(&digest_hex) {
+                                if cn.amount < secret_rec.amount_grains {
+                                    return Err(ScrupleError::Htlc(format!(
+                                        "refusing to reveal HTLC preimage: note amount {} < expected invoice amount {}",
+                                        cn.amount, secret_rec.amount_grains
+                                    )));
+                                }
+                                if let Some(ref exp_fed) = secret_rec.fed_id_hex
+                                    && !exp_fed.eq_ignore_ascii_case(&fed_key)
+                                {
+                                    return Err(ScrupleError::Htlc(format!(
+                                        "refusing to reveal HTLC preimage: token federation {fed_key} does not match invoice federation {exp_fed}"
+                                    )));
+                                }
+                            }
+                            // C8 Gate 3: receiver_pk MUST match one of this wallet's owned SQIsign lock keys!
+                            let sk = self.find_user_lock_sk(&h.receiver_pk).ok_or_else(|| {
+                                ScrupleError::Htlc(
+                                    "refusing to reveal HTLC preimage: HTLC receiver_pk does not match this wallet's SQIsign key"
+                                        .into(),
+                                )
+                            })?;
+                            parsed_locks.push(ParsedLockInput {
+                                input_index: idx,
+                                descriptor: desc.clone(),
+                                sk,
+                                kind: LockSpendKind::HtlcClaim {
+                                    preimage,
+                                    locktime: h.locktime,
+                                },
+                            });
+                        }
+                        (LockDescriptor::Htlc(h), ReceiveLockMode::HtlcRefund) => {
+                            let sk = self.find_user_lock_sk(&h.refund_pk).ok_or_else(|| {
+                                ScrupleError::Htlc(
+                                    "HTLC refund_pk does not match this wallet's SQIsign key"
+                                        .into(),
+                                )
+                            })?;
+                            if h.locktime == 0 {
+                                return Err(ScrupleError::Htlc(
+                                    "HTLC note has no refund locktime (locktime == 0)".into(),
+                                ));
+                            }
+                            parsed_locks.push(ParsedLockInput {
+                                input_index: idx,
+                                descriptor: desc.clone(),
+                                sk,
+                                kind: LockSpendKind::HtlcRefund {
+                                    locktime: h.locktime,
+                                },
+                            });
+                        }
+                        (LockDescriptor::Htlc(_), _) => {
+                            return Err(ScrupleError::Htlc(
+                                "HTLC-locked eCash cannot be claimed via plain receive(); use htlc_claim() or htlc_refund()"
+                                    .into(),
+                            ));
+                        }
+                        (LockDescriptor::P2pk(_), ReceiveLockMode::HtlcClaim(_)) => {
+                            return Err(ScrupleError::Htlc(
+                                "htlc_claim requires an HTLC-locked note".into(),
+                            ));
+                        }
+                        (LockDescriptor::P2pk(_), ReceiveLockMode::HtlcRefund) => {
+                            return Err(ScrupleError::Htlc(
+                                "htlc_refund requires an HTLC-locked note".into(),
+                            ));
+                        }
+                    }
+                    desc.lock_hash()
+                }
+                None => {
+                    if matches!(
+                        lock_mode,
+                        ReceiveLockMode::HtlcClaim(_) | ReceiveLockMode::HtlcRefund
+                    ) {
+                        return Err(ScrupleError::Htlc(
+                            "HTLC claim/refund requires an HTLC-locked note (got bearer note)"
+                                .into(),
+                        ));
+                    }
+                    BEARER_LOCK_HASH
+                }
+            };
+            let note_id = compute_note_id(&cn.secret);
+            let cm = compute_commitment(&fed_id, in_tree_id, cn.amount, &lock_hash, &note_id)?;
+            let nf = compute_nullifier(&fed_id, in_tree_id, &cm, &cn.secret);
+            if !seen_nfs.insert(nf) {
+                return Err(ScrupleError::InvalidArgument(
+                    "duplicate note nullifier detected within incoming token".into(),
+                ));
+            }
+            total_in = total_in
+                .checked_add(cn.amount)
+                .ok_or_else(|| ScrupleError::InvalidArgument("token amount overflow".into()))?;
+            note_lock_hashes.push(lock_hash);
+            pre_nullifiers.push(nf);
+        }
+
+        let pending_rx_key = compute_pending_rx_key(&fed_key, in_tree_id, &pre_nullifiers);
+        let legacy_rx_key = (raw_tokens.len() == 1 && pre_nullifiers.len() == 1)
+            .then(|| format!("{fed_key}:{in_tree_id}:{}", hex::encode(pre_nullifiers[0])));
+
+        // Check completed_receives replay cache (both new full-set key and legacy key).
+        let completed_entry = self
+            .state
+            .completed_receives
+            .get(&pending_rx_key)
+            .or_else(|| {
+                legacy_rx_key
+                    .as_ref()
+                    .and_then(|k| self.state.completed_receives.get(k))
+            })
+            .cloned();
+        if let Some(entry) = completed_entry {
+            if let Some(existing_note) = self
+                .state
+                .notes
+                .iter()
+                .find(|n| n.id == entry.note_id)
+                .cloned()
+            {
+                return Ok((
+                    ReceiveOutcome {
+                        note: existing_note,
+                        already_claimed_previously: true,
+                    },
+                    None,
+                ));
+            }
+            return Err(ScrupleError::InvalidArgument(
+                "token has already been claimed by this wallet".into(),
+            ));
+        }
+        if pre_nullifiers
+            .iter()
+            .all(|nf| self.state.claimed_nullifiers.contains(&hex::encode(nf)))
+        {
+            return Err(ScrupleError::InvalidArgument(
+                "token has already been claimed by this wallet".into(),
+            ));
+        }
+
+        let (info, synced_root) = self.sync_federation(&fed_id).await?;
+
+        // Validate locktimes strictly against ML-DSA-65 attested `synced_root.epoch_timestamp`,
+        // AND enforce C8 Gates 4 & 5 for HTLC claims BEFORE revealing the preimage!
+        for pl in &parsed_locks {
+            match &pl.kind {
+                LockSpendKind::P2pkReceiver => {}
+                LockSpendKind::P2pkRefund { locktime } => {
+                    if synced_root.epoch_timestamp < *locktime {
+                        return Err(ScrupleError::InvalidArgument(format!(
+                            "P2PK refund locktime ({locktime}) has not elapsed against attested federation epoch time ({})",
+                            synced_root.epoch_timestamp
+                        )));
+                    }
+                }
+                LockSpendKind::HtlcClaim { locktime, .. } => {
+                    // C8 Gate 4: Exact attested-epoch boundary — `locktime == 0 || attested_ts < locktime`!
+                    if *locktime > 0 && synced_root.epoch_timestamp >= *locktime {
+                        return Err(ScrupleError::Htlc(format!(
+                            "refusing to reveal HTLC preimage: locktime {locktime} already expired at attested epoch_timestamp {}",
+                            synced_root.epoch_timestamp
+                        )));
+                    }
+                    // C8 Gate 5: Quorum `/v1/checkstate == UNSPENT` BEFORE revealing preimage!
+                    let states = self
+                        .checkstate_quorum_agreed(&fed_id, in_tree_id, &pre_nullifiers[..1], None)
+                        .await?;
+                    if states.first().copied().flatten() != Some(NullifierState::Unspent) {
+                        return Err(ScrupleError::Htlc(
+                            "refusing to reveal HTLC preimage: note is not UNSPENT across guardian quorum"
+                                .into(),
+                        ));
+                    }
+                }
+                LockSpendKind::HtlcRefund { locktime } => {
+                    if synced_root.epoch_timestamp < *locktime {
+                        return Err(ScrupleError::Htlc(format!(
+                            "HTLC locktime {locktime} not yet reached at attested epoch_timestamp {}",
+                            synced_root.epoch_timestamp
+                        )));
+                    }
+                }
+            }
+        }
+
+        let swap_fee = info.fees.swap_fee_grains;
+        if swap_fee > MAX_REASONABLE_SWAP_FEE_GRAINS {
+            return Err(ScrupleError::InvalidResponse(
+                "federation swap fee exceeds safety ceiling".into(),
+            ));
+        }
+        if total_in <= swap_fee {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "token amount {total_in} grains cannot cover swap fee ({swap_fee} grains)"
+            )));
+        }
+        let out_amount = total_in - swap_fee;
+        if !bypass_soft_cap && activity_kind != EcashTxKind::Reclaim {
+            self.enforce_soft_cap(&fed_id, out_amount)?;
+        }
+
+        // Fetch verified Merkle paths concurrently against ONE shared ML-DSA-65 attested anchor root.
+        let specs: Vec<InputWitnessSpec> = all_notes
+            .iter()
+            .zip(&note_lock_hashes)
+            .map(|(cn, &lock_hash)| InputWitnessSpec {
+                secret: cn.secret,
+                amount: cn.amount,
+                leaf_index: cn.leaf_index,
+                lock_hash,
+            })
+            .collect();
+        let (input_dtos, _prepared_nfs, _prepared_locks, anchor_root) = self
+            .prepare_input_witnesses_for_specs(&fed_id, in_tree_id, &specs, Some(&synced_root))
+            .await?;
+
+        // Persist canonical re-encoded `TokenV1` for single AND batched receives so crashed
+        // batch claims are 100% recoverable via `recover_pending()`.
+        let stored_token_str = if raw_tokens.len() == 1 {
+            stripped_tokens[0].to_string()
+        } else {
+            TokenV1 {
+                version: TOKEN_VERSION_V1,
+                suite_id: decoded_tokens[0].suite_id,
+                fed_id,
+                gateway_url: decoded_tokens[0].gateway_url.clone(),
+                memo: decoded_tokens[0].memo.clone(),
+                notes: all_notes.clone(),
+            }
+            .encode_string()
+            .unwrap_or_default()
+        };
+
+        // Check existing WAL record under new key or legacy key.
+        let existing_prev = self
+            .state
+            .pending_receives
+            .get(&pending_rx_key)
+            .cloned()
+            .or_else(|| {
+                legacy_rx_key
+                    .as_ref()
+                    .and_then(|k| self.state.pending_receives.get(k).cloned())
+            });
+
+        // Tree-rotation WAL recovery: if a persisted uncommitted receive targeted a now-retired
+        // tree, verify inputs are still UNSPENT via quorum checkstate and re-allocate onto `active_tree_id`.
+        let should_reallocate_tree = if let Some(ref prev) = existing_prev
+            && prev.out_tree_id != info.trees.active_tree_id
+        {
+            match self
+                .checkstate_quorum_agreed(&fed_id, in_tree_id, &pre_nullifiers, None)
+                .await
+            {
+                Ok(states) => states
+                    .iter()
+                    .all(|st| matches!(st, Some(NullifierState::Unspent))),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        let (
+            out_tree_id,
+            rx_counter,
+            request_id,
+            effective_fee,
+            effective_out,
+            persisted_hints,
+            persisted_bind,
+        ) = if let Some(prev) = existing_prev.filter(|_| !should_reallocate_tree) {
+            (
+                prev.out_tree_id,
+                prev.hd_counter,
+                prev.request_id,
+                prev.fee_grains,
+                prev.out_amount,
+                prev.recovery_hints,
+                prev.bind_digest,
+            )
+        } else {
+            let out_tid = info.trees.active_tree_id;
+            let counter = self.state.counters.allocate_next(&fed_id, out_tid)?;
+            let req_id =
+                derive_receive_request_id(&self.master_seed, &fed_id, out_tid, counter, &pre_nullifiers[0]);
+            let derived = self.derive_hd_output(&fed_id, out_tid, counter, out_amount)?;
+            let hints = vec![derived.recovery_hint];
+            let bind = compute_swap_bind_digest(&req_id, &hints);
+            if let Some(ref lk) = legacy_rx_key {
+                self.state.pending_receives.remove(lk);
+            }
+            self.state.pending_receives.insert(
+                pending_rx_key.clone(),
+                PendingReceiveRecord {
+                    out_tree_id: out_tid,
+                    hd_counter: counter,
+                    request_id: req_id.clone(),
+                    token_str: stored_token_str,
+                    raw_notes: all_notes.iter().map(PersistedCompactNote::from).collect(),
+                    fee_grains: swap_fee,
+                    out_amount,
+                    out_commitments: vec![derived.commitment],
+                    bind_digest: Some(bind),
+                    recovery_hints: hints.clone(),
+                },
+            );
+            self.save().await?;
+            (out_tid, counter, req_id, swap_fee, out_amount, hints, Some(bind))
+        };
+
+        let derived = self.derive_hd_output(&fed_id, out_tree_id, rx_counter, effective_out)?;
+        // Reuse persisted `recovery_hints` and `bind_digest` on retry so the
+        // federation's idempotent `/v1/swap` lookup sees the exact original digest.
+        let recovery_hints = if !persisted_hints.is_empty() {
+            persisted_hints
+        } else {
+            vec![derived.recovery_hint]
+        };
+        let bind_digest =
+            persisted_bind.unwrap_or_else(|| compute_swap_bind_digest(&request_id, &recovery_hints));
+        let out_commitments = vec![derived.commitment];
+
+        let mut lock_witnesses = Vec::new();
+        if !parsed_locks.is_empty() {
+            let spend_digest = compute_spend_digest(
+                &fed_id,
+                in_tree_id,
+                out_tree_id,
+                &pre_nullifiers,
+                &out_commitments,
+                0,
+                effective_fee,
+                &bind_digest,
+            )?;
+            for pl in parsed_locks {
+                let sig = sign_message(&pl.sk, &spend_digest)?;
+                let witness = match pl.kind {
+                    LockSpendKind::P2pkReceiver => LockWitness::P2pk(P2pkWitness::Receiver { sig }),
+                    LockSpendKind::P2pkRefund { .. } => {
+                        LockWitness::P2pk(P2pkWitness::Refund { sig })
+                    }
+                    LockSpendKind::HtlcClaim { preimage, .. } => {
+                        LockWitness::Htlc(HtlcWitness::Claim { preimage, sig })
+                    }
+                    LockSpendKind::HtlcRefund { .. } => {
+                        LockWitness::Htlc(HtlcWitness::Refund { sig })
+                    }
+                };
+                lock_witnesses.push(LockAuthorization {
+                    input_index: pl.input_index,
+                    descriptor: pl.descriptor,
+                    witness,
+                });
+            }
+        }
+
+        let prove_req = StarkProveRequest {
+            federation_id_hex: fed_key.clone(),
+            in_tree_id,
+            out_tree_id,
+            anchor_root_hex: hex::encode(anchor_root),
+            nullifiers_hex: pre_nullifiers.iter().map(hex::encode).collect(),
+            out_commitments_hex: out_commitments.iter().map(hex::encode).collect(),
+            in_lock_hashes_hex: note_lock_hashes.iter().map(hex::encode).collect(),
+            melt_amount: 0,
+            fee: effective_fee,
+            bind_digest_hex: hex::encode(bind_digest),
+            inputs: input_dtos,
+            outputs: vec![StarkOutputWitnessDto {
+                out_note_id_hex: hex::encode(derived.note_id),
+                out_amount: effective_out,
+                out_lock_hash_hex: hex::encode(BEARER_LOCK_HASH),
+            }],
+        };
+        let stark_proof_b64 = self.prover.prove_swap_melt(&prove_req).await?;
+
+        let swap_req = SwapRequest {
+            request_id: request_id.clone(),
+            in_tree_id,
+            out_tree_id,
+            anchor_root,
+            nullifiers: pre_nullifiers.clone(),
+            out_commitments,
+            in_lock_hashes: note_lock_hashes,
+            fee: effective_fee,
+            bind_digest,
+            stark_proof_b64,
+            lock_witnesses,
+            recovery_hints,
+        };
+        let fed_rec = self.federation_rec(&fed_id)?.clone();
+        let swap_resp: SwapResponse = match self
+            .post_json_failover(
+                &fed_rec.guardian_urls,
+                fed_rec.cors_proxy_url.as_deref(),
+                "/v1/swap",
+                &swap_req,
+                false,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                // Reconcile 409 / 4002 conflicts via quorum checkstate + targeted `/v1/restore`:
+                // if our own HD output committed before a crash and the server's idempotency cache
+                // expired, recover our note cleanly instead of silently deleting `pending_receives`!
+                if matches!(
+                    &err,
+                    ScrupleError::Api { status: 409, .. } | ScrupleError::Api { code: 4002, .. }
+                ) && let Ok(states) = self
+                    .checkstate_quorum_agreed(&fed_id, in_tree_id, &pre_nullifiers, None)
+                    .await
+                    && states
+                        .iter()
+                        .any(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+                {
+                    let recovered_opt = self
+                        .reconcile_hd_output_via_restore(
+                            &fed_id,
+                            out_tree_id,
+                            rx_counter,
+                            effective_out,
+                            &derived.secret,
+                            &derived.commitment,
+                        )
+                        .await?;
+                    self.state.pending_receives.remove(&pending_rx_key);
+                    if let Some(ref lk) = legacy_rx_key {
+                        self.state.pending_receives.remove(lk);
+                    }
+                    if let Some(note) = recovered_opt {
+                        let pre_nf_hex: Vec<String> =
+                            pre_nullifiers.iter().map(hex::encode).collect();
+                        for nf_hex in &pre_nf_hex {
+                            self.state.claimed_nullifiers.insert(nf_hex.clone());
+                        }
+                        let completed_at = self.clock.now_secs();
+                        self.state.completed_receives.insert(
+                            pending_rx_key,
+                            CompletedReceiveEntry {
+                                note_id: note.id.clone(),
+                                amount_grains: effective_out,
+                                completed_at,
+                            },
+                        );
+                        self.state.prune_completed_receives();
+                        self.save().await?;
+                        return Ok((
+                            ReceiveOutcome {
+                                note,
+                                already_claimed_previously: false,
+                            },
+                            None,
+                        ));
+                    }
+                    let _ = self.save().await;
+                }
+                return Err(err);
+            }
+        };
+
+        let known_root = verify_swap_response(
+            &info,
+            &swap_resp,
+            1,
+            &request_id,
+            out_tree_id,
+            Some(fed_rec.last_attested_epoch_id),
+            Some(fed_rec.last_attested_epoch_timestamp),
+        )?;
+        self.record_attested_epoch(&fed_id, known_root.epoch_id, known_root.epoch_timestamp);
+        let new_leaf = *swap_resp
+            .leaf_indices
+            .first()
+            .ok_or_else(|| ScrupleError::InvalidResponse("swap response missing leaf_index".into()))?;
+        let (rx_path, rx_root) = self
+            .fetch_verified_subtree_path(
+                &fed_id,
+                out_tree_id,
+                new_leaf,
+                &derived.commitment,
+                Some(&known_root),
+            )
+            .await?;
+
+        self.state.pending_receives.remove(&pending_rx_key);
+        if let Some(ref lk) = legacy_rx_key {
+            self.state.pending_receives.remove(lk);
+        }
+        let pre_nf_hex: Vec<String> = pre_nullifiers.iter().map(hex::encode).collect();
+        for nf_hex in &pre_nf_hex {
+            self.state.claimed_nullifiers.insert(nf_hex.clone());
+        }
+        // Keep outgoing token tracking in sync if the user redeemed one of their own bearer tokens.
+        for tok in &mut self.state.outgoing_tokens {
+            if tok.status == OutgoingTokenStatus::Unclaimed
+                && !tok.nullifiers_hex.is_empty()
+                && tok.nullifiers_hex.iter().all(|nf| pre_nf_hex.contains(nf))
+            {
+                tok.status = if activity_kind == EcashTxKind::Reclaim {
+                    OutgoingTokenStatus::Reclaimed
+                } else {
+                    OutgoingTokenStatus::Claimed
+                };
+            }
+        }
+        self.state.prune_outgoing_tokens();
+
+        let note = self.insert_unspent_note_if_absent(
+            fed_id,
+            out_tree_id,
+            new_leaf,
+            effective_out,
+            BEARER_LOCK_HASH,
+            *derived.secret,
+            Some(rx_counter),
+            rx_path,
+            rx_root,
+        );
+        let completed_at = self.clock.now_secs();
+        self.state.completed_receives.insert(
+            pending_rx_key,
+            CompletedReceiveEntry {
+                note_id: note.id.clone(),
+                amount_grains: effective_out,
+                completed_at,
+            },
+        );
+        self.state.prune_completed_receives();
+
+        if let Some(ctxs) = tip_contexts
+            && !ctxs.is_empty()
+        {
+            // Write ONE authoritative Activity row per claimed Nostr tip (net amount after swap fee,
+            // actual swap fee, sender pubkey, and tip comment) — never duplicate `rx:` + `tip_rx:` (`P1-7`).
+            if ctxs.len() == 1 {
+                let ctx = &ctxs[0];
+                self.state.push_tx_history_dedup(EcashTxRecord {
+                    id: format!("tip_rx:{}", ctx.event_id),
+                    kind: EcashTxKind::Receive,
+                    fed_id_hex: fed_key,
+                    amount_grains: effective_out,
+                    fee_grains: effective_fee,
+                    timestamp: if ctx.created_at > 0 { ctx.created_at } else { completed_at },
+                    memo: if ctx.comment.trim().is_empty() {
+                        "Incoming Scruple tip".to_string()
+                    } else {
+                        ctx.comment.clone()
+                    },
+                    reference: Some(ctx.event_id.clone()),
+                    counterparty_pubkey: Some(ctx.sender_pubkey.clone()),
+                });
+            } else {
+                for (idx, ctx) in ctxs.iter().enumerate() {
+                    let tok_gross: u64 = decoded_tokens
+                        .get(idx)
+                        .map(|t| t.notes.iter().map(|n| n.amount).sum())
+                        .unwrap_or(0);
+                    let row_fee = if idx == 0 { effective_fee } else { 0 };
+                    let row_net = tok_gross.saturating_sub(row_fee);
+                    self.state.push_tx_history_dedup(EcashTxRecord {
+                        id: format!("tip_rx:{}", ctx.event_id),
+                        kind: EcashTxKind::Receive,
+                        fed_id_hex: fed_key.clone(),
+                        amount_grains: row_net,
+                        fee_grains: row_fee,
+                        timestamp: if ctx.created_at > 0 { ctx.created_at } else { completed_at },
+                        memo: if ctx.comment.trim().is_empty() {
+                            "Incoming Scruple tip".to_string()
+                        } else {
+                            ctx.comment.clone()
+                        },
+                        reference: Some(ctx.event_id.clone()),
+                        counterparty_pubkey: Some(ctx.sender_pubkey.clone()),
+                    });
+                }
+            }
+        } else {
+            let memo = if activity_kind == EcashTxKind::Reclaim {
+                let orig = decoded_tokens[0].memo.trim();
+                if orig.is_empty() {
+                    "Reclaimed outgoing eCash".to_string()
+                } else {
+                    format!("Reclaimed: {orig}")
+                }
+            } else if decoded_tokens.len() == 1 {
+                decoded_tokens[0].memo.clone()
+            } else {
+                format!("Batched claim ({} tokens)", decoded_tokens.len())
+            };
+            let id_prefix = if activity_kind == EcashTxKind::Reclaim {
+                "reclaim"
+            } else {
+                "rx"
+            };
+            self.state.push_tx_history_dedup(EcashTxRecord {
+                id: format!("{id_prefix}:{request_id}"),
+                kind: activity_kind,
+                fed_id_hex: fed_key,
+                amount_grains: effective_out,
+                fee_grains: effective_fee,
+                timestamp: completed_at,
+                memo,
+                reference: Some(request_id),
+                counterparty_pubkey: None,
+            });
+        }
+        self.save().await?;
+        Ok((
+            ReceiveOutcome {
+                note,
+                already_claimed_previously: false,
+            },
+            Some(swap_resp),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Crash Recovery, Privacy Restore, and Retired-Tree Migration
+    // -----------------------------------------------------------------------
+
+    /// Remove a pending mint quote from local tracking (used when explicitly dismissing
+    /// an unfunded quote or abandoning an orphaned deposit after user confirmation).
+    pub async fn dismiss_pending_mint_quote(&mut self, quote_id: &str) -> ScrupleResult<bool> {
+        let removed = self.state.pending_mint_quotes.remove(quote_id).is_some();
+        if removed {
+            self.save().await?;
+        }
+        Ok(removed)
+    }
+
+    /// Resume and reconcile all pending sends, mints, receives, and melts.
+    pub async fn recover_pending(&mut self) -> ScrupleResult<RecoverySummary> {
+        self.recover_pending_with_options(&RecoveryOptions::default())
+            .await
+    }
+
+    /// Single authoritative crash-recovery state machine for sends, mints, receives, and melts
+    /// with optional quote-skip / active-watch filters.
+    pub async fn recover_pending_with_options(
+        &mut self,
+        opts: &RecoveryOptions,
+    ) -> ScrupleResult<RecoverySummary> {
+        let mut summary = RecoverySummary::default();
+        let now_secs = self.clock.now_secs();
+
+        // 1. Resume pending sends, reconciling 400/409/4002 via quorum checkstate + targeted restore.
+        let send_ids: Vec<String> = self.state.pending_sends.keys().cloned().collect();
+        for req_id in send_ids {
+            match self.resume_pending_send(&req_id).await {
+                Ok(res) => summary.recovered_sends.push(res),
+                Err(e) => {
+                    if matches!(
+                        &e,
+                        ScrupleError::Api { status: 400 | 409, .. }
+                            | ScrupleError::Api { code: 4002, .. }
+                    ) && let Some(rec) = self.state.pending_sends.get(&req_id).cloned()
+                        && let Ok(states) = self
+                            .checkstate_quorum_agreed(
+                                &rec.fed_id,
+                                rec.in_tree_id,
+                                &rec.input_nullifiers,
+                                None,
+                            )
+                            .await
+                        && !states.is_empty()
+                    {
+                        if states
+                            .iter()
+                            .all(|st| matches!(st, Some(NullifierState::Unspent)))
+                        {
+                            self.set_notes_state(&rec.input_note_ids, EcashNoteState::Unspent);
+                            self.state.pending_sends.remove(&req_id);
+                            continue;
+                        }
+                        if states
+                            .iter()
+                            .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+                        {
+                            // Inputs were spent before crash and idempotency cache expired:
+                            // recover our HD change output via targeted `/v1/restore` if present.
+                            let mut restore_ok = true;
+                            if let Some(cc) = rec.change_counter
+                                && rec.change_amount > 0
+                                && let Ok(derived) = self.derive_hd_output(
+                                    &rec.fed_id,
+                                    rec.out_tree_id,
+                                    cc,
+                                    rec.change_amount,
+                                )
+                            {
+                                match self
+                                    .reconcile_hd_output_via_restore(
+                                        &rec.fed_id,
+                                        rec.out_tree_id,
+                                        cc,
+                                        rec.change_amount,
+                                        &derived.secret,
+                                        &derived.commitment,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(re) => {
+                                        restore_ok = false;
+                                        summary
+                                            .errors
+                                            .push(format!("send {req_id} change restore: {re}"));
+                                    }
+                                }
+                            }
+                            if restore_ok {
+                                self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
+                                self.state.pending_sends.remove(&req_id);
+                                continue;
+                            }
+                        }
+                    }
+                    summary.errors.push(format!("send {req_id}: {e}"));
+                }
+            }
+        }
+
+        // 2. Poll & claim pending mint quotes (respecting skip/active-watch filters).
+        let mint_ids: Vec<(Hash32, String)> = self
+            .state
+            .pending_mint_quotes
+            .values()
+            .map(|pq| (pq.fed_id, pq.quote.quote_id.clone()))
+            .collect();
+        for (fed_id, qid) in mint_ids {
+            if opts.skip_mint_quote_ids.contains(&qid) {
+                continue;
+            }
+            if let Some(ref active) = opts.active_watch_quote_ids
+                && !active.contains(&qid)
+            {
+                continue;
+            }
+            let had_allocated_counter = self
+                .state
+                .pending_mint_quotes
+                .get(&qid)
+                .and_then(|pq| pq.allocated_counter)
+                .is_some();
+            match self.poll_mint_quote(&fed_id, &qid).await {
+                Ok(q) if q.state == MintQuoteState::Paid => {
+                    match self.claim_mint_quote(&fed_id, &qid).await {
+                        Ok((note, _)) => {
+                            summary.recovered_mints.push(qid.clone());
+                            summary.recovered_mint_amounts.push((qid, note.amount));
+                        }
+                        Err(e) => {
+                            summary.errors.push(format!("mint {qid}: {e}"));
+                            summary
+                                .blocked_mint_failures
+                                .push((qid, hex::encode(fed_id), e));
+                        }
+                    }
+                }
+                Ok(q) if q.state == MintQuoteState::Issued => {
+                    if had_allocated_counter {
+                        match self.claim_mint_quote(&fed_id, &qid).await {
+                            Ok((note, _)) => {
+                                summary.recovered_mints.push(qid.clone());
+                                summary.recovered_mint_amounts.push((qid, note.amount));
+                            }
+                            Err(e) => {
+                                summary.errors.push(format!("mint reissue {qid}: {e}"));
+                                summary
+                                    .blocked_mint_failures
+                                    .push((qid, hex::encode(fed_id), e));
+                            }
+                        }
+                    } else {
+                        self.state.pending_mint_quotes.remove(&qid);
+                    }
+                }
+                Ok(q) if q.state == MintQuoteState::Expired => {
+                    if q.monitor_until_unix == 0 || now_secs > q.monitor_until_unix {
+                        self.state.pending_mint_quotes.remove(&qid);
+                    }
+                }
+                Ok(q) if q.state == MintQuoteState::DoubleSpendDetected => {
+                    self.state.pending_mint_quotes.remove(&qid);
+                }
+                Ok(_) => {}
+                Err(e) => summary.errors.push(format!("mint poll {qid}: {e}")),
+            }
+        }
+
+        // 2b. Poll `recent_issued_mint_quotes` for supplemental top-up / auto-split `_ext_` quotes
+        // (`P1-1`), pruning entries past `monitor_until_unix` or quorum `404`.
+        let issued_refs: Vec<IssuedMintQuoteRef> = self
+            .state
+            .recent_issued_mint_quotes
+            .values()
+            .cloned()
+            .collect();
+        for iref in issued_refs {
+            let Ok(fed_rec) = self.federation_rec(&iref.fed_id).cloned() else {
+                self.state.recent_issued_mint_quotes.remove(&iref.quote_id);
+                continue;
+            };
+            let attested_ts = fed_rec.last_attested_epoch_timestamp.max(now_secs);
+            if iref.monitor_until_unix > 0 && attested_ts > iref.monitor_until_unix {
+                self.state.recent_issued_mint_quotes.remove(&iref.quote_id);
+                continue;
+            }
+            match self
+                .fetch_verified_mint_quote_quorum(&fed_rec, &iref.quote_id)
+                .await
+            {
+                Ok(parent_q) => {
+                    for extra_qid in parent_q.additional_quote_ids {
+                        if self.state.pending_mint_quotes.contains_key(&extra_qid)
+                            || self.state.recent_issued_mint_quotes.contains_key(&extra_qid)
+                            || opts.skip_mint_quote_ids.contains(&extra_qid)
+                        {
+                            continue;
+                        }
+                        if let Ok(extra_q) = self
+                            .fetch_verified_mint_quote_quorum(&fed_rec, &extra_qid)
+                            .await
+                        {
+                            if extra_q.state == MintQuoteState::Issued {
+                                continue;
+                            }
+                            let is_paid = extra_q.state == MintQuoteState::Paid;
+                            self.state.pending_mint_quotes.insert(
+                                extra_qid.clone(),
+                                PendingMintQuoteRecord {
+                                    fed_id: iref.fed_id,
+                                    quote: extra_q,
+                                    allocated_counter: None,
+                                    claim_key_index: iref.claim_key_index,
+                                    created_at: now_secs,
+                                },
+                            );
+                            if is_paid {
+                                match self
+                                    .claim_mint_quote_with_index(
+                                        &iref.fed_id,
+                                        &extra_qid,
+                                        iref.claim_key_index,
+                                    )
+                                    .await
+                                {
+                                    Ok((note, _)) => {
+                                        summary.recovered_mints.push(extra_qid.clone());
+                                        summary.recovered_mint_amounts.push((extra_qid, note.amount));
+                                    }
+                                    Err(e) => {
+                                        summary.errors.push(format!("top-up mint claim {extra_qid}: {e}"));
+                                        summary.blocked_mint_failures.push((
+                                            extra_qid,
+                                            hex::encode(iref.fed_id),
+                                            e,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(ScrupleError::Api { status: 404, .. }) => {
+                    self.state.recent_issued_mint_quotes.remove(&iref.quote_id);
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 3. Replay pending receives (single and batched, using `token_str` or `raw_notes` fallback).
+        let rx_items: Vec<(String, String)> = self
+            .state
+            .pending_receives
+            .iter()
+            .filter_map(|(k, r)| {
+                if !r.token_str.is_empty() {
+                    return Some((k.clone(), r.token_str.clone()));
+                }
+                if !r.raw_notes.is_empty()
+                    && let Some(fed_hex) = k.split(':').next()
+                    && let Ok(fed_bytes) = hex::decode(fed_hex)
+                    && let Ok(fed_id) = <[u8; 32]>::try_from(fed_bytes)
+                    && let Some(fed_rec) = self.state.federations.get(fed_hex)
+                {
+                    let gw = fed_rec.guardian_urls.first().cloned().unwrap_or_default();
+                    if let Ok(encoded) = (TokenV1 {
+                        version: TOKEN_VERSION_V1,
+                        suite_id: fed_rec.info.suite_id,
+                        fed_id,
+                        gateway_url: gw,
+                        memo: String::new(),
+                        notes: r
+                            .raw_notes
+                            .iter()
+                            .map(PersistedCompactNote::to_compact_note)
+                            .collect(),
+                    })
+                    .encode_string()
+                    {
+                        return Some((k.clone(), encoded));
+                    }
+                }
+                None
+            })
+            .collect();
+        for (key, tok) in rx_items {
+            match self.receive_token_with_outcome(&tok, true).await {
+                Ok((outcome, _)) => summary.recovered_receives.push(outcome.note.id),
+                Err(e) => summary.errors.push(format!("receive {key}: {e}")),
+            }
+        }
+
+        // 4. Submit / poll pending melts, safely handling cloned-wallet mixed Spent+Pending races!
+        let melt_items: Vec<(Hash32, String, bool)> = self
+            .state
+            .pending_melts
+            .values()
+            .map(|m| (m.fed_id, m.quote_id.clone(), m.submitted))
+            .collect();
+        for (fed_id, qid, submitted) in melt_items {
+            if !submitted
+                && let Err(e) = self.execute_pending_melt(&qid).await
+            {
+                if matches!(
+                    &e,
+                    ScrupleError::Api { status: 400 | 409, .. }
+                        | ScrupleError::Api { code: 4002, .. }
+                ) && let Some(rec) = self.state.pending_melts.get(&qid).cloned()
+                    && let Ok(states) = self
+                        .checkstate_quorum_agreed(
+                            &rec.fed_id,
+                            rec.in_tree_id,
+                            &rec.input_nullifiers,
+                            None,
+                        )
+                        .await
+                    && !states.is_empty()
+                {
+                    if states
+                        .iter()
+                        .all(|st| matches!(st, Some(NullifierState::Unspent)))
+                    {
+                        self.set_notes_state(&rec.input_note_ids, EcashNoteState::Unspent);
+                        self.state.pending_melts.remove(&qid);
+                        continue;
+                    }
+                    if states
+                        .iter()
+                        .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
+                    {
+                        // All inputs already spent (e.g. cloned device won the race): mark Spent
+                        // and clear WAL cleanly. If mixed Spent + Pending, retain WAL!
+                        self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
+                        self.state.pending_melts.remove(&qid);
+                        continue;
+                    }
+                }
+                summary.errors.push(format!("melt submit {qid}: {e}"));
+                continue;
+            }
+            match self.poll_melt(&fed_id, &qid).await {
+                Ok(q)
+                    if matches!(
+                        q.state,
+                        MeltState::Confirmed | MeltState::Refunded | MeltState::Expired
+                    ) =>
+                {
+                    summary.recovered_melts.push(qid);
+                }
+                Ok(_) => {}
+                Err(e) => summary.errors.push(format!("melt poll {qid}: {e}")),
+            }
+        }
+        let _ = self.save().await;
+        Ok(summary)
+    }
+
+    /// Consolidate fragmented unspent bearer notes on `fed_id` in 4-to-1 batches onto
+    /// the active tree until at most 1 unspent note remains. Returns number of consolidation swaps.
+    pub async fn consolidate_notes(&mut self, fed_id: &Hash32) -> ScrupleResult<usize> {
+        let mut swaps = 0usize;
+        for _ in 0..20 {
+            if !self.consolidate_one_chunk(fed_id).await? {
+                break;
+            }
+            swaps += 1;
+        }
+        Ok(swaps)
+    }
+
+    /// Automatically consolidate fragmented notes in 4-to-1 batches only as much as needed
+    /// for `select_unspent_notes(fed_id, target_needed)` to succeed.
+    pub(crate) async fn consolidate_notes_until(
+        &mut self,
+        fed_id: &Hash32,
+        target_needed: u64,
+    ) -> ScrupleResult<usize> {
+        let mut swaps = 0usize;
+        for _ in 0..12 {
+            if self.select_unspent_notes(fed_id, target_needed).is_ok() {
+                break;
+            }
+            let swap_fee = self
+                .federation_rec(fed_id)
+                .map(|r| r.info.fees.swap_fee_grains)
+                .unwrap_or(0);
+            if self.balance_for_federation(fed_id) < target_needed.saturating_add(swap_fee) {
+                break;
+            }
+            if !self.consolidate_one_chunk(fed_id).await? {
+                break;
+            }
+            swaps += 1;
+        }
+        Ok(swaps)
+    }
+
+    pub(crate) async fn consolidate_one_chunk(&mut self, fed_id: &Hash32) -> ScrupleResult<bool> {
+        let (info, _root) = self.sync_federation(fed_id).await?;
+        let active_tree = info.trees.active_tree_id;
+        let swap_fee = info.fees.swap_fee_grains;
+
+        let mut by_tree: BTreeMap<u32, Vec<EcashNote>> = BTreeMap::new();
+        for n in &self.state.notes {
+            if n.fed_id == *fed_id
+                && n.state == EcashNoteState::Unspent
+                && n.lock_hash == BEARER_LOCK_HASH
+            {
+                by_tree.entry(n.tree_id).or_default().push(n.clone());
+            }
+        }
+
+        // Prefer retired trees first (even 1 note if > swap_fee), else active tree when >= 2 notes.
+        let chosen: Option<(u32, Vec<EcashNote>)> = by_tree
+            .iter()
+            .filter(|&(&tid, notes)| tid != active_tree && !notes.is_empty())
+            .map(|(&tid, notes)| (tid, notes.clone()))
+            .next()
+            .or_else(|| {
+                by_tree
+                    .get(&active_tree)
+                    .filter(|notes| notes.len() >= 2)
+                    .map(|notes| (active_tree, notes.clone()))
+            });
+
+        let Some((in_tree_id, mut notes)) = chosen else {
+            return Ok(false);
+        };
+        // Pick the 4 largest notes so each consolidation step maximizes immediate spendable capacity.
+        notes.sort_by_key(|n| std::cmp::Reverse(n.amount));
+        let chunk: Vec<EcashNote> = notes.into_iter().take(MAX_SWAP_INPUTS).collect();
+        let total_in: u64 = chunk.iter().map(|n| n.amount).sum();
+        if total_in <= swap_fee {
+            return Ok(false);
+        }
+        let out_amount = total_in - swap_fee;
+        let cc = self.state.counters.allocate_next(fed_id, active_tree)?;
+        let derived = self.derive_hd_output(fed_id, active_tree, cc, out_amount)?;
+        let hints = vec![derived.recovery_hint];
+        let req_id = random_request_id("consolidate");
+        let bind_digest = compute_swap_bind_digest(&req_id, &hints);
+        let out_commitments = vec![derived.commitment];
+        let ids: Vec<String> = chunk.iter().map(|n| n.id.clone()).collect();
+        let mut input_nullifiers = Vec::with_capacity(chunk.len());
+        for n in &chunk {
+            input_nullifiers.push(n.nullifier()?);
+        }
+        let gateway_url = self
+            .federation_rec(fed_id)?
+            .guardian_urls
+            .first()
+            .cloned()
+            .unwrap_or_default();
+
+        let pending = PendingSendRecord {
+            request_id: req_id.clone(),
+            fed_id: *fed_id,
+            suite_id: info.suite_id,
+            gateway_url,
+            in_tree_id,
+            out_tree_id: active_tree,
+            input_note_ids: ids.clone(),
+            input_nullifiers,
+            change_counter: Some(cc),
+            change_amount: out_amount,
+            recipient_secret: [0u8; 32],
+            recipient_amount: 0,
+            recipient_lock_desc: None,
+            out_commitments,
+            bind_digest,
+            recovery_hints: hints,
+            fee_grains: swap_fee,
+            memo: format!("Consolidated {} notes", chunk.len()),
+            is_migration: in_tree_id != active_tree,
+            is_consolidation: true,
+            tx_kind: EcashTxKind::Consolidation,
+        };
+        self.set_notes_state(
+            &ids,
+            EcashNoteState::PendingSend {
+                request_id: req_id.clone(),
+            },
+        );
+        self.state.pending_sends.insert(req_id.clone(), pending);
+        self.save().await?;
+
+        self.resume_pending_send_inner(&req_id, None, Some(EcashTxKind::Consolidation))
+            .await?;
+        Ok(true)
+    }
+
+    /// Migrate any unspent notes sitting on retired commitment trees onto the active tree.
+    pub async fn migrate_retired_notes(&mut self, fed_id: &Hash32) -> ScrupleResult<usize> {
+        let (info, _root) = self.sync_federation(fed_id).await?;
+        let active_tree = info.trees.active_tree_id;
+        let swap_fee = info.fees.swap_fee_grains;
+
+        let mut retired_by_tree: BTreeMap<u32, Vec<EcashNote>> = BTreeMap::new();
+        for n in &self.state.notes {
+            if n.fed_id == *fed_id
+                && n.state == EcashNoteState::Unspent
+                && n.tree_id != active_tree
+                && n.lock_hash == BEARER_LOCK_HASH
+            {
+                retired_by_tree.entry(n.tree_id).or_default().push(n.clone());
+            }
+        }
+
+        let mut migrated = 0usize;
+        for (in_tree_id, notes) in retired_by_tree {
+            // M12 dust-piggyback packing (`P1-5`): pack 1 largest + up to 3 smallest retired notes
+            // per batch so sub-`swap_fee` dust notes piggyback above `swap_fee_grains` cleanly!
+            let batches = pack_m12_migration_batches(notes);
+            for chunk in batches {
+                let total_in: u64 = chunk.iter().map(|n| n.amount).sum();
+                if total_in <= swap_fee {
+                    continue;
+                }
+                let out_amount = total_in - swap_fee;
+                let cc = self.state.counters.allocate_next(fed_id, active_tree)?;
+                let derived = self.derive_hd_output(fed_id, active_tree, cc, out_amount)?;
+                let hints = vec![derived.recovery_hint];
+                let req_id = random_request_id("migrate");
+                let bind_digest = compute_swap_bind_digest(&req_id, &hints);
+                let out_commitments = vec![derived.commitment];
+                let ids: Vec<String> = chunk.iter().map(|n| n.id.clone()).collect();
+                let mut input_nullifiers = Vec::with_capacity(chunk.len());
+                for n in &chunk {
+                    input_nullifiers.push(n.nullifier()?);
+                }
+                let gateway_url = self
+                    .federation_rec(fed_id)?
+                    .guardian_urls
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+
+                // Write-ahead persist BOTH `PendingSendRecord` AND `PendingSend` note markers
+                // BEFORE STARK proving or calling `/v1/swap` so any crash or network error
+                // recovers cleanly via `recover_pending()` without freezing notes!
+                let pending = PendingSendRecord {
+                    request_id: req_id.clone(),
+                    fed_id: *fed_id,
+                    suite_id: info.suite_id,
+                    gateway_url,
+                    in_tree_id,
+                    out_tree_id: active_tree,
+                    input_note_ids: ids.clone(),
+                    input_nullifiers,
+                    change_counter: Some(cc),
+                    change_amount: out_amount,
+                    recipient_secret: [0u8; 32],
+                    recipient_amount: 0,
+                    recipient_lock_desc: None,
+                    out_commitments,
+                    bind_digest,
+                    recovery_hints: hints,
+                    fee_grains: swap_fee,
+                    memo: format!("Migrated tree {in_tree_id} -> {active_tree}"),
+                    is_migration: true,
+                    is_consolidation: false,
+                    tx_kind: EcashTxKind::TreeMigration,
+                };
+                self.set_notes_state(
+                    &ids,
+                    EcashNoteState::PendingSend {
+                        request_id: req_id.clone(),
+                    },
+                );
+                self.state.pending_sends.insert(req_id.clone(), pending);
+                self.save().await?;
+
+                self.resume_pending_send_inner(&req_id, None, Some(EcashTxKind::TreeMigration))
+                    .await?;
+                migrated += chunk.len();
+            }
+        }
+        Ok(migrated)
+    }
+}

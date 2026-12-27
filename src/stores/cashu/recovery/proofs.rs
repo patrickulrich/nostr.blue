@@ -279,11 +279,13 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                 batch.len()
             );
         }
+        let mut spent_in_batch = 0usize;
         for (proof, state) in &pairs {
             match state {
                 State::Spent => {
                     move_proofs_to_spent(std::slice::from_ref(&proof.secret));
                     result.spent_found += 1;
+                    spent_in_batch += 1;
                     result.sats_cleaned += proof.amount;
                     if is_proof_pending_at_mint(&proof.secret) {
                         remove_from_pending_at_mint(std::slice::from_ref(&proof.secret));
@@ -340,9 +342,9 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                 }
             }
         }
-        result.proofs_cleaned += pairs.len();
+        result.proofs_cleaned += spent_in_batch;
     }
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await {
         log::warn!("Failed to sync wallet state after NUT-07 check: {}", e);
     }
     log::info!(
@@ -595,7 +597,14 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
     };
     let wallets = multi_wallet.get_wallets().await;
     for wallet in wallets.iter() {
-        let mint_url = wallet.mint_url.to_string();
+        let mint_url = super::super::utils::normalize_mint_url(&wallet.mint_url.to_string());
+        let Some(_lock_guard) = try_acquire_mint_lock(&mint_url) else {
+            log::debug!(
+                "Skipping orphan sync for {} - operation in progress",
+                mint_url
+            );
+            continue;
+        };
         let cdk_proofs = match wallet.get_unspent_proofs().await {
             Ok(proofs) => proofs,
             Err(e) => {
@@ -815,12 +824,29 @@ pub(super) fn record_recovered_token(
     super::super::proofs::register_proofs_in_event_map(event_id, proofs);
     update_wallet_balances();
 }
-/// Recover any unrecorded proofs from CDK database
+/// Recover any unrecorded proofs from CDK database (acquires per-mint lock).
+#[allow(dead_code)]
+pub(super) async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<RecoveryResult> {
+    let norm_mint = super::super::utils::normalize_mint_url(mint_url);
+    let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
+        log::debug!(
+            "Skipping recover_unrecorded_proofs for {} - operation in progress",
+            norm_mint
+        );
+        return Ok(RecoveryResult::none());
+    };
+    recover_unrecorded_proofs_locked(&norm_mint).await
+}
+
+/// Recover any unrecorded proofs from CDK database.
 ///
+/// Caller MUST already hold `try_acquire_mint_lock(mint_url)`.
 /// Compares CDK's stored proofs with our known proofs and adds any missing ones.
 /// The recovered proofs are also published as a kind-7375 token event so that
 /// other devices learn about them; a publish failure is logged, not fatal.
-pub(super) async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<RecoveryResult> {
+pub(super) async fn recover_unrecorded_proofs_locked(
+    mint_url: &str,
+) -> CashuResult<RecoveryResult> {
     use super::super::proofs::cdk_proof_to_proof_data;
     use crate::stores::cashu_cdk_bridge;
     let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
@@ -846,7 +872,7 @@ pub(super) async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<Rec
         recovered_amount,
         mint_url
     );
-    let _ = cashu_cdk_bridge::sync_wallet_state().await;
+    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await;
     // The proofs now exist only in this device's local state. Publish them as a
     // token event (NIP-60 source of truth) and attribute them to it locally.
     let proof_data: Vec<ProofData> = recovered.iter().map(cdk_proof_to_proof_data).collect();
@@ -899,6 +925,14 @@ pub async fn check_cdk_orphan_proofs() -> (usize, u64) {
     let mut wallets_checked = 0;
     let mut total_pending_sats: u64 = 0;
     for wallet in &wallets {
+        let mint_norm = super::super::utils::normalize_mint_url(&wallet.mint_url.to_string());
+        let Some(_lock_guard) = try_acquire_mint_lock(&mint_norm) else {
+            log::debug!(
+                "Skipping orphan proof check for {} - operation in progress",
+                mint_norm
+            );
+            continue;
+        };
         match wallet.check_all_pending_proofs().await {
             Ok(pending_amount) => {
                 let sats = u64::from(pending_amount);

@@ -14,14 +14,23 @@ use zeroize::Zeroize;
 
 const ADMIN_NSEC_KEY: &str = "mostro_admin_nsec";
 
-fn scoped_admin_key() -> String {
-    match crate::stores::auth_store::get_pubkey()
+fn scoped_admin_key_for(account_pubkey: Option<&str>) -> String {
+    let resolved = account_pubkey
         .map(|pk| pk.trim().to_ascii_lowercase())
         .filter(|pk| !pk.is_empty())
-    {
+        .or_else(|| {
+            crate::stores::auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        });
+    match resolved {
         Some(pk) => format!("{ADMIN_NSEC_KEY}_{pk}"),
         None => ADMIN_NSEC_KEY.to_string(),
     }
+}
+
+fn scoped_admin_key() -> String {
+    scoped_admin_key_for(None)
 }
 
 /// Admin/solver key material.
@@ -80,11 +89,27 @@ pub fn set_from_secret(raw_secret: &str, persist: bool) -> Result<String, String
     Ok(pubkey_hex)
 }
 
-/// Clear admin keys from storage and memory.
-pub fn clear() {
-    let scoped = scoped_admin_key();
+/// Clear admin keys from memory only (used on Web Vault lock).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *ADMIN_KEYS.write() = None;
+    }
+}
+
+/// Clear admin keys for a specific account from storage and memory.
+///
+/// Accepts `account_pubkey` explicitly because logout calls this after
+/// `clear_auth()` has nulled `auth_store::get_pubkey()`.
+pub fn clear_for_account(account_pubkey: Option<&str>) {
+    let scoped = scoped_admin_key_for(account_pubkey);
     let _ = crate::platform::secure_storage::delete_secret(&scoped);
     let _ = crate::platform::storage::delete(&scoped);
+    let _ = crate::platform::secure_storage::delete_secret(ADMIN_NSEC_KEY);
     let _ = crate::platform::storage::delete(ADMIN_NSEC_KEY);
-    *ADMIN_KEYS.write() = None;
+    clear_memory();
+}
+
+/// Clear admin keys for the active account from storage and memory.
+pub fn clear() {
+    clear_for_account(None);
 }

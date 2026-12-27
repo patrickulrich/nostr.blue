@@ -58,6 +58,7 @@ native = [
     "reqwest/socks",
     "tokio/rt-multi-thread",
     "tokio/fs",
+    "tokio/net",
     "getrandom/std",
 ]
 
@@ -133,6 +134,7 @@ web-sys = { workspace = true, optional = true, features = [
     "Request",
     "RequestInit",
     "RequestMode",
+    "RequestRedirect",
     "Response",
 ] }
 

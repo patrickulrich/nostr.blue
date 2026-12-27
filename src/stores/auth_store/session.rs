@@ -157,6 +157,8 @@ fn teardown_cancelled_session() {
         let _ = nostr_client::set_read_only().await;
         let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
         crate::stores::nwc_store::disconnect_nwc_async(false).await;
+        #[cfg(feature = "spark")]
+        crate::stores::spark::disconnect_wallet().await;
         #[cfg(feature = "mostro")]
         crate::stores::mostro::client::unregister_monitors().await;
         crate::stores::account_reset::reset_all_account_state_async().await;
@@ -519,6 +521,8 @@ pub async fn logout() -> Result<(), String> {
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc_async(false).await;
+    #[cfg(feature = "spark")]
+    crate::stores::spark::disconnect_wallet().await;
     // The background trade/dispute monitor subscriptions must not outlive
     // their owner (S8), and they must be gone before the account-state
     // registry clears the Mostro stores below: a monitor callback still

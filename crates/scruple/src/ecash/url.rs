@@ -62,6 +62,27 @@ fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
         return is_non_public_ipv4(compat);
     }
     let segs = v6.segments();
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use NAT64 (64:ff9b:1::/48).
+    let is_nat64 = (segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
+    // 6to4 (2002::/16) wrapping a non-public IPv4 address.
+    let is_6to4_non_public = segs[0] == 0x2002 && {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        is_non_public_ipv4(embedded)
+    };
+    // Teredo (2001:0000::/32) tunnels arbitrary obfuscated IPv4 endpoints.
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+
     v6.is_unspecified()                                // ::
         || v6.is_loopback()                            // ::1
         || v6.is_multicast()                           // ff00::/8
@@ -70,6 +91,9 @@ fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfec0                // Site-local deprecated fec0::/10
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)    // Documentation 2001:db8::/32
         || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // Discard 100::/64
+        || is_nat64
+        || is_6to4_non_public
+        || is_teredo
 }
 
 /// Strictly validate and canonicalize a federation gateway URL against RFC 3986 and SSRF rules.
@@ -392,5 +416,25 @@ mod tests {
             validate_untrusted_gateway_url("http://example1234567890.onion:80/", p_tor).unwrap(),
             "http://example1234567890.onion"
         );
+    }
+
+    #[test]
+    fn url_blocks_ipv6_nat64_6to4_and_teredo_ssrf() {
+        let p = GatewayUrlPolicy::strict_mainnet(false);
+        for bad in [
+            "https://[64:ff9b::127.0.0.1]",
+            "https://[64:ff9b::169.254.169.254]",
+            "https://[64:ff9b:1::10.0.0.1]",
+            "https://[2002:7f00:0001::1]",
+            "https://[2002:a9fe:a9fe::1]",
+            "https://[2002:0a00:0001::1]",
+            "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]",
+        ] {
+            assert!(
+                validate_untrusted_gateway_url(bad, p).is_err(),
+                "expected IPv6 SSRF URL {bad} to be rejected"
+            );
+        }
+        assert!(validate_untrusted_gateway_url("https://[2606:4700:4700::1111]", p).is_ok());
     }
 }

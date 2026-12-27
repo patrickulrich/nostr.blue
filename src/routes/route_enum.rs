@@ -279,9 +279,9 @@ mod route_def {
     #[route("/mostro/trade/:order_id")]
     MostroTradeDetail { order_id: String },
     #[cfg(feature = "mostro")]
-    #[redirect("/p2p/create", || Route::MostroCreateOrder {})]
-    #[route("/mostro/create")]
-    MostroCreateOrder {},
+    #[redirect("/p2p/create", || Route::MostroCreateOrder { relist: None })]
+    #[route("/mostro/create?:relist")]
+    MostroCreateOrder { relist: Option<String> },
     #[cfg(feature = "mostro")]
     #[redirect("/p2p/trades", || Route::MostroMyTrades {})]
     #[route("/mostro/trades")]
@@ -418,8 +418,8 @@ mod route_def {
         duplicate: Option<String>,
     },
     #[cfg(feature = "marketplace")]
-    #[route("/marketplace")]
-    ShopHome {},
+    #[route("/marketplace?:..query")]
+    ShopHome { query: ShopBrowseQuery },
     #[cfg(feature = "marketplace")]
     #[route("/marketplace/product/:naddr")]
     ShopProductDetail { naddr: String },
@@ -454,6 +454,9 @@ mod route_def {
     #[route("/marketplace/shipping/new")]
     ShopShippingNew {},
     #[cfg(feature = "marketplace")]
+    #[route("/marketplace/shipping/policy")]
+    ShopShippingPolicy {},
+    #[cfg(feature = "marketplace")]
     #[route("/marketplace/search?:q")]
     ShopSearch { q: String },
     #[cfg(feature = "marketplace")]
@@ -468,6 +471,9 @@ mod route_def {
     #[cfg(feature = "marketplace")]
     #[route("/marketplace/events")]
     ShopEvents {},
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/events/new")]
+    ShopEventNew {},
     #[cfg(feature = "marketplace")]
     #[route("/marketplace/events/:naddr")]
     ShopEventDetail { naddr: String },
@@ -518,6 +524,9 @@ mod route_def {
     #[cfg(feature = "bch")]
     #[route("/bchwallet?:tab")]
     BchWallet { tab: Option<String> },
+    #[cfg(feature = "spark")]
+    #[route("/sparkwallet?:tab")]
+    SparkWallet { tab: Option<String> },
     #[route("/notes/new?:quote")]
     NoteNew { quote: Option<String> },
     #[route("/articles/new?:edit")]
@@ -788,6 +797,8 @@ fn section_for_address(address: &str) -> Section {
         Some(30312) => Section::Nests,
         #[cfg(feature = "code_hosting")]
         Some(1337 | 1617 | 1618 | 1619 | 1621 | 9805 | 30617 | 30618) => Section::Code,
+        #[cfg(feature = "mostro")]
+        Some(38383) => Section::Mostro,
         _ => Section::Home,
     }
 }
@@ -866,6 +877,9 @@ pub enum Section {
     /// The Bitcoin Cash self-custodial L1 wallet.
     #[cfg_attr(not(feature = "bch"), allow(dead_code))]
     BchWallet,
+    /// The Spark self-custodial Bitcoin Lightning wallet.
+    #[cfg_attr(not(feature = "spark"), allow(dead_code))]
+    SparkWallet,
     Lists,
     Blossom,
     Sites,
@@ -900,6 +914,7 @@ impl Section {
                 | Self::Wallet
                 | Self::ScrupleWallet
                 | Self::BchWallet
+                | Self::SparkWallet
                 | Self::Music
                 | Self::Podcast
                 | Self::Radio
@@ -1034,9 +1049,10 @@ impl Route {
             | Route::ShopOrders { .. } | Route::ShopMerchant { .. }
             | Route::ShopMerchantOrders { .. } | Route::ShopCollection { .. }
             | Route::ShopCollectionNew { .. } | Route::ShopShippingNew { .. }
-            | Route::ShopSearch { .. } | Route::ShopMerchants { .. }
-            | Route::ShopStorefront { .. } | Route::ShopCollections { .. }
-            | Route::ShopEvents { .. } | Route::ShopEventDetail { .. }
+            | Route::ShopShippingPolicy { .. } | Route::ShopSearch { .. }
+            | Route::ShopMerchants { .. } | Route::ShopStorefront { .. }
+            | Route::ShopCollections { .. } | Route::ShopEvents { .. }
+            | Route::ShopEventNew { .. } | Route::ShopEventDetail { .. }
             | Route::ShopLegacy { .. } | Route::ShopLegacyStall { .. } => Section::Shop,
         Route::Notifications { .. } | Route::PublishQueue { .. } => Section::Standalone,
         Route::Highlights { .. } | Route::HighlightNew { .. } => Section::Highlights,
@@ -1058,6 +1074,8 @@ impl Route {
         Route::ScrupleWallet { .. } => Section::ScrupleWallet,
         #[cfg(feature = "bch")]
         Route::BchWallet { .. } => Section::BchWallet,
+        #[cfg(feature = "spark")]
+        Route::SparkWallet { .. } => Section::SparkWallet,
         Route::Lists { .. }
         | Route::ListsQuietFollows { .. }
         | Route::ListDetail { .. } => Section::Lists,
@@ -1156,12 +1174,14 @@ impl Route {
             | Route::CodeRepoNewFile { .. }
             | Route::CodeRepoEditFile { .. } => true,
             #[cfg(feature = "mostro")]
-            Route::MostroCreateOrder {} => true,
+            Route::MostroCreateOrder { .. } => true,
             #[cfg(feature = "marketplace")]
             Route::ShopProductNew {}
             | Route::ShopProductEdit { .. }
             | Route::ShopCollectionNew {}
-            | Route::ShopShippingNew {} => true,
+            | Route::ShopShippingNew {}
+            | Route::ShopShippingPolicy {}
+            | Route::ShopEventNew {} => true,
             #[cfg(feature = "chess")]
             Route::ChessGameNew {} => true,
             _ => false,
@@ -1273,7 +1293,9 @@ impl Route {
             Section::Publications => Route::PublicationsHome {},
             Section::Calendar => Route::Calendar {},
             #[cfg(feature = "marketplace")]
-            Section::Shop => Route::ShopHome {},
+            Section::Shop => Route::ShopHome {
+                query: ShopBrowseQuery::default(),
+            },
             #[cfg(not(feature = "marketplace"))]
             Section::Shop => return None,
             Section::Photos => Route::Photos {},
@@ -1314,6 +1336,7 @@ impl Route {
             | Section::Wallet
             | Section::ScrupleWallet
             | Section::BchWallet
+            | Section::SparkWallet
             | Section::Blossom => return None,
         };
         (root != *self).then_some(root)
@@ -1351,7 +1374,7 @@ impl Route {
         #[cfg(feature = "marketplace")]
         if matches!(
             self,
-            Route::ShopHome {}
+            Route::ShopHome { .. }
                 | Route::ShopMerchants {}
                 | Route::ShopStorefront { .. }
                 | Route::ShopCollections {}
@@ -1366,6 +1389,7 @@ impl Route {
                 | Route::ShopProductDetail { .. }
                 | Route::ShopCollection { .. }
                 | Route::ShopCart {}
+                | Route::ShopCheckout {}
         ) {
             return true;
         }
@@ -1437,7 +1461,7 @@ impl Route {
                 | Route::MostroNotifications {}
                 | Route::MostroOrderDetail { .. }
                 | Route::MostroTradeDetail { .. }
-                | Route::MostroCreateOrder {}
+                | Route::MostroCreateOrder { .. }
                 | Route::MostroAdminDisputes {}
                 | Route::MostroAdminDisputeDetail { .. }
                 | Route::MostroAdminSolvers {}
@@ -1455,6 +1479,10 @@ impl Route {
         }
         #[cfg(feature = "bch")]
         if matches!(self, Route::BchWallet { .. }) {
+            return true;
+        }
+        #[cfg(feature = "spark")]
+        if matches!(self, Route::SparkWallet { .. }) {
             return true;
         }
         #[cfg(feature = "scripture")]
@@ -1604,7 +1632,7 @@ mod tests {
         #[cfg(feature = "marketplace")]
         assert_eq!(
             (Route::ShopProductDetail { naddr: "product".to_string(), }).fallback_route(),
-            Some(Route::ShopHome {})
+            Some(Route::ShopHome { query: super::ShopBrowseQuery::default() })
         );
         assert_eq!(
             (Route::AboutDonate {}).fallback_route(),

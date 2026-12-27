@@ -184,27 +184,28 @@ pub async fn publish_quote_event(
     mint_url: &str,
     expiration_days: u64,
 ) -> Result<String, String> {
-    let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let signer = signer_type.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let (signer, pubkey) = wallet_signer().await?;
     let encrypted = signer
         .nip44_encrypt(&pubkey, quote_id)
         .await
         .map_err(|e| format!("Failed to encrypt quote ID: {}", e))?;
-    let expiration_ts = Timestamp::now() + (expiration_days * 24 * 60 * 60);
+    let expiration_ts = Timestamp::from(
+        crate::platform::timestamp::now_secs()
+            .saturating_add(expiration_days.saturating_mul(24 * 60 * 60)),
+    );
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletQuote, encrypted).tags(vec![
         nostr::event::Tag::custom("mint", [mint_url]),
         nostr::event::Tag::expiration(expiration_ts),
     ]);
-    let event = crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer_type).await?;
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
     let event_id = event.id.to_hex();
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await;
     log::info!("Queued quote event for quote {}: {}", quote_id, event_id);
     Ok(event_id)
 }
@@ -417,10 +418,12 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 }
             }
             // Snapshot local non-unspent proof states (Reserved/Pending/PendingSpent)
-            // from `SHARED_LOCALSTORE` so relay sync never resets active saga proofs
-            // back to `ProofState::Unspent`.
+            // AND already-Spent secrets from `SHARED_LOCALSTORE` so relay sync never
+            // resets active saga proofs back to `ProofState::Unspent` and lagging
+            // relays cannot resurrect proofs already confirmed `State::Spent` locally.
             let mut local_proof_states: std::collections::HashMap<String, ProofState> =
                 std::collections::HashMap::new();
+            let mut local_spent_secrets: HashSet<String> = HashSet::new();
             if let Some(ref ls) = localstore {
                 use cdk::nuts::State;
                 use cdk_common::database::WalletDatabase;
@@ -428,19 +431,33 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     .get_proofs(
                         None,
                         None,
-                        Some(vec![State::Reserved, State::Pending, State::PendingSpent]),
+                        Some(vec![
+                            State::Reserved,
+                            State::Pending,
+                            State::PendingSpent,
+                            State::Spent,
+                        ]),
                         None,
                     )
                     .await
                 {
                     for pi in non_unspent {
-                        let st = match pi.state {
-                            State::Reserved => ProofState::Reserved,
-                            State::Pending => ProofState::Pending,
-                            State::PendingSpent => ProofState::PendingSpent,
-                            State::Unspent | State::Spent => continue,
-                        };
-                        local_proof_states.insert(pi.proof.secret.to_string(), st);
+                        let sec = pi.proof.secret.to_string();
+                        match pi.state {
+                            State::Reserved => {
+                                local_proof_states.insert(sec, ProofState::Reserved);
+                            }
+                            State::Pending => {
+                                local_proof_states.insert(sec, ProofState::Pending);
+                            }
+                            State::PendingSpent => {
+                                local_proof_states.insert(sec, ProofState::PendingSpent);
+                            }
+                            State::Spent => {
+                                local_spent_secrets.insert(sec);
+                            }
+                            State::Unspent => {}
+                        }
                     }
                 }
             }
@@ -453,12 +470,16 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 .filter(|m| super::signals::is_mint_locked(m))
                 .collect();
             for t in &mut tokens {
+                if !local_spent_secrets.is_empty() {
+                    t.proofs.retain(|p| !local_spent_secrets.contains(&p.secret));
+                }
                 for p in &mut t.proofs {
                     if let Some(&st) = local_proof_states.get(&p.secret) {
                         p.state = st;
                     }
                 }
             }
+            tokens.retain(|t| !t.proofs.is_empty());
             if is_incremental {
                 let new_token_count = tokens.len();
                 let existing_event_ids: HashSet<String> =

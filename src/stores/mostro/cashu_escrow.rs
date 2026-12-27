@@ -4,11 +4,8 @@
 //! `#[cfg(feature = "cashu")]`. Non-`cashu` builds (`playstore`) retain pure
 //! wire helpers, manual 2-of-3 token submission, and P2P signature parsing.
 
-use super::client::{
-    ensure_node_relays_connected, resolve_effective_pow_for_action, send_mostro_message,
-};
+use super::client::{resolve_effective_pow_for_action, send_mostro_message};
 use super::flow;
-use super::helpers::parse_node_pubkey;
 use super::keys;
 use super::node_config::{self, MostroNodeConfig};
 use super::trade_store::{self, Trade};
@@ -101,8 +98,9 @@ pub async fn submit_cashu_escrow_proof(
         .filter(|s| !s.is_empty())
         .ok_or("Counterparty trade pubkey not yet revealed by daemon.")?;
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized.")?;
-    let node = node_config::try_get().ok_or("Mostro daemon not configured.")?;
-    let node_pk = parse_node_pubkey(&node.pubkey)?;
+    let resolved = node_config::resolve_daemon_for_trade(&trade)?;
+    let node = resolved.config;
+    let node_pk = resolved.pubkey;
     let trade_keys =
         mostro_keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)?;
     let seller_pubkey = trade_keys.public_key().to_hex();
@@ -142,7 +140,15 @@ pub async fn submit_cashu_escrow_proof(
     let pow = resolve_effective_pow_for_action(&node, node_pk, &sent_action).await;
     let signing_identity = mostro_keys.signing_identity_keys(&trade_keys, trade.privacy_mode);
 
-    ensure_node_relays_connected().await;
+    if let Some(client) = crate::stores::nostr_client::get_client() {
+        let _ = crate::stores::relay::specialty::ensure_gossip_relays_connected_bounded(
+            &client,
+            &[],
+            &node.relays,
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+    }
     send_mostro_message(
         &message,
         signing_identity,
@@ -222,14 +228,18 @@ pub async fn lock_escrow_from_wallet(order_id: &str, mint_url: &str) -> Result<S
         .filter(|s| !s.is_empty())
         .ok_or("Buyer trade pubkey not yet received from daemon.")?;
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized.")?;
-    let mut node = node_config::try_get().ok_or("Mostro daemon not configured.")?;
-    let node_pk = parse_node_pubkey(&node.pubkey)?;
+    // CRITICAL FUND SAFETY: pin `P_M` strictly to the trade's own hosting daemon
+    // (`trade.daemon_pubkey`), NEVER the globally browsed `MOSTRO_NODE_CONFIG`,
+    // so switching daemons can never lock seller ecash to the wrong pubkey.
+    let resolved = node_config::resolve_daemon_for_trade(&trade)?;
+    let mut node = resolved.config;
+    let node_pk = resolved.pubkey;
     // Refresh kind-38385 daemon capabilities when `cashu_escrow_locktime_days`
     // is unhydrated so we match the daemon's live locktime floor (default 15d).
     if node.cashu_escrow_locktime_days.is_none() {
         let _ = super::client::fetch_and_apply_daemon_info(node_pk, &node.relays).await;
-        if let Some(refreshed) = node_config::try_get() {
-            node = refreshed;
+        if let Ok(refreshed) = node_config::resolve_daemon_for_trade(&trade) {
+            node = refreshed.config;
         }
     }
     let trade_keys =

@@ -1,32 +1,37 @@
 //! Mostro P2P Order Book Home Page (`/mostro`).
 //!
 //! Redesigned against `docs/ui-design-system.md`:
-//! - Unified 52px frosted `MostroHeader` with live daemon switcher, health telemetry,
-//!   BTC spot pill, and hub navigation tabs (no duplicate `+ Create` button).
-//! - Taker-oriented side tabs (`All` · `Buy BTC` · `Sell BTC`) with explicit directional copy.
-//! - Auto-promoted `XSL / BTC` market pill when daemon accepts `XSL` or Scruple is configured.
-//! - `This Daemon | All Networks` scope toggle + `WotTogglePill` & `WotAuthorCue` on open network.
-//! - Slide-over `Sheet` (`SheetSide::Right`) for advanced filters + removable active filter chips.
-//! - Single source of truth (`P2P_ORDERS_CACHE` with SWR instant paint, `Rc<Vec<P2POrder>>` memo,
-//!   memoized targeted relay lists, and `use_stale_guard()` on daemon switches).
+//! - Split zero-overlap `MostroHeader` with live daemon switcher, health telemetry,
+//!   BTC spot pill, unified multi-daemon unread badges, and hub navigation tabs.
+//! - Guided 3-step first-time setup readiness card + read-only signer guard.
+//! - Taker-first polarity (`BUY BTC` emerald / `SELL BTC` amber) with muted maker captions.
+//! - Compact mobile toolbar, inline search, explicit Refresh (`"Updated Xs ago"`),
+//!   live-apply Filter `Sheet` (29-currency + `XSL` regional directory), and single-currency
+//!   taker-aligned `P2PDepthChart`.
+//! - `<lg` responsive card breakpoint, full clickable table rows respecting
+//!   `CONTROL_IN_CARD_SELECTOR`, `use_windowed_list_scoped` virtualization, and
+//!   full §10C Web-of-Trust compliance (`"Show all orders"` recovery CTA, `NoteFollowReportBanner`,
+//!   Daemon / Publisher Trust tooltips).
 
 use crate::components::icons::{
     AlertTriangleIcon, ArrowsExchangeIcon, BitcoinIcon, CheckCircleIcon, CloseIcon, FilterIcon,
-    FlagIcon, MapPinIcon, RefreshIcon, StarFilledIcon, WalletIcon, XIcon,
+    FlagIcon, KeyIcon, MapPinIcon, RefreshIcon, ScrupleIcon, SearchIcon, ShieldIcon,
+    StarFilledIcon, WalletIcon, XIcon,
 };
-use crate::components::mostro::TakeMostroButton;
+use crate::components::mostro::{use_mostro_back_dismiss, TakeMostroButton};
 use crate::components::{
-    ClientInitializing, DaemonDiscoveryModal, P2PDepthChart, P2PDepthChartSkeleton, P2POrderCard,
-    P2POrderCardSkeleton, P2POrderFilters, P2PTypeBadge, ReportModal, Sheet, SheetContent,
-    SheetSide, Terms, TermsAcceptanceModal, WotAuthorCue, WotTogglePill,
+    ClientInitializing, DaemonDiscoveryModal, NoteFollowReportBanner, P2PDepthChart,
+    P2PDepthChartSkeleton, P2POrderCard, P2POrderCardSkeleton, P2POrderFilters, P2PTypeBadge,
+    ReportModal, Sheet, SheetContent, SheetSide, Terms, TermsAcceptanceModal, WotAuthorCue,
+    WotTogglePill,
 };
 use crate::routes::mostro::header::{MostroHeader, MostroHubTab};
 use crate::routes::{MapQuery, Route};
 use crate::services::{btc_price, payments::yadio};
 use crate::stores::mostro::nip78 as mostro_terms;
 use crate::stores::mostro::{
-    ensure_node_relays_connected, parse_node_pubkey, try_get as try_get_mostro_keys,
-    MOSTRO_NODE_CONFIG, MOSTRO_PRIVACY_MODE,
+    self, ensure_node_relays_connected, parse_node_pubkey, try_get as try_get_mostro_keys,
+    MostroNodeConfig, COMMUNITIES, MOSTRO_NODE_CONFIG, MOSTRO_PRIVACY_MODE,
 };
 use crate::stores::social::wot_store;
 use crate::stores::{
@@ -34,7 +39,9 @@ use crate::stores::{
     p2p_store::{self, OrderSortBy, P2PFilterState},
 };
 use crate::utils::format::format_sats_with_unit;
-use crate::utils::nip69::{OrderType, P2POrder};
+use crate::utils::nip69::{OrderStatus, OrderType, P2POrder};
+#[cfg(feature = "web")]
+use dioxus::web::WebEventExt;
 use dioxus::prelude::*;
 use nostr::prelude::*;
 use std::rc::Rc;
@@ -58,29 +65,76 @@ enum OrderBookView {
     Cards,
 }
 
+/// Isolated ticking leaf rendering `"Updated Xs ago"` without re-rendering the Order Book.
+#[component]
+fn UpdatedAgoLabel(updated_at: u64) -> Element {
+    let mut now_secs = use_signal(crate::platform::timestamp::now_secs);
+    use_future(move || async move {
+        loop {
+            crate::platform::timer::sleep(Duration::from_secs(10)).await;
+            now_secs.set(crate::platform::timestamp::now_secs());
+        }
+    });
+    let elapsed = now_secs.read().saturating_sub(updated_at);
+    let label = if elapsed < 10 {
+        "Updated just now".to_string()
+    } else if elapsed < 60 {
+        format!("Updated {elapsed}s ago")
+    } else if elapsed < 3600 {
+        format!("Updated {}m ago", elapsed / 60)
+    } else {
+        format!("Updated {}h ago", elapsed / 3600)
+    };
+    rsx! {
+        span { class: "hidden sm:inline text-[11px] text-muted-foreground tabular-nums",
+            "{label}"
+        }
+    }
+}
+
 #[component]
 pub fn MostroHome() -> Element {
+    let nav = use_navigator();
     let mut loading = use_signal(|| p2p_store::get_all_cached_orders().is_empty());
+    let mut refreshing = use_signal(|| false);
+    let mut last_updated_at = use_signal(crate::platform::timestamp::now_secs);
     let mut error = use_signal(|| None::<String>);
     let mut tab = use_signal(|| OrderTab::All);
     let mut filters = use_signal(P2PFilterState::default);
+    let mut search_query = use_signal(String::new);
     let mut sort_by = use_signal(|| OrderSortBy::Newest);
     let mut show_filters = use_signal(|| false);
     let mut show_depth_chart = use_signal(|| false);
     let mut show_discover_modal = use_signal(|| false);
+    let mut show_terms_modal = use_signal(|| false);
     let mut view_mode = use_signal(|| OrderBookView::Table);
     let mut wot_only = use_signal(|| false);
     let mut retrying_index_order = use_signal(|| false);
+    let mut switching_community = use_signal(|| Option::<String>::None);
     let mut scruple_health =
         use_signal(|| Option::<nostrblue_services_api::scruple_electrum::ScrupleHealth>::None);
     let mut scruple_health_fetched = use_signal(|| false);
     let reload_guard = crate::hooks::use_stale_guard();
+
+    // Register overlays with Android/mobile back navigation.
+    use_mostro_back_dismiss(
+        *show_filters.read(),
+        EventHandler::new(move |_| show_filters.set(false)),
+    );
+    use_mostro_back_dismiss(
+        *show_discover_modal.read(),
+        EventHandler::new(move |_| show_discover_modal.set(false)),
+    );
 
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
     let daemon_pk_opt: Option<PublicKey> = node_cfg
         .as_ref()
         .and_then(|n| parse_node_pubkey(&n.pubkey).ok());
     let has_daemon_config = daemon_pk_opt.is_some();
+    let is_authenticated = auth_store::is_authenticated();
+    let has_signer = is_authenticated && *nostr_client::HAS_SIGNER.read();
+    let terms_accepted = *mostro_terms::P2P_TERMS_ACCEPTED.read();
+    let mostro_keys_ready = try_get_mostro_keys().is_some();
 
     let mut mostro_only = use_signal(|| has_daemon_config);
     let mut user_toggled_scope = use_signal(|| false);
@@ -118,9 +172,9 @@ pub fn MostroHome() -> Element {
                 nip65_relays.push(url);
             }
         }
-        (daemon_relays, orderbook_relays, nip65_relays)
+        (orderbook_relays, nip65_relays)
     }));
-    let (daemon_relays, orderbook_relays, nip65_relays) = relay_sets.read().clone();
+    let (orderbook_relays, nip65_relays) = relay_sets.read().clone();
 
     // Lazy Mostro terms check on deep-link.
     use_effect(move || {
@@ -173,13 +227,6 @@ pub fn MostroHome() -> Element {
         });
     });
 
-    // Clear TRADE_UNREAD when user opens the Mostro hub.
-    use_effect(move || {
-        if *crate::stores::mostro::TRADE_UNREAD.peek() != 0 {
-            *crate::stores::mostro::TRADE_UNREAD.write() = 0;
-        }
-    });
-
     // Reload orders + kind-38385 info + kind-38389 health when client initializes or daemon changes.
     {
         let daemon_pk_key = daemon_pubkey_key.clone();
@@ -229,11 +276,14 @@ pub fn MostroHome() -> Element {
                 if reload_guard.is_stale(stamp) {
                     return;
                 }
-                if let Err(e) = p2p_store::fetch_all_orders().await
-                    && !reload_guard.is_stale(stamp)
-                    && p2p_store::get_all_cached_orders().is_empty()
-                {
-                    error.set(Some(e));
+                if let Err(e) = p2p_store::fetch_all_orders().await {
+                    if !reload_guard.is_stale(stamp)
+                        && p2p_store::get_all_cached_orders().is_empty()
+                    {
+                        error.set(Some(e));
+                    }
+                } else if !reload_guard.is_stale(stamp) {
+                    last_updated_at.set(crate::platform::timestamp::now_secs());
                 }
                 if !reload_guard.is_stale(stamp) {
                     loading.set(false);
@@ -278,30 +328,12 @@ pub fn MostroHome() -> Element {
             move |event: &nostr::event::Event| {
                 p2p_store::upsert_order_from_event(event);
                 crate::stores::mostro::reconciliation::reconcile_order_event(event);
+                last_updated_at.set(crate::platform::timestamp::now_secs());
             },
         );
     }
 
-    // 2. Daemon info subscription (kind 38385) targeted at daemon relays.
-    {
-        let info_filter = daemon_pk_opt.map(|pk| {
-            Filter::new()
-                .kind(Kind::Custom(38385))
-                .author(pk)
-                .identifier(pk.to_hex())
-                .limit(1)
-        });
-        crate::hooks::use_relay_subscription_to(
-            info_filter,
-            None,
-            daemon_relays.clone(),
-            move |event: &nostr::event::Event| {
-                crate::stores::mostro::update_pow_from_event(event);
-            },
-        );
-    }
-
-    // 3. Daemon NIP-65 relay list subscription targeted at daemon + indexer relays.
+    // 2. Daemon NIP-65 relay list subscription targeted at daemon + indexer relays.
     {
         let nip65_filter = daemon_pk_opt.map(|pk| {
             Filter::new()
@@ -330,49 +362,8 @@ pub fn MostroHome() -> Element {
         );
     }
 
-    // 4. Daemon exchange-rates subscription (kind 30078, d = "mostro-rates").
-    {
-        let rates_filter = daemon_pk_opt.map(|pk| {
-            Filter::new()
-                .kind(Kind::Custom(30078))
-                .author(pk)
-                .identifier("mostro-rates")
-                .limit(1)
-        });
-        crate::hooks::use_relay_subscription_to(
-            rates_filter,
-            None,
-            daemon_relays.clone(),
-            move |event: &nostr::event::Event| {
-                let expected_pk_opt = MOSTRO_NODE_CONFIG
-                    .read()
-                    .as_ref()
-                    .and_then(|n| parse_node_pubkey(&n.pubkey).ok());
-                if let Some(expected_pk) = expected_pk_opt
-                    && let Err(e) = btc_price::ingest_mostro_rates_event(event, &expected_pk)
-                {
-                    log::debug!("Mostro rates ingest skipped: {e}");
-                }
-            },
-        );
-    }
-
-    // 5. Daemon health telemetry subscription (kind 38389).
-    {
-        let health_filter =
-            daemon_pk_opt.map(crate::stores::mostro::health_store::health_filter_for_daemon);
-        crate::hooks::use_relay_subscription_to(
-            health_filter,
-            None,
-            daemon_relays.clone(),
-            move |event: &nostr::event::Event| {
-                crate::stores::mostro::health_store::ingest_health_event(event);
-            },
-        );
-    }
-
-    // Single-source-of-truth filtered order book memo returning `Rc<Vec<P2POrder>>`.
-    let filtered_orders: Memo<Rc<Vec<P2POrder>>> = use_memo(move || {
+    // Single-source-of-truth filtered order book memo returning `(Rc<Vec<P2POrder>>, wot_hid_any)`.
+    let filtered_bundle: Memo<(Rc<Vec<P2POrder>>, bool)> = use_memo(move || {
         let active_daemon_hex = MOSTRO_NODE_CONFIG
             .read()
             .as_ref()
@@ -381,10 +372,11 @@ pub fn MostroHome() -> Element {
 
         let all_orders = p2p_store::get_all_cached_orders();
         let current_tab = *tab.read();
-        let current_filters = filters.read().clone();
+        let mut current_filters = filters.read().clone();
         let current_sort = *sort_by.read();
         let only_mostro = *mostro_only.read();
         let apply_wot = !only_mostro && *wot_only.read();
+        let q = search_query.read().trim().to_ascii_lowercase();
         let _wot_v = if apply_wot {
             *wot_store::WOT_VERSION.read()
         } else {
@@ -401,13 +393,47 @@ pub fn MostroHome() -> Element {
             })
             .collect();
 
+        // Hide non-Mostro `y` platforms & closed statuses in `This Daemon` scope.
         if only_mostro {
-            if let Some(ref pk_hex) = active_daemon_hex {
-                result.retain(|o| o.pubkey == *pk_hex);
-            } else {
-                result.retain(|o| o.platform.as_deref() == Some("mostro"));
-            }
-        } else if apply_wot && wot_store::is_wot_active() {
+            current_filters.platform = None;
+            current_filters.status = Some(OrderStatus::Pending);
+            result.retain(|o| {
+                o.platform.as_deref() == Some("mostro")
+                    && o.status == OrderStatus::Pending
+                    && active_daemon_hex
+                        .as_deref()
+                        .is_none_or(|pk_hex| o.pubkey.eq_ignore_ascii_case(pk_hex))
+            });
+        }
+
+        if !current_filters.is_empty() || current_filters.status.is_some() {
+            result = p2p_store::filter_orders(&result, &current_filters);
+        }
+
+        // Inline quick search across currency, payment methods, instance/platform, and order ID.
+        if !q.is_empty() {
+            result.retain(|o| {
+                o.currency.to_ascii_lowercase().contains(&q)
+                    || o.payment_methods
+                        .iter()
+                        .any(|m| m.to_ascii_lowercase().contains(&q))
+                    || o.instance_name
+                        .as_deref()
+                        .is_some_and(|i| i.to_ascii_lowercase().contains(&q))
+                    || o.platform
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                    || o.order_id.to_ascii_lowercase().contains(&q)
+            });
+        }
+
+        // Hide expired orders
+        result.retain(|o| o.expires_at.is_none() || o.time_remaining().is_some());
+
+        // Apply Web of Trust filter last so we can accurately detect §10C empty-recovery.
+        let mut wot_hid_any = false;
+        if apply_wot && wot_store::is_wot_active() {
+            let pre_len = result.len();
             let min_score = wot_store::configured_min_score();
             result.retain(|o| {
                 wot_store::get_trust_snapshot(&o.pubkey)
@@ -415,16 +441,26 @@ pub fn MostroHome() -> Element {
                     .is_known()
                     .unwrap_or(true)
             });
+            wot_hid_any = pre_len > 0 && result.is_empty();
         }
 
-        if !current_filters.is_empty() {
-            result = p2p_store::filter_orders(&result, &current_filters);
-        }
-        // Hide expired orders
-        result.retain(|o| o.expires_at.is_none() || o.time_remaining().is_some());
         p2p_store::sort_orders(&mut result, current_sort);
-        Rc::new(result)
+        (Rc::new(result), wot_hid_any)
     });
+
+    let (orders_rc, wot_hid_all) = filtered_bundle.read().clone();
+    let order_count = orders_rc.len();
+
+    // Windowed virtualized list for smooth rendering on large books.
+    let list_id = use_hook(|| format!("nb-mostro-book-{}", uuid::Uuid::new_v4()));
+    let head_key = orders_rc.first().map(|o| o.naddr.clone());
+    let book_window = crate::hooks::use_windowed_list_scoped(
+        order_count,
+        head_key,
+        Some(list_id.clone()),
+        crate::hooks::WindowConfig::COMPACT,
+    );
+    let visible_orders = &orders_rc[book_window.range()];
 
     // Quick-currency pills + conditional auto-promotion of `XSL / BTC` pill
     let xsl_active = filters
@@ -479,14 +515,46 @@ pub fn MostroHome() -> Element {
         list
     };
 
+    let trigger_manual_refresh = move |_| {
+        if *refreshing.peek() {
+            return;
+        }
+        let stamp = reload_guard.bump();
+        refreshing.set(true);
+        error.set(None);
+        spawn(async move {
+            ensure_node_relays_connected().await;
+            if let Err(e) = p2p_store::fetch_all_orders().await {
+                if !reload_guard.is_stale(stamp) && p2p_store::get_all_cached_orders().is_empty() {
+                    error.set(Some(e));
+                }
+            } else if !reload_guard.is_stale(stamp) {
+                last_updated_at.set(crate::platform::timestamp::now_secs());
+            }
+            if !reload_guard.is_stale(stamp) {
+                refreshing.set(false);
+                loading.set(false);
+            }
+        });
+    };
+
     let in_maintenance = node_cfg.as_ref().is_some_and(|n| n.maintenance_mode);
-    let orders_rc = filtered_orders.read().clone();
-    let order_count = orders_rc.len();
     let show_network_meta = !*mostro_only.read();
-    let active_filter_chips = collect_active_filter_chips(&filters.read());
+    let active_filter_chips = collect_active_filter_chips(&filters.read(), *mostro_only.read());
+    let has_search = !search_query.read().trim().is_empty();
+
+    // Non-flashing Guided 3-Step Setup Card: only show after client & terms have hydrated
+    // for a signer-enabled session that still needs Terms, Funding Key, or Daemon selection.
+    let terms_done = terms_accepted == Some(true);
+    let show_guided_setup = *nostr_client::CLIENT_INITIALIZED.read()
+        && has_signer
+        && terms_accepted.is_some()
+        && (!terms_done || !mostro_keys_ready || !has_daemon_config);
+
+    let nav_for_retry = nav;
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "bg-background",
             MostroHeader {
                 active_tab: MostroHubTab::OrderBook,
                 on_open_discovery: move |_| show_discover_modal.set(true),
@@ -499,7 +567,14 @@ pub fn MostroHome() -> Element {
                 }
             }
 
-            // Slide-Over Filters Sheet
+            if *show_terms_modal.read() {
+                TermsAcceptanceModal {
+                    terms: Terms::MostroTrading,
+                    on_accept: move |_| show_terms_modal.set(false),
+                }
+            }
+
+            // Slide-Over Live-Apply Filters Sheet
             if *show_filters.read() {
                 Sheet {
                     open: true,
@@ -526,19 +601,174 @@ pub fn MostroHome() -> Element {
                                 CloseIcon { class: "w-4 h-4".to_string() }
                             }
                         }
-                        div { class: "flex-1 overflow-y-auto scrollbar-minimal",
+                        div { class: "flex-1 min-h-0",
                             P2POrderFilters {
                                 filters,
+                                this_daemon_scope: *mostro_only.read(),
+                                matching_count: Some(order_count),
+                                sort_by: Some(sort_by),
                                 on_apply: move |_| show_filters.set(false),
-                                on_clear: move |_| show_filters.set(false),
+                                on_clear: move |_| {
+                                    wot_only.set(false);
+                                    search_query.set(String::new());
+                                },
                             }
                         }
                     }
                 }
             }
 
-            // Actionable Daemon Status / Safety Alerts Stack
             div { class: "max-w-6xl mx-auto px-3 sm:px-4 pt-3 space-y-2.5",
+                // Read-only / Logged-out browsing notice
+                if *nostr_client::CLIENT_INITIALIZED.read() && !has_signer {
+                    div { class: "px-3.5 py-2.5 rounded-2xl border border-border bg-muted/40 text-xs text-muted-foreground flex items-center justify-between gap-2 flex-wrap",
+                        div { class: "flex items-center gap-2 min-w-0",
+                            ShieldIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                            span {
+                                if is_authenticated {
+                                    "Read-only session — sign in with a signing key (NIP-07 / nsec / Amber) to create or take Mostro orders."
+                                } else {
+                                    "Browse open P2P liquidity freely — sign in with a signer to create or take orders via Mostro escrow."
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Guided 3-Step First-Time Setup Card (non-flashing)
+                if show_guided_setup {
+                    section { class: "rounded-2xl border border-primary/30 bg-card p-4 sm:p-5 space-y-3.5",
+                        div { class: "flex items-center justify-between gap-2 flex-wrap",
+                            div { class: "space-y-0.5",
+                                h2 { class: "text-sm font-bold text-foreground", "Get Ready to Trade on Mostro" }
+                                p { class: "text-xs text-muted-foreground",
+                                    "Complete these quick one-time steps for non-custodial P2P Bitcoin escrow."
+                                }
+                            }
+                            span { class: "text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-primary/12 text-primary tabular-nums",
+                                {
+                                    let done = usize::from(terms_done)
+                                        + usize::from(mostro_keys_ready)
+                                        + usize::from(has_daemon_config);
+                                    format!("{done} / 3 Ready")
+                                }
+                            }
+                        }
+
+                        div { class: "grid grid-cols-1 md:grid-cols-3 gap-2.5",
+                            // Step 1: P2P Terms
+                            div {
+                                class: if terms_done {
+                                    "p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/8 space-y-2"
+                                } else {
+                                    "p-3 rounded-xl border border-border bg-muted/30 space-y-2"
+                                },
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-xs font-semibold text-foreground", "1. P2P Trading Terms" }
+                                    if terms_done {
+                                        CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                    }
+                                }
+                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                    "Acknowledge peer-to-peer escrow and dispute rules."
+                                }
+                                if !terms_done {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                        onclick: move |_| show_terms_modal.set(true),
+                                        "Review & Accept"
+                                    }
+                                }
+                            }
+
+                            // Step 2: 24-Word Funding Key / Mostro Identity
+                            div {
+                                class: if mostro_keys_ready {
+                                    "p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/8 space-y-2"
+                                } else {
+                                    "p-3 rounded-xl border border-border bg-muted/30 space-y-2"
+                                },
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-xs font-semibold text-foreground", "2. 24-Word Funding Key" }
+                                    if mostro_keys_ready {
+                                        CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                    }
+                                }
+                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                    "Derives your Mostro trade keys (m/44'/1237'/38383'/0/0) alongside your wallets."
+                                }
+                                if !mostro_keys_ready {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                        onclick: move |_| {
+                                            *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+                                            mostro::keys::init();
+                                        },
+                                        KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Set Up Funding Key"
+                                    }
+                                }
+                            }
+
+                            // Step 3: Pick Community Daemon
+                            div {
+                                class: if has_daemon_config {
+                                    "p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/8 space-y-2"
+                                } else {
+                                    "p-3 rounded-xl border border-border bg-muted/30 space-y-2"
+                                },
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-xs font-semibold text-foreground", "3. Choose Mostro Daemon" }
+                                    if has_daemon_config {
+                                        CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                    }
+                                }
+                                div { class: "flex flex-wrap gap-1",
+                                    for community in COMMUNITIES.iter().take(4) {
+                                        {
+                                            let pk = community.pubkey.to_string();
+                                            let region = community.region.to_string();
+                                            let relays: Vec<String> =
+                                                community.relays.iter().map(|s| (*s).to_string()).collect();
+                                            let is_busy = switching_community.read().as_deref() == Some(community.pubkey);
+                                            rsx! {
+                                                button {
+                                                    key: "comm-{community.pubkey}",
+                                                    r#type: "button",
+                                                    disabled: switching_community.read().is_some(),
+                                                    class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let pk = pk.clone();
+                                                        let region = region.clone();
+                                                        let relays = relays.clone();
+                                                        switching_community.set(Some(pk.clone()));
+                                                        spawn(async move {
+                                                            if let Ok(cfg) = MostroNodeConfig::new(pk, relays, Some(region)) {
+                                                                let _ = mostro::discovery::switch_active_daemon(cfg, None, true).await;
+                                                            }
+                                                            switching_community.set(None);
+                                                        });
+                                                    },
+                                                    if is_busy { "Connecting…" } else { "{community.region}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-1 rounded-lg bg-primary/12 text-primary text-[11px] font-semibold hover:bg-primary/20 transition cursor-pointer",
+                                        onclick: move |_| show_discover_modal.set(true),
+                                        "Browse All…"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Daemon Health / Retry / Maintenance / Legacy / Cashu Alerts Stack
                 if let Some(health) = crate::stores::mostro::health_store::get_health(&daemon_pubkey_key) {
                     {
                         let now_s = crate::platform::timestamp::now_secs() as i64;
@@ -601,11 +831,12 @@ pub fn MostroHome() -> Element {
                                     class: "px-3 py-1 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground font-semibold disabled:opacity-50 cursor-pointer",
                                     disabled: *retrying_index_order.read(),
                                     onclick: move |_| {
+                                        let nav_inner = nav_for_retry;
                                         retrying_index_order.set(true);
                                         spawn(async move {
                                             match crate::stores::mostro::pending_retry::execute_retry().await {
                                                 Ok(order_id) => {
-                                                    let _ = navigator().push(Route::MostroTradeDetail { order_id });
+                                                    let _ = nav_inner.push(Route::MostroTradeDetail { order_id });
                                                 }
                                                 Err(e) => {
                                                     crate::stores::mostro::enqueue_background_toast(
@@ -683,11 +914,11 @@ pub fn MostroHome() -> Element {
                     }
                 }
 
-                // Order Book Control Bar (Taker Side Tabs + Currency Pills + Scope + Tools)
-                div { class: "rounded-2xl border border-border bg-card p-3 space-y-2.5",
-                    // Row A: Taker-oriented Side Tabs + Scope Switcher + WoT Pill
-                    div { class: "flex items-center justify-between gap-2.5 flex-wrap",
-                        div { class: "inline-flex items-center p-1 rounded-xl bg-muted/70 border border-border/60 gap-0.5",
+                // Compact Order Book Control Bar
+                div { class: "rounded-2xl border border-border bg-card p-2.5 sm:p-3 space-y-2",
+                    // Row A: Taker Side Tabs + Scope Switcher + WoT + Refresh
+                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                        div { class: "inline-flex items-center p-0.5 rounded-xl bg-muted/70 border border-border/60 gap-0.5",
                             SideTabButton {
                                 label: "All",
                                 active: *tab.read() == OrderTab::All,
@@ -709,7 +940,6 @@ pub fn MostroHome() -> Element {
                         }
 
                         div { class: "flex items-center gap-1.5 flex-wrap",
-                            // Scope segmented toggle
                             div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/70 border border-border/60 text-xs",
                                 button {
                                     r#type: "button",
@@ -747,41 +977,84 @@ pub fn MostroHome() -> Element {
                                 }
                             }
 
-                            span { class: "text-xs font-mono text-muted-foreground tabular-nums px-1.5",
-                                "{order_count} open"
+                            UpdatedAgoLabel { updated_at: *last_updated_at.read() }
+
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 p-1.5 rounded-full border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                                title: "Refresh order book",
+                                aria_label: "Refresh order book",
+                                disabled: *refreshing.read(),
+                                onclick: trigger_manual_refresh,
+                                RefreshIcon {
+                                    class: if *refreshing.read() {
+                                        "w-3.5 h-3.5 animate-spin".to_string()
+                                    } else {
+                                        "w-3.5 h-3.5".to_string()
+                                    },
+                                }
+                            }
+
+                            span { class: "text-xs font-mono text-muted-foreground tabular-nums px-1",
+                                "{order_count}"
                             }
                         }
                     }
 
-                    // Row B: Quick Currency Pills (+ auto-promoted XSL/BTC) + Filters + Depth + View + Sort
+                    // Row B: Quick Search + Scrollable Currency Pills + Filters + Depth + View/Sort
                     div { class: "flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-border/60",
-                        div { class: "flex items-center gap-1.5 flex-wrap",
-                            for cur in quick_currencies.iter() {
-                                {
-                                    let is_sel = filters
-                                        .read()
-                                        .currency
-                                        .as_deref()
-                                        .is_some_and(|c| c.eq_ignore_ascii_case(cur));
-                                    let cur_click = cur.clone();
-                                    rsx! {
-                                        button {
-                                            key: "cur-{cur}",
-                                            r#type: "button",
-                                            class: if is_sel {
-                                                "px-2.5 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground transition cursor-pointer"
-                                            } else {
-                                                "px-2.5 py-1 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
-                                            },
-                                            onclick: move |_| {
-                                                let cur_state = filters.read().currency.clone();
-                                                if cur_state.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&cur_click)) {
-                                                    filters.write().currency = None;
+                        div { class: "flex items-center gap-1.5 flex-1 min-w-[200px] overflow-x-auto scrollbar-hide",
+                            // Compact inline search
+                            div { class: "relative w-36 sm:w-44 shrink-0",
+                                SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full pl-7 pr-6 py-1 rounded-full bg-muted/60 border border-border/60 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                    placeholder: "Search…",
+                                    aria_label: "Search orders by currency or payment method",
+                                    value: "{search_query}",
+                                    oninput: move |e| search_query.set(e.value()),
+                                }
+                                if has_search {
+                                    button {
+                                        r#type: "button",
+                                        class: "absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-muted-foreground hover:text-foreground cursor-pointer",
+                                        aria_label: "Clear search",
+                                        onclick: move |_| search_query.set(String::new()),
+                                        XIcon { class: "w-3 h-3".to_string() }
+                                    }
+                                }
+                            }
+
+                            // Quick currency pills (hidden on <640px where Filter Sheet owns currency)
+                            div { class: "hidden sm:flex items-center gap-1 shrink-0",
+                                for cur in quick_currencies.iter() {
+                                    {
+                                        let is_sel = filters
+                                            .read()
+                                            .currency
+                                            .as_deref()
+                                            .is_some_and(|c| c.eq_ignore_ascii_case(cur));
+                                        let cur_click = cur.clone();
+                                        rsx! {
+                                            button {
+                                                key: "cur-{cur}",
+                                                r#type: "button",
+                                                class: if is_sel {
+                                                    "px-2.5 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground transition cursor-pointer"
                                                 } else {
-                                                    filters.write().currency = Some(cur_click.clone());
-                                                }
-                                            },
-                                            "{cur}"
+                                                    "px-2.5 py-1 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                                },
+                                                onclick: move |_| {
+                                                    let cur_state = filters.read().currency.clone();
+                                                    if cur_state.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&cur_click)) {
+                                                        filters.write().currency = None;
+                                                    } else {
+                                                        filters.write().currency = Some(cur_click.clone());
+                                                    }
+                                                },
+                                                "{cur}"
+                                            }
                                         }
                                     }
                                 }
@@ -791,9 +1064,9 @@ pub fn MostroHome() -> Element {
                                 button {
                                     r#type: "button",
                                     class: if xsl_active {
-                                        "px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-600 text-white transition cursor-pointer"
+                                        "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-600 text-white transition cursor-pointer shrink-0"
                                     } else {
-                                        "px-2.5 py-1 rounded-full text-xs font-semibold border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition cursor-pointer"
+                                        "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition cursor-pointer shrink-0"
                                     },
                                     title: "Filter order book to Scruple (XSL) ↔ BTC market",
                                     onclick: move |_| {
@@ -812,22 +1085,23 @@ pub fn MostroHome() -> Element {
                                             }
                                         }
                                     },
-                                    "XSL / BTC"
+                                    ScrupleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                    span { "XSL" }
                                 }
                             }
 
                             button {
                                 r#type: "button",
                                 class: if !active_filter_chips.is_empty() {
-                                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-primary/12 text-primary border border-primary/35 hover:bg-primary/20 transition cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-primary/12 text-primary border border-primary/35 hover:bg-primary/20 transition cursor-pointer shrink-0"
                                 } else {
-                                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0"
                                 },
                                 onclick: move |_| show_filters.set(true),
                                 FilterIcon { class: "w-3.5 h-3.5".to_string() }
                                 span { "Filters" }
                                 if !active_filter_chips.is_empty() {
-                                    span { class: "px-1.5 py-0.2 rounded-full bg-primary text-primary-foreground text-[10px] font-bold tabular-nums",
+                                    span { class: "px-1.5 py-0.5 rounded-full bg-primary text-primary-foreground text-[10px] font-bold leading-none tabular-nums",
                                         "{active_filter_chips.len()}"
                                     }
                                 }
@@ -836,18 +1110,18 @@ pub fn MostroHome() -> Element {
                             button {
                                 r#type: "button",
                                 class: if *show_depth_chart.read() {
-                                    "px-2.5 py-1 rounded-full text-xs font-semibold bg-accent text-foreground border border-border transition cursor-pointer"
+                                    "px-2.5 py-1 rounded-full text-xs font-semibold bg-accent text-foreground border border-border transition cursor-pointer shrink-0"
                                 } else {
-                                    "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground transition cursor-pointer"
+                                    "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0"
                                 },
                                 onclick: move |_| show_depth_chart.toggle(),
                                 "Depth"
                             }
                         }
 
-                        div { class: "flex items-center gap-2",
-                            // Desktop Table / Cards switch
-                            div { class: "hidden md:inline-flex rounded-xl border border-border overflow-hidden text-xs",
+                        div { class: "hidden sm:flex items-center gap-2 shrink-0",
+                            // Desktop Table / Cards switch (`>=lg` only; `<lg` always renders Cards)
+                            div { class: "hidden lg:inline-flex rounded-xl border border-border overflow-hidden text-xs",
                                 button {
                                     r#type: "button",
                                     class: if *view_mode.read() == OrderBookView::Table {
@@ -921,7 +1195,11 @@ pub fn MostroHome() -> Element {
                             button {
                                 r#type: "button",
                                 class: "text-[11px] font-medium text-muted-foreground hover:text-foreground px-1.5 cursor-pointer",
-                                onclick: move |_| filters.write().clear(),
+                                onclick: move |_| {
+                                    filters.write().clear();
+                                    wot_only.set(false);
+                                    search_query.set(String::new());
+                                },
                                 "Clear all"
                             }
                         }
@@ -960,7 +1238,8 @@ pub fn MostroHome() -> Element {
                         rsx! {
                             div { class: "p-3.5 rounded-2xl bg-teal-500/10 border border-teal-500/30 flex items-center justify-between gap-3 flex-wrap text-xs",
                                 div { class: "flex items-center gap-3 flex-wrap tabular-nums",
-                                    span { class: "font-semibold text-teal-700 dark:text-teal-300",
+                                    span { class: "inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-300",
+                                        ScrupleIcon { class: "w-4 h-4 shrink-0".to_string() }
                                         "Scruple (XSL) / BTC Market"
                                     }
                                     if let Some(bid) = best_bid_sats_per_xsl {
@@ -985,23 +1264,28 @@ pub fn MostroHome() -> Element {
                                         }
                                     }
                                 }
-                                Link {
-                                    to: Route::MostroCreateOrder {},
-                                    class: "px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold shrink-0 transition",
-                                    "Create XSL Order"
+                                if has_signer {
+                                    Link {
+                                        to: Route::MostroCreateOrder { relist: None },
+                                        class: "px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold shrink-0 transition",
+                                        "Create XSL Order"
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // Optional Market Depth Chart
+                // Single-Currency Taker-Aligned Market Depth Chart
                 if *show_depth_chart.read() {
                     div { class: "space-y-2",
                         if *loading.read() && orders_rc.is_empty() {
                             P2PDepthChartSkeleton {}
                         } else {
-                            P2PDepthChart { orders: (*orders_rc).clone() }
+                            P2PDepthChart {
+                                orders: (*orders_rc).clone(),
+                                selected_currency: filters.read().currency.clone(),
+                            }
                         }
                     }
                 }
@@ -1009,10 +1293,6 @@ pub fn MostroHome() -> Element {
                 // Main Order Book Surface
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
                     ClientInitializing {}
-                } else if auth_store::is_authenticated()
-                    && *mostro_terms::P2P_TERMS_ACCEPTED.read() == Some(false)
-                {
-                    TermsAcceptanceModal { terms: Terms::MostroTrading, on_accept: move |_| {} }
                 } else if *loading.read() && orders_rc.is_empty() {
                     div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
                         for i in 0..6 {
@@ -1025,47 +1305,59 @@ pub fn MostroHome() -> Element {
                         button {
                             r#type: "button",
                             class: "inline-flex items-center gap-1.5 px-4 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold cursor-pointer",
-                            onclick: move |_| {
-                                let stamp = reload_guard.bump();
-                                spawn(async move {
-                                    loading.set(true);
-                                    error.set(None);
-                                    if let Err(e) = p2p_store::fetch_all_orders().await
-                                        && !reload_guard.is_stale(stamp)
-                                    {
-                                        error.set(Some(e));
-                                    }
-                                    if !reload_guard.is_stale(stamp) {
-                                        loading.set(false);
-                                    }
-                                });
-                            },
+                            onclick: trigger_manual_refresh,
                             RefreshIcon { class: "w-4 h-4".to_string() }
                             "Retry"
                         }
                     }
                 } else if orders_rc.is_empty() {
-                    div { class: "nb-orb-surface rounded-2xl border border-border p-10 text-center space-y-3",
-                        ArrowsExchangeIcon { class: "w-10 h-10 text-primary mx-auto".to_string() }
-                        h3 { class: "text-base font-bold text-foreground", "No matching orders right now" }
+                    div { class: "rounded-2xl bg-card border border-border/60 p-8 sm:p-10 text-center space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                            ArrowsExchangeIcon { class: "w-7 h-7".to_string() }
+                        }
+                        h3 { class: "text-base font-bold text-foreground",
+                            if wot_hid_all {
+                                "No orders from your Web of Trust"
+                            } else {
+                                "No matching orders right now"
+                            }
+                        }
                         p { class: "text-xs sm:text-sm text-muted-foreground max-w-md mx-auto leading-relaxed",
-                            "Adjust your filters, switch daemons, explore All Networks, or publish a new order."
+                            if wot_hid_all {
+                                "Web of Trust filtering hid orders published by daemons outside your current trust network."
+                            } else {
+                                "Adjust your filters, switch daemons, explore All Networks, or publish a new order."
+                            }
                         }
                         div { class: "flex items-center justify-center gap-2 flex-wrap pt-1",
-                            if !active_filter_chips.is_empty() || *tab.read() != OrderTab::All {
+                            if wot_hid_all {
+                                button {
+                                    r#type: "button",
+                                    class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| wot_only.set(false),
+                                    "Show all orders"
+                                }
+                            }
+                            if !active_filter_chips.is_empty()
+                                || *tab.read() != OrderTab::All
+                                || has_search
+                                || *wot_only.read()
+                            {
                                 button {
                                     r#type: "button",
                                     class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold transition cursor-pointer",
                                     onclick: move |_| {
                                         tab.set(OrderTab::All);
                                         filters.write().clear();
+                                        search_query.set(String::new());
+                                        wot_only.set(false);
                                     },
                                     "Reset Filters"
                                 }
                             }
-                            if !in_maintenance {
+                            if has_signer && !in_maintenance {
                                 Link {
-                                    to: Route::MostroCreateOrder {},
+                                    to: Route::MostroCreateOrder { relist: None },
                                     class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition",
                                     "Create Order"
                                 }
@@ -1073,50 +1365,99 @@ pub fn MostroHome() -> Element {
                         }
                     }
                 } else {
-                    if *view_mode.read() == OrderBookView::Table {
-                        // Desktop order-book table
-                        div { class: "hidden md:block rounded-2xl border border-border bg-card overflow-hidden",
-                            div { class: "overflow-x-auto",
-                                table { class: "w-full text-left border-collapse",
-                                    thead { class: "border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground",
-                                        tr {
-                                            th { class: "py-3 pl-4 pr-3 font-semibold", "Order" }
-                                            th { class: "py-3 px-3 font-semibold", "Amount" }
-                                            th { class: "py-3 px-3 font-semibold", "BTC / Premium" }
-                                            th { class: "py-3 px-3 font-semibold", "Payment" }
-                                            th { class: "py-3 px-3 font-semibold", "Reputation" }
-                                            th { class: "py-3 pl-3 pr-4 font-semibold text-right", "Action" }
+                    div { id: "{list_id}",
+                        if *view_mode.read() == OrderBookView::Table {
+                            // Desktop order-book table (`>=lg` to avoid 768–960px overflow)
+                            div { class: "hidden lg:block rounded-2xl border border-border bg-card overflow-hidden",
+                                div { class: "overflow-x-auto",
+                                    table { class: "w-full text-left border-collapse",
+                                        thead { class: "border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground",
+                                            tr {
+                                                th { class: "py-3 pl-4 pr-3 font-semibold", "Taker Action" }
+                                                th { class: "py-3 px-3 font-semibold", "Amount" }
+                                                th { class: "py-3 px-3 font-semibold", "BTC / Premium" }
+                                                th { class: "py-3 px-3 font-semibold", "Payment" }
+                                                th { class: "py-3 px-3 font-semibold", "Reputation" }
+                                                th { class: "py-3 pl-3 pr-4 font-semibold text-right", "Action" }
+                                            }
                                         }
-                                    }
-                                    tbody { class: "divide-y divide-border/70 text-sm",
-                                        for order in orders_rc.iter() {
-                                            OrderBookRow {
-                                                key: "{order.naddr}",
-                                                order: order.clone(),
-                                                show_network_meta,
+                                        tbody { class: "divide-y divide-border/70 text-sm",
+                                            if book_window.top_spacer_px > 0.0 {
+                                                tr { aria_hidden: "true",
+                                                    td { colspan: "6", style: "height: {book_window.top_spacer_px:.0}px; padding: 0;" }
+                                                }
+                                            }
+                                            for (offset, order) in visible_orders.iter().enumerate() {
+                                                OrderBookRow {
+                                                    key: "{order.naddr}",
+                                                    order: order.clone(),
+                                                    virtual_index: book_window.start + offset,
+                                                    show_network_meta,
+                                                }
+                                            }
+                                            if book_window.bottom_spacer_px > 0.0 {
+                                                tr { aria_hidden: "true",
+                                                    td { colspan: "6", style: "height: {book_window.bottom_spacer_px:.0}px; padding: 0;" }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        // Mobile stacked cards below md
-                        div { class: "md:hidden space-y-3",
-                            for order in orders_rc.iter() {
-                                P2POrderCard {
-                                    key: "{order.naddr}",
-                                    order: order.clone(),
-                                    show_network_meta,
+                            // Stacked cards below `lg` (`<1024px`)
+                            div { class: "lg:hidden grid grid-cols-1 md:grid-cols-2 gap-3",
+                                if book_window.top_spacer_px > 0.0 {
+                                    div {
+                                        class: "md:col-span-2",
+                                        aria_hidden: "true",
+                                        style: "height: {book_window.top_spacer_px:.0}px;",
+                                    }
+                                }
+                                for (offset, order) in visible_orders.iter().enumerate() {
+                                    div {
+                                        key: "{order.naddr}",
+                                        class: "nb-virtual-item",
+                                        "data-virtual-index": "{book_window.start + offset}",
+                                        P2POrderCard {
+                                            order: order.clone(),
+                                            show_network_meta,
+                                        }
+                                    }
+                                }
+                                if book_window.bottom_spacer_px > 0.0 {
+                                    div {
+                                        class: "md:col-span-2",
+                                        aria_hidden: "true",
+                                        style: "height: {book_window.bottom_spacer_px:.0}px;",
+                                    }
                                 }
                             }
-                        }
-                    } else {
-                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
-                            for order in orders_rc.iter() {
-                                P2POrderCard {
-                                    key: "{order.naddr}",
-                                    order: order.clone(),
-                                    show_network_meta,
+                        } else {
+                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                                if book_window.top_spacer_px > 0.0 {
+                                    div {
+                                        class: "md:col-span-2",
+                                        aria_hidden: "true",
+                                        style: "height: {book_window.top_spacer_px:.0}px;",
+                                    }
+                                }
+                                for (offset, order) in visible_orders.iter().enumerate() {
+                                    div {
+                                        key: "{order.naddr}",
+                                        class: "nb-virtual-item",
+                                        "data-virtual-index": "{book_window.start + offset}",
+                                        P2POrderCard {
+                                            order: order.clone(),
+                                            show_network_meta,
+                                        }
+                                    }
+                                }
+                                if book_window.bottom_spacer_px > 0.0 {
+                                    div {
+                                        class: "md:col-span-2",
+                                        aria_hidden: "true",
+                                        style: "height: {book_window.bottom_spacer_px:.0}px;",
+                                    }
                                 }
                             }
                         }
@@ -1137,20 +1478,27 @@ enum FilterChipKey {
     Layer,
     PaymentMethod,
     Platform,
+    RangeOnly,
 }
 
-fn collect_active_filter_chips(f: &P2PFilterState) -> Vec<(FilterChipKey, String)> {
+fn collect_active_filter_chips(f: &P2PFilterState, this_daemon: bool) -> Vec<(FilterChipKey, String)> {
     let mut chips = Vec::new();
     if let Some(ref cur) = f.currency {
         chips.push((FilterChipKey::Currency, format!("Currency: {cur}")));
     }
-    if let Some(st) = f.status {
+    if !this_daemon
+        && let Some(st) = f.status
+        && st != OrderStatus::Pending
+    {
         chips.push((FilterChipKey::Status, format!("Status: {}", st.as_str())));
     }
     if f.min_amount.is_some() || f.max_amount.is_some() {
         let min_s = f.min_amount.map(|v| format!("{v:.0}")).unwrap_or_else(|| "0".to_string());
         let max_s = f.max_amount.map(|v| format!("{v:.0}")).unwrap_or_else(|| "∞".to_string());
         chips.push((FilterChipKey::AmountRange, format!("Amount: {min_s}–{max_s}")));
+    }
+    if f.range_only {
+        chips.push((FilterChipKey::RangeOnly, "Range only".to_string()));
     }
     if let Some(r) = f.min_rating {
         chips.push((FilterChipKey::MinRating, format!("Rating: {r:.1}+")));
@@ -1159,12 +1507,14 @@ fn collect_active_filter_chips(f: &P2PFilterState) -> Vec<(FilterChipKey, String
         chips.push((FilterChipKey::Network, format!("Network: {}", net.as_str())));
     }
     if let Some(layer) = f.layer {
-        chips.push((FilterChipKey::Layer, format!("Layer: {}", layer.as_str())));
+        chips.push((FilterChipKey::Layer, format!("Escrow: {}", layer.as_str())));
     }
     if let Some(ref pm) = f.payment_method {
         chips.push((FilterChipKey::PaymentMethod, format!("Pay: {pm}")));
     }
-    if let Some(ref plat) = f.platform {
+    if !this_daemon
+        && let Some(ref plat) = f.platform
+    {
         chips.push((FilterChipKey::Platform, format!("Platform: {plat}")));
     }
     chips
@@ -1173,7 +1523,7 @@ fn collect_active_filter_chips(f: &P2PFilterState) -> Vec<(FilterChipKey, String
 fn clear_single_filter(f: &mut P2PFilterState, key: FilterChipKey) {
     match key {
         FilterChipKey::Currency => f.currency = None,
-        FilterChipKey::Status => f.status = None,
+        FilterChipKey::Status => f.status = Some(OrderStatus::Pending),
         FilterChipKey::AmountRange => {
             f.min_amount = None;
             f.max_amount = None;
@@ -1183,6 +1533,7 @@ fn clear_single_filter(f: &mut P2PFilterState, key: FilterChipKey) {
         FilterChipKey::Layer => f.layer = None,
         FilterChipKey::PaymentMethod => f.payment_method = None,
         FilterChipKey::Platform => f.platform = None,
+        FilterChipKey::RangeOnly => f.range_only = false,
     }
 }
 
@@ -1209,9 +1560,11 @@ fn SideTabButton(
 }
 
 #[component]
-fn OrderBookRow(order: P2POrder, show_network_meta: bool) -> Element {
+fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) -> Element {
+    let nav = use_navigator();
     let mut report_open = use_signal(|| false);
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
+    let is_taker_buying = order.order_type == OrderType::Sell;
     let amount_display = if is_xsl {
         format!(
             "{} {}",
@@ -1244,8 +1597,8 @@ fn OrderBookRow(order: P2POrder, show_network_meta: bool) -> Element {
         (format!("{spx} sats/XSL"), "text-teal-700 dark:text-teal-300")
     } else {
         match order.premium {
-            Some(p) if p > 0.0 => (format!("+{p:.1}%"), "text-emerald-600 dark:text-emerald-400"),
-            Some(p) if p < 0.0 => (format!("{p:.1}%"), "text-destructive"),
+            Some(p) if p > 0.0 => (format!("+{p:.1}%"), "text-amber-600 dark:text-amber-400"),
+            Some(p) if p < 0.0 => (format!("{p:.1}%"), "text-emerald-600 dark:text-emerald-400"),
             Some(_) => ("0.0%".to_string(), "text-muted-foreground"),
             None => ("Fixed".to_string(), "text-muted-foreground"),
         }
@@ -1258,32 +1611,58 @@ fn OrderBookRow(order: P2POrder, show_network_meta: bool) -> Element {
         .filter(|g| nostrblue_protocol::places::Bounds::decode(g).is_some())
         .map(str::to_string);
 
+    let row_target = Route::MostroOrderDetail {
+        naddr: order.naddr.clone(),
+    };
+    let on_row_click = move |_evt: MouseEvent| {
+        #[cfg(feature = "web")]
+        {
+            if crate::platform::dom::target_matches(
+                _evt.data.as_web_event().as_ref(),
+                crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
+            ) {
+                return;
+            }
+        }
+        let _ = nav.push(row_target.clone());
+    };
+
     rsx! {
-        tr { class: "hover:bg-accent/35 transition-colors",
+        tr {
+            class: "nb-virtual-item hover:bg-accent/35 transition-colors cursor-pointer",
+            "data-virtual-index": "{virtual_index}",
+            onclick: on_row_click,
             td { class: "py-3 pl-4 pr-3 whitespace-nowrap",
-                div { class: "flex items-center gap-1.5",
-                    Link {
-                        to: Route::MostroOrderDetail { naddr: order.naddr.clone() },
-                        class: "inline-flex items-center gap-1.5",
+                div { class: "space-y-1",
+                    div { class: "flex items-center gap-1.5",
                         P2PTypeBadge { order_type: order.order_type }
-                    }
-                    if is_mine {
-                        span { class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold bg-primary/15 text-primary rounded-full",
-                            CheckCircleIcon { class: "w-3 h-3".to_string() }
-                            "Yours"
+                        if is_mine {
+                            span { class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold bg-primary/15 text-primary rounded-full",
+                                CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                "Yours"
+                            }
                         }
+                        if show_network_meta {
+                            span {
+                                title: "Daemon / Publisher Web of Trust",
+                                WotAuthorCue { author_pubkey: order.pubkey.clone() }
+                            }
+                            if let Some(ref inst) = order.instance_name {
+                                span { class: "px-1.5 py-0.5 text-[10px] bg-muted text-muted-foreground rounded-full max-w-[90px] truncate",
+                                    "{inst}"
+                                }
+                            } else if let Some(ref plat) = order.platform {
+                                span { class: "px-1.5 py-0.5 text-[10px] bg-muted text-muted-foreground rounded-full",
+                                    "{plat}"
+                                }
+                            }
+                        }
+                    }
+                    p { class: "text-[11px] text-muted-foreground",
+                        if is_taker_buying { "Maker sells BTC" } else { "Maker buys BTC" }
                     }
                     if show_network_meta {
-                        WotAuthorCue { author_pubkey: order.pubkey.clone() }
-                        if let Some(ref inst) = order.instance_name {
-                            span { class: "px-1.5 py-0.5 text-[10px] bg-muted text-muted-foreground rounded-full max-w-[90px] truncate",
-                                "{inst}"
-                            }
-                        } else if let Some(ref plat) = order.platform {
-                            span { class: "px-1.5 py-0.5 text-[10px] bg-muted text-muted-foreground rounded-full",
-                                "{plat}"
-                            }
-                        }
+                        NoteFollowReportBanner { event_id: order.event_id.clone() }
                     }
                 }
             }
@@ -1348,14 +1727,14 @@ fn OrderBookRow(order: P2POrder, show_network_meta: bool) -> Element {
                         button {
                             r#type: "button",
                             class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                            title: "Report order (NIP-56)",
-                            aria_label: "Report order",
+                            title: "Report suspicious order or daemon publisher (NIP-56)",
+                            aria_label: "Report order publisher",
                             onclick: move |_| report_open.set(true),
                             FlagIcon { class: "w-3.5 h-3.5".to_string() }
                         }
                     }
                     if order.platform.as_deref() == Some("mostro")
-                        && order.status == crate::utils::nip69::OrderStatus::Pending
+                        && order.status == OrderStatus::Pending
                         && !order.is_expired()
                     {
                         TakeMostroButton { order: order.clone() }
@@ -1363,7 +1742,7 @@ fn OrderBookRow(order: P2POrder, show_network_meta: bool) -> Element {
                         Link {
                             to: Route::MostroOrderDetail { naddr: order.naddr.clone() },
                             class: "px-3 py-1.5 text-xs font-medium border border-border rounded-xl hover:bg-accent transition inline-block",
-                            if order.status == crate::utils::nip69::OrderStatus::Pending {
+                            if order.status == OrderStatus::Pending {
                                 "View"
                             } else {
                                 "{order.status.as_str()}"

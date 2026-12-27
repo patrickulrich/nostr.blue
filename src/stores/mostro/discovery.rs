@@ -57,63 +57,61 @@ pub fn validate_daemon_relays(relays: &[String]) -> Result<Vec<String>, String> 
     Ok(cleaned)
 }
 
-async fn fetch_targeted_or_auto(
-    filter: Filter,
-    include_indexers: bool,
-) -> Result<Vec<Event>, String> {
+async fn fetch_targeted_or_auto(filter: Filter) -> Result<Vec<Event>, String> {
     let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    super::client::ensure_node_relays_connected().await;
 
-    let mut urls = super::client::daemon_relay_urls();
+    let mut relay_strings: Vec<String> = crate::stores::relay::specialty::resolve_p2p_relay_urls();
     // Always include the canonical Mostro default relays so discovery works
     // even when the user's current daemon uses a private/single relay.
     for default_url in crate::relay::p2p_urls::MOSTRO_DEFAULT_RELAYS {
-        if let Ok(parsed) = nostr::types::RelayUrl::parse(default_url)
-            && !urls.contains(&parsed)
-        {
-            urls.push(parsed);
-        }
-    }
-    if include_indexers {
-        for idx in crate::stores::relay::nip65::get_indexer_relay_urls() {
-            if let Ok(parsed) = nostr::types::RelayUrl::parse(&idx)
-                && !urls.contains(&parsed)
-            {
-                urls.push(parsed);
-            }
+        if !relay_strings.iter().any(|r| r == default_url) {
+            relay_strings.push(default_url.to_string());
         }
     }
 
-    let mut merged: HashMap<EventId, Event> = HashMap::new();
-    if !urls.is_empty() {
-        let targets: Vec<_> = urls
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
-            &client,
-            crate::stores::nostr_client::FetchTarget::Targeted(targets),
-            crate::stores::nostr_client::FetchProfile::Slow,
-        )
-        .await
-        {
-            for ev in events {
-                merged.insert(ev.id, ev);
-            }
+    let connected = crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+        &client,
+        &relay_strings,
+    )
+    .await;
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = connected
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .map(|u| (u, vec![filter.clone()]))
+        .collect();
+
+    let targeted_fut = async {
+        if targets.is_empty() {
+            Ok::<Vec<Event>, String>(Vec::new())
+        } else {
+            crate::stores::nostr_client::fetch_with_client(
+                &client,
+                crate::stores::nostr_client::FetchTarget::Targeted(targets),
+                crate::stores::nostr_client::FetchProfile::Discovery,
+            )
+            .await
+            .map(|events| events.into_iter().collect())
+            .map_err(|e| e.to_string())
         }
-    }
-    if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+    };
+    let auto_fut = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-        crate::stores::nostr_client::FetchProfile::Std,
-    )
-    .await
-    {
+        crate::stores::nostr_client::FetchProfile::Discovery,
+    );
+
+    let (targeted_res, auto_res) = futures::future::join(targeted_fut, auto_fut).await;
+    let mut merged: HashMap<EventId, Event> = HashMap::new();
+    if let Ok(events) = targeted_res {
         for ev in events {
             merged.insert(ev.id, ev);
         }
     }
-
+    if let Ok(events) = auto_res {
+        for ev in events {
+            merged.insert(ev.id, ev);
+        }
+    }
     Ok(merged.into_values().collect())
 }
 
@@ -127,16 +125,17 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "info")
         .limit(80);
 
+    // Intentionally omit `#s = "pending"` on the relay filter so closed/canceled
+    // revisions are fetched too and supersede stale `pending` events client-side.
     let order_filter = Filter::new()
         .kind(Kind::PeerToPeerOrder)
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
-        .custom_tag(SingleLetterTag::from_char('s').unwrap(), "pending")
         .since(Timestamp::from(lookback))
         .limit(500);
 
     let (info_result, order_result) = futures::join!(
-        fetch_targeted_or_auto(info_filter, false),
-        fetch_targeted_or_auto(order_filter, false),
+        fetch_targeted_or_auto(info_filter),
+        fetch_targeted_or_auto(order_filter),
     );
 
     let info_events = info_result?;
@@ -148,33 +147,15 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         order_events.len()
     );
 
-    // Deduplicate replaceable kind-38383 events by (pubkey, d-tag) keeping the
-    // newest revision, then count ONLY active, non-expired `Pending` orders.
-    let mut latest_orders: HashMap<(String, String), Event> = HashMap::new();
-    for event in order_events {
-        let Some(d_tag) = event.tags.iter().find_map(|t| {
-            let s = t.as_slice();
-            if s.first().map(|v| v.as_str()) == Some("d") {
-                s.get(1).cloned()
-            } else {
-                None
-            }
-        }) else {
-            continue;
-        };
-        let key = (event.pubkey.to_hex(), d_tag);
-        let replace = latest_orders
-            .get(&key)
-            .is_none_or(|prev| event.created_at > prev.created_at);
-        if replace {
-            latest_orders.insert(key, event);
-        }
-    }
+    // Deduplicate replaceable kind-38383 events by (pubkey, d-tag) using NIP-01
+    // tie-breaker `(created_at DESC, event.id ASC)`, then count ONLY active
+    // non-expired `Pending` orders.
+    let latest_orders = super::reconciliation::dedup_replaceable_events(order_events);
 
     let mut order_counts: HashMap<String, usize> = HashMap::new();
-    for event in latest_orders.values() {
+    for event in &latest_orders {
         if let Ok(parsed) = crate::utils::nip69::parse_p2p_order(event)
-            && parsed.is_active()
+            && parsed.is_active_at(now_secs)
         {
             *order_counts.entry(parsed.pubkey).or_insert(0) += 1;
         }
@@ -359,12 +340,27 @@ async fn fetch_daemon_relays(pubkey_hex: &str) -> Result<Vec<String>, String> {
         .kind(NostrKind::Custom(10002))
         .limit(1);
 
-    let events = fetch_targeted_or_auto(filter, true).await.unwrap_or_default();
+    let indexer_fut = async {
+        if let Some(client) = crate::stores::nostr_client::get_client() {
+            crate::stores::relay::nip65::fetch_events_from_indexers(
+                &client,
+                filter.clone(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    let p2p_fut = async { fetch_targeted_or_auto(filter.clone()).await.unwrap_or_default() };
+    let (mut events, p2p_events) = futures::future::join(indexer_fut, p2p_fut).await;
+    events.extend(p2p_events);
 
     if let Some(event) = events
         .iter()
         .filter(|e| e.pubkey == pk && e.verify().is_ok())
-        .max_by_key(|e| e.created_at)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| b.id.cmp(&a.id)))
     {
         let raw_relays: Vec<String> = event
             .tags

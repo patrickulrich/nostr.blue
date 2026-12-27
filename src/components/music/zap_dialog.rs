@@ -1,4 +1,5 @@
 use crate::services::lnurl;
+use crate::services::payments::rails::lightning_dispatch;
 use crate::services::wavlake::WavlakeAPI;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MUSIC_PLAYER};
 use crate::stores::nostr_client;
@@ -234,7 +235,14 @@ pub fn MusicZapDialog() -> Element {
                 }
                 TrackSource::RssPodcast { .. } => {
                     if let Some(ref value_block) = track_value_block {
-                        if nwc_store::is_connected() {
+                        let has_lnaddress_split = value_block
+                            .recipients
+                            .iter()
+                            .any(|r| r.recipient_type.trim().eq_ignore_ascii_case("lnaddress"));
+                        let can_direct_pay = nwc_store::is_connected()
+                            || (has_lnaddress_split
+                                && lightning_dispatch::has_any_ready_instant_rail(false));
+                        if can_direct_pay {
                             execute_v4v_boost_with_status(
                                 value_block,
                                 amount_value,
@@ -263,7 +271,14 @@ pub fn MusicZapDialog() -> Element {
                 }
                 TrackSource::RssMusic { .. } => {
                     if let Some(ref value_block) = track_value_block {
-                        if nwc_store::is_connected() {
+                        let has_lnaddress_split = value_block
+                            .recipients
+                            .iter()
+                            .any(|r| r.recipient_type.trim().eq_ignore_ascii_case("lnaddress"));
+                        let can_direct_pay = nwc_store::is_connected()
+                            || (has_lnaddress_split
+                                && lightning_dispatch::has_any_ready_instant_rail(false));
+                        if can_direct_pay {
                             execute_v4v_boost_with_status(
                                 value_block,
                                 amount_value,

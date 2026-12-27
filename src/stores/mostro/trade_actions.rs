@@ -33,8 +33,9 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
     let order_uuid = Uuid::parse_str(&trade.order_id)
         .map_err(|_| "Cannot declare payer on an unconfirmed placeholder order.".to_string())?;
     let keys = super::keys::try_get().ok_or("Mostro keys not initialized")?;
-    let node = super::node_config::try_get().ok_or("Mostro daemon not configured")?;
-    let daemon_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
+    let resolved = super::node_config::resolve_daemon_for_trade(&trade)?;
+    let node = resolved.config;
+    let daemon_pk = resolved.pubkey;
 
     let payment_hash = nostrblue_mostro::payer::compute_buyer_payment_hash(
         order_uuid,
@@ -57,8 +58,24 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
         .clone();
     let trade_pk = trade_keys.public_key();
 
+    let session = crate::stores::auth_store::session_generation();
     let client = nostr_client::get_client().ok_or("Nostr client not ready")?;
-    super::client::ensure_node_relays_connected().await;
+    let _ = crate::stores::relay::specialty::ensure_gossip_relays_connected_bounded(
+        &client,
+        &[],
+        &node.relays,
+        Duration::from_secs(4),
+    )
+    .await;
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::DeclarePayer,
+    )
+    .await;
+    if !crate::stores::auth_store::session_current(session) {
+        return Err("Session changed while declaring payer account.".to_string());
+    }
 
     // Subscribe BEFORE sending and await daemon `PayerDeclared` ACK (or `CantDo`
     // refusal) instead of optimistically marking `payer_declared_by_me = true`.
@@ -86,13 +103,6 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
     )
     .await?;
 
-    let session = crate::stores::auth_store::session_generation();
-    let pow = super::client::resolve_effective_pow_for_action(
-        &node,
-        daemon_pk,
-        &MostroAction::DeclarePayer,
-    )
-    .await;
     if let Err(e) = super::client::send_mostro_message(
         &message,
         &identity_keys,
@@ -181,8 +191,9 @@ pub async fn query_payment_history_for_trade(order_id: &str) -> Result<(), Strin
     let order_uuid = Uuid::parse_str(&trade.order_id)
         .map_err(|_| "Cannot query payer history on an unconfirmed placeholder order.".to_string())?;
     let keys = super::keys::try_get().ok_or("Mostro keys not initialized")?;
-    let node = super::node_config::try_get().ok_or("Mostro daemon not configured")?;
-    let daemon_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
+    let resolved = super::node_config::resolve_daemon_for_trade(&trade)?;
+    let node = resolved.config;
+    let daemon_pk = resolved.pubkey;
     let trade_keys = keys
         .get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)
         .map_err(|e| format!("Failed to derive trade key: {e}"))?;
@@ -191,7 +202,15 @@ pub async fn query_payment_history_for_trade(order_id: &str) -> Result<(), Strin
     let identity_keys = keys
         .signing_identity_keys(&trade_keys, trade.privacy_mode)
         .clone();
-    super::client::ensure_node_relays_connected().await;
+    if let Some(client) = nostr_client::get_client() {
+        let _ = crate::stores::relay::specialty::ensure_gossip_relays_connected_bounded(
+            &client,
+            &[],
+            &node.relays,
+            Duration::from_secs(4),
+        )
+        .await;
+    }
     let pow = super::client::resolve_effective_pow_for_action(
         &node,
         daemon_pk,
@@ -241,8 +260,9 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
     let order_uuid = Uuid::parse_str(&trade.order_id)
         .map_err(|_| "Cannot rotate key on an unconfirmed placeholder order.".to_string())?;
 
-    let node = super::node_config::try_get().ok_or("Mostro daemon not configured")?;
-    let daemon_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
+    let resolved = super::node_config::resolve_daemon_for_trade(&trade)?;
+    let node = resolved.config;
+    let daemon_pk = resolved.pubkey;
     let client = nostr_client::get_client().ok_or("Nostr client not ready")?;
 
     let (new_trade_keys, new_idx_opt) = super::keys::allocate_next_protocol_trade_keys()
@@ -257,7 +277,25 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
     let new_pk = new_trade_keys.public_key();
     let new_pk_hex = new_pk.to_hex();
 
-    super::client::ensure_node_relays_connected().await;
+    let session = crate::stores::auth_store::session_generation();
+    let _ = crate::stores::relay::specialty::ensure_gossip_relays_connected_bounded(
+        &client,
+        &[],
+        &node.relays,
+        Duration::from_secs(4),
+    )
+    .await;
+    let message = super::flow::rotate_trade_pubkey(order_uuid);
+    let sent_req_id = message.get_inner_message_kind().request_id;
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::TradePubkey,
+    )
+    .await;
+    if !crate::stores::auth_store::session_current(session) {
+        return Err("Session changed while rotating trade pubkey.".to_string());
+    }
 
     // Subscribe to the NEW trade pubkey BEFORE sending so the daemon's confirmation
     // arrives cleanly without ever modifying the existing trade record prematurely.
@@ -293,16 +331,6 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
         pending.pending_rotation_index = Some(new_idx);
         super::trade_store::upsert(pending);
     }
-
-    let session = crate::stores::auth_store::session_generation();
-    let message = super::flow::rotate_trade_pubkey(order_uuid);
-    let sent_req_id = message.get_inner_message_kind().request_id;
-    let pow = super::client::resolve_effective_pow_for_action(
-        &node,
-        daemon_pk,
-        &MostroAction::TradePubkey,
-    )
-    .await;
 
     if let Err(e) = super::client::send_mostro_message(
         &message,

@@ -137,7 +137,7 @@ pub async fn pay(target: &PaymentTarget) -> CoordinatorPayOutcome {
             };
         }
 
-        match scruple::send_l1_with_options(addr, grains, None, true).await {
+        match scruple::send_l1_with_options_typed(addr, grains, None, true).await {
             Ok(sent) => CoordinatorPayOutcome::Paid {
                 rail_id: rail_ids::SCRUPLE_ONCHAIN.to_string(),
                 proof_medium: "scruple_onchain".to_string(),
@@ -145,11 +145,10 @@ pub async fn pay(target: &PaymentTarget) -> CoordinatorPayOutcome {
                 reference: Some(addr.clone()),
                 fee: Some(AssetAmount::grains(sent.fee_grains)),
             },
-            Err(reason) => CoordinatorPayOutcome::Failed {
-                rail_id: rail_ids::SCRUPLE_ONCHAIN.to_string(),
-                before_publish: true,
-                reason,
-            },
+            Err(err) => super::scruple_ecash::classify_scruple_send_error(
+                rail_ids::SCRUPLE_ONCHAIN,
+                err,
+            ),
         }
     }
 }

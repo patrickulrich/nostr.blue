@@ -44,18 +44,25 @@ pub fn CashuSetupWizard(on_complete: EventHandler<()>) -> Element {
                         onclick: move |_| {
                             creating.set(true);
                             error_msg.set(None);
-                            spawn(async move {
-                                match cashu::create_wallet(vec![DEFAULT_MINT_URL.to_string()]).await {
+                            let session_gen = crate::stores::auth_store::session_generation();
+                            crate::platform::spawn::spawn_forever_catch_unwind("cashu_create_wallet", async move {
+                                let outcome = cashu::create_wallet(vec![DEFAULT_MINT_URL.to_string()]).await;
+                                if !crate::stores::auth_store::session_current(session_gen) {
+                                    return;
+                                }
+                                match outcome {
                                     Ok(_) => {
                                         log::info!("Wallet created successfully");
-                                        error_msg.set(None);
-                                        creating.set(false);
-                                        on_complete.call(());
+                                        let _ = error_msg.try_write().map(|mut w| *w = None);
+                                        let mounted = creating.try_write().map(|mut w| *w = false).is_ok();
+                                        if mounted {
+                                            on_complete.call(());
+                                        }
                                     }
                                     Err(e) => {
                                         log::error!("Failed to create wallet: {}", e);
-                                        error_msg.set(Some(e));
-                                        creating.set(false);
+                                        let _ = error_msg.try_write().map(|mut w| *w = Some(e));
+                                        let _ = creating.try_write().map(|mut w| *w = false);
                                     }
                                 }
                             });

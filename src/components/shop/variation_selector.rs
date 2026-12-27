@@ -1,13 +1,15 @@
 //! Interactive Product Variation Selector (`ProductVariationSelector`).
 //!
-//! Renders structured variation axes (e.g., `Size: S | M | L`, `Color: Black | Sand`)
-//! across sibling NIP-99 Kind-30402 products in a Product Family. Selecting a
-//! value picks the matching variant (or closest in-stock sibling on that axis)
-//! and calls `on_select_variant(variant.naddr)`.
+//! Renders structured variation axes across sibling NIP-99 Kind-30402 products
+//! using `resolve_purchasable_selection` and `is_axis_option_available` so
+//! unavailable combinations dim cleanly while still letting buyers inspect them.
 
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
-use nostrblue_protocol::nip99_commerce::{compute_variation_axes, extract_variation_attributes};
+use nostrblue_protocol::nip99_commerce::{
+    compute_variation_axes, extract_variation_attributes, is_axis_option_available,
+    resolve_purchasable_selection, FamilySelectionResult, FamilyVariantCandidate,
+};
 use std::collections::BTreeMap;
 
 #[component]
@@ -33,6 +35,20 @@ pub fn ProductVariationSelector(
         })
         .collect();
 
+    let candidates: Vec<FamilyVariantCandidate> = variant_attrs
+        .iter()
+        .map(|(v, attrs)| FamilyVariantCandidate {
+            coordinate: v.coordinate.clone(),
+            pubkey: v.pubkey.clone(),
+            attributes: attrs.clone(),
+            stock: v.stock,
+            purchasable: v.is_purchasable(),
+            price_amount: v.price.amount,
+            price_currency: v.price.currency.clone(),
+            has_own_images: !v.images.is_empty(),
+        })
+        .collect();
+
     let current_specs: Vec<(String, String)> = current
         .specs
         .iter()
@@ -44,8 +60,6 @@ pub fn ProductVariationSelector(
         variant_attrs.iter().map(|(_, a)| a.clone()).collect();
     let axes = compute_variation_axes(&all_attr_maps);
 
-    // Fallback: if siblings exist via parent_product but lack standard variation spec tags,
-    // render clean title/price option pills directly.
     if axes.is_empty() {
         return rsx! {
             div { class: "space-y-2",
@@ -57,11 +71,11 @@ pub fn ProductVariationSelector(
                         {
                             let v = variant.clone();
                             let selected = v.coordinate == current.coordinate;
-                            let sold_out = !v.is_in_stock() || v.is_sold();
+                            let unavailable = !v.is_purchasable();
                             let cls = if selected {
                                 "px-3 py-1.5 rounded-xl text-xs font-semibold border-2 border-primary bg-primary/10 text-primary transition cursor-pointer"
-                            } else if sold_out {
-                                "px-3 py-1.5 rounded-xl text-xs font-medium border border-border/70 bg-muted/40 text-muted-foreground line-through transition cursor-pointer"
+                            } else if unavailable {
+                                "px-3 py-1.5 rounded-xl text-xs font-medium border border-border/60 bg-muted/35 text-muted-foreground/70 line-through transition cursor-pointer"
                             } else {
                                 "px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:border-primary/50 text-foreground transition cursor-pointer"
                             };
@@ -101,24 +115,45 @@ pub fn ProductVariationSelector(
                                 for val in axis.values.iter() {
                                     {
                                         let is_selected = active_val.as_deref() == Some(val.as_str());
-                                        // Find best matching variant when selecting `(axis_name = val)`:
-                                        // prefer exact match on all other current axes, else any variant with `axis_name = val`.
+                                        let available = is_axis_option_available(
+                                            &candidates,
+                                            &current_attrs,
+                                            &axis_name,
+                                            val,
+                                        );
                                         let mut desired = current_attrs.clone();
                                         desired.insert(axis_name.clone(), val.clone());
 
-                                        let exact_match = variant_attrs.iter().find(|(_, a)| *a == desired);
-                                        let fallback_match = variant_attrs
-                                            .iter()
-                                            .find(|(_, a)| a.get(&axis_name).map(String::as_str) == Some(val.as_str()));
-                                        let candidate = exact_match.or(fallback_match).map(|(p, _)| p.clone());
-                                        let out_of_stock = candidate
-                                            .as_ref()
-                                            .map(|p| !p.is_in_stock() || p.is_sold())
-                                            .unwrap_or(true);
+                                        let resolved_coord = match resolve_purchasable_selection(
+                                            &current.pubkey,
+                                            &candidates,
+                                            &axes,
+                                            &desired,
+                                        ) {
+                                            FamilySelectionResult::Selected { coordinate, .. } => Some(coordinate),
+                                            FamilySelectionResult::SelectionRequired { compatible_coordinates } => {
+                                                compatible_coordinates.into_iter().next()
+                                            }
+                                            FamilySelectionResult::Unavailable(_) => None,
+                                        };
+                                        let resolved_product = resolved_coord
+                                            .and_then(|c| {
+                                                variant_attrs
+                                                    .iter()
+                                                    .find(|(p, _)| p.coordinate.eq_ignore_ascii_case(&c))
+                                            })
+                                            .or_else(|| variant_attrs.iter().find(|(_, a)| *a == desired))
+                                            .or_else(|| {
+                                                variant_attrs.iter().find(|(_, a)| {
+                                                    a.get(&axis_name).map(String::as_str) == Some(val.as_str())
+                                                })
+                                            })
+                                            .map(|(p, _)| p.clone());
+
                                         let cls = if is_selected {
                                             "px-3.5 py-1.5 rounded-xl text-xs font-semibold border-2 border-primary bg-primary/10 text-primary transition cursor-pointer"
-                                        } else if out_of_stock {
-                                            "px-3.5 py-1.5 rounded-xl text-xs font-medium border border-border/60 bg-muted/35 text-muted-foreground/75 line-through hover:border-border transition cursor-pointer"
+                                        } else if !available {
+                                            "px-3.5 py-1.5 rounded-xl text-xs font-medium border border-border/60 bg-muted/35 text-muted-foreground/65 line-through hover:border-border transition cursor-pointer"
                                         } else {
                                             "px-3.5 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:border-primary/50 text-foreground transition cursor-pointer"
                                         };
@@ -127,9 +162,9 @@ pub fn ProductVariationSelector(
                                                 key: "{axis_name}-{val}",
                                                 r#type: "button",
                                                 class: "{cls}",
-                                                disabled: candidate.is_none(),
+                                                disabled: resolved_product.is_none(),
                                                 onclick: move |_| {
-                                                    if let Some(ref next_p) = candidate {
+                                                    if let Some(ref next_p) = resolved_product {
                                                         on_select_variant.call(next_p.clone());
                                                     }
                                                 },

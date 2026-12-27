@@ -7,7 +7,7 @@
 //!
 //! It cannot be dismissed: the only ways out are to accept, or to leave.
 
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::components::icons::AlertTriangleIcon;
 #[cfg(feature = "mostro")]
 use crate::components::icons::UsersIcon;
@@ -24,7 +24,7 @@ pub enum TermsText {
     Emphasis(&'static str),
     /// A loss the reader is being warned about. Only the wallet's terms have
     /// one, so without the wallet nothing builds it.
-    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")), allow(dead_code))]
     Danger(&'static str),
 }
 
@@ -34,14 +34,14 @@ pub enum TermsWarning {
     /// A risk to take knowingly.
     Caution,
     /// Something not to do. Only the wallet's terms end with one.
-    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")), allow(dead_code))]
     Danger,
 }
 
 /// Which icon badge sits above the terms dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermsIcon {
-    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
     Warning,
     #[cfg(feature = "mostro")]
     Handshake,
@@ -79,6 +79,9 @@ pub enum Terms {
     /// The Bitcoin Cash L1 self-custodial wallet terms.
     #[cfg(feature = "bch")]
     BchWallet,
+    /// The Spark Bitcoin L2 & Lightning self-custodial wallet terms.
+    #[cfg(feature = "spark")]
+    SparkWallet,
     /// The P2P trading disclaimer.
     #[cfg(feature = "mostro")]
     MostroTrading,
@@ -94,6 +97,8 @@ impl Terms {
             Self::ScrupleWallet => crate::stores::scruple::accept_terms().await,
             #[cfg(feature = "bch")]
             Self::BchWallet => crate::stores::bch::accept_terms().await,
+            #[cfg(feature = "spark")]
+            Self::SparkWallet => crate::stores::spark::accept_terms().await,
             #[cfg(feature = "mostro")]
             Self::MostroTrading => nip78::accept_p2p_terms().await,
         }
@@ -196,6 +201,38 @@ impl Terms {
                     text-white rounded-lg font-semibold transition \
                     disabled:opacity-50 disabled:cursor-not-allowed",
             },
+            #[cfg(feature = "spark")]
+            Self::SparkWallet => TermsCopy {
+                icon: TermsIcon::Warning,
+                title: "Spark Bitcoin Lightning — Self-Custody Notice",
+                title_class: "text-xl font-bold text-center mb-4 text-foreground",
+                paragraphs: vec![
+                    vec![
+                        TermsText::Plain("Spark is a "),
+                        TermsText::Emphasis("self-custodial Bitcoin Layer-2 & Lightning wallet"),
+                        TermsText::Plain(" derived from your "),
+                        TermsText::Emphasis("Unified 24-Word Funding Key"),
+                        TermsText::Plain(" (or your own imported 12/24-word BIP-39 recovery phrase)."),
+                    ],
+                    vec![
+                        TermsText::Plain("nostr.blue never custodies your keys or sats. Lightning and Bitcoin transactions are "),
+                        TermsText::Danger("irreversible"),
+                        TermsText::Plain(", and losing your recovery phrase means "),
+                        TermsText::Danger("permanent loss of funds"),
+                        TermsText::Plain("."),
+                    ],
+                ],
+                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
+                warning: (
+                    TermsWarning::Caution,
+                    "Back up your 24-word Funding Recovery Phrase (or imported Spark phrase) offline before funding your Spark wallet, and start with small amounts while testing."
+                        .to_string(),
+                ),
+                accept_label: "I Understand & Enable Spark Wallet",
+                accept_class: "w-full py-3 bg-orange-600 hover:bg-orange-700 \
+                    text-white rounded-lg font-semibold transition \
+                    disabled:opacity-50 disabled:cursor-not-allowed",
+            },
             #[cfg(feature = "mostro")]
             Self::MostroTrading => TermsCopy {
                 icon: TermsIcon::Handshake,
@@ -295,7 +332,7 @@ pub fn TermsAcceptanceModal(terms: Terms, on_accept: EventHandler<()>) -> Elemen
             class: "w-full max-w-md p-6 rounded-2xl".to_string(),
             div { class: "flex justify-center mb-4",
                 match copy.icon {
-                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
                     TermsIcon::Warning => rsx! {
                         div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",
                             AlertTriangleIcon { class: "w-7 h-7".to_string() }

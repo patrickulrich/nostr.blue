@@ -44,20 +44,35 @@ impl From<CdkError> for CashuWalletError {
 }
 /// Result type alias for cashu wallet operations
 pub type CashuResult<T> = Result<T, CashuWalletError>;
-/// Helper function to check if a CDK error indicates tokens are already spent
+/// Helper function to check if a CDK error indicates tokens are permanently already spent.
+///
+/// NOTE: `CdkError::TokenPending` is intentionally NOT included here — a pending
+/// token may still settle or become retryable, so it must never be treated as
+/// permanently spent or pruned from offline receive queues.
 pub fn is_token_already_spent_error(error: &CdkError) -> bool {
     match error {
         CdkError::TokenAlreadySpent => true,
-        CdkError::TokenPending => true,
+        CdkError::TokenPending => false,
         _ => is_token_spent_error_string(&error.to_string()),
     }
 }
-/// Helper function to check if an error message indicates tokens are already spent
+/// Helper function to check if a CDK error indicates tokens are currently pending at the mint.
+pub fn is_token_pending_error(error: &CdkError) -> bool {
+    match error {
+        CdkError::TokenPending => true,
+        CdkError::TokenAlreadySpent => false,
+        _ => is_token_pending_error_string(&error.to_string()),
+    }
+}
+/// Helper function to check if an error message indicates tokens are permanently already spent.
 pub fn is_token_spent_error_string(error_msg: &str) -> bool {
     let msg = error_msg.to_lowercase();
-    msg.contains("already spent")
-        || msg.contains("already redeemed")
-        || msg.contains("token pending")
+    msg.contains("already spent") || msg.contains("already redeemed")
+}
+/// Helper function to check if an error message indicates tokens are transiently pending at the mint.
+pub fn is_token_pending_error_string(error_msg: &str) -> bool {
+    let msg = error_msg.to_lowercase();
+    msg.contains("token pending") || msg.contains("proof pending") || msg.contains("token is pending")
 }
 /// Helper function to check if an error message indicates insufficient funds
 pub fn is_insufficient_funds_error_string(error_msg: &str) -> bool {
@@ -75,5 +90,24 @@ pub fn is_p2pk_unlock_error(error: &CdkError) -> bool {
                 || msg.contains("spending conditions not met")
                 || msg.contains("signature missing or invalid")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_pending_is_not_classified_as_already_spent() {
+        assert!(is_token_pending_error(&CdkError::TokenPending));
+        assert!(!is_token_already_spent_error(&CdkError::TokenPending));
+
+        assert!(is_token_already_spent_error(&CdkError::TokenAlreadySpent));
+        assert!(!is_token_pending_error(&CdkError::TokenAlreadySpent));
+
+        assert!(is_token_pending_error_string("Mint returned: Token pending"));
+        assert!(!is_token_spent_error_string("Mint returned: Token pending"));
+        assert!(is_token_spent_error_string("Token already spent"));
+        assert!(is_token_spent_error_string("Proof already redeemed"));
     }
 }

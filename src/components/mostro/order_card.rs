@@ -2,7 +2,9 @@ use crate::components::icons::{
     BitcoinIcon, CheckCircleIcon, ClockIcon, FlagIcon, MapPinIcon, StarFilledIcon,
 };
 use crate::components::mostro::TakeMostroButton;
-use crate::components::{P2PLayerBadge, P2PStatusBadge, P2PTypeBadge, ReportModal, WotAuthorCue};
+use crate::components::{
+    NoteFollowReportBanner, P2PLayerBadge, P2PStatusBadge, P2PTypeBadge, ReportModal, WotAuthorCue,
+};
 use crate::routes::{MapQuery, Route};
 use crate::services::btc_price;
 use crate::stores::auth_store;
@@ -44,13 +46,18 @@ pub fn P2POrderCard(
     let (premium_display, premium_class) = order
         .premium
         .map(|p| {
-            if p >= 0.0 {
+            if p > 0.0 {
                 (
                     format!("+{p:.1}%"),
+                    "text-amber-600 dark:text-amber-400",
+                )
+            } else if p < 0.0 {
+                (
+                    format!("{p:.1}%"),
                     "text-emerald-600 dark:text-emerald-400",
                 )
             } else {
-                (format!("{p:.1}%"), "text-destructive")
+                ("0.0%".to_string(), "text-muted-foreground")
             }
         })
         .map(|(display, class)| (Some(display), class))
@@ -74,6 +81,7 @@ pub fn P2POrderCard(
     let is_mine = !crate::stores::mostro::creation_ledger::entries_for_order(&order.order_id)
         .is_empty();
     let is_taker_buying = order.order_type == OrderType::Sell;
+    let is_range_order = matches!(order.fiat_amount, crate::utils::nip69::FiatAmount::Range { .. });
     let valid_geohash = order
         .geohash
         .as_deref()
@@ -82,6 +90,9 @@ pub fn P2POrderCard(
 
     rsx! {
         div { class: "rounded-2xl border border-border bg-card hover:border-primary/40 transition p-4 space-y-2.5",
+            if show_network_meta {
+                NoteFollowReportBanner { event_id: order.event_id.clone() }
+            }
             Link {
                 to: Route::MostroOrderDetail {
                     naddr: order.naddr.clone(),
@@ -90,6 +101,11 @@ pub fn P2POrderCard(
                 div { class: "flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-1.5 flex-wrap",
                         P2PTypeBadge { order_type: order.order_type }
+                        if is_range_order {
+                            span { class: "px-2 py-0.5 text-[11px] font-medium bg-muted text-muted-foreground rounded-full",
+                                "Range"
+                            }
+                        }
                         if is_mine {
                             span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary rounded-full",
                                 CheckCircleIcon { class: "w-3 h-3".to_string() }
@@ -97,18 +113,21 @@ pub fn P2POrderCard(
                             }
                         }
                         if show_network_meta {
-                            WotAuthorCue { author_pubkey: order.pubkey.clone() }
+                            span {
+                                title: "Daemon / Publisher Web of Trust",
+                                WotAuthorCue { author_pubkey: order.pubkey.clone() }
+                            }
                         }
                     }
                     span { class: "text-lg font-bold tabular-nums text-foreground", "{amount_display}" }
                 }
 
-                // Directional taker line
+                // Taker-first polarity caption clarifying maker side + directional flow
                 p { class: "text-xs text-muted-foreground tabular-nums",
                     if is_taker_buying {
-                        "You pay {amount_display} → You receive {sats_display}"
+                        "Maker sells BTC · You pay {amount_display} → receive {sats_display}"
                     } else {
-                        "You lock {sats_display} → You receive {amount_display}"
+                        "Maker buys BTC · You lock {sats_display} → receive {amount_display}"
                     }
                 }
 
@@ -200,8 +219,8 @@ pub fn P2POrderCard(
                         button {
                             r#type: "button",
                             class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
-                            title: "Report suspicious order (NIP-56)",
-                            aria_label: "Report order",
+                            title: "Report suspicious order or daemon publisher (NIP-56)",
+                            aria_label: "Report order publisher",
                             onclick: move |_| report_open.set(true),
                             FlagIcon { class: "w-3.5 h-3.5".to_string() }
                         }

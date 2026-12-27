@@ -79,13 +79,19 @@ jobs:
       - name: Build CSS and JS assets
         run: npm run build:all
 
-      - name: Build lazy Scruple STARK prover WASM
+      - name: Install protobuf compiler (Spark gRPC codegen)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Build lazy Scruple STARK prover & Spark SDK WASM sidecars
         run: |
           if ! command -v wasm-bindgen >/dev/null 2>&1; then
             curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
             sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
           fi
           npm run scruple-prover:build
+          npm run spark-wasm:build
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
@@ -98,6 +104,8 @@ jobs:
           fi
 
       - name: Build with Dioxus
+        env:
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
         # wasm-opt run with --debuginfo; binaryen then aborts parsing
         # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
@@ -170,6 +178,7 @@ jobs:
             desktop-file-utils \
             cmake \
             pkg-config \
+            protobuf-compiler \
             libglib2.0-dev \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
@@ -193,6 +202,7 @@ jobs:
       - name: Build AppImage bundle
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         run: dx bundle --platform desktop --package-types appimage --out-dir dist/linux-release --release --no-default-features --features desktop
 
       - name: Stage release asset
@@ -262,7 +272,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y unzip
+          sudo apt-get install -y unzip protobuf-compiler
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -298,6 +308,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh

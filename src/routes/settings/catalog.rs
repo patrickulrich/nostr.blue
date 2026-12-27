@@ -249,14 +249,26 @@ pub fn build_settings_catalog() -> Vec<SettingsCatalogItem> {
             id: "payments-portal",
             category: SettingsCategory::Payments,
             title: "Payments & Wallets Portal",
-            subtitle: "Bitcoin (Cashu, NWC, WebLN, QR), Bitcoin Cash, and Scruple providers, NIP-A3 PayTo, funding key, currency, and Mempool",
-            keywords: &[
-                "payments", "wallets", "zap", "zaps", "lightning", "bitcoin", "btc", "sats",
-                "bitcoin cash", "bch", "bitcoincash", "cashaddr",
-                "scruple", "xsl", "grains", "providers", "nwc", "nip-47", "webln", "cashu",
-                "ecash", "mint", "qr", "mempool", "currency", "usd", "eur", "funds", "phrase",
-                "bip-39", "seed", "payto", "nip-a3",
-            ],
+            subtitle: if cfg!(feature = "spark") {
+                "Bitcoin (Spark, Cashu, NWC, WebLN, QR), Bitcoin Cash, and Scruple providers, NIP-A3 PayTo, funding key, currency, and Mempool"
+            } else {
+                "Bitcoin (NWC, QR) providers, NIP-A3 PayTo, display currency, and Mempool"
+            },
+            keywords: if cfg!(feature = "spark") {
+                &[
+                    "payments", "wallets", "zap", "zaps", "lightning", "address", "lud16",
+                    "spark", "breez", "bitcoin", "btc", "sats", "bitcoin cash", "bch",
+                    "bitcoincash", "cashaddr", "scruple", "xsl", "grains", "providers", "nwc",
+                    "nip-47", "webln", "cashu", "ecash", "mint", "qr", "mempool", "currency",
+                    "usd", "eur", "funds", "phrase", "bip-39", "seed", "payto", "nip-a3",
+                ]
+            } else {
+                &[
+                    "payments", "wallets", "zap", "zaps", "lightning", "address", "lud16",
+                    "bitcoin", "btc", "sats", "providers", "nwc", "nip-47", "qr", "mempool",
+                    "currency", "usd", "eur", "payto", "nip-a3",
+                ]
+            },
             route: Route::SettingsPayments {},
             requires_auth: false,
         },
@@ -394,8 +406,11 @@ pub fn build_settings_catalog() -> Vec<SettingsCatalogItem> {
         id: "payments-mostro",
         category: SettingsCategory::Payments,
         title: "Mostro P2P Exchange",
-        subtitle: "P2P trade keys, privacy mode, daemon selection, and mnemonic backup",
-        keywords: &["mostro", "p2p", "trade", "trades", "exchange", "daemon", "escrow", "mnemonic"],
+        subtitle: "P2P trade keys, privacy mode, daemon selection, Scruple XSL, solver keys, and mnemonic backup",
+        keywords: &[
+            "mostro", "p2p", "trade", "trades", "exchange", "daemon", "escrow", "mnemonic",
+            "reputation", "solver", "dispute", "bond", "xsl", "scruple",
+        ],
         route: Route::SettingsMostro {},
         requires_auth: false,
     });
@@ -565,5 +580,11 @@ mod tests {
 
         let none = filter_settings_catalog(&items, "zzzznonexistent");
         assert!(none.is_empty());
+
+        let spark_hits = filter_settings_catalog(&items, "spark");
+        assert_eq!(
+            spark_hits.iter().any(|i| i.id == "payments-portal"),
+            cfg!(feature = "spark")
+        );
     }
 }

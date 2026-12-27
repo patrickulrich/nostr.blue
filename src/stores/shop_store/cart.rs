@@ -115,6 +115,7 @@ pub fn set_cart_item_shipping(naddr: &str, shipping_naddr: Option<String>) {
 
 /// Remove all items belonging to a specific settlement asset (used after single-asset checkout
 /// when a cart contains both Bitcoin and Scruple items).
+#[allow(dead_code)]
 pub fn remove_asset_items_from_cart(asset: crate::services::payments::asset::PaymentAsset) {
     let mut items = CART_ITEMS.write();
     items.retain(|item| item_payment_asset(item) != asset);
@@ -126,6 +127,50 @@ pub fn remove_asset_items_from_cart(asset: crate::services::payments::asset::Pay
         save_persisted_cart(&snapshot);
     }
     recalculate_cart_total();
+}
+
+/// Remove only the specific checked-out cart items (identified by `(naddr, event_occurrence_coord)`).
+pub fn remove_cart_items_for_batch(checked_out: &[CartItem]) {
+    let mut items = CART_ITEMS.write();
+    items.retain(|item| {
+        !checked_out.iter().any(|done| {
+            done.product.naddr == item.product.naddr
+                && done.event_occurrence_coord == item.event_occurrence_coord
+        })
+    });
+    let snapshot = items.clone();
+    drop(items);
+    if snapshot.is_empty() {
+        clear_persisted_cart();
+    } else {
+        save_persisted_cart(&snapshot);
+    }
+    recalculate_cart_total();
+}
+
+/// Refresh a product snapshot inside the cart (e.g. after accepting live price updates
+/// during checkout pre-flight verification).
+pub fn refresh_cart_product_snapshot(updated: &Product) {
+    let mut items = CART_ITEMS.write();
+    let mut changed = false;
+    for item in items.iter_mut() {
+        if item.product.coordinate.eq_ignore_ascii_case(&updated.coordinate) {
+            item.product = updated.clone();
+            if let Some(stock) = updated.stock
+                && stock > 0
+                && item.quantity > stock
+            {
+                item.quantity = stock;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let snapshot = items.clone();
+        drop(items);
+        save_persisted_cart(&snapshot);
+        recalculate_cart_total();
+    }
 }
 
 /// Clear the entire cart.

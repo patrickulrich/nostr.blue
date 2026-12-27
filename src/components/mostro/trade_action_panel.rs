@@ -1,8 +1,10 @@
 use crate::components::icons::{CheckCircleIcon, StarFilledIcon, StarIcon};
 use crate::components::mostro::receive_invoice_picker::ReceiveInvoicePicker;
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::ConfirmModal;
 use crate::stores::mostro::i18n;
 use crate::stores::mostro::trade_store::{CancelInitiator, Trade, TradeStatus};
+use crate::utils::format::format_sats_with_separator;
 use dioxus::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,30 +25,75 @@ pub struct TradeActionPanelProps {
     pub trade: Trade,
     pub on_action: EventHandler<TradeAction>,
     #[props(default)]
-    pub countdown_tick: u64,
-    #[props(default)]
     pub busy: bool,
     /// Optional live Scruple (`XSL`) on-chain release warning surfaced inside
     /// Seller's Release confirmation modal (unverified / 0-conf / underpaid / DSProof).
     #[props(default)]
     pub scruple_release_warning: Option<String>,
+    /// Optional inline action error surfaced directly inside the action card.
+    #[props(default)]
+    pub action_error: Option<String>,
+    /// Whether this trade's daemon requires a payer hash declaration before `FiatSent`.
+    #[props(default = false)]
+    pub requires_payer_declaration: bool,
+}
+
+fn rating_word(r: u8) -> &'static str {
+    match r {
+        1 => "Poor",
+        2 => "Fair",
+        3 => "Good",
+        4 => "Great",
+        5 => "Excellent",
+        _ => "",
+    }
 }
 
 /// Isolated 1-second leaf component for `PaymentFailed` retry countdown so
 /// ticking never re-renders the entire trade workspace.
 #[component]
-fn PaymentRetryCountdown(updated_at: i64, interval: u32) -> Element {
+fn PaymentRetryCountdown(updated_at: i64, interval: u32, max_attempts: u32) -> Element {
     let mut now_secs = use_signal(|| crate::platform::timestamp::now_secs() as i64);
+    let end_secs = if max_attempts > 0 && interval > 0 {
+        Some(updated_at.saturating_add((interval as i64).saturating_mul(max_attempts as i64)))
+    } else {
+        None
+    };
     use_future(move || async move {
-        loop {
+        if interval == 0 {
+            return;
+        }
+        // Bounded to at most 1 hour of ticking if daemon doesn't report attempts.
+        for _ in 0..3600u32 {
+            if let Some(end) = end_secs
+                && *now_secs.peek() >= end
+            {
+                break;
+            }
             crate::platform::timer::sleep(std::time::Duration::from_secs(1)).await;
-            now_secs.set(crate::platform::timestamp::now_secs() as i64);
+            let now = crate::platform::timestamp::now_secs() as i64;
+            now_secs.set(now);
+            if let Some(end) = end_secs
+                && now >= end
+            {
+                break;
+            }
         }
     });
     if interval == 0 {
         return rsx! {};
     }
-    let elapsed = (*now_secs.read() - updated_at).max(0);
+    let now = *now_secs.read();
+    if let Some(end) = end_secs
+        && now >= end
+    {
+        return rsx! {
+            p { class: "text-xs text-muted-foreground font-medium",
+                "Automatic retry window finished — submit a fresh invoice below to trigger payout."
+            }
+        };
+    }
+    let elapsed = (now - updated_at).max(0);
     let rem = interval as i64 - (elapsed % interval as i64);
     let display = if rem == interval as i64 && elapsed > 0 {
         "Retrying now…".to_string()
@@ -60,14 +107,26 @@ fn PaymentRetryCountdown(updated_at: i64, interval: u32) -> Element {
     }
 }
 
-/// Isolated 1-second leaf component for slashed-bond payout claim deadline.
+/// Isolated countdown leaf for slashed-bond payout claim deadline; notifies parent
+/// reactively if the claim window expires while the page is open.
 #[component]
-fn BondClaimDeadline(deadline: i64) -> Element {
+fn BondClaimDeadline(deadline: i64, on_expired: EventHandler<()>) -> Element {
     let mut now_secs = use_signal(|| crate::platform::timestamp::now_secs() as i64);
     use_future(move || async move {
         loop {
-            crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
-            now_secs.set(crate::platform::timestamp::now_secs() as i64);
+            if *now_secs.peek() >= deadline {
+                on_expired.call(());
+                break;
+            }
+            let remaining = (deadline - *now_secs.peek()).max(1);
+            let wait_s = if remaining <= 60 { 1 } else { 30 };
+            crate::platform::timer::sleep(std::time::Duration::from_secs(wait_s)).await;
+            let now = crate::platform::timestamp::now_secs() as i64;
+            now_secs.set(now);
+            if now >= deadline {
+                on_expired.call(());
+                break;
+            }
         }
     });
     let remaining = (deadline - *now_secs.read()).max(0);
@@ -79,7 +138,7 @@ fn BondClaimDeadline(deadline: i64) -> Element {
         }
     } else {
         rsx! {
-            p { class: "text-xs text-red-500 font-medium",
+            p { class: "text-xs text-destructive font-medium",
                 "Claim window has expired"
             }
         }
@@ -89,41 +148,72 @@ fn BondClaimDeadline(deadline: i64) -> Element {
 #[component]
 pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
     let t = &props.trade;
-    let mut invoice_input = use_signal(String::new);
+    let mut payout_invoice_input = use_signal(String::new);
+    let mut bond_invoice_input = use_signal(String::new);
     let mut rating = use_signal(|| 0u8);
+    let mut bond_expired_live = use_signal(|| {
+        t.bond_payout_deadline
+            .is_some_and(|dl| crate::platform::timestamp::now_secs() as i64 >= dl)
+    });
     let mut dispute_confirm_open = use_signal(|| false);
     let mut cancel_confirm_open = use_signal(|| false);
     let mut accept_cancel_confirm_open = use_signal(|| false);
     let mut fiat_sent_confirm_open = use_signal(|| false);
     let mut release_confirm_open = use_signal(|| false);
+
+    // Register all confirmation dialogs with mobile hardware back navigation.
+    let any_confirm_open = *dispute_confirm_open.read()
+        || *cancel_confirm_open.read()
+        || *accept_cancel_confirm_open.read()
+        || *fiat_sent_confirm_open.read()
+        || *release_confirm_open.read();
+    use_mostro_back_dismiss(
+        any_confirm_open,
+        EventHandler::new(move |_| {
+            dispute_confirm_open.set(false);
+            cancel_confirm_open.set(false);
+            accept_cancel_confirm_open.set(false);
+            fiat_sent_confirm_open.set(false);
+            release_confirm_open.set(false);
+        }),
+    );
+
     {
         let oid = t.order_id.clone();
+        let dl_expired = t
+            .bond_payout_deadline
+            .is_some_and(|dl| crate::platform::timestamp::now_secs() as i64 >= dl);
         let mut last_order_id = use_signal(|| t.order_id.clone());
-        use_effect(use_reactive!(|oid| {
+        use_effect(use_reactive!(|(oid, dl_expired)| {
             if *last_order_id.peek() != oid {
                 last_order_id.set(oid);
-                invoice_input.set(String::new());
+                payout_invoice_input.set(String::new());
+                bond_invoice_input.set(String::new());
                 rating.set(0);
+                bond_expired_live.set(dl_expired);
                 dispute_confirm_open.set(false);
                 cancel_confirm_open.set(false);
                 accept_cancel_confirm_open.set(false);
                 fiat_sent_confirm_open.set(false);
                 release_confirm_open.set(false);
+            } else if dl_expired && !*bond_expired_live.peek() {
+                bond_expired_live.set(true);
             }
         }));
     }
 
+    let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code);
     let show_invoice_input = (matches!(t.status, TradeStatus::WaitingBuyerInvoice)
         || matches!(t.status, TradeStatus::PaymentFailed)
         || matches!(t.status, TradeStatus::Settled))
         && t.is_buyer();
     let show_payment_failed_info = matches!(t.status, TradeStatus::PaymentFailed)
         && (t.payment_failed_attempts.is_some() || t.payment_failed_reason.is_some());
-    let bond_claim_expired = t
-        .bond_payout_deadline
-        .is_some_and(|dl| crate::platform::timestamp::now_secs() as i64 >= dl);
+    let bond_claim_expired = *bond_expired_live.read();
     let show_bond_payout = t.needs_bond_payout && !t.bond_payout_accepted;
-    let show_fiat_sent = matches!(t.status, TradeStatus::Active) && t.is_buyer();
+    // Deduplicate: ScrupleSettlementPanel already renders "Share TXID in E2E Chat & Mark XSL Sent"
+    // on Active XSL trades, so hide the bare "I Sent Fiat" button on Active XSL trades.
+    let show_fiat_sent = matches!(t.status, TradeStatus::Active) && t.is_buyer() && !is_xsl;
     let show_release = (matches!(t.status, TradeStatus::FiatSent)
         || (matches!(t.status, TradeStatus::CancelPending) && t.fiat_was_sent)
         || matches!(t.status, TradeStatus::Dispute))
@@ -177,13 +267,17 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         || show_rating
         || show_rated_receipt
         || show_dispute
-        || show_cancel;
+        || show_cancel
+        || props.action_error.is_some();
 
     if !any_action_visible {
         return rsx! {};
     }
 
-    let node_cfg = crate::stores::mostro::node_config::try_get();
+    let node_cfg = crate::stores::mostro::resolve_daemon_for_trade(t)
+        .ok()
+        .map(|r| r.config)
+        .or_else(crate::stores::mostro::node_config::try_get);
     let node_fee = node_cfg.as_ref().and_then(|n| n.fee);
     let book_sats = t.sats_amount.unwrap_or(0).max(0) as u64;
     let sats_for_gen = crate::stores::mostro::flow::expected_buyer_net_sats(book_sats, node_fee);
@@ -204,7 +298,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         .as_deref()
                         .and_then(crate::stores::mostro::client::payment_failed_code_guidance);
                     rsx! {
-                        div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg space-y-1",
+                        div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl space-y-1",
                             p { class: "text-xs font-semibold text-amber-600 dark:text-amber-400",
                                 "Payout Failed"
                             }
@@ -220,6 +314,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                 PaymentRetryCountdown {
                                     updated_at: t.updated_at,
                                     interval,
+                                    max_attempts: attempts,
                                 }
                             }
                         }
@@ -230,7 +325,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             if show_invoice_input {
                 div { class: "space-y-3",
                     ReceiveInvoicePicker {
-                        value: invoice_input,
+                        value: payout_invoice_input,
                         expected_sats: (sats_for_gen > 0).then_some(sats_for_gen),
                         is_fixed_sats: sats_for_gen > 0,
                         label: i18n::tr("mostro.payout_invoice").to_string(),
@@ -239,9 +334,9 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     button {
                         r#type: "button",
                         class: "w-full px-4 py-2.5 bg-primary text-primary-foreground hover:bg-primary/90 rounded-xl text-sm font-semibold transition cursor-pointer disabled:opacity-50",
-                        disabled: props.busy || invoice_input.read().trim().is_empty(),
+                        disabled: props.busy || payout_invoice_input.read().trim().is_empty(),
                         onclick: {
-                            let val = invoice_input.read().clone();
+                            let val = payout_invoice_input.read().clone();
                             move |_| {
                                 let v = val.trim().to_string();
                                 if !v.is_empty() {
@@ -262,7 +357,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         }
                         if bond_payout_sats > 0 {
                             span { class: "text-xs font-mono font-semibold text-amber-700 dark:text-amber-300 tabular-nums",
-                                "{bond_payout_sats} sats"
+                                "{format_sats_with_separator(bond_payout_sats)} sats"
                             }
                         }
                     }
@@ -270,10 +365,13 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         "Counterparty's bond was slashed. Submit a Lightning invoice or address to claim your share."
                     }
                     if let Some(deadline) = t.bond_payout_deadline {
-                        BondClaimDeadline { deadline }
+                        BondClaimDeadline {
+                            deadline,
+                            on_expired: move |_| bond_expired_live.set(true),
+                        }
                     }
                     ReceiveInvoicePicker {
-                        value: invoice_input,
+                        value: bond_invoice_input,
                         expected_sats: (bond_payout_sats > 0).then_some(bond_payout_sats),
                         is_fixed_sats: bond_payout_sats > 0,
                         label: "Bond Payout Invoice or Lightning Address".to_string(),
@@ -282,9 +380,9 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     button {
                         r#type: "button",
                         class: "w-full px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold transition cursor-pointer disabled:opacity-50",
-                        disabled: props.busy || bond_claim_expired || invoice_input.read().trim().is_empty(),
+                        disabled: props.busy || bond_claim_expired || bond_invoice_input.read().trim().is_empty(),
                         onclick: {
-                            let val = invoice_input.read().clone();
+                            let val = bond_invoice_input.read().clone();
                             move |_| {
                                 let v = val.trim().to_string();
                                 if !v.is_empty() && !bond_claim_expired {
@@ -299,23 +397,25 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
 
             if show_fiat_sent || show_fiat_sent_during_cancel {
                 if show_fiat_sent_during_cancel {
-                    div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg",
+                    div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl",
                         p { class: "text-xs text-amber-600 dark:text-amber-400",
-                            "Counterparty wants to cancel, but fiat hasn't been sent yet. You can still complete this trade."
+                            "Counterparty wants to cancel, but payment hasn't been marked sent yet. You can still complete this trade."
                         }
                     }
                 }
                 button {
-                    class: "w-full px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold disabled:opacity-50 transition",
+                    r#type: "button",
+                    class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
                     disabled: props.busy,
                     onclick: move |_| fiat_sent_confirm_open.set(true),
-                    "I Sent Fiat"
+                    if is_xsl { "I Sent XSL" } else { "I Sent Fiat" }
                 }
             }
 
             if show_release {
                 button {
-                    class: "w-full px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-semibold disabled:opacity-50 transition",
+                    r#type: "button",
+                    class: "w-full px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
                     disabled: props.busy,
                     onclick: move |_| release_confirm_open.set(true),
                     {i18n::tr("mostro.release_sats")}
@@ -323,7 +423,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             }
 
             if user_initiated_cancel {
-                div { class: "p-3 bg-muted/60 border border-border rounded-lg",
+                div { class: "p-3 bg-muted/60 border border-border rounded-xl",
                     p { class: "text-xs text-muted-foreground",
                         "Cancel requested — waiting for counterparty to accept cooperative cancellation."
                     }
@@ -333,20 +433,21 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             if show_accept_cancel {
                 div { class: "space-y-2",
                     if t.fiat_was_sent {
-                        div { class: "p-3 bg-red-500/10 border border-red-500/30 rounded-lg",
-                            p { class: "text-xs text-red-500",
+                        div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-xl",
+                            p { class: "text-xs text-destructive",
                                 "Warning: Fiat was already sent. Accepting cancel will NOT reverse the fiat transfer."
                             }
                         }
                     } else {
-                        div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg",
+                        div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl",
                             p { class: "text-xs text-amber-600 dark:text-amber-400",
                                 "Counterparty wants to cooperatively cancel the trade."
                             }
                         }
                     }
                     button {
-                        class: "w-full px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-sm font-medium disabled:opacity-50",
+                        r#type: "button",
+                        class: "w-full px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-medium disabled:opacity-50 cursor-pointer",
                         disabled: props.busy,
                         onclick: move |_| accept_cancel_confirm_open.set(true),
                         "Accept Cancel"
@@ -356,17 +457,31 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
 
             if show_rating {
                 div { class: "space-y-2.5 pt-1",
-                    p { class: "text-xs font-medium text-muted-foreground", "Rate your counterparty" }
-                    div { class: "flex gap-1.5",
+                    div { class: "flex items-center justify-between gap-2",
+                        p { class: "text-xs font-medium text-muted-foreground", "Rate your counterparty" }
+                        if *rating.read() > 0 {
+                            span { class: "text-xs font-semibold text-amber-600 dark:text-amber-400",
+                                "{rating()} / 5 · {rating_word(*rating.read())}"
+                            }
+                        }
+                    }
+                    if t.privacy_mode {
+                        p { class: "text-[11px] text-muted-foreground",
+                            "Full Privacy Mode: ratings do not link to a persistent pubkey, so rating this trade is optional."
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5",
                         for star in 1..=5u8 {
                             {
                                 let filled = *rating.read() >= star;
+                                let word = rating_word(star);
                                 rsx! {
                                     button {
                                         key: "{star}",
                                         r#type: "button",
-                                        class: "p-1 rounded-lg hover:bg-accent transition cursor-pointer",
-                                        "aria-label": "Rate {star} out of 5",
+                                        class: "p-1.5 rounded-xl hover:bg-accent transition cursor-pointer",
+                                        title: "{star} / 5 ({word})",
+                                        "aria-label": "Rate {star} out of 5 ({word})",
                                         onclick: move |_| rating.set(star),
                                         if filled {
                                             StarFilledIcon { class: "w-6 h-6 text-amber-400".to_string() }
@@ -387,7 +502,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                 let r = *rating.read();
                                 (props.on_action)(TradeAction::Rate(r));
                             },
-                            "Submit {rating()} / 5 Rating"
+                            "Submit {rating()} / 5 ({rating_word(*rating.read())}) Rating"
                         }
                     }
                 }
@@ -396,7 +511,17 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             if show_rated_receipt {
                 div { class: "p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 font-medium inline-flex items-center gap-1.5 w-full",
                     CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
-                    span { "Counterparty rated" }
+                    if let Some(r) = t.my_rating {
+                        span { "You rated {r}/5 ({rating_word(r)})" }
+                    } else {
+                        span { "Counterparty rated" }
+                    }
+                }
+            }
+
+            if let Some(ref err) = props.action_error {
+                div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/30 text-xs text-destructive",
+                    "{err}"
                 }
             }
 
@@ -405,7 +530,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 div { class: "pt-2 border-t border-border/60 flex gap-2",
                     if show_dispute {
                         button {
-                            class: "flex-1 px-3 py-2 border border-red-500/40 text-red-600 dark:text-red-400 rounded-lg text-xs font-medium hover:bg-red-500/10 disabled:opacity-50 transition",
+                            r#type: "button",
+                            class: "flex-1 px-3 py-2 border border-destructive/40 text-destructive rounded-xl text-xs font-medium hover:bg-destructive/10 disabled:opacity-50 transition cursor-pointer",
                             disabled: props.busy,
                             onclick: move |_| dispute_confirm_open.set(true),
                             "Open Dispute"
@@ -413,7 +539,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     }
                     if show_cancel && !show_accept_cancel && !user_initiated_cancel {
                         button {
-                            class: "flex-1 px-3 py-2 border border-border rounded-lg text-xs text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-50 transition",
+                            r#type: "button",
+                            class: "flex-1 px-3 py-2 border border-border rounded-xl text-xs text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-50 transition cursor-pointer",
                             disabled: props.busy,
                             onclick: move |_| cancel_confirm_open.set(true),
                             "Cancel Trade"
@@ -424,18 +551,32 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         }
 
         if *fiat_sent_confirm_open.read() {
-            ConfirmModal {
-                title: "Confirm Fiat Sent".to_string(),
-                message: "Only confirm after you have actually sent the fiat payment to your counterparty. \
-                    False confirmations can trigger a dispute and slash your anti-abuse bond."
-                    .to_string(),
-                confirm_text: Some("Yes, I Sent Fiat".to_string()),
-                cancel_text: Some("Not Yet".to_string()),
-                on_confirm: move |_| {
-                    fiat_sent_confirm_open.set(false);
-                    (props.on_action)(TradeAction::FiatSent);
-                },
-                on_cancel: move |_| fiat_sent_confirm_open.set(false),
+            {
+                let missing_payer_decl =
+                    props.requires_payer_declaration && t.payer_declaration_hash.is_none();
+                let msg = if missing_payer_decl {
+                    "WARNING: This daemon requires a payer account commitment before marking fiat sent, and you haven't declared one yet in the Payer Anti-Triangulation card below. Sending without declaring may be rejected by the daemon.\n\nOnly confirm after you have actually sent the fiat payment to your counterparty."
+                } else {
+                    "Only confirm after you have actually sent the fiat payment to your counterparty. False confirmations can trigger a dispute and slash your anti-abuse bond."
+                };
+                rsx! {
+                    ConfirmModal {
+                        title: "Confirm Fiat Sent".to_string(),
+                        message: msg.to_string(),
+                        confirm_text: Some(if missing_payer_decl {
+                            "Send Anyway".to_string()
+                        } else {
+                            "Yes, I Sent Fiat".to_string()
+                        }),
+                        cancel_text: Some("Not Yet".to_string()),
+                        destructive: missing_payer_decl,
+                        on_confirm: move |_| {
+                            fiat_sent_confirm_open.set(false);
+                            (props.on_action)(TradeAction::FiatSent);
+                        },
+                        on_cancel: move |_| fiat_sent_confirm_open.set(false),
+                    }
+                }
             }
         }
 
@@ -445,6 +586,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 message: "Are you sure you want to open a dispute? A Mostro solver will be assigned to review evidence and resolve the trade.".to_string(),
                 confirm_text: Some("Open Dispute".to_string()),
                 cancel_text: Some("Cancel".to_string()),
+                destructive: true,
                 on_confirm: move |_| {
                     dispute_confirm_open.set(false);
                     (props.on_action)(TradeAction::Dispute);
@@ -473,6 +615,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     "Accept Cancel".to_string()
                 }),
                 cancel_text: Some("Keep Trade Open".to_string()),
+                destructive: t.fiat_was_sent,
                 on_confirm: move |_| {
                     accept_cancel_confirm_open.set(false);
                     (props.on_action)(TradeAction::AcceptCancel);
@@ -497,7 +640,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
 
         if *release_confirm_open.read() {
             {
-                let base_msg = if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
+                let base_msg = if is_xsl {
                     "Releasing settles the BTC escrow and pays out the buyer. This action is irreversible — only release after verifying the Scruple (XSL) on-chain payment."
                 } else {
                     "Releasing settles the Lightning escrow and pays out the buyer. This action is irreversible — only release after you have confirmed receipt of the fiat payment."

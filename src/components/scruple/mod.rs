@@ -16,6 +16,7 @@ mod inflight_strip;
 mod move_tab;
 mod qr_scan_modal;
 mod saving_tab;
+mod scruplepay_modal;
 mod settings_tab;
 mod setup_card;
 mod spending_tab;
@@ -27,6 +28,7 @@ pub use inflight_strip::ScrupleInFlightStrip;
 pub use move_tab::ScrupleMoveTab;
 pub use qr_scan_modal::ScrupleQrScanModal;
 pub use saving_tab::ScrupleSavingTab;
+pub use scruplepay_modal::ScruplePayCheckoutModal;
 pub use settings_tab::ScrupleSettingsTab;
 pub use setup_card::ScrupleSetupCard;
 pub use spending_tab::ScrupleSpendingTab;
@@ -49,6 +51,11 @@ pub enum ScruplePrefillAction {
         amount_grains: Option<u64>,
         mint_url: Option<String>,
         memo: Option<String>,
+    },
+    OpenScruplePayCheckout {
+        origin: String,
+        invoice_id: String,
+        raw_url: String,
     },
     PayL1Request {
         address: String,

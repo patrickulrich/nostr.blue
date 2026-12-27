@@ -7,6 +7,7 @@ const ROOT_NETWORK_FIRST = new Set([
   '/disable-create-task.js',
   '/git-worker.js',
   '/scruple-prover-worker.js',
+  '/spark-worker.js',
   '/moq-nest.js',
   '/hls-manager.js',
   '/google-drive.js',

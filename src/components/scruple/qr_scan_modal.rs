@@ -62,6 +62,21 @@ pub fn ScrupleQrScanModal(
             });
             on_close.call(());
         }
+        Ok(ParsedScrupleInput::ScruplePayCheckoutUrl {
+            origin,
+            invoice_id,
+            raw_url,
+        }) => {
+            parse_error.set(None);
+            manual_input.set(String::new());
+            camera_active.set(false);
+            on_routed.call(ScruplePrefillAction::OpenScruplePayCheckout {
+                origin,
+                invoice_id,
+                raw_url,
+            });
+            on_close.call(());
+        }
         Ok(ParsedScrupleInput::MintGatewayUrl { url }) => {
             parse_error.set(None);
             manual_input.set(String::new());
@@ -87,7 +102,7 @@ pub fn ScrupleQrScanModal(
             ModalBody {
                 div { class: "space-y-4",
                     p { class: "text-xs text-muted-foreground leading-relaxed",
-                        "Recognizes eCash tokens (scashA…), ScruplePay checkout requests (scruple-ecash:…), L1 payment URIs or addresses (xsl1…), and mint URLs."
+                        "Recognizes eCash tokens (scashA…), ScruplePay checkout links (https://…/i/… or scruple-ecash:…), L1 payment URIs or addresses (xsl1…), and mint URLs."
                     }
 
                     button {

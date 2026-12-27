@@ -19,4 +19,5 @@ pub mod nip73;
 pub mod nip99_commerce;
 pub mod scruple_tips;
 pub mod scruple_uri;
+pub mod spark_uri;
 pub mod zap_poll;

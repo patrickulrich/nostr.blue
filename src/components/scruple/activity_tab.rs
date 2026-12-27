@@ -9,14 +9,14 @@ use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
 use nostrblue_protocol::scruple_uri::explorer_tx_url;
 use nostrblue_scruple::ecash::EcashTxKind;
-use nostrblue_ui::{Modal, ModalBody, ModalSize};
+use nostrblue_ui::{Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{format_scruple_unit, truncate_mid};
 use crate::components::copy_button::CopyButton;
-use crate::components::icons::{ExternalLinkIcon, SearchIcon};
+use crate::components::icons::{ArrowUpIcon, ExternalLinkIcon, SearchIcon};
 use crate::components::UserAvatar;
 use crate::stores::profiles;
-use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+use crate::stores::scruple::{self, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
 use crate::utils::format::format_relative_time_or;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,8 @@ struct UnifiedActivityItem {
     reference: Option<String>,
     l1_txid: Option<String>,
     counterparty_pubkey: Option<String>,
+    can_bump_rbf: bool,
+    spv_verified: bool,
 }
 
 #[component]
@@ -50,11 +52,23 @@ pub fn ScrupleActivityTab() -> Element {
     let unit = store.prefs().read().display_unit;
     let ecash_history = store.ecash_history().read().clone();
     let l1_history = store.l1_history().read().clone();
+    let l1_pending_txs = store.l1_pending_txs().read().clone();
+    let pending_txid_set: HashSet<String> = l1_pending_txs
+        .iter()
+        .map(|p| p.txid.to_ascii_lowercase())
+        .collect();
 
     let mut filter = use_signal(|| ActivityFilter::All);
     let mut query = use_signal(String::new);
     let mut detail_open = use_signal(|| false);
     let mut selected_item = use_signal(|| Option::<UnifiedActivityItem>::None);
+
+    // Unconditionally hoisted FSS-RBF Fee-Bump Modal for unconfirmed outgoing L1 rows (`P1-3`)
+    let mut rbf_modal_open = use_signal(|| false);
+    let mut rbf_txid = use_signal(String::new);
+    let mut rbf_add_fee = use_signal(|| "5000".to_string());
+    let mut rbf_busy = use_signal(|| false);
+    let mut rbf_error = use_signal(|| Option::<String>::None);
 
     // Collect L1 txids already represented on eCash bridge rows to avoid showing duplicates.
     let mut bridge_txids: HashSet<String> = HashSet::new();
@@ -102,6 +116,8 @@ pub fn ScrupleActivityTab() -> Element {
                 .flatten()
                 .filter(|_| matches!(tx.kind, EcashTxKind::MintDeposit | EcashTxKind::MeltWithdraw)),
             counterparty_pubkey: tx.counterparty_pubkey.clone(),
+            can_bump_rbf: false,
+            spv_verified: false,
         });
     }
 
@@ -111,6 +127,9 @@ pub fn ScrupleActivityTab() -> Element {
         }
         let incoming = tx.net_delta_grains >= 0;
         let abs_grains = tx.net_delta_grains.unsigned_abs();
+        let can_bump_rbf = !incoming
+            && !tx.confirmed
+            && pending_txid_set.contains(&tx.txid.to_ascii_lowercase());
         items.push(UnifiedActivityItem {
             key: format!("l1-{}", tx.txid),
             title: if incoming {
@@ -121,7 +140,7 @@ pub fn ScrupleActivityTab() -> Element {
             category: ActivityFilter::Saving,
             layer_badge: "Saving",
             amount_grains: abs_grains,
-            fee_grains: 0,
+            fee_grains: tx.fee_grains.unwrap_or(0),
             incoming,
             timestamp: tx.timestamp.unwrap_or(0),
             memo: if tx.confirmed {
@@ -132,6 +151,40 @@ pub fn ScrupleActivityTab() -> Element {
             reference: Some(tx.txid.clone()),
             l1_txid: Some(tx.txid.clone()),
             counterparty_pubkey: None,
+            can_bump_rbf,
+            spv_verified: tx.confirmed && tx.height.is_some(),
+        });
+    }
+
+    // Surface any locally broadcast pending outgoing L1 tx not yet echoed in Electrum history.
+    let history_txid_set: HashSet<String> = l1_history
+        .iter()
+        .map(|h| h.txid.to_ascii_lowercase())
+        .collect();
+    for ptx in &l1_pending_txs {
+        let norm = ptx.txid.to_ascii_lowercase();
+        if history_txid_set.contains(&norm) || bridge_txids.contains(&norm) {
+            continue;
+        }
+        let input_sum: u64 = ptx
+            .inputs
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.amount_grains));
+        items.push(UnifiedActivityItem {
+            key: format!("l1-pending-{}", ptx.txid),
+            title: "Sent from Saving (L1)".to_string(),
+            category: ActivityFilter::Saving,
+            layer_badge: "Saving",
+            amount_grains: input_sum,
+            fee_grains: ptx.fee_grains,
+            incoming: false,
+            timestamp: ptx.created_at_secs,
+            memo: "Pending mempool confirmation".to_string(),
+            reference: Some(ptx.txid.clone()),
+            l1_txid: Some(ptx.txid.clone()),
+            counterparty_pubkey: None,
+            can_bump_rbf: true,
+            spv_verified: false,
         });
     }
 
@@ -276,25 +329,51 @@ pub fn ScrupleActivityTab() -> Element {
                                                 span { class: "px-1.5 py-0.2 rounded bg-muted text-muted-foreground text-[10px] font-medium shrink-0",
                                                     "{item.layer_badge}"
                                                 }
+                                                if item.spv_verified {
+                                                    span { class: "px-1.5 py-0.2 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold shrink-0",
+                                                        "SPV Merkle Verified"
+                                                    }
+                                                }
                                             }
                                             if !item.memo.trim().is_empty() {
                                                 p { class: "text-[11px] text-muted-foreground truncate", "{item.memo}" }
                                             }
                                         }
                                     }
-                                    div { class: "text-right shrink-0",
-                                        p {
-                                            class: if item.incoming {
-                                                "text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums"
-                                            } else {
-                                                "text-xs font-mono font-semibold text-foreground tabular-nums"
-                                            },
-                                            if item.incoming { "+" } else { "-" }
-                                            "{format_scruple_unit(item.amount_grains, unit)}"
+                                    div { class: "flex items-center gap-2 shrink-0",
+                                        if item.can_bump_rbf && let Some(ref bump_id) = item.l1_txid {
+                                            {
+                                                let bid = bump_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-primary text-primary-foreground text-[10px] font-semibold hover:bg-primary/90 cursor-pointer",
+                                                        onclick: move |evt: MouseEvent| {
+                                                            evt.stop_propagation();
+                                                            rbf_txid.set(bid.clone());
+                                                            rbf_error.set(None);
+                                                            rbf_modal_open.set(true);
+                                                        },
+                                                        ArrowUpIcon { class: "w-3 h-3".to_string() }
+                                                        "Bump Fee"
+                                                    }
+                                                }
+                                            }
                                         }
-                                        if item.timestamp > 0 {
-                                            p { class: "text-[10px] text-muted-foreground tabular-nums",
-                                                "{format_relative_time_or(item.timestamp, \"just now\")}"
+                                        div { class: "text-right",
+                                            p {
+                                                class: if item.incoming {
+                                                    "text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums"
+                                                } else {
+                                                    "text-xs font-mono font-semibold text-foreground tabular-nums"
+                                                },
+                                                if item.incoming { "+" } else { "-" }
+                                                "{format_scruple_unit(item.amount_grains, unit)}"
+                                            }
+                                            if item.timestamp > 0 {
+                                                p { class: "text-[10px] text-muted-foreground tabular-nums",
+                                                    "{format_relative_time_or(item.timestamp, \"just now\")}"
+                                                }
                                             }
                                         }
                                     }
@@ -325,6 +404,12 @@ pub fn ScrupleActivityTab() -> Element {
                                 span { "Exact amount" }
                                 span { class: "font-mono text-foreground", "{format_grains_exact(item.amount_grains)}" }
                             }
+                            if item.spv_verified {
+                                div { class: "flex items-center justify-between text-emerald-700 dark:text-emerald-300",
+                                    span { "On-Chain Verification" }
+                                    span { class: "font-semibold", "✓ SPV Merkle Verified" }
+                                }
+                            }
                             if item.fee_grains > 0 {
                                 div { class: "flex items-center justify-between text-muted-foreground tabular-nums",
                                     span { "Fee" }
@@ -352,6 +437,25 @@ pub fn ScrupleActivityTab() -> Element {
                                             icon: true,
                                         }
                                         if let Some(ref txid) = item.l1_txid {
+                                            if item.can_bump_rbf {
+                                                {
+                                                    let bid = txid.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                detail_open.set(false);
+                                                                rbf_txid.set(bid.clone());
+                                                                rbf_error.set(None);
+                                                                rbf_modal_open.set(true);
+                                                            },
+                                                            ArrowUpIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            "Bump Fee (FSS-RBF)"
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             a {
                                                 href: "{explorer_tx_url(txid)}",
                                                 target: "_blank",
@@ -365,6 +469,73 @@ pub fn ScrupleActivityTab() -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Unconditionally hoisted FSS-RBF Fee-Bump Modal (Strategy 1 & Strategy 2)
+            Modal {
+                open: rbf_modal_open,
+                title: Some("Speed Up Transaction (FSS-RBF)".to_string()),
+                size: ModalSize::Sm,
+                dismissible: !*rbf_busy.read(),
+                on_close: move |_| {
+                    if !*rbf_busy.peek() {
+                        rbf_modal_open.set(false);
+                    }
+                },
+                ModalBody {
+                    div { class: "space-y-3 text-xs",
+                        p { class: "text-muted-foreground leading-relaxed",
+                            "Bump tx {truncate_mid(&rbf_txid.read(), 10, 8)} using Ownership-Proven FSS-RBF (shrinks change or automatically tops up with an extra confirmed UTXO while keeping all payment outputs identical)."
+                        }
+                        div { class: "space-y-1",
+                            label { class: "font-medium text-foreground", "Additional Fee (grains)" }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono text-xs text-foreground",
+                                value: "{rbf_add_fee.read()}",
+                                oninput: move |evt| rbf_add_fee.set(evt.value()),
+                            }
+                        }
+                        if let Some(ref err) = *rbf_error.read() {
+                            p { class: "text-destructive break-words", "{err}" }
+                        }
+                    }
+                }
+                ModalFooter {
+                    button {
+                        r#type: "button",
+                        disabled: *rbf_busy.read(),
+                        class: "px-3.5 py-2 rounded-xl border border-border text-xs font-medium cursor-pointer",
+                        onclick: move |_| rbf_modal_open.set(false),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: *rbf_busy.read(),
+                        class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                        onclick: move |_| {
+                            let txid = rbf_txid.peek().clone();
+                            let Ok(add_g) = rbf_add_fee.peek().trim().replace(',', "").parse::<u64>() else {
+                                rbf_error.set(Some("Enter a whole number of additional grains".to_string()));
+                                return;
+                            };
+                            if add_g == 0 {
+                                rbf_error.set(Some("Additional fee must be > 0 grains".to_string()));
+                                return;
+                            }
+                            rbf_busy.set(true);
+                            rbf_error.set(None);
+                            spawn(async move {
+                                match scruple::bump_l1_tx_fee(&txid, add_g).await {
+                                    Ok(_) => rbf_modal_open.set(false),
+                                    Err(e) => rbf_error.set(Some(e)),
+                                }
+                                rbf_busy.set(false);
+                            });
+                        },
+                        if *rbf_busy.read() { "Signing Bump…" } else { "Bump Fee" }
                     }
                 }
             }

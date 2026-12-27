@@ -61,6 +61,8 @@ pub use self::ws::{
 pub use events::enqueue_cashu_event;
 pub use init::{accept_terms, check_terms_accepted, create_wallet, init_wallet};
 #[allow(unused_imports)]
+pub use internal::parse_cashu_p2pk_pubkey;
+#[allow(unused_imports)]
 pub use lightning::create_history_event_with_type;
 #[allow(unused_imports)]
 pub use lightning::{
@@ -69,8 +71,8 @@ pub use lightning::{
 };
 #[allow(unused_imports)]
 pub use mint_mgmt::{
-    add_mint, consolidate_all_mints, discover_mints, get_mint_balance, get_mint_info,
-    get_mint_proof_count, get_mint_spendable_balance, get_mint_unit_spendable_balance, get_mints,
+    add_mint, consolidate_all_mints, discover_mints, get_mint_info, get_mint_proof_count,
+    get_mint_spendable_balance, get_mint_unit_spendable_balance, get_mints,
     get_total_proof_count, remove_mint,
 };
 #[allow(unused_imports)]
@@ -89,9 +91,9 @@ pub use nutzap::{
 #[allow(unused_imports)]
 pub use nutzap_signals::{
     add_pending_nutzap, cache_nutzap_info, clear_nutzap_state, get_cached_nutzap_info,
-    pending_nutzap_count, pending_nutzap_value, remove_pending_nutzap,
-    update_pending_nutzap_status, MY_NUTZAP_INFO, NUTZAP_AUTO_REDEEM, NUTZAP_ENABLED,
-    NUTZAP_INFO_CACHE, NUTZAP_SUBSCRIPTION_ACTIVE, PENDING_NUTZAPS,
+    pending_nutzap_count, pending_nutzap_value, reload_nutzap_auto_redeem, remove_pending_nutzap,
+    set_nutzap_auto_redeem, update_pending_nutzap_status, MY_NUTZAP_INFO, NUTZAP_AUTO_REDEEM,
+    NUTZAP_ENABLED, NUTZAP_INFO_CACHE, NUTZAP_SUBSCRIPTION_ACTIVE, PENDING_NUTZAPS,
 };
 pub use payment_request::{
     cancel_payment_request, create_payment_request, parse_payment_request, pay_payment_request,
@@ -106,7 +108,8 @@ pub use proof_recovery::{
 pub use proofs::cdk_proof_to_proof_data;
 #[allow(unused_imports)]
 pub use receive::{
-    preview_token, receive_tokens, receive_tokens_with_options, P2PKLockInfo, ReceiveTokensOptions, TokenPreview,
+    parse_token_summary_offline, preview_token, receive_tokens, receive_tokens_with_options,
+    P2PKLockInfo, ReceiveTokensOptions, TokenPreview,
 };
 #[allow(unused_imports)]
 pub use recovery::{

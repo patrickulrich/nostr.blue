@@ -66,6 +66,7 @@ pub enum SidebarItem {
     Cashu,
     ScrupleWallet,
     BchWallet,
+    SparkWallet,
     Mostro,
     Communities,
     Topics,
@@ -150,6 +151,7 @@ impl SidebarItem {
             Self::Cashu => "cashu",
             Self::ScrupleWallet => "scruple_wallet",
             Self::BchWallet => "bch_wallet",
+            Self::SparkWallet => "spark_wallet",
             Self::Mostro => "mostro",
             Self::Communities => "communities",
             Self::Topics => "topics",
@@ -209,6 +211,7 @@ impl SidebarItem {
             "cashu" | "wallet" => Some(Self::Cashu),
             "scruple_wallet" | "scruple" => Some(Self::ScrupleWallet),
             "bch_wallet" | "bch" | "bitcoincash" => Some(Self::BchWallet),
+            "spark_wallet" | "spark" => Some(Self::SparkWallet),
             "mostro" => Some(Self::Mostro),
             "communities" => Some(Self::Communities),
             "topics" => Some(Self::Topics),
@@ -249,7 +252,7 @@ impl SidebarItem {
         match self {
             Self::Home | Self::Explore | Self::AIChat | Self::Chats => "text-blue-500",
             Self::Photos | Self::Shop => "text-pink-500",
-            Self::Verts | Self::Topics => "text-orange-500",
+            Self::Verts | Self::Topics | Self::SparkWallet => "text-orange-500",
             Self::Videos => "text-red-500",
             Self::Live => "text-rose-500",
             Self::Nests => "text-violet-500",
@@ -304,6 +307,7 @@ impl SidebarItem {
             | Self::Cashu
             | Self::ScrupleWallet
             | Self::BchWallet
+            | Self::SparkWallet
             | Self::Mostro
             | Self::Shop
             | Self::Code
@@ -353,6 +357,7 @@ impl SidebarItem {
         Self::Cashu,
         Self::ScrupleWallet,
         Self::BchWallet,
+        Self::SparkWallet,
         Self::Mostro,
         Self::Communities,
         Self::Topics,
@@ -419,6 +424,8 @@ impl SidebarItem {
             SidebarItem::ScrupleWallet => true,
             #[cfg(feature = "bch")]
             SidebarItem::BchWallet => true,
+            #[cfg(feature = "spark")]
+            SidebarItem::SparkWallet => true,
             _ => false,
         }
     }
@@ -428,6 +435,7 @@ impl SidebarItem {
             SidebarItem::Cashu => cfg!(feature = "cashu"),
             SidebarItem::ScrupleWallet => cfg!(feature = "scruple"),
             SidebarItem::BchWallet => cfg!(feature = "bch"),
+            SidebarItem::SparkWallet => cfg!(feature = "spark"),
             SidebarItem::Mostro => cfg!(feature = "mostro"),
             SidebarItem::Code => cfg!(feature = "code_hosting"),
             SidebarItem::Shop => cfg!(feature = "marketplace"),
@@ -488,6 +496,10 @@ impl SidebarItem {
             SidebarItem::BchWallet => tr("nav.bch_wallet"),
             #[cfg(not(feature = "bch"))]
             SidebarItem::BchWallet => String::new(),
+            #[cfg(feature = "spark")]
+            SidebarItem::SparkWallet => tr("nav.spark_wallet"),
+            #[cfg(not(feature = "spark"))]
+            SidebarItem::SparkWallet => String::new(),
             SidebarItem::Mostro => tr("nav.mostro"),
             SidebarItem::Communities => tr("nav.communities"),
             SidebarItem::Topics => tr("nav.topics"),
@@ -577,6 +589,10 @@ impl SidebarItem {
             SidebarItem::BchWallet => Some(Route::BchWallet { tab: None }),
             #[cfg(not(feature = "bch"))]
             SidebarItem::BchWallet => None,
+            #[cfg(feature = "spark")]
+            SidebarItem::SparkWallet => Some(Route::SparkWallet { tab: None }),
+            #[cfg(not(feature = "spark"))]
+            SidebarItem::SparkWallet => None,
             #[cfg(feature = "mostro")]
             SidebarItem::Mostro => Some(Route::MostroHome {}),
             #[cfg(not(feature = "mostro"))]
@@ -604,7 +620,9 @@ impl SidebarItem {
             SidebarItem::Groups => Some(Route::Groups {}),
             SidebarItem::Publications => Some(Route::PublicationsHome {}),
             #[cfg(feature = "marketplace")]
-            SidebarItem::Shop => Some(Route::ShopHome {}),
+            SidebarItem::Shop => Some(Route::ShopHome {
+                query: Default::default(),
+            }),
             #[cfg(not(feature = "marketplace"))]
             SidebarItem::Shop => None,
             SidebarItem::Blossom => Some(Route::BlossomPage {}),
@@ -948,6 +966,8 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::ScrupleWallet,
         #[cfg(feature = "bch")]
         SidebarItem::BchWallet,
+        #[cfg(feature = "spark")]
+        SidebarItem::SparkWallet,
         SidebarItem::Code,
         SidebarItem::Workouts,
         SidebarItem::Games,
@@ -1439,6 +1459,7 @@ mod tests {
                 | SidebarItem::Cashu
                 | SidebarItem::ScrupleWallet
                 | SidebarItem::BchWallet
+                | SidebarItem::SparkWallet
                 | SidebarItem::Mostro
                 | SidebarItem::Communities
                 | SidebarItem::Topics
@@ -1473,6 +1494,6 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
-        assert_eq!(SidebarItem::ALL.len(), 53);
+        assert_eq!(SidebarItem::ALL.len(), 54);
     }
 }

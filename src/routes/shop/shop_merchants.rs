@@ -1,17 +1,16 @@
 //! Merchants Directory (`/marketplace/merchants`).
 //!
 //! Searchable, Web-of-Trust-ranked directory of active NIP-99 merchants with
-//! product previews, category pills, review stats, and direct links to each
-//! merchant's dedicated Storefront (`/marketplace/store/:npub`).
+//! verified `Nip05Badge`, product previews, category pills, review stats, and
+//! direct links to each merchant's Storefront (`/marketplace/store/:npub`).
 
 use super::header::{ShopHeader, ShopHubTab};
 use crate::components::icons::{ShoppingBagIcon, StarFilledIcon, UsersIcon};
-use crate::components::{ResilientImage, WotAuthorCue};
+use crate::components::{Nip05Badge, ResilientImage, WotAuthorCue};
 use crate::hooks::use_stale_guard;
 use crate::routes::Route;
-use crate::stores::social::wot_store::{self, TrustVerdict};
 use crate::stores::{nostr_client, profiles, shop_store};
-use crate::utils::format::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
 use nostr::prelude::ToBech32;
@@ -27,20 +26,6 @@ struct MerchantDirectoryEntry {
     trust_rank: Option<usize>,
     latest_listing_ts: u64,
     avg_rating: Option<f64>,
-}
-
-fn is_wot_trusted_pubkey(pk: &str) -> bool {
-    if !wot_store::is_wot_active() {
-        return true;
-    }
-    let verdict = wot_store::get_trust_snapshot(pk).verdict(wot_store::configured_min_score());
-    matches!(
-        verdict,
-        TrustVerdict::SelfUser
-            | TrustVerdict::DirectFollow { .. }
-            | TrustVerdict::SecondHop { .. }
-            | TrustVerdict::Nip85Trusted { .. }
-    )
 }
 
 #[component]
@@ -66,7 +51,7 @@ pub fn ShopMerchants() -> Element {
                 shop_store::fetch_all_products(),
                 shop_store::fetch_trusted_merchants(None, 80, false)
             );
-            if load_guard.current() != stamp {
+            if load_guard.is_stale(stamp) {
                 return;
             }
             if let Ok(list) = prod_res {
@@ -99,7 +84,7 @@ pub fn ShopMerchants() -> Element {
 
         let mut list: Vec<MerchantDirectoryEntry> = by_merchant
             .into_iter()
-            .filter(|(pk, _)| !wot_filter || is_wot_trusted_pubkey(pk))
+            .filter(|(pk, _)| !wot_filter || shop_store::is_wot_trusted(pk))
             .filter_map(|(pk, mut items)| {
                 items.sort_by_key(|p| std::cmp::Reverse(p.created_at));
                 let prof = profiles::get_profile_tracked(&pk);
@@ -170,8 +155,8 @@ pub fn ShopMerchants() -> Element {
         list.sort_by(|a, b| {
             let ra = a.trust_rank.unwrap_or(usize::MAX);
             let rb = b.trust_rank.unwrap_or(usize::MAX);
-            let a_wot = is_wot_trusted_pubkey(&a.pubkey);
-            let b_wot = is_wot_trusted_pubkey(&b.pubkey);
+            let a_wot = shop_store::is_wot_trusted(&a.pubkey);
+            let b_wot = shop_store::is_wot_trusted(&b.pubkey);
             b_wot
                 .cmp(&a_wot)
                 .then_with(|| ra.cmp(&rb))
@@ -182,7 +167,8 @@ pub fn ShopMerchants() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        document::Title { "Merchants · Marketplace · nostr.blue" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
             ShopHeader {
                 active_tab: ShopHubTab::Merchants,
                 wot_only: Some(*wot_only.read()),
@@ -201,7 +187,7 @@ pub fn ShopMerchants() -> Element {
                             "Independent Nostr storefronts ranked by your Web of Trust and active catalog."
                         }
                     }
-                    span { class: "text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-muted-foreground",
+                    span { class: "text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-muted-foreground tabular-nums",
                         "{entries.len()} storefronts"
                     }
                 }
@@ -248,7 +234,7 @@ pub fn ShopMerchants() -> Element {
                                     .as_ref()
                                     .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| truncate_pubkey(&entry.pubkey));
+                                    .unwrap_or_else(|| format_npub_short(&entry.pubkey));
                                 let picture = prof.as_ref().and_then(|p| p.picture.clone());
                                 let nip05 = prof.as_ref().and_then(|p| p.nip05.clone());
                                 let has_lightning = prof
@@ -281,14 +267,20 @@ pub fn ShopMerchants() -> Element {
                                                     WotAuthorCue { author_pubkey: entry.pubkey.clone() }
                                                 }
                                                 if let Some(ref n05) = nip05 {
-                                                    p { class: "text-[11px] text-muted-foreground truncate", "{n05}" }
+                                                    div { class: "text-[11px] text-muted-foreground truncate",
+                                                        Nip05Badge {
+                                                            pubkey: entry.pubkey.clone(),
+                                                            nip05: n05.clone(),
+                                                            show_address: true,
+                                                        }
+                                                    }
                                                 }
                                                 div { class: "flex flex-wrap items-center gap-2 mt-1 text-[11px] text-muted-foreground",
-                                                    span { class: "font-medium text-foreground",
+                                                    span { class: "font-medium text-foreground tabular-nums",
                                                         "{entry.product_count} listings"
                                                     }
                                                     if let Some(r) = entry.avg_rating {
-                                                        span { class: "inline-flex items-center gap-0.5 text-foreground",
+                                                        span { class: "inline-flex items-center gap-0.5 text-foreground tabular-nums",
                                                             StarFilledIcon { class: "w-3 h-3 text-amber-500" }
                                                             {format!("{:.1}", r * 5.0)}
                                                         }

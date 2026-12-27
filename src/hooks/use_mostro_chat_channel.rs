@@ -20,6 +20,7 @@ use mostro_core::chat::SharedKey;
 use nostr::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use universal_time::Instant;
 
 /// Max outer event IDs tracked per chat channel before NIP-44 decryption to
@@ -32,14 +33,14 @@ const CHAT_RATE_BURST: f64 = 60.0;
 
 /// Bounded FIFO set for pre-decrypt outer event-ID deduplication.
 #[derive(Debug)]
-struct BoundedSeenIds {
+pub(crate) struct BoundedSeenIds {
     capacity: usize,
     set: HashSet<EventId>,
     order: VecDeque<EventId>,
 }
 
 impl BoundedSeenIds {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             set: HashSet::new(),
@@ -48,7 +49,7 @@ impl BoundedSeenIds {
     }
 
     /// Returns `true` if `id` is newly inserted; `false` if already seen.
-    fn insert_if_new(&mut self, id: EventId) -> bool {
+    pub(crate) fn insert_if_new(&mut self, id: EventId) -> bool {
         if self.set.contains(&id) {
             return false;
         }
@@ -66,7 +67,7 @@ impl BoundedSeenIds {
 /// Token-bucket rate limiter for inbound chat frames (30/min sustained,
 /// burst 60) protecting WASM/mobile threads from NIP-44 decryption floods.
 #[derive(Debug)]
-struct ChatRateLimiter {
+pub(crate) struct ChatRateLimiter {
     tokens: f64,
     burst: f64,
     refill_per_sec: f64,
@@ -74,7 +75,7 @@ struct ChatRateLimiter {
 }
 
 impl ChatRateLimiter {
-    fn new(burst: f64, refill_per_sec: f64) -> Self {
+    pub(crate) fn new(burst: f64, refill_per_sec: f64) -> Self {
         Self {
             tokens: burst,
             burst,
@@ -83,7 +84,7 @@ impl ChatRateLimiter {
         }
     }
 
-    fn allow(&mut self) -> bool {
+    pub(crate) fn allow(&mut self) -> bool {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
@@ -99,20 +100,20 @@ impl ChatRateLimiter {
     }
 }
 
-struct ChannelGuard {
+pub(crate) struct ChannelGuard {
     seen: BoundedSeenIds,
     limiter: ChatRateLimiter,
 }
 
 impl ChannelGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             seen: BoundedSeenIds::new(PRE_DECRYPT_SEEN_CAPACITY),
             limiter: ChatRateLimiter::new(CHAT_RATE_BURST, CHAT_RATE_REFILL_PER_SEC),
         }
     }
 
-    fn accept(&mut self, id: EventId) -> bool {
+    pub(crate) fn accept(&mut self, id: EventId) -> bool {
         if !self.seen.insert_if_new(id) {
             return false;
         }
@@ -120,13 +121,23 @@ impl ChannelGuard {
     }
 }
 
-fn mark_history_read(history: &ChatHistory) {
+/// Whether live kind-14 delivery is already owned by the root `use_mostro_session`
+/// subscription (`SessionBacked`, avoiding duplicate live REQs on open trades)
+/// or needs its own long-lived kind-14 subscription (`StandaloneLive`, for solver
+/// workbench chats and archived unmonitored trades).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatChannelMode {
+    SessionBacked,
+    StandaloneLive,
+}
+
+fn mark_history_read(history: &ChatHistory, newest_msg_ts: Option<i64>) {
     match history {
         ChatHistory::Trade(order_id) => {
-            chat_read_state::mark_read(order_id, chat_read_state::PEER);
+            chat_read_state::mark_read_up_to(order_id, chat_read_state::PEER, newest_msg_ts);
         }
         ChatHistory::Dispute(Some(dispute_id)) => {
-            chat_read_state::mark_read(dispute_id, chat_read_state::DISPUTE);
+            chat_read_state::mark_read_up_to(dispute_id, chat_read_state::DISPUTE, newest_msg_ts);
         }
         ChatHistory::Dispute(None) => {}
     }
@@ -150,14 +161,34 @@ pub struct MostroChatChannel {
     pub upload_error: Signal<Option<String>>,
 }
 
-/// The subscriptions and the ways to send, for one end of a chat.
-///
-/// Called unconditionally: `identity` and `shared` may still be absent (a
-/// trade whose counterparty is not revealed yet, a dispute without a solver),
-/// in which case nothing is subscribed to and nothing can be sent until they
-/// are, when the page re-renders and this is called again with them.
+/// Convenience wrapper defaulting to [`ChatChannelMode::StandaloneLive`]
+/// (used by solver admin chats and archived unmonitored trades).
 #[allow(clippy::too_many_arguments)]
 pub fn use_mostro_chat_channel(
+    identity: Option<Keys>,
+    shared: Option<SharedKey>,
+    peer: Option<String>,
+    my_pubkey_hex: String,
+    relays: Vec<String>,
+    history: ChatHistory,
+    wake_peer: bool,
+) -> MostroChatChannel {
+    use_mostro_chat_channel_with_mode(
+        identity,
+        shared,
+        peer,
+        my_pubkey_hex,
+        relays,
+        history,
+        wake_peer,
+        ChatChannelMode::StandaloneLive,
+    )
+}
+
+/// The subscriptions and the ways to send, for one end of a chat, with explicit
+/// [`ChatChannelMode`] control.
+#[allow(clippy::too_many_arguments)]
+pub fn use_mostro_chat_channel_with_mode(
     identity: Option<Keys>,
     shared: Option<SharedKey>,
     // The peer's key, in hex: whose messages this end reads.
@@ -169,6 +200,7 @@ pub fn use_mostro_chat_channel(
     // Whether to tell the peer, through the push server, that a message is
     // waiting.
     wake_peer: bool,
+    mode: ChatChannelMode,
 ) -> MostroChatChannel {
     let mut messages = use_signal(Vec::<ChatMsg>::new);
     let mut uploading = use_signal(|| false);
@@ -184,10 +216,11 @@ pub fn use_mostro_chat_channel(
         let key = history.key();
         if key.is_some() {
             let stored = history.load();
+            let newest_ts = stored.iter().map(|m| m.timestamp).max();
             if *loaded_for.peek() != key {
                 loaded_for.set(key);
                 messages.set(stored);
-                mark_history_read(&history);
+                mark_history_read(&history, newest_ts);
             } else {
                 let mut merged = messages.peek().clone();
                 let mut changed = false;
@@ -199,8 +232,9 @@ pub fn use_mostro_chat_channel(
                 }
                 if changed {
                     merged.sort_by_key(|m| m.timestamp);
+                    let newest_merged = merged.iter().map(|m| m.timestamp).max();
                     messages.set(merged);
-                    mark_history_read(&history);
+                    mark_history_read(&history, newest_merged);
                 }
             }
         }
@@ -241,8 +275,15 @@ pub fn use_mostro_chat_channel(
                     .flatten()
                     .filter_map(|hex| PublicKey::from_hex(hex).ok())
                     .collect();
-                let received = match mostro::decode_chat_event(&shared, &sign.public_key(), &allowed, &event)
-                    .await
+                let now_secs = crate::platform::timestamp::now_secs();
+                let received = match mostro::chat::decode_chat_event_at(
+                    &shared,
+                    &sign.public_key(),
+                    &allowed,
+                    &event,
+                    now_secs,
+                )
+                .await
                 {
                     Ok(received) => received,
                     Err(e) => {
@@ -251,6 +292,7 @@ pub fn use_mostro_chat_channel(
                     }
                 };
                 let (content, attachments) = decode_chat_content(&received.content);
+                let msg_ts = received.created_at.as_secs() as i64;
                 append(
                     messages,
                     &history,
@@ -258,17 +300,30 @@ pub fn use_mostro_chat_channel(
                         content,
                         sender_hex: received.sender.to_hex(),
                         is_me: received.sender.to_hex() == my_pubkey_hex,
-                        timestamp: received.created_at.as_secs() as i64,
+                        timestamp: msg_ts,
                         attachments,
                     },
                 );
                 // The user is viewing this channel right now; keep read state current.
-                mark_history_read(&history);
+                mark_history_read(&history, Some(msg_ts));
             });
         }
     };
-    use_relay_subscription_to(live, None, relays.clone(), receive.clone());
-    use_relay_subscription_to(legacy, None, relays.clone(), receive);
+    let eose_close = Some(
+        nostr_sdk::relay::SubscribeAutoCloseOptions::default()
+            .exit_policy(nostr_sdk::relay::ReqExitPolicy::ExitOnEOSE)
+            .timeout(Some(Duration::from_secs(10))),
+    );
+    // In `SessionBacked` mode, live kind-14 events arrive through the single root
+    // `use_mostro_session` subscription; here we only run a bounded EOSE-closed
+    // historical sync so opening TradeDetail never doubles long-lived REQs.
+    let live_close_opts = match mode {
+        ChatChannelMode::SessionBacked => eose_close,
+        ChatChannelMode::StandaloneLive => None,
+    };
+    use_relay_subscription_to(live, live_close_opts, relays.clone(), receive.clone());
+    // Legacy kind-1059 hydration ALWAYS auto-closes on EOSE (read-only history).
+    use_relay_subscription_to(legacy, eose_close, relays.clone(), receive);
 
     // Show `shown` here, and put `content` on the wire.
     let identity_for_say = identity.clone();
@@ -288,8 +343,9 @@ pub fn use_mostro_chat_channel(
                 // `content` — the same for a text, and the spec-standard
                 // single-attachment JSON for a file.
                 let mine = ChatMsg::mine(identity.public_key().to_hex(), shown, attachments);
+                let mine_ts = mine.timestamp;
                 append(messages, &history, mine);
-                mark_history_read(&history);
+                mark_history_read(&history, Some(mine_ts));
                 match mostro::encode_chat_event(&identity, &shared, &content).await {
                     Ok(event) => {
                         if let Err(e) = publish_queue::enqueue_targeted(

@@ -1,4 +1,5 @@
 use crate::hooks::use_selected_mint;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::{
     calculate_mpp_split, create_melt_quote, create_mpp_melt_quotes, execute_mpp_melt,
     get_balances_per_mint, get_mints, melt_tokens, mint_supports_mpp, preview_melt_fees,
@@ -10,6 +11,8 @@ use crate::utils::validation::{classify_bolt12_amount, parse_payment_request, Bo
 use dioxus::prelude::*;
 use dioxus_core::use_drop;
 use futures::future::join_all;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -59,7 +62,26 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             Bolt12Amount::Undecodable => None,
         }
     });
-    let melt_progress = MELT_PROGRESS.read();
+    // Extract BOLT11 invoice amount (in sats) when available so MPP auto-split
+    // and per-mint allocation controls know the target amount.
+    let bolt11_amount_sats = use_memo(move || {
+        let input = invoice.read().trim().to_string();
+        match parse_payment_request(&input) {
+            Some(crate::utils::validation::PaymentRequestInput::Bolt11(inv)) => {
+                crate::utils::bolt11::validate_invoice(
+                    &inv,
+                    crate::utils::bolt11::InvoiceExpectation::default(),
+                )
+                .ok()
+                .and_then(|parsed| parsed.amount_milli_satoshis())
+                .map(|msat| msat / 1000)
+                .filter(|&sats| sats > 0)
+            }
+            _ => None,
+        }
+    });
+    let toast = consume_toast();
+    let melt_progress = MELT_PROGRESS.read().clone();
     use_effect(move || {
         spawn(async move {
             if let Ok(balances) = get_balances_per_mint().await {
@@ -190,12 +212,6 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 });
             }
             PaymentMode::Mpp => {
-                let allocations = mpp_allocations.read().clone();
-                if allocations.is_empty() {
-                    error_message.set(Some("No MPP allocations configured".to_string()));
-                    is_creating_quote.set(false);
-                    return;
-                }
                 // NUT-15 MPP splits a BOLT11 invoice across mints; BOLT12
                 // offers route through the single-mint flow.
                 let mpp_invoice = match payment_request {
@@ -209,7 +225,46 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         return;
                     }
                 };
+                let existing_allocations: Vec<(String, u64)> = mpp_allocations
+                    .read()
+                    .iter()
+                    .filter(|(_, amt)| *amt > 0)
+                    .cloned()
+                    .collect();
+                let mpp_mints: Vec<String> = mpp_mint_balances
+                    .read()
+                    .iter()
+                    .map(|(url, _)| url.clone())
+                    .collect();
+                let invoice_sats = *bolt11_amount_sats.read();
                 spawn(async move {
+                    let allocations = if !existing_allocations.is_empty() {
+                        existing_allocations
+                    } else if let Some(target_sats) = invoice_sats {
+                        let include = if mpp_mints.is_empty() {
+                            None
+                        } else {
+                            Some(mpp_mints)
+                        };
+                        match calculate_mpp_split(target_sats, include).await {
+                            Ok(auto_alloc) => {
+                                mpp_allocations.set(auto_alloc.clone());
+                                auto_alloc
+                            }
+                            Err(e) => {
+                                error_message.set(Some(format!("Cannot split payment: {}", e)));
+                                is_creating_quote.set(false);
+                                return;
+                            }
+                        }
+                    } else {
+                        error_message.set(Some(
+                            "Enter per-mint amounts or use a BOLT11 invoice with an amount for MPP"
+                                .to_string(),
+                        ));
+                        is_creating_quote.set(false);
+                        return;
+                    };
                     match create_mpp_melt_quotes(mpp_invoice, allocations).await {
                         Ok(q) => {
                             mpp_quote.set(Some(q));
@@ -275,56 +330,125 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             melt_status.set(Some("Processing...".to_string()));
                         }
                     });
-                    spawn(async move {
-                        match melt_tokens(mint, quote_id).await {
+                    let session_gen = crate::stores::auth_store::session_generation();
+                    let toast_api = toast;
+                    spawn_forever_catch_unwind("cashu_melt_tokens", async move {
+                        let outcome = melt_tokens(mint, quote_id).await;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        *MELT_PROGRESS.write() = None;
+                        match outcome {
                             Ok(crate::stores::cashu::MeltExecutionOutcome::Paid {
                                 preimage,
                                 fee_paid,
                             }) => {
-                                payment_result.set(Some((true, preimage, fee_paid)));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
-                                spawn(async move {
+                                let was_mounted = payment_result
+                                    .try_write()
+                                    .map(|mut w| *w = Some((true, preimage, fee_paid)))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if was_mounted {
                                     crate::platform::timer::sleep_ms(3000).await;
-                                    on_close.call(());
-                                });
+                                    if mounted.try_read().map(|m| *m).unwrap_or(false) {
+                                        on_close.call(());
+                                    }
+                                } else {
+                                    toast_api.success(
+                                        format!("Lightning payment paid (fee: {fee_paid} sats)"),
+                                        ToastOptions::new().duration(Duration::from_secs(4)),
+                                    );
+                                }
                             }
                             Ok(crate::stores::cashu::MeltExecutionOutcome::Pending {
                                 fee_reserve,
                                 ..
                             }) => {
-                                payment_result.set(Some((false, None, fee_reserve)));
-                                is_paying.set(false);
-                                melt_status.set(Some(
-                                    "Payment pending at mint — do not retry; wallet recovery will track confirmation."
-                                        .to_string(),
-                                ));
-                                *MELT_PROGRESS.write() = None;
+                                let mounted = payment_result
+                                    .try_write()
+                                    .map(|mut w| *w = Some((false, None, fee_reserve)))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                let msg = "Payment pending at mint — do not retry; wallet recovery will track confirmation.".to_string();
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = Some(msg.clone());
+                                }
+                                if !mounted {
+                                    toast_api.info(
+                                        msg,
+                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                    );
+                                }
                             }
                             Ok(crate::stores::cashu::MeltExecutionOutcome::Ambiguous {
                                 reason,
                                 ..
                             }) => {
-                                error_message.set(Some(format!(
+                                let msg = format!(
                                     "Payment status uncertain (do not retry until recovery finishes): {}",
                                     reason
-                                )));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
+                                );
+                                let mounted = error_message
+                                    .try_write()
+                                    .map(|mut w| *w = Some(msg.clone()))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if !mounted {
+                                    toast_api.warning(
+                                        msg,
+                                        ToastOptions::new().duration(Duration::from_secs(6)),
+                                    );
+                                }
                             }
                             Ok(crate::stores::cashu::MeltExecutionOutcome::Failed { reason }) => {
-                                error_message.set(Some(format!("Payment failed: {}", reason)));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
+                                let msg = format!("Payment failed: {}", reason);
+                                let mounted = error_message
+                                    .try_write()
+                                    .map(|mut w| *w = Some(msg.clone()))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if !mounted {
+                                    toast_api.error(
+                                        msg,
+                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                    );
+                                }
                             }
                             Err(e) => {
-                                error_message.set(Some(format!("Payment failed: {}", e)));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
+                                let msg = format!("Payment failed: {}", e);
+                                let mounted = error_message
+                                    .try_write()
+                                    .map(|mut w| *w = Some(msg.clone()))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if !mounted {
+                                    toast_api.error(
+                                        msg,
+                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                    );
+                                }
                             }
                         }
                     });
@@ -336,29 +460,60 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     is_paying.set(true);
                     error_message.set(None);
                     melt_status.set(Some("Processing MPP payment...".to_string()));
-                    spawn(async move {
-                        match execute_mpp_melt(contributions).await {
+                    let session_gen = crate::stores::auth_store::session_generation();
+                    let toast_api = toast;
+                    spawn_forever_catch_unwind("cashu_execute_mpp_melt", async move {
+                        let outcome = execute_mpp_melt(contributions).await;
+                        if !crate::stores::auth_store::session_current(session_gen) {
+                            return;
+                        }
+                        *MELT_PROGRESS.write() = None;
+                        match outcome {
                             Ok(result) => {
-                                payment_result.set(Some((
-                                    result.paid,
-                                    result.preimage,
-                                    result.total_fee_paid,
-                                )));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
-                                if result.paid {
-                                    spawn(async move {
+                                let paid = result.paid;
+                                let fee = result.total_fee_paid;
+                                let was_mounted = payment_result
+                                    .try_write()
+                                    .map(|mut w| *w = Some((result.paid, result.preimage, result.total_fee_paid)))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if paid {
+                                    if was_mounted {
                                         crate::platform::timer::sleep_ms(3000).await;
-                                        on_close.call(());
-                                    });
+                                        if mounted.try_read().map(|m| *m).unwrap_or(false) {
+                                            on_close.call(());
+                                        }
+                                    } else {
+                                        toast_api.success(
+                                            format!("MPP Lightning payment paid (fee: {fee} sats)"),
+                                            ToastOptions::new().duration(Duration::from_secs(4)),
+                                        );
+                                    }
                                 }
                             }
                             Err(e) => {
-                                error_message.set(Some(format!("MPP payment failed: {}", e)));
-                                is_paying.set(false);
-                                melt_status.set(None);
-                                *MELT_PROGRESS.write() = None;
+                                let msg = format!("MPP payment failed: {}", e);
+                                let mounted = error_message
+                                    .try_write()
+                                    .map(|mut w| *w = Some(msg.clone()))
+                                    .is_ok();
+                                if let Ok(mut w) = is_paying.try_write() {
+                                    *w = false;
+                                }
+                                if let Ok(mut w) = melt_status.try_write() {
+                                    *w = None;
+                                }
+                                if !mounted {
+                                    toast_api.error(
+                                        msg,
+                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                    );
+                                }
                             }
                         }
                     });
@@ -366,12 +521,13 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             }
         }
     };
-    let _on_auto_split = move |amount: u64| {
+    let mut on_auto_split = move |amount: u64| {
         let mpp_mints: Vec<String> = mpp_mint_balances
             .read()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();
+        error_message.set(None);
         spawn(async move {
             let include_mints = if mpp_mints.is_empty() {
                 None
@@ -468,6 +624,12 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 span { class: "font-mono font-semibold", "{q.amount} sats" }
                             }
                             if let Some(fp) = fee_preview.read().as_ref() {
+                                if fp.fee_reserve > 0 {
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Lightning fee reserve:" }
+                                        span { class: "font-mono", "{fp.fee_reserve} sats" }
+                                    }
+                                }
                                 if fp.swap_fee > 0 {
                                     div { class: "flex justify-between",
                                         span { class: "text-muted-foreground", "Swap fee:" }
@@ -476,15 +638,15 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 }
                                 if fp.input_fee > 0 {
                                     div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Input fee:" }
+                                        span { class: "text-muted-foreground", "Mint input fee:" }
                                         span { class: "font-mono", "{fp.input_fee} sats" }
                                     }
                                 }
                                 div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Total fee:" }
+                                    span { class: "text-muted-foreground", "Max total fee:" }
                                     span { class: "font-mono",
-                                        if fp.total_fee > 0 {
-                                            "{fp.total_fee} sats"
+                                        if fp.total_max_fee > 0 {
+                                            "{fp.total_max_fee} sats"
                                         } else {
                                             "0 sats (free)"
                                         }
@@ -502,7 +664,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                     if let Some(fp) = fee_preview.read().as_ref() {
                                         "{fp.total_deducted} sats"
                                     } else {
-                                        "{q.amount + q.fee_reserve} sats"
+                                        "{q.amount.saturating_add(q.fee_reserve)} sats"
                                     }
                                 }
                             }
@@ -534,7 +696,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             div { class: "flex justify-between border-t border-border pt-2",
                                 span { class: "font-semibold", "Grand Total:" }
                                 span { class: "font-mono font-semibold",
-                                    "{q.total_amount + q.total_fee_reserve} sats"
+                                    "{q.total_amount.saturating_add(q.total_fee_reserve)} sats"
                                 }
                             }
                         }
@@ -559,9 +721,9 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         div { class: "space-y-2",
                             ProgressStep {
                                 label: "Preparing payment",
-                                is_active: matches!(*melt_progress, Some(MeltProgress::PreparingPayment)),
+                                is_active: matches!(melt_progress, Some(MeltProgress::PreparingPayment)),
                                 is_complete: matches!(
-                                    *melt_progress,
+                                    melt_progress,
                                     Some(MeltProgress::PayingInvoice)
                                     | Some(MeltProgress::WaitingForConfirmation)
                                     | Some(MeltProgress::Completed { .. })
@@ -569,16 +731,16 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             }
                             ProgressStep {
                                 label: "Sending to Lightning Network",
-                                is_active: matches!(*melt_progress, Some(MeltProgress::PayingInvoice)),
+                                is_active: matches!(melt_progress, Some(MeltProgress::PayingInvoice)),
                                 is_complete: matches!(
-                                    *melt_progress,
+                                    melt_progress,
                                     Some(MeltProgress::WaitingForConfirmation) | Some(MeltProgress::Completed { .. })
                                 ),
                             }
                             ProgressStep {
                                 label: "Waiting for confirmation",
-                                is_active: matches!(*melt_progress, Some(MeltProgress::WaitingForConfirmation)),
-                                is_complete: matches!(*melt_progress, Some(MeltProgress::Completed { .. })),
+                                is_active: matches!(melt_progress, Some(MeltProgress::WaitingForConfirmation)),
+                                is_complete: matches!(melt_progress, Some(MeltProgress::Completed { .. })),
                             }
                         }
                         div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300 mt-4",
@@ -682,7 +844,17 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                     if *payment_mode.read() == PaymentMode::Mpp {
                         div { class: "space-y-2",
-                            label { class: "block text-sm font-semibold", "MPP-Supported Mints" }
+                            div { class: "flex items-center justify-between gap-2",
+                                label { class: "block text-sm font-semibold", "MPP-Supported Mints" }
+                                if let Some(inv_sats) = *bolt11_amount_sats.read() {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 text-xs font-medium rounded-lg border border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition cursor-pointer",
+                                        onclick: move |_| on_auto_split(inv_sats),
+                                        "Auto-Split ({inv_sats} sats)"
+                                    }
+                                }
+                            }
                             if mpp_mint_balances.read().is_empty() {
                                 div { class: "bg-amber-500/10 border border-amber-500/30 rounded-xl p-3",
                                     p { class: "text-sm text-amber-700 dark:text-amber-300",
@@ -691,23 +863,84 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 }
                             } else {
                                 {
-                                    // Read mpp_mint_balances once to avoid double read
-                                    let mpp_balances = mpp_mint_balances.read();
-                                    let total_mpp: u64 = mpp_balances.iter().map(|(_, b)| *b).sum();
+                                    let mpp_balances = mpp_mint_balances.read().clone();
+                                    let current_allocs = mpp_allocations.read().clone();
+                                    let total_mpp: u64 = mpp_balances
+                                        .iter()
+                                        .map(|(_, b)| *b)
+                                        .fold(0u64, |acc, v| acc.saturating_add(v));
+                                    let allocated_total: u64 = current_allocs
+                                        .iter()
+                                        .map(|(_, amt)| *amt)
+                                        .fold(0u64, |acc, v| acc.saturating_add(v));
+                                    let target_sats = *bolt11_amount_sats.read();
 
                                     rsx! {
                                         div { class: "bg-background border border-border rounded-lg p-3 space-y-2",
                                             for (mint_url , balance) in mpp_balances.iter() {
-                                                div {
-                                                    key: "{mint_url}",
-                                                    class: "flex justify-between text-sm",
-                                                    span { class: "text-muted-foreground truncate max-w-[200px]",
-                                                        "{shorten_url(mint_url, 30)}"
+                                                {
+                                                    let mint_key = mint_url.clone();
+                                                    let mint_for_input = mint_url.clone();
+                                                    let current_val = current_allocs
+                                                        .iter()
+                                                        .find(|(u, _)| crate::stores::cashu::mint_matches(u, mint_url))
+                                                        .map(|(_, a)| *a)
+                                                        .unwrap_or(0);
+                                                    let val_str = if current_val > 0 {
+                                                        current_val.to_string()
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    rsx! {
+                                                        div {
+                                                            key: "{mint_key}",
+                                                            class: "flex items-center justify-between gap-2 text-sm",
+                                                            div { class: "min-w-0 flex-1",
+                                                                span { class: "block text-muted-foreground truncate",
+                                                                    "{shorten_url(mint_url, 28)}"
+                                                                }
+                                                                span { class: "text-xs font-mono text-muted-foreground",
+                                                                    "Avail: {balance} sats"
+                                                                }
+                                                            }
+                                                            input {
+                                                                r#type: "number",
+                                                                min: "0",
+                                                                max: "{balance}",
+                                                                placeholder: "0",
+                                                                aria_label: "Sats from {mint_url}",
+                                                                class: "w-24 px-2 py-1 text-right font-mono text-sm bg-card border border-border rounded",
+                                                                value: "{val_str}",
+                                                                oninput: move |evt| {
+                                                                    let parsed = evt.value().trim().parse::<u64>().unwrap_or(0);
+                                                                    let mut next = mpp_allocations.read().clone();
+                                                                    if let Some(slot) = next
+                                                                        .iter_mut()
+                                                                        .find(|(u, _)| crate::stores::cashu::mint_matches(u, &mint_for_input))
+                                                                    {
+                                                                        slot.1 = parsed;
+                                                                    } else if parsed > 0 {
+                                                                        next.push((mint_for_input.clone(), parsed));
+                                                                    }
+                                                                    next.retain(|(_, a)| *a > 0);
+                                                                    mpp_allocations.set(next);
+                                                                },
+                                                            }
+                                                        }
                                                     }
-                                                    span { class: "font-mono", "{balance} sats" }
                                                 }
                                             }
-                                            div { class: "border-t border-border pt-2 flex justify-between text-sm font-semibold",
+                                            div { class: "border-t border-border pt-2 flex justify-between text-xs text-muted-foreground",
+                                                span { "Allocated:" }
+                                                span { class: "font-mono",
+                                                    if let Some(target) = target_sats {
+                                                        "{allocated_total} / {target} sats"
+                                                    } else {
+                                                        "{allocated_total} sats"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex justify-between text-sm font-semibold",
                                                 span { "MPP Balance:" }
                                                 span { class: "font-mono", "{total_mpp} sats" }
                                             }

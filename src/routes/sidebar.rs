@@ -571,11 +571,9 @@ pub(super) fn SidebarNav() -> Element {
                         }
                         #[cfg(feature = "mostro")]
                         SidebarItem::Mostro => {
-                            let active_daemon = crate::stores::mostro::try_get_node_config()
-                                .map(|c| c.pubkey);
                             let notif_unread =
                                 crate::stores::mostro::notification_store::unread_count_for_daemon(
-                                    active_daemon.as_deref(),
+                                    None,
                                 );
                             let chat_unread =
                                 crate::stores::mostro::chat_read_state::total_unread_count();
@@ -586,7 +584,6 @@ pub(super) fn SidebarNav() -> Element {
                                         key: "{item:?}",
                                         onclick: move |_| {
                                             *ALL_APPS_OPEN.write() = false;
-                                            *crate::stores::mostro::TRADE_UNREAD.write() = 0;
                                         },
                                         NavLink {
                                             to: route,

@@ -10,12 +10,12 @@ use crate::components::icons::{
 };
 use crate::components::mostro::TakeMostroButton;
 use crate::components::{
-    P2PLayerBadge, P2PNetworkBadge, P2PStatusBadge, P2PTypeBadge, ProfileTrustBadge,
-    ProfileTrustSheet, ReportModal, UserAvatar,
+    NoteFollowReportBanner, P2PLayerBadge, P2PNetworkBadge, P2PStatusBadge, P2PTypeBadge,
+    ProfileTrustBadge, ProfileTrustSheet, ReportModal, UserAvatar,
 };
 use crate::routes::{MapQuery, Route};
 use crate::services::btc_price;
-use crate::stores::{auth_store, mostro, profiles};
+use crate::stores::{auth_store, mostro, nostr_client, profiles};
 use crate::utils::duration::format_duration_verbose;
 use crate::utils::format::{format_sats_with_unit, truncate_pubkey};
 use crate::utils::nip69::{OrderStatus, OrderType, P2POrder};
@@ -25,6 +25,43 @@ use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::types::time::Timestamp;
 use std::time::Duration;
 
+/// Isolated ticking leaf for order expiration countdown so ticking never
+/// re-renders the full order detail view.
+#[component]
+fn OrderExpiryCountdown(expires_at: u64) -> Element {
+    let mut now_secs = use_signal(crate::platform::timestamp::now_secs);
+    use_future(move || async move {
+        loop {
+            let cur = *now_secs.peek();
+            if cur >= expires_at {
+                break;
+            }
+            let remaining = expires_at.saturating_sub(cur);
+            let step = if remaining <= 300 { 1 } else { 30 };
+            crate::platform::timer::sleep(Duration::from_secs(step)).await;
+            now_secs.set(crate::platform::timestamp::now_secs());
+        }
+    });
+    let remaining = expires_at.saturating_sub(*now_secs.read());
+    if remaining == 0 {
+        rsx! {
+            p { class: "font-semibold text-destructive", "Expired" }
+        }
+    } else {
+        rsx! {
+            p {
+                class: if remaining < 3600 {
+                    "inline-flex items-center gap-1 font-semibold text-destructive tabular-nums"
+                } else {
+                    "inline-flex items-center gap-1 font-medium text-foreground tabular-nums"
+                },
+                ClockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                "{format_duration_verbose(remaining)}"
+            }
+        }
+    }
+}
+
 #[component]
 pub fn OrderDetailBody(order: P2POrder) -> Element {
     let nav = navigator();
@@ -32,6 +69,16 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
     let mut trust_sheet_open = use_signal(|| false);
     let mut report_open = use_signal(|| false);
     let ore_stats = use_signal(|| Option::<crate::services::brainstorm::PubkeyStatsResponse>::None);
+
+    // Queue kind-0 profile hydration for the daemon / publisher pubkey.
+    {
+        let publisher_pk = order.pubkey.clone();
+        use_effect(use_reactive!(|publisher_pk| {
+            if !publisher_pk.is_empty() {
+                profiles::queue_profile_request(publisher_pk);
+            }
+        }));
+    }
 
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
     let amount_display = if is_xsl {
@@ -84,6 +131,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
     let is_mostro = order.platform.as_deref() == Some("mostro");
     let is_pending = order.status == OrderStatus::Pending && !order.is_expired();
     let is_taker_buying_btc = order.order_type == OrderType::Sell;
+    let has_signer = auth_store::is_authenticated() && *nostr_client::HAS_SIGNER.read();
 
     let publisher_profile = profiles::get_profile_tracked(&order.pubkey);
     let publisher_name = publisher_profile
@@ -99,9 +147,11 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
 
     let recover_oid = order.order_id.clone();
     let owned_oid = order.order_id.clone();
+    let nav_for_recover = nav;
 
     rsx! {
         div { class: "max-w-3xl mx-auto px-4 py-5 space-y-4",
+            NoteFollowReportBanner { event_id: order.event_id.clone() }
             // Directional Taker Summary Banner
             div {
                 class: if is_taker_buying_btc {
@@ -121,9 +171,9 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                     div { class: "min-w-0",
                         p { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
                             if is_taker_buying_btc {
-                                "Take to Buy BTC"
+                                "Take to Buy BTC · Maker sells BTC"
                             } else {
-                                "Take to Sell BTC"
+                                "Take to Sell BTC · Maker buys BTC"
                             }
                         }
                         p { class: "text-sm font-semibold text-foreground tabular-nums",
@@ -170,10 +220,12 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                             }
                         } else if let Some(ref prem) = premium_display {
                             p {
-                                class: if order.premium.unwrap_or(0.0) >= 0.0 {
+                                class: if order.premium.unwrap_or(0.0) > 0.0 {
+                                    "text-xs font-semibold text-amber-600 dark:text-amber-400"
+                                } else if order.premium.unwrap_or(0.0) < 0.0 {
                                     "text-xs font-semibold text-emerald-600 dark:text-emerald-400"
                                 } else {
-                                    "text-xs font-semibold text-destructive"
+                                    "text-xs font-medium text-muted-foreground"
                                 },
                                 "{prem} vs market"
                             }
@@ -213,22 +265,10 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                             p { class: "font-semibold text-foreground tabular-nums", "{bond}% collateral" }
                         }
                     }
-                    if order.expires_at.is_some() {
+                    if let Some(exp) = order.expires_at {
                         div { class: "space-y-1",
                             p { class: "text-muted-foreground", "Expiration" }
-                            if let Some(remaining) = order.time_remaining() {
-                                p {
-                                    class: if remaining < 3600 {
-                                        "inline-flex items-center gap-1 font-semibold text-destructive tabular-nums"
-                                    } else {
-                                        "inline-flex items-center gap-1 font-medium text-foreground tabular-nums"
-                                    },
-                                    ClockIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-                                    "{format_duration_verbose(remaining)}"
-                                }
-                            } else {
-                                p { class: "font-semibold text-destructive", "Expired" }
-                            }
+                            OrderExpiryCountdown { expires_at: exp }
                         }
                     }
                     if let Some(ref rating) = order.rating {
@@ -320,7 +360,11 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                             if is_taker_buying_btc { "Ready to buy BTC?" } else { "Ready to sell BTC?" }
                         }
                         p { class: "text-xs text-muted-foreground",
-                            "Review exact fees, bond rules, and payout method before committing to escrow."
+                            if has_signer {
+                                "Review exact fees, bond rules, and payout method before committing to escrow."
+                            } else {
+                                "Sign in with a signer to trade via Mostro escrow."
+                            }
                         }
                     }
                     TakeMostroButton { order: order.clone() }
@@ -365,7 +409,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                     }
                     div { class: "min-w-0 space-y-0.5",
                         p { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
-                            if is_mostro { "Mostro Coordinator" } else { "Order Publisher" }
+                            if is_mostro { "Mostro Daemon · Publisher Trust" } else { "Order Publisher · Trust" }
                         }
                         div { class: "flex items-center gap-2 flex-wrap",
                             span { class: "text-sm font-semibold text-foreground truncate", "{publisher_name}" }
@@ -397,8 +441,8 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                         button {
                             r#type: "button",
                             class: "p-1.5 rounded-xl border border-border text-muted-foreground hover:text-destructive hover:border-destructive/40 transition cursor-pointer",
-                            title: "Report suspicious order (NIP-56)",
-                            aria_label: "Report order",
+                            title: "Report suspicious order or daemon publisher (NIP-56)",
+                            aria_label: "Report order publisher",
                             onclick: move |_| report_open.set(true),
                             FlagIcon { class: "w-3.5 h-3.5".to_string() }
                         }
@@ -418,7 +462,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                         disabled: *recovering.read() || mostro::is_restore_in_progress(),
                         onclick: move |_| {
                             let oid = recover_oid.clone();
-                            let nav_inner = navigator();
+                            let nav_inner = nav_for_recover;
                             spawn(async move {
                                 let uuid = match uuid::Uuid::parse_str(&oid) {
                                     Ok(u) => u,

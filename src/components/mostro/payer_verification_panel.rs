@@ -9,6 +9,7 @@
 //!   and locally verifies the buyer's fiat sender details against the committed hash.
 
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ShieldIcon};
+use crate::stores::mostro::chat_log::ChatMsg;
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
@@ -23,6 +24,8 @@ use uuid::Uuid;
 #[derive(Props, Clone, PartialEq)]
 pub struct PayerVerificationPanelProps {
     pub trade: Trade,
+    #[props(default)]
+    pub peer_messages: Vec<ChatMsg>,
     #[props(default)]
     pub on_share_in_chat: Option<EventHandler<String>>,
 }
@@ -49,11 +52,16 @@ enum PayerTrustTier {
     Unavailable,
 }
 
-fn classify_payer_tier(hist: &mostro_core::payer::PaymentHistory) -> PayerTrustTier {
+fn classify_payer_tier(
+    hist: &mostro_core::payer::PaymentHistory,
+    min_trades: u32,
+) -> PayerTrustTier {
+    let established_trades = min_trades.max(2);
     match hist.buyer_mode {
         BuyerMode::FullPrivacy | BuyerMode::Unknown => PayerTrustTier::Unavailable,
         BuyerMode::Reputation => {
-            if hist.experienced_counterparties >= 2 || hist.successful_trades >= 5 {
+            if hist.experienced_counterparties >= 2 || hist.successful_trades >= established_trades
+            {
                 PayerTrustTier::Established
             } else if hist.successful_trades >= 1 {
                 PayerTrustTier::Limited
@@ -89,8 +97,30 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
             || t.payer_history.is_some()
             || matches!(t.status, TradeStatus::FiatSent | TradeStatus::Dispute));
 
+    // Pin daemon policy & thresholds to this trade's hosting daemon.
+    let node_cfg = crate::stores::mostro::resolve_daemon_for_trade(t)
+        .ok()
+        .map(|r| r.config)
+        .or_else(crate::stores::mostro::try_get_node_config);
+    let policy_disabled = node_cfg
+        .as_ref()
+        .and_then(|c| c.payer_history_enabled)
+        == Some(false);
+    let declaration_required = node_cfg
+        .as_ref()
+        .and_then(|c| c.payer_declaration_required)
+        == Some(true);
+    let exp_min_trades = node_cfg
+        .as_ref()
+        .and_then(|c| c.payer_history_experienced_min_trades)
+        .unwrap_or(5);
+    let exp_min_days = node_cfg
+        .as_ref()
+        .and_then(|c| c.payer_history_experienced_min_days);
+    let must_declare_now = declaration_required && can_buyer_declare && t.payer_declaration_hash.is_none();
+
     // ALL hooks MUST be called unconditionally before any early return (Rules of Hooks).
-    let mut expanded = use_signal(|| has_seller_data);
+    let mut expanded = use_signal(|| has_seller_data || must_declare_now);
     let mut country = use_signal(String::new);
     let mut method = use_signal(|| t.payment_methods.first().cloned().unwrap_or_default());
     let mut account_id = use_signal(String::new);
@@ -102,11 +132,12 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
     {
         let oid = t.order_id.clone();
         let default_method = t.payment_methods.first().cloned().unwrap_or_default();
+        let auto_open = has_seller_data || must_declare_now;
         let mut last_order_id = use_signal(|| t.order_id.clone());
-        use_effect(use_reactive!(|(oid, default_method, has_seller_data)| {
+        use_effect(use_reactive!(|(oid, default_method, auto_open)| {
             if *last_order_id.peek() != oid {
                 last_order_id.set(oid);
-                expanded.set(has_seller_data);
+                expanded.set(auto_open);
                 country.set(String::new());
                 method.set(default_method);
                 account_id.set(String::new());
@@ -114,21 +145,12 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                 raw_verify.set(String::new());
                 declaring.set(false);
                 err_msg.set(None);
+            } else if auto_open && !*expanded.peek() {
+                expanded.set(true);
             }
         }));
     }
 
-    // Respect daemon's `payer_history_enabled == Some(false)` policy tag (if known)
-    // and hide fiat bank-account anti-triangulation on XSL on-chain trades unless required.
-    let node_cfg = crate::stores::mostro::try_get_node_config();
-    let policy_disabled = node_cfg
-        .as_ref()
-        .and_then(|c| c.payer_history_enabled)
-        == Some(false);
-    let declaration_required = node_cfg
-        .as_ref()
-        .and_then(|c| c.payer_declaration_required)
-        == Some(true);
     let is_xsl_trade = t.fiat_code.eq_ignore_ascii_case("XSL");
 
     if (policy_disabled || (is_xsl_trade && !declaration_required))
@@ -153,6 +175,38 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
         (Ok(canon), Some(uuid)) => Some(compute_buyer_payment_hash(uuid, canon, t.privacy_mode)),
         _ => None,
     };
+
+    // Detect canonical `CC|METHOD|ACCOUNT|NAME` lines already exchanged in E2E peer chat:
+    // - For Seller: offer 1-click "Verify from chat" pill from counterparty's message.
+    // - For Buyer: display "Shared in chat ✓" badge when buyer sent canonical details.
+    let detected_chat_canonical: Option<String> = props
+        .peer_messages
+        .iter()
+        .rev()
+        .filter(|m| !m.is_me)
+        .find_map(|m| {
+            let cand = extract_canonical_candidate(&m.content);
+            if cand.matches('|').count() >= 3 {
+                canonicalize_raw_payer(cand).ok()
+            } else {
+                None
+            }
+        });
+    let buyer_shared_in_chat = is_buyer
+        && props.peer_messages.iter().any(|m| {
+            if !m.is_me {
+                return false;
+            }
+            let cand = extract_canonical_candidate(&m.content);
+            if cand.matches('|').count() < 3 {
+                return false;
+            }
+            match (&canonical_preview, canonicalize_raw_payer(cand)) {
+                (Ok(cur), Ok(sent)) => cur == &sent,
+                (_, Ok(_)) => t.payer_declaration_hash.is_some(),
+                _ => false,
+            }
+        });
 
     // Seller local verification result against committed hash
     let verify_result: Option<bool> = if !is_buyer {
@@ -191,12 +245,17 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                         "Payer Anti-Triangulation"
                     }
                     if t.payer_declaration_hash.is_some() {
-                        span { class: "px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium",
+                        span { class: "px-1.5 py-0.5 text-[10px] rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium",
                             "Hash Declared"
                         }
                     } else if declaration_required && can_buyer_declare {
-                        span { class: "px-1.5 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium",
+                        span { class: "px-1.5 py-0.5 text-[10px] rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium",
                             "Required before Fiat Sent"
+                        }
+                    }
+                    if buyer_shared_in_chat {
+                        span { class: "px-1.5 py-0.5 text-[10px] rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium",
+                            "Shared in chat ✓"
                         }
                     }
                 }
@@ -207,13 +266,13 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
 
             if *expanded.read() {
                 if let Some(ref committed) = t.payer_declaration_hash {
-                    div { class: "p-2.5 rounded-lg bg-muted/40 border border-border text-xs space-y-1",
+                    div { class: "p-2.5 rounded-xl bg-muted/40 border border-border text-xs space-y-1",
                         p { class: "text-[11px] text-muted-foreground", "Committed Payer Hash (SHA-256):" }
                         code { class: "block font-mono text-[11px] break-all text-foreground", "{committed}" }
                     }
                 }
 
-                // SELLER VIEW: 4-tier PaymentHistory trust badge + refresh button + local plaintext verification
+                // SELLER VIEW: 4-tier PaymentHistory trust badge + local plaintext verification
                 if !is_buyer {
                     if t.payer_declaration_hash.is_none()
                         && matches!(t.status, TradeStatus::FiatSent | TradeStatus::Dispute)
@@ -228,7 +287,7 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
 
                     if let Some(ref hist) = t.payer_history {
                         {
-                            let tier = classify_payer_tier(hist);
+                            let tier = classify_payer_tier(hist, exp_min_trades);
                             let (tier_label, tier_cls) = match tier {
                                 PayerTrustTier::Established => (
                                     "Established",
@@ -247,8 +306,12 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                     "bg-muted text-muted-foreground",
                                 ),
                             };
+                            let first_trade_days = hist.first_success_at.map(|ts| {
+                                let now = crate::platform::timestamp::now_secs() as i64;
+                                ((now - ts).max(0) / 86_400) as u64
+                            });
                             rsx! {
-                                div { class: "p-3 rounded-lg border border-border bg-muted/20 text-xs space-y-1.5",
+                                div { class: "p-3 rounded-xl border border-border bg-muted/20 text-xs space-y-2",
                                     div { class: "flex items-center justify-between gap-2",
                                         p { class: "font-semibold text-foreground",
                                             match hist.buyer_mode {
@@ -256,24 +319,36 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                                 BuyerMode::FullPrivacy | BuyerMode::Unknown => "History unavailable (Full Privacy buyer)",
                                             }
                                         }
-                                        span { class: "px-2 py-0.5 rounded text-[10px] font-semibold {tier_cls}",
+                                        span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold {tier_cls}",
                                             "{tier_label}"
                                         }
                                     }
                                     match hist.buyer_mode {
                                         BuyerMode::Reputation => rsx! {
                                             div { class: "grid grid-cols-3 gap-2 pt-1",
-                                                div { class: "p-2 rounded bg-background border border-border text-center",
+                                                div { class: "p-2 rounded-lg bg-background border border-border text-center",
                                                     p { class: "text-base font-bold tabular-nums", "{hist.successful_trades}" }
                                                     p { class: "text-[10px] text-muted-foreground", "Successful trades" }
                                                 }
-                                                div { class: "p-2 rounded bg-background border border-border text-center",
+                                                div { class: "p-2 rounded-lg bg-background border border-border text-center",
                                                     p { class: "text-base font-bold tabular-nums", "{hist.distinct_counterparties}" }
                                                     p { class: "text-[10px] text-muted-foreground", "Distinct sellers" }
                                                 }
-                                                div { class: "p-2 rounded bg-background border border-border text-center",
+                                                div { class: "p-2 rounded-lg bg-background border border-border text-center",
                                                     p { class: "text-base font-bold tabular-nums", "{hist.experienced_counterparties}" }
                                                     p { class: "text-[10px] text-muted-foreground", "Experienced" }
+                                                }
+                                            }
+                                            div { class: "flex items-center justify-between gap-2 flex-wrap text-[11px] text-muted-foreground pt-0.5 tabular-nums",
+                                                if let Some(days) = first_trade_days {
+                                                    span { "First trade {days}d ago" }
+                                                }
+                                                span {
+                                                    if let Some(d) = exp_min_days {
+                                                        "Daemon threshold: {exp_min_trades} trades · {d}d"
+                                                    } else {
+                                                        "Daemon threshold: {exp_min_trades} trades"
+                                                    }
                                                 }
                                             }
                                         },
@@ -298,12 +373,27 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
 
                     if t.payer_declaration_hash.is_some() {
                         div { class: "space-y-2 pt-1",
-                            p { class: "text-xs font-medium", "Verify Buyer's Fiat Sender Details" }
+                            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                p { class: "text-xs font-medium", "Verify Buyer's Fiat Sender Details" }
+                                if let Some(ref chat_canon) = detected_chat_canonical {
+                                    {
+                                        let fill = chat_canon.clone();
+                                        rsx! {
+                                            button {
+                                                r#type: "button",
+                                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary/12 text-primary border border-primary/30 hover:bg-primary/20 text-[11px] font-semibold transition cursor-pointer",
+                                                onclick: move |_| raw_verify.set(fill.clone()),
+                                                "Verify from chat"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             p { class: "text-[11px] text-muted-foreground",
                                 "Paste the canonical line the buyer shared in E2E chat (e.g. EU|SEPA|DE89...|ALICE SMITH) to verify it matches the committed hash before releasing."
                             }
                             input {
-                                class: "w-full px-2.5 py-1.5 bg-background border border-border rounded text-xs font-mono",
+                                class: "w-full px-2.5 py-1.5 bg-background border border-border rounded-lg text-xs font-mono",
                                 placeholder: "Paste canonical string (e.g. EU|SEPA|IBAN|HOLDER NAME)...",
                                 value: "{raw_verify}",
                                 oninput: move |e| raw_verify.set(e.value()),
@@ -337,14 +427,14 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                         }
                         div { class: "grid grid-cols-2 gap-2",
                             input {
-                                class: "px-2.5 py-1.5 bg-background border border-border rounded text-xs",
+                                class: "px-2.5 py-1.5 bg-background border border-border rounded-lg text-xs",
                                 placeholder: "Country (e.g. EU, AR, US)",
                                 value: "{country}",
                                 oninput: move |e| country.set(e.value()),
                                 disabled: *declaring.read(),
                             }
                             input {
-                                class: "px-2.5 py-1.5 bg-background border border-border rounded text-xs",
+                                class: "px-2.5 py-1.5 bg-background border border-border rounded-lg text-xs",
                                 placeholder: "Method (e.g. SEPA, PIX, Zelle)",
                                 value: "{method}",
                                 oninput: move |e| method.set(e.value()),
@@ -352,14 +442,14 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                             }
                         }
                         input {
-                            class: "w-full px-2.5 py-1.5 bg-background border border-border rounded text-xs font-mono",
+                            class: "w-full px-2.5 py-1.5 bg-background border border-border rounded-lg text-xs font-mono",
                             placeholder: "Account ID (IBAN, CVU, PIX key, email, phone)",
                             value: "{account_id}",
                             oninput: move |e| account_id.set(e.value()),
                             disabled: *declaring.read(),
                         }
                         input {
-                            class: "w-full px-2.5 py-1.5 bg-background border border-border rounded text-xs",
+                            class: "w-full px-2.5 py-1.5 bg-background border border-border rounded-lg text-xs",
                             placeholder: "Account holder full name",
                             value: "{holder_name}",
                             oninput: move |e| holder_name.set(e.value()),
@@ -371,12 +461,13 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                             }
                         }
                         if let Some(ref err) = *err_msg.read() {
-                            p { class: "text-xs text-red-500", "{err}" }
+                            p { class: "text-xs text-destructive", "{err}" }
                         }
                         div { class: "flex flex-wrap gap-2",
                             if can_buyer_declare {
                                 button {
-                                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-xs font-semibold disabled:opacity-50",
+                                    r#type: "button",
+                                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold disabled:opacity-50 cursor-pointer",
                                     disabled: *declaring.read() || canonical_preview.is_err(),
                                     onclick: {
                                         let canon_res = canonical_preview.clone();
@@ -410,13 +501,13 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                 if t.counterparty_pubkey.is_some() {
                                     button {
                                         r#type: "button",
-                                        class: "px-3 py-2 border border-border rounded-lg text-xs hover:bg-accent transition",
+                                        class: "px-3 py-2 border border-border rounded-xl text-xs hover:bg-accent transition cursor-pointer",
                                         onclick: move |_| {
                                             // Send the exact canonical string cleanly so copying and pasting
                                             // into the Seller's verification box matches the hash 100%.
                                             on_share.call(canon.clone());
                                         },
-                                        "Share in E2E Chat"
+                                        if buyer_shared_in_chat { "Share Again in E2E Chat" } else { "Share in E2E Chat" }
                                     }
                                 }
                             }

@@ -286,7 +286,11 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
             // transactions). One-time safety copy of the v5 file: a 0.17 binary
             // cannot open a v6 database, so keep `wallet.redb.v5.bak` around for
             // a manual downgrade (delete `wallet.redb` and rename the .bak back).
-            if path.exists() {
+            // Only create the backup when upgrading a pre-v6 DB (no `.v6.ok`
+            // sentinel yet), so brand-new v6 databases never create spurious
+            // `.v5.bak` copies on second launch.
+            let v6_sentinel = path.with_extension("redb.v6.ok");
+            if path.exists() && !v6_sentinel.exists() {
                 let bak = path.with_extension("redb.v5.bak");
                 if !bak.exists() {
                     match std::fs::copy(&path, &bak) {
@@ -307,6 +311,9 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
             let store = cdk_redb::WalletRedbDatabase::new(&path).map_err(|e| {
                 format!("Failed to create wallet database at {}: {}", path.display(), e)
             })?;
+            if !v6_sentinel.exists() {
+                let _ = std::fs::write(&v6_sentinel, b"6");
+            }
             log::info!(
                 "Created cdk-redb wallet localstore at {}",
                 path.display()
@@ -575,7 +582,7 @@ use crate::utils::format::safe_slice;
 
 pub(crate) use super::errors::{
     is_insufficient_funds_error_string, is_p2pk_unlock_error, is_token_already_spent_error,
-    is_token_spent_error_string,
+    is_token_pending_error, is_token_spent_error_string,
 };
 /// Remove a melt quote from the database
 pub(crate) async fn remove_melt_quote_from_db(quote_id: &str) -> Result<(), String> {
@@ -647,9 +654,14 @@ pub(crate) async fn validate_proofs_with_mint(
             let data = store.data();
             let tokens = data.read();
             let mut proofs = Vec::new();
-            for token in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+            for token in tokens
+                .iter()
+                .filter(|t| mint_matches(&t.mint, mint_url) && t.unit == "sat")
+            {
                 for proof in &token.proofs {
-                    proofs.push(proof_data_to_cdk_proof(proof)?);
+                    if proof.state == super::types::ProofState::Unspent {
+                        proofs.push(proof_data_to_cdk_proof(proof)?);
+                    }
                 }
             }
             proofs
@@ -664,20 +676,60 @@ pub(crate) async fn validate_proofs_with_mint(
     log::debug!("All {} proofs validated as unspent", proofs.len());
     Ok(proofs)
 }
-/// Internal cleanup function for spent proofs
+/// Partitioned snapshot of all non-`Spent` proofs in CDK's localstore for a mint.
 ///
+/// Separating strictly `State::Unspent` proofs from in-flight non-spent proofs
+/// (`Reserved`, `Pending`, `PendingSpent`) guarantees:
+/// 1. Only `State::Unspent` proofs are ever published in new NIP-60 `kind:7375`
+///    replacement events (preventing remote devices from seeing pending/sent
+///    proofs as spendable).
+/// 2. Local `WALLET_TOKENS` preserves every non-unspent proof's true `ProofState`.
+/// 3. Prior NIP-60 events holding `protected_secrets` are never NIP-09 deleted.
+pub(crate) struct MintNonSpentProofs {
+    pub unspent: Vec<cdk::nuts::Proof>,
+    pub non_unspent: Vec<cdk::types::ProofInfo>,
+    pub protected_secrets: std::collections::HashSet<String>,
+}
+
+pub(crate) fn partition_non_spent_proofs(
+    infos: Vec<cdk::types::ProofInfo>,
+) -> MintNonSpentProofs {
+    let mut unspent = Vec::new();
+    let mut non_unspent = Vec::new();
+    let mut seen_secrets = std::collections::HashSet::with_capacity(infos.len());
+    let mut protected_secrets = std::collections::HashSet::new();
+    for info in infos {
+        if info.state == State::Spent {
+            continue;
+        }
+        let secret = info.proof.secret.to_string();
+        if !seen_secrets.insert(secret.clone()) {
+            continue;
+        }
+        match info.state {
+            State::Unspent => unspent.push(info.proof),
+            State::Reserved | State::Pending | State::PendingSpent => {
+                protected_secrets.insert(secret);
+                non_unspent.push(info);
+            }
+            State::Spent => {}
+        }
+    }
+    MintNonSpentProofs {
+        unspent,
+        non_unspent,
+        protected_secrets,
+    }
+}
+
 /// Query ALL non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
-/// from the shared CDK localstore for `(mint_url, unit)`.
-///
-/// Unlike `wallet.get_unspent_proofs()` (which returns strictly `State::Unspent`
-/// and silently omits `Reserved`/`Pending`/`PendingSpent` proofs), this preserves
-/// every live proof and also returns the set of `Reserved`/`Pending`/`PendingSpent`
-/// secrets so callers never NIP-09 delete token events that still hold live
-/// in-flight proofs.
+/// from the shared CDK localstore for `(mint_url, unit)`, partitioned into
+/// strictly-`Unspent` proofs (safe to publish in NIP-60) and non-unspent
+/// `ProofInfo`s (to retain locally with their real `ProofState`).
 pub(crate) async fn get_non_spent_proofs_for_mint(
     mint_url: &str,
     unit: CurrencyUnit,
-) -> Result<(Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+) -> Result<MintNonSpentProofs, String> {
     let localstore = SHARED_LOCALSTORE
         .read()
         .clone()
@@ -699,22 +751,55 @@ pub(crate) async fn get_non_spent_proofs_for_mint(
         )
         .await
         .map_err(|e| format!("Failed to query non-spent proofs from localstore: {e}"))?;
-    let mut proofs = Vec::with_capacity(infos.len());
-    let mut seen_secrets = std::collections::HashSet::with_capacity(infos.len());
-    let mut protected_secrets = std::collections::HashSet::new();
-    for info in infos {
-        let secret = info.proof.secret.to_string();
-        if matches!(
-            info.state,
-            State::Reserved | State::Pending | State::PendingSpent
-        ) {
-            protected_secrets.insert(secret.clone());
+    Ok(partition_non_spent_proofs(infos))
+}
+
+/// Build local `TokenData` entries preserving protected non-unspent proofs
+/// (`Reserved` / `Pending` / `PendingSpent`) under their existing NIP-60 event IDs
+/// with their true `ProofState` during `atomic_token_replace`.
+///
+/// This guarantees that replacing a mint's `WALLET_TOKENS` after a send or melt
+/// never overwrites in-flight proofs to `ProofState::Unspent` and never drops the
+/// event-ID ownership metadata before `sync_wallet_state_for_mint` runs.
+pub(crate) fn build_preserved_non_unspent_tokens(
+    mint_url: &str,
+    unit: &str,
+    event_secrets: &[(String, Vec<String>)],
+    non_unspent: &[cdk::types::ProofInfo],
+    protected_secrets: &std::collections::HashSet<String>,
+) -> Vec<super::types::TokenData> {
+    if non_unspent.is_empty() || protected_secrets.is_empty() {
+        return Vec::new();
+    }
+    let by_secret: std::collections::HashMap<String, &cdk::types::ProofInfo> = non_unspent
+        .iter()
+        .filter_map(|info| {
+            let s = info.proof.secret.to_string();
+            protected_secrets.contains(&s).then_some((s, info))
+        })
+        .collect();
+    let mut emitted = std::collections::HashSet::new();
+    let mut preserved = Vec::new();
+    for (event_id, secrets) in event_secrets {
+        let mut proofs = Vec::new();
+        for sec in secrets {
+            if let Some(info) = by_secret.get(sec)
+                && emitted.insert(sec.clone())
+            {
+                proofs.push(super::proofs::cdk_proof_info_to_proof_data(info));
+            }
         }
-        if seen_secrets.insert(secret) {
-            proofs.push(info.proof);
+        if !proofs.is_empty() {
+            preserved.push(super::types::TokenData {
+                event_id: event_id.clone(),
+                mint: mint_url.to_string(),
+                unit: unit.to_string(),
+                proofs,
+                created_at: crate::platform::timestamp::now_secs(),
+            });
         }
     }
-    Ok((proofs, protected_secrets))
+    preserved
 }
 
 /// Snapshot `(event_id, proof_secrets)` for all token events currently held in
@@ -785,7 +870,16 @@ fn fully_spent_event_ids(
         .collect()
 }
 
+/// Internal spent proofs cleanup.
+///
+/// Caller MUST already hold `try_acquire_mint_lock(mint_url)`.
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
+    if !super::signals::is_mint_locked(mint_url) {
+        log::warn!(
+            "cleanup_spent_proofs_internal called without mint lock for {}",
+            mint_url
+        );
+    }
     log::info!("Checking for spent proofs on {}", mint_url);
     let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
         let store = WALLET_TOKENS.resolve();
@@ -940,7 +1034,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             mint: mint_url.to_string(),
             unit: token_unit.clone(),
             proofs: available_proofs,
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         }]
     } else if !available_proofs.is_empty() {
         // Invariant: non-empty available_proofs should have produced a real or queued new_event_id.
@@ -957,7 +1051,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             mint: mint_url.to_string(),
             unit: token_unit.clone(),
             proofs: available_proofs,
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         }]
     } else {
         vec![]
@@ -1040,6 +1134,97 @@ pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
     );
     keys
 }
+/// Parse a recipient P2PK public key in any standard Nostr or Cashu SEC1 format:
+/// - 66-char compressed SEC1 hex (`02...` or `03...`) — e.g. NIP-61 `kind:10019` pubkey
+/// - 64-char x-only Nostr hex pubkey (normalized to `"02" + x_only` per NIP-61/BIP-340)
+/// - `npub1...` bech32 Nostr public key (normalized to `"02" + x_only`)
+pub fn parse_cashu_p2pk_pubkey(input: &str) -> Result<cdk::nuts::PublicKey, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Empty P2PK public key".to_string());
+    }
+    if trimmed.len() == 66
+        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        && (trimmed.starts_with("02")
+            || trimmed.starts_with("03")
+            || trimmed.starts_with("02".to_uppercase().as_str())
+            || trimmed.starts_with("03".to_uppercase().as_str()))
+    {
+        return cdk::nuts::PublicKey::from_hex(trimmed)
+            .map_err(|e| format!("Invalid compressed SEC1 P2PK pubkey: {}", e));
+    }
+    nostr_pubkey_to_cdk_pubkey(trimmed)
+}
+
+/// CDK 0.18.8 PR #2830 safeguard:
+///
+/// After a swapped `PreparedSend::confirm()`, `cdk-0.18.8` leaves
+/// `used_by_operation = Some(operation_id)` on the already-`Spent` swap inputs
+/// while the newly issued `State::PendingSpent` token proofs have
+/// `used_by_operation = None`. On restart, `recover_incomplete_sagas()` calls
+/// `localstore.get_reserved_proofs(&operation_id)` and sees only the `Spent`
+/// inputs, falsely concluding an unclaimed token was claimed and deleting the
+/// send saga.
+///
+/// Re-bind `used_by_operation` in `localstore` so ONLY the `State::PendingSpent`
+/// sent token proofs carry `Some(operation_id)` and any `State::Spent` swap
+/// inputs are detached to `None`.
+pub(crate) async fn rebind_send_saga_proof_operation_in_db<D>(
+    localstore: &D,
+    operation_id: uuid::Uuid,
+    sent_proofs: &[cdk::nuts::Proof],
+) -> Result<(), String>
+where
+    D: cdk_common::database::WalletDatabase<cdk_common::database::Error> + ?Sized,
+{
+    let sent_ys: Vec<cdk::nuts::PublicKey> = sent_proofs
+        .iter()
+        .filter_map(|p| p.y().ok())
+        .collect();
+    let sent_y_set: std::collections::HashSet<cdk::nuts::PublicKey> =
+        sent_ys.iter().copied().collect();
+    let mut updates: Vec<cdk::types::ProofInfo> = Vec::new();
+
+    if let Ok(reserved) = localstore.get_reserved_proofs(&operation_id).await {
+        for mut info in reserved {
+            if info.state == State::Spent && !sent_y_set.contains(&info.y) {
+                info.used_by_operation = None;
+                updates.push(info);
+            }
+        }
+    }
+
+    if !sent_ys.is_empty()
+        && let Ok(sent_infos) = localstore.get_proofs_by_ys(sent_ys).await
+    {
+        for mut info in sent_infos {
+            if info.state == State::PendingSpent && info.used_by_operation != Some(operation_id) {
+                info.used_by_operation = Some(operation_id);
+                updates.push(info);
+            }
+        }
+    }
+
+    if !updates.is_empty() {
+        localstore
+            .update_proofs(updates, vec![])
+            .await
+            .map_err(|e| format!("Failed to rebind send saga operation_id {operation_id}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Apply [`rebind_send_saga_proof_operation_in_db`] against `SHARED_LOCALSTORE`.
+pub(crate) async fn rebind_send_saga_proof_operation(
+    operation_id: uuid::Uuid,
+    sent_proofs: &[cdk::nuts::Proof],
+) -> Result<(), String> {
+    let Some(localstore) = SHARED_LOCALSTORE.peek().clone() else {
+        return Ok(());
+    };
+    rebind_send_saga_proof_operation_in_db(&*localstore, operation_id, sent_proofs).await
+}
+
 /// Convert a Nostr public key to a CDK public key for P2PK spending conditions
 ///
 /// Nostr uses 32-byte x-only public keys (BIP340), while CDK/Cashu uses 33-byte
@@ -1069,7 +1254,7 @@ pub(crate) async fn init_multi_mint_wallet(mints: &[nostr::types::url::Url]) -> 
     for mint_url in mints {
         let mint_str = mint_url.to_string();
         if !cashu_cdk_bridge::has_mint(&mint_str).await
-            && let Err(e) = cashu_cdk_bridge::add_mint(&mint_str).await {
+            && let Err(e) = cashu_cdk_bridge::add_mint_without_sync(&mint_str).await {
                 log::warn!("Failed to add mint {}: {}", mint_str, e);
             }
     }
@@ -1114,7 +1299,8 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
             .unwrap_or(CurrencyUnit::Sat);
         // Preserve any non-Unspent state already tracked in CDK (Pending,
         // PendingSpent, Reserved, Spent) so NIP-60 injection cannot unlock
-        // in-flight or spent proofs.
+        // in-flight or spent proofs. Fail closed on DB read error so we never
+        // overwrite Reserved/Pending/Spent proofs back to Unspent.
         let non_unspent_ys: std::collections::HashSet<cdk::nuts::PublicKey> = match localstore
             .get_proofs(Some(mint_url.clone()), None, None, None)
             .await
@@ -1125,12 +1311,13 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
                 .map(|info| info.y)
                 .collect(),
             Err(e) => {
-                log::debug!(
-                    "Could not read existing CDK proof states for {}: {}",
+                log::error!(
+                    "Failed to read existing CDK proof states for {} (skipping NIP-60 injection to avoid overwriting non-unspent states): {}",
                     token.mint,
                     e
                 );
-                std::collections::HashSet::new()
+                failed_mints.push(token.mint.clone());
+                continue;
             }
         };
         let proof_infos: Vec<ProofInfo> = token
@@ -1186,6 +1373,48 @@ struct MintRecoveryState {
 /// Key is normalized mint URL
 static MINT_RECOVERY_STATE: LazyLock<Mutex<HashMap<String, MintRecoveryState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Clear per-mint recovery state on logout/account switch.
+pub(crate) fn clear_mint_recovery_state() {
+    MINT_RECOVERY_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// RAII guard ensuring `MINT_RECOVERY_STATE[mint].in_recovery` is cleared even
+/// if `try_operation_or_recover` is cancelled/dropped mid-await.
+struct MintRecoveryGuard {
+    normalized_mint: String,
+    disarmed: bool,
+}
+impl MintRecoveryGuard {
+    fn new(normalized_mint: String) -> Self {
+        Self {
+            normalized_mint,
+            disarmed: false,
+        }
+    }
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+impl Drop for MintRecoveryGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut states = MINT_RECOVERY_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = states.get_mut(&self.normalized_mint) {
+            state.in_recovery = false;
+            if state.pending_proofs.is_empty() {
+                states.remove(&self.normalized_mint);
+            }
+        }
+    }
+}
 /// CDK pattern: batch proof syncs to avoid overwhelming mint API
 const BATCH_PROOF_SIZE: usize = 100;
 /// Execute an operation with automatic proof state recovery on failure
@@ -1233,6 +1462,7 @@ where
                 }
             };
             if let Some(proofs) = proofs_to_recover {
+                let mut recovery_guard = MintRecoveryGuard::new(normalized_mint.clone());
                 log::info!("Syncing proof states with mint {} after failure", mint_url);
                 for chunk in proofs.chunks(BATCH_PROOF_SIZE) {
                     if let Err(sync_err) =
@@ -1255,6 +1485,7 @@ where
                         }
                     };
                     if should_exit {
+                        recovery_guard.disarm();
                         break;
                     }
                     log::info!(
@@ -1323,7 +1554,7 @@ async fn sync_proofs_with_mint_after_failure(
             pending_count,
             proofs.len()
         );
-        let _ = cashu_cdk_bridge::sync_wallet_state().await;
+        let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await;
     }
     Ok(())
 }
@@ -1331,6 +1562,184 @@ async fn sync_proofs_with_mint_after_failure(
 #[cfg(test)]
 mod cleanup_selection_tests {
     use super::*;
+
+    #[test]
+    fn partition_non_spent_proofs_never_includes_pending_or_reserved_in_unspent() {
+        use cdk::nuts::{Id, Proof, SecretKey};
+        use cdk::secret::Secret;
+        use cdk::types::ProofInfo;
+        use cdk::Amount;
+        use std::str::FromStr;
+
+        let mint: cdk::mint_url::MintUrl = "https://mint.example".parse().unwrap();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let mk = |amount: u64, state: State| -> ProofInfo {
+            let p = Proof::new(
+                Amount::from(amount),
+                ks,
+                Secret::generate(),
+                SecretKey::generate().public_key(),
+            );
+            ProofInfo::new(p, mint.clone(), state, CurrencyUnit::Sat).unwrap()
+        };
+
+        let p_unspent = mk(100, State::Unspent);
+        let p_reserved = mk(50, State::Reserved);
+        let p_pending = mk(25, State::Pending);
+        let p_pending_spent = mk(10, State::PendingSpent);
+        let p_spent = mk(5, State::Spent);
+
+        let u_sec = p_unspent.proof.secret.to_string();
+        let r_sec = p_reserved.proof.secret.to_string();
+        let pend_sec = p_pending.proof.secret.to_string();
+        let ps_sec = p_pending_spent.proof.secret.to_string();
+
+        let partitioned = partition_non_spent_proofs(vec![
+            p_unspent,
+            p_reserved,
+            p_pending,
+            p_pending_spent,
+            p_spent,
+        ]);
+
+        assert_eq!(partitioned.unspent.len(), 1);
+        assert_eq!(partitioned.unspent[0].secret.to_string(), u_sec);
+
+        assert_eq!(partitioned.non_unspent.len(), 3);
+        assert!(partitioned.protected_secrets.contains(&r_sec));
+        assert!(partitioned.protected_secrets.contains(&pend_sec));
+        assert!(partitioned.protected_secrets.contains(&ps_sec));
+        assert!(!partitioned.protected_secrets.contains(&u_sec));
+
+        // Ensure NIP-09 deletion keeps an old event holding a protected PendingSpent proof
+        // while deleting an old event whose unspent proof moved to the replacement event.
+        let events = vec![
+            ("ev-unspent-only".to_string(), vec![u_sec.clone()]),
+            ("ev-with-pending".to_string(), vec![u_sec.clone(), ps_sec.clone()]),
+        ];
+        let retained: std::collections::HashSet<String> = [u_sec].into_iter().collect();
+        let deletable = safe_nip09_deletion_event_ids(
+            &events,
+            &retained,
+            &partitioned.protected_secrets,
+            true,
+        );
+        assert_eq!(deletable, vec!["ev-unspent-only".to_string()]);
+    }
+
+    #[test]
+    fn parse_cashu_p2pk_pubkey_accepts_sec1_02_03_xonly_and_npub() {
+        use nostr::nips::nip19::ToBech32;
+
+        // Find keys with both even (02) and odd (03) Y parity.
+        let mut even_pk = None;
+        let mut odd_pk = None;
+        for _ in 0..64 {
+            let sk = cdk::nuts::SecretKey::generate();
+            let pk = sk.public_key();
+            let hex = pk.to_hex();
+            if hex.starts_with("02") && even_pk.is_none() {
+                even_pk = Some(pk);
+            } else if hex.starts_with("03") && odd_pk.is_none() {
+                odd_pk = Some(pk);
+            }
+            if even_pk.is_some() && odd_pk.is_some() {
+                break;
+            }
+        }
+        let even_pk = even_pk.expect("generated even parity key");
+        let odd_pk = odd_pk.expect("generated odd parity key");
+
+        // 1. 66-char 02... compressed SEC1 hex
+        let parsed_even = parse_cashu_p2pk_pubkey(&even_pk.to_hex()).expect("02 SEC1");
+        assert_eq!(parsed_even, even_pk);
+
+        // 2. 66-char 03... compressed SEC1 hex (with surrounding whitespace & uppercase)
+        let parsed_odd =
+            parse_cashu_p2pk_pubkey(&format!("  {}  ", odd_pk.to_hex().to_uppercase()))
+                .expect("03 SEC1");
+        assert_eq!(parsed_odd, odd_pk);
+
+        // 3. 64-char x-only Nostr hex and npub1...
+        let nostr_keys = nostr::key::Keys::generate();
+        let x_only_hex = nostr_keys.public_key().to_hex();
+        let npub = nostr_keys.public_key().to_bech32().expect("npub");
+        let parsed_xonly = parse_cashu_p2pk_pubkey(&x_only_hex).expect("64-char x-only");
+        let parsed_npub = parse_cashu_p2pk_pubkey(&npub).expect("npub1");
+        assert_eq!(parsed_xonly, parsed_npub);
+        assert!(parsed_xonly.to_hex().starts_with("02"));
+        assert_eq!(
+            hex::encode(parsed_xonly.x_only_public_key().serialize()),
+            x_only_hex
+        );
+
+        // 4. Reject invalid inputs
+        assert!(parse_cashu_p2pk_pubkey("").is_err());
+        assert!(parse_cashu_p2pk_pubkey("not-a-key").is_err());
+        assert!(parse_cashu_p2pk_pubkey(&format!("04{}", "11".repeat(32))).is_err());
+        assert!(parse_cashu_p2pk_pubkey("021234").is_err());
+    }
+
+    #[cfg(feature = "cashu_native")]
+    #[tokio::test]
+    async fn rebind_send_saga_detaches_spent_inputs_and_binds_pending_sent_proofs() {
+        use cdk::nuts::{Id, Proof, SecretKey};
+        use cdk::secret::Secret;
+        use cdk::types::ProofInfo;
+        use cdk::Amount;
+        use cdk_common::database::WalletDatabase;
+        use std::str::FromStr;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cashu-pr2830-test-{}.redb",
+            uuid::Uuid::new_v4()
+        ));
+        let db = cdk_redb::WalletRedbDatabase::new(&tmp).expect("open temp redb");
+        let mint: cdk::mint_url::MintUrl = "https://mint.example".parse().unwrap();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let op_id = uuid::Uuid::new_v4();
+
+        let spent_input = Proof::new(
+            Amount::from(100),
+            ks,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let mut spent_info =
+            ProofInfo::new(spent_input, mint.clone(), State::Spent, CurrencyUnit::Sat).unwrap();
+        spent_info.used_by_operation = Some(op_id);
+
+        let sent_proof = Proof::new(
+            Amount::from(40),
+            ks,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let sent_info = ProofInfo::new(
+            sent_proof.clone(),
+            mint.clone(),
+            State::PendingSpent,
+            CurrencyUnit::Sat,
+        )
+        .unwrap();
+        // Simulates cdk 0.18.8 state immediately after swapped `confirm()`:
+        // `spent_info` still carries `used_by_operation = Some(op_id)` while
+        // `sent_info` has `used_by_operation = None`.
+        db.update_proofs(vec![spent_info.clone(), sent_info.clone()], vec![])
+            .await
+            .unwrap();
+
+        rebind_send_saga_proof_operation_in_db(&db, op_id, &[sent_proof])
+            .await
+            .expect("rebind succeeds");
+
+        let reserved = db.get_reserved_proofs(&op_id).await.unwrap();
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(reserved[0].y, sent_info.y);
+        assert_eq!(reserved[0].state, State::PendingSpent);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     fn secrets(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()

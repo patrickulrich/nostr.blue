@@ -209,30 +209,24 @@ pub(super) fn classify_notification(
         Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
             // Fail closed matching NIP-57: suppress Scruple tip notifications unless
             // `feature = "scruple"` is enabled, the signed-in user's `kind:10022` config
-            // is primed, the event matches it, and at least one note commitment is verified.
+            // is primed, the event matches it, and strictly verified note commitments sum > 0.
             #[cfg(feature = "scruple")]
             {
                 let Some(cfg) = crate::stores::scruple::peek_tip_config(my_pubkey) else {
                     crate::stores::scruple::queue_tip_config_request(my_pubkey.to_string());
                     return None;
                 };
-                let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
-                    std::slice::from_ref(event),
-                    &cfg,
-                );
-                let has_verified_cm = tally
-                    .unique_commitments
-                    .iter()
-                    .any(crate::stores::scruple::is_tip_commitment_verified);
-                if tally.tip_count > 0 && has_verified_cm {
+                let (verified_grains, has_unverified) =
+                    verified_scruple_tip_grains(event, &cfg);
+                if has_unverified {
+                    crate::stores::scruple::enqueue_mode2_tip_verification(&[(
+                        event.clone(),
+                        cfg,
+                    )]);
+                }
+                if verified_grains > 0 {
                     Some(NotificationType::ScrupleTip(event.clone()))
                 } else {
-                    if tally.tip_count > 0 {
-                        crate::stores::scruple::enqueue_mode2_tip_verification(&[(
-                            event.clone(),
-                            cfg,
-                        )]);
-                    }
                     None
                 }
             }
@@ -277,6 +271,44 @@ pub(super) fn classify_notification(
         }
         _ => None,
     }
+}
+
+/// Sum strictly those notes inside a `kind:9322` Scruple Tip event whose commitment `cm` has
+/// passed federation verification (`P0-8`). Returns `(verified_grains, has_unverified_notes)`
+/// so a multi-note token bundling 1 real 1-grain note + 1 forged 1-XSL note NEVER inflates
+/// notification display amounts.
+#[cfg(feature = "scruple")]
+pub(super) fn verified_scruple_tip_grains(
+    event: &NostrEvent,
+    cfg: &nostrblue_protocol::scruple_tips::ScrupleTipConfig,
+) -> (u64, bool) {
+    let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
+        std::slice::from_ref(event),
+        cfg,
+    );
+    if tally.tip_count == 0 {
+        return (0, false);
+    }
+    let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(event) else {
+        return (0, false);
+    };
+    let mut verified_grains = 0u64;
+    let mut has_unverified = false;
+    let mut seen_cms = HashSet::<[u8; 32]>::new();
+    for note in &parsed.token.notes {
+        let Ok(cm) = note.commitment(&parsed.token.fed_id) else {
+            continue;
+        };
+        if !seen_cms.insert(cm) {
+            continue;
+        }
+        if crate::stores::scruple::is_tip_commitment_verified(&cm) {
+            verified_grains = verified_grains.saturating_add(note.amount);
+        } else {
+            has_unverified = true;
+        }
+    }
+    (verified_grains, has_unverified)
 }
 
 /// Page size for one notifications query. Every READ relay answers the same
@@ -612,5 +644,99 @@ mod tests {
             .oldest_per_relay
             .insert(test_relay("wss://a.example"), 500);
         assert!(!short.has_more());
+    }
+
+    #[cfg(feature = "scruple")]
+    #[test]
+    fn notification_sums_only_verified_commitments_in_multinote_tip() {
+        use nostrblue_protocol::scruple_tips::{
+            build_tip_tags, ScrupleMintEntry, ScrupleTipConfig, ScrupleTipTagParams,
+            KIND_SCRUPLE_TIP,
+        };
+
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let recipient_hex = recipient.public_key().to_hex();
+        let fed = [0x77u8; 32];
+        let fed_hex = hex::encode(fed);
+        let receiver_pk_bytes = [0x88u8; 83];
+        let receiver_pk_hex = hex::encode(receiver_pk_bytes);
+
+        // Encode a 2-note P2PK token: Note 1 = 100 grains (verified), Note 2 = 100_000_000 grains (forged/unverified).
+        let lock_desc = nostrblue_scruple::LockDescriptor::P2pk(nostrblue_scruple::P2pkLock {
+            receiver_pk: receiver_pk_bytes,
+            locktime: 0,
+            refund_pk: [0u8; 83],
+        })
+        .to_bytes();
+
+        let raw_token = nostrblue_scruple::TokenV1 {
+            version: 1,
+            suite_id: 1,
+            fed_id: fed,
+            gateway_url: "https://mint.example.com".to_string(),
+            memo: String::new(),
+            notes: vec![
+                nostrblue_scruple::CompactNote {
+                    tree_id: 0,
+                    leaf_index: 10,
+                    amount: 100,
+                    secret: [0x11u8; 32],
+                    lock_desc: Some(lock_desc.clone()),
+                },
+                nostrblue_scruple::CompactNote {
+                    tree_id: 0,
+                    leaf_index: 11,
+                    amount: 100_000_000,
+                    secret: [0x22u8; 32],
+                    lock_desc: Some(lock_desc),
+                },
+            ],
+        }
+        .encode_string()
+        .unwrap();
+
+        let decoded = nostrblue_protocol::scruple_tips::decode_scash_token_offline(&raw_token).unwrap();
+        let real_cm = decoded.notes[0].commitment(&fed).unwrap();
+        // Verify ONLY the 100-grain note; leave the 1-XSL note unverified!
+        crate::stores::scruple::signals::record_verified_tip_commitments(&[real_cm]);
+
+        let tags = build_tip_tags(&ScrupleTipTagParams {
+            scash_token: &raw_token,
+            salt_hex: None,
+            recipient_pubkey: &recipient_hex,
+            fed_id: &fed_hex,
+            gateway_url: Some("https://mint.example.com"),
+            amount_grains: 100_000_100,
+            target_event_id: None,
+            target_relay_hint: None,
+            target_coordinate: None,
+            target_kind: None,
+        })
+        .unwrap();
+        let event = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), "spoofed")
+            .tags(tags)
+            .finalize(&sender)
+            .unwrap();
+
+        let cfg = ScrupleTipConfig {
+            nostr_pubkey: recipient_hex,
+            active_sqisign_pk: receiver_pk_hex,
+            prev_sqisign_pks: vec![],
+            mints: vec![ScrupleMintEntry {
+                fed_id: fed_hex,
+                gateway_url: "https://mint.example.com".into(),
+            }],
+            relays: vec![],
+            created_at: 1_750_000_000,
+            event_id: "00".repeat(32),
+        };
+
+        let (verified_grains, has_unverified) = verified_scruple_tip_grains(&event, &cfg);
+        assert_eq!(
+            verified_grains, 100,
+            "notification MUST sum strictly verified commitments (100), never forged 100_000_000"
+        );
+        assert!(has_unverified);
     }
 }

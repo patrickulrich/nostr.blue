@@ -17,22 +17,85 @@ use serde_json::{json, Value};
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ADDRESS_DISCOVERY_TXS: usize = 5;
 
-/// Validate a Scruple Electrum endpoint URL against SSRF / unsafe schemes.
-/// Permits `https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`.
+fn is_non_public_ip_addr(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // Documentation
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // NAT64
+                || s[0] == 0x2002 // 6to4
+            {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip_addr(std::net::IpAddr::V4(mapped));
+            }
+            false
+        }
+    }
+}
+
+/// Validate a Scruple Electrum endpoint URL against SSRF / unsafe schemes (`P1-2`).
+/// - Rejects embedded credentials (`user:pass@host`) and private/RFC1918/metadata/CGNAT HTTPS IPs.
+/// - Permits public `https://`, loopback `http://localhost`/`127.0.0.1`/`[::1]`, and `http://*.onion`
+///   when a SOCKS5/Tor proxy is active.
 pub fn validate_electrum_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Scruple Electrum URL is empty.".to_string());
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid Electrum URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Scruple Electrum URL must not contain embedded credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Scruple Electrum URL must not contain query or fragment components.".to_string());
+    }
     let scheme = parsed.scheme();
     let host = parsed
         .host_str()
         .ok_or_else(|| "Electrum URL must include a hostname.".to_string())?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = host_unbracketed.eq_ignore_ascii_case("localhost")
+        || host_unbracketed == "127.0.0.1"
+        || host_unbracketed == "::1";
+    let is_onion = host_unbracketed.to_ascii_lowercase().ends_with(".onion");
     match scheme {
-        "https" => {}
+        "https" => {
+            if !is_loopback && let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
+                && is_non_public_ip_addr(ip)
+            {
+                return Err(format!(
+                    "Scruple Electrum URL host '{host}' resolves to a private or non-public IP address."
+                ));
+            }
+        }
         "http" if is_loopback => {}
+        "http" if is_onion && nostrblue_platform::http::is_proxy_active() => {}
+        "http" if is_onion => {
+            return Err(
+                "Tor .onion Electrum URLs require an active SOCKS5/Tor proxy in Network Settings."
+                    .to_string(),
+            );
+        }
         _ => {
             return Err(
                 "Scruple Electrum URL must use https:// (or http://localhost for a local node)."
@@ -82,7 +145,7 @@ pub struct ScrupleHealth {
     #[serde(default)]
     pub synced: bool,
     #[serde(default)]
-    pub tip_hash: String,
+    pub tip_hash: Option<String>,
     #[serde(default)]
     pub mempool_txs: u64,
 }
@@ -116,7 +179,7 @@ pub struct ScrupleTransaction {
     #[serde(default)]
     pub double_spend_detected: bool,
     #[serde(default)]
-    pub fee: u64,
+    pub fee: Option<u64>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -133,7 +196,7 @@ pub struct ScrupleAddressHistoryItem {
     #[serde(default)]
     pub height: i64,
     #[serde(default)]
-    pub fee: u64,
+    pub fee: Option<u64>,
     #[serde(default)]
     pub net_delta: i64,
     #[serde(default)]
@@ -327,7 +390,8 @@ pub async fn get_health(base_url: &str) -> Result<ScrupleHealth, String> {
     let bytes = read_response_bytes_bounded(resp, MAX_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("Failed reading /health response: {e}"))?;
-    if !status.is_success() {
+    // `scruple-electrum` returns full health JSON on HTTP 503 when lagging > 10 blocks behind the node.
+    if !status.is_success() && status.as_u16() != 503 {
         return Err(format!("Scruple Electrum /health failed (HTTP {status})."));
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid /health JSON: {e}"))
@@ -693,5 +757,61 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn deserializes_coinbase_null_fee_and_pre_genesis_null_tip_hash() {
+        let health_json = r#"{
+            "status": "degraded",
+            "network": "mainnet",
+            "height": 0,
+            "node_height": 120,
+            "synced": false,
+            "tip_hash": null,
+            "mempool_txs": 0
+        }"#;
+        let health: ScrupleHealth = serde_json::from_str(health_json).unwrap();
+        assert_eq!(health.tip_hash, None);
+        assert!(!health.synced);
+
+        let coinbase_tx_json = format!(
+            r#"{{
+                "txid": "{}",
+                "block_hash": "{}",
+                "block_height": 1,
+                "confirmations": 25,
+                "double_spend_detected": false,
+                "fee": null,
+                "status": "confirmed",
+                "timestamp": null,
+                "outputs": [
+                    {{"index": 0, "amount": 100000000, "address": "xsl1p...", "addr_hash": "{}", "addr_version": 1}}
+                ]
+            }}"#,
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+        );
+        let tx: ScrupleTransaction = serde_json::from_str(&coinbase_tx_json).unwrap();
+        assert_eq!(tx.fee, None);
+
+        let history_json = format!(
+            r#"{{
+                "items": [{{
+                    "tx_hash": "{}",
+                    "height": 1,
+                    "fee": null,
+                    "net_delta": 100000000,
+                    "timestamp": null,
+                    "is_coinbase": true,
+                    "tx_index": null
+                }}]
+            }}"#,
+            "11".repeat(32),
+        );
+        let hist: AddressHistoryResponse = serde_json::from_str(&history_json).unwrap();
+        assert_eq!(hist.items.len(), 1);
+        assert_eq!(hist.items[0].fee, None);
+        assert!(hist.items[0].is_coinbase);
     }
 }

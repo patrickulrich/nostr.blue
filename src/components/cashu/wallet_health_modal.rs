@@ -170,44 +170,62 @@ fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) ->
 #[component]
 pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Element {
     let mut refresh_counter = use_signal(|| 0u32);
-    let stats = use_memo(move || {
-        let _ = refresh_counter();
-        proof_recovery::get_wallet_health_stats()
-    });
+    let mut snapshot = use_signal(proof_recovery::WalletHealthSnapshot::default);
+    let mut is_loading = use_signal(|| false);
     let mut is_recovering = use_signal(|| false);
+    let mut busy_send_op = use_signal(|| Option::<uuid::Uuid>::None);
     let mut recovery_result = use_signal(|| Option::<String>::None);
-    let health: WalletHealthStats = stats.read().clone();
+
+    use_effect(move || {
+        let is_open = *open.read();
+        let _tick = *refresh_counter.read();
+        if !is_open {
+            return;
+        }
+        is_loading.set(true);
+        spawn(async move {
+            let loaded = proof_recovery::load_wallet_health_snapshot().await;
+            snapshot.set(loaded);
+            is_loading.set(false);
+        });
+    });
+
+    let snap = snapshot.read().clone();
+    let health: WalletHealthStats = snap.stats.clone();
+    let pending_sends = snap.pending_sends.clone();
+    let incomplete_saga_count = snap.incomplete_saga_count;
+    let loading = *is_loading.read();
     let recovering = *is_recovering.read();
+    let busy_op = *busy_send_op.read();
     let result_msg = recovery_result.read().clone();
     let grouped = group_by_transaction(&health.stuck_proofs);
+    let has_actionable = health.stuck_count > 0
+        || health.pending_count > 0
+        || !pending_sends.is_empty()
+        || incomplete_saga_count > 0;
+
     let handle_recover_all = move |_| {
         is_recovering.set(true);
         recovery_result.set(None);
-        spawn(async move {
+        let session_gen = crate::stores::auth_store::session_generation();
+        crate::platform::spawn::spawn_forever_catch_unwind("cashu_wallet_health_recover", async move {
             let result = proof_recovery::run_full_recovery().await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
             let msg = if result.recovered_count > 0 {
-                format!(
-                    "Recovered {} proofs ({} sats)",
-                    result.recovered_count, result.recovered_value,
-                )
+                if result.recovered_value > 0 {
+                    format!(
+                        "Recovered {} item(s) ({} sats)",
+                        result.recovered_count, result.recovered_value,
+                    )
+                } else {
+                    format!("Recovered {} item(s)", result.recovered_count)
+                }
             } else if result.spent_count > 0 && result.errors.is_empty() {
                 format!(
-                    "Recovered 0 proofs (spent {} proofs / {} sats)",
+                    "Cleaned {} spent proof(s) ({} sats)",
                     result.spent_count, result.spent_value,
-                )
-            } else if result.spent_count > 0 && !result.errors.is_empty() {
-                let display = if result.errors.len() <= 3 {
-                    result.errors.join(", ")
-                } else {
-                    format!(
-                        "{} + {} more",
-                        result.errors[..3].join(", "),
-                        result.errors.len() - 3,
-                    )
-                };
-                format!(
-                    "{} spent, recovery completed with errors: {}",
-                    result.spent_count, display,
                 )
             } else if !result.errors.is_empty() {
                 let display = if result.errors.len() <= 3 {
@@ -221,13 +239,20 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                 };
                 format!("Recovery completed with errors: {}", display)
             } else {
-                "No proofs eligible for recovery yet".to_string()
+                "All checked — no additional proofs eligible for recovery yet".to_string()
             };
-            recovery_result.set(Some(msg));
-            refresh_counter.set(refresh_counter() + 1);
-            is_recovering.set(false);
+            if let Ok(mut w) = recovery_result.try_write() {
+                *w = Some(msg);
+            }
+            if let Ok(mut w) = refresh_counter.try_write() {
+                *w = w.wrapping_add(1);
+            }
+            if let Ok(mut w) = is_recovering.try_write() {
+                *w = false;
+            }
         });
     };
+
     rsx! {
         Modal { open,
             ModalHeader {
@@ -259,8 +284,149 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                                 }
                             }
                         }
+                        if incomplete_saga_count > 0 {
+                            div { class: "flex justify-between text-xs text-muted-foreground",
+                                span { "Active CDK operations" }
+                                span { class: "font-mono tabular-nums", "{incomplete_saga_count}" }
+                            }
+                        }
                     }
-                    if health.stuck_count > 0 {
+
+                    if !pending_sends.is_empty() {
+                        div { class: "space-y-3 mb-6",
+                            h3 { class: "font-semibold", "Pending Outbound Sends" }
+                            for send in pending_sends.iter() {
+                                {
+                                    let op_id = send.operation_id;
+                                    let mint_for_action = send.mint_url.clone();
+                                    let is_bearer = send.is_bearer;
+                                    let op_busy = busy_op == Some(op_id) || recovering;
+                                    let short_mint = crate::utils::shorten_url(&send.mint_url, 32);
+                                    rsx! {
+                                        div {
+                                            key: "{op_id}",
+                                            class: "border border-border rounded-xl p-3 bg-muted/30 space-y-2",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                div { class: "min-w-0",
+                                                    div { class: "font-medium text-sm text-foreground truncate",
+                                                        if is_bearer {
+                                                            "Unclaimed Bearer Send"
+                                                        } else {
+                                                            "Pending Locked Send (P2PK / Nutzap)"
+                                                        }
+                                                    }
+                                                    div { class: "text-xs text-muted-foreground truncate",
+                                                        "{short_mint} · {format_duration(send.age_secs)} ago"
+                                                    }
+                                                }
+                                                span { class: "font-mono text-sm tabular-nums shrink-0",
+                                                    "{format_sats_with_separator(send.amount_sats)} sats"
+                                                }
+                                            }
+                                            if let Some(ref memo) = send.memo {
+                                                if !memo.is_empty() {
+                                                    div { class: "text-xs text-muted-foreground truncate",
+                                                        "Memo: {memo}"
+                                                    }
+                                                }
+                                            }
+                                            div { class: "flex justify-end",
+                                                if is_bearer {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-3 py-1.5 text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white rounded-lg disabled:opacity-50 cursor-pointer",
+                                                        disabled: op_busy,
+                                                        onclick: move |_| {
+                                                            let mint = mint_for_action.clone();
+                                                            busy_send_op.set(Some(op_id));
+                                                            recovery_result.set(None);
+                                                            let session_gen = crate::stores::auth_store::session_generation();
+                                                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                                                "cashu_reclaim_bearer_send",
+                                                                async move {
+                                                                    let res = proof_recovery::reclaim_bearer_send(&mint, op_id).await;
+                                                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                                                        return;
+                                                                    }
+                                                                    let msg = match res {
+                                                                        Ok(sats) => format!(
+                                                                            "Reclaimed {} sats back into your wallet",
+                                                                            format_sats_with_separator(sats)
+                                                                        ),
+                                                                        Err(e) => format!("Reclaim failed: {}", e),
+                                                                    };
+                                                                    if let Ok(mut w) = recovery_result.try_write() {
+                                                                        *w = Some(msg);
+                                                                    }
+                                                                    if let Ok(mut w) = refresh_counter.try_write() {
+                                                                        *w = w.wrapping_add(1);
+                                                                    }
+                                                                    if let Ok(mut w) = busy_send_op.try_write() {
+                                                                        *w = None;
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                        if busy_op == Some(op_id) {
+                                                            "Reclaiming..."
+                                                        } else {
+                                                            "Reclaim Unclaimed Send"
+                                                        }
+                                                    }
+                                                } else {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-3 py-1.5 text-xs font-medium border border-border hover:bg-accent rounded-lg disabled:opacity-50 cursor-pointer",
+                                                        disabled: op_busy,
+                                                        onclick: move |_| {
+                                                            let mint = mint_for_action.clone();
+                                                            busy_send_op.set(Some(op_id));
+                                                            recovery_result.set(None);
+                                                            let session_gen = crate::stores::auth_store::session_generation();
+                                                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                                                "cashu_check_send_status",
+                                                                async move {
+                                                                    let res = proof_recovery::check_pending_send_claim_status(&mint, op_id).await;
+                                                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                                                        return;
+                                                                    }
+                                                                    let msg = match res {
+                                                                        Ok(true) => "Send has been claimed by the recipient.".to_string(),
+                                                                        Ok(false) => "Still unclaimed by recipient at mint.".to_string(),
+                                                                        Err(e) => format!("Status check failed: {}", e),
+                                                                    };
+                                                                    if let Ok(mut w) = recovery_result.try_write() {
+                                                                        *w = Some(msg);
+                                                                    }
+                                                                    if let Ok(mut w) = refresh_counter.try_write() {
+                                                                        *w = w.wrapping_add(1);
+                                                                    }
+                                                                    if let Ok(mut w) = busy_send_op.try_write() {
+                                                                        *w = None;
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                        if busy_op == Some(op_id) {
+                                                            "Checking..."
+                                                        } else {
+                                                            "Check Claim Status"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if loading && health.stuck_count == 0 && pending_sends.is_empty() {
+                        div { class: "text-center text-muted-foreground py-4 text-sm",
+                            "Loading wallet health..."
+                        }
+                    } else if health.stuck_count > 0 {
                         div { class: "space-y-4",
                             h3 { class: "font-semibold", "Stuck Proofs" }
                             for (idx , group) in grouped.iter().enumerate() {
@@ -279,7 +445,7 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                                 }
                             }
                         }
-                    } else {
+                    } else if pending_sends.is_empty() {
                         div { class: "text-center text-muted-foreground py-4", "No stuck proofs" }
                     }
                     if let Some(ref msg) = result_msg {
@@ -290,8 +456,9 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
             ModalFooter {
                 div { class: "flex justify-between w-full",
                     button {
+                        r#type: "button",
                         class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50",
-                        disabled: recovering || health.stuck_count == 0,
+                        disabled: recovering || busy_op.is_some() || !has_actionable,
                         onclick: handle_recover_all,
                         if recovering {
                             "Recovering..."
@@ -300,6 +467,7 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                         }
                     }
                     button {
+                        r#type: "button",
                         class: "px-4 py-2 rounded-lg hover:bg-accent",
                         onclick: move |_| on_close.call(()),
                         "Close"

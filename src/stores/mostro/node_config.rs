@@ -24,6 +24,7 @@ use std::result::Result;
 
 use crate::platform::storage;
 use crate::stores::auth_store;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client;
 use crate::stores::publish_queue::types::QueueEventType;
 
@@ -730,6 +731,241 @@ pub fn transport_from_protocol_version(_protocol_version: u8) -> Transport {
 /// Global reactive state. Read with `MOSTRO_NODE_CONFIG()`.
 pub static MOSTRO_NODE_CONFIG: GlobalSignal<Option<MostroNodeConfig>> = Signal::global(|| None);
 
+/// Cached per-daemon capabilities & relays keyed by lowercase 64-hex daemon pubkey.
+/// Enables multi-daemon trade routing (`resolve_daemon_for_trade`) and monitoring
+/// without clobbering the user's currently browsed `MOSTRO_NODE_CONFIG`.
+pub static KNOWN_DAEMONS: GlobalEntityStore<String, MostroNodeConfig> =
+    Global::new(|| EntityMap::new(64));
+
+/// Target daemon resolved strictly from a `Trade`'s `daemon_pubkey` (falling back
+/// to the active `MOSTRO_NODE_CONFIG` only for legacy trades with an empty
+/// `daemon_pubkey`). Prevents encrypting or locking funds to the wrong daemon.
+#[derive(Clone, Debug)]
+pub struct ResolvedDaemon {
+    pub pubkey: PublicKey,
+    pub pubkey_hex: String,
+    pub config: MostroNodeConfig,
+}
+
+/// Record a daemon config snapshot into `KNOWN_DAEMONS` for multi-daemon routing.
+pub fn record_known_daemon(cfg: &MostroNodeConfig) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let pk = cfg.pubkey.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return;
+    }
+    let store = KNOWN_DAEMONS.resolve();
+    if let Some(existing) = store.peek_entry(&pk)
+        && existing == *cfg
+    {
+        return;
+    }
+    store.insert_entry(pk, cfg.clone());
+}
+
+/// Apply a kind-38385 `MostroNodeInfo` snapshot for any daemon (active or background)
+/// into `KNOWN_DAEMONS` without clobbering `MOSTRO_NODE_CONFIG` when non-active.
+pub fn record_known_daemon_info(
+    pubkey_hex: &str,
+    info: &MostroNodeInfo,
+    relays: &[String],
+    event_ts: u64,
+) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return;
+    }
+    let store = KNOWN_DAEMONS.resolve();
+    let mut cfg = store
+        .peek_entry(&pk)
+        .or_else(|| {
+            MostroNodeConfig::new(
+                pk.clone(),
+                if relays.is_empty() {
+                    crate::stores::relay::specialty::p2p_urls::MOSTRO_DEFAULT_RELAYS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                } else {
+                    relays.to_vec()
+                },
+                info.instance_name.clone(),
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| MostroNodeConfig {
+            version: NODE_CONFIG_VERSION,
+            pubkey: pk.clone(),
+            relays: relays.to_vec(),
+            label: info.instance_name.clone(),
+            updated_at: event_ts,
+            pow: 0,
+            bond_payout_claim_window_days: default_bond_claim_window(),
+            fee: None,
+            min_order_amount: None,
+            max_order_amount: None,
+            expiration_seconds: None,
+            fiat_currencies_accepted: Vec::new(),
+            hold_invoice_expiration_window: None,
+            hold_invoice_cltv_delta: None,
+            invoice_expiration_window: None,
+            bond_enabled: false,
+            bond_amount_pct: None,
+            bond_base_amount_sats: None,
+            bond_apply_to: None,
+            bond_slash_on_waiting_timeout: None,
+            bond_slash_node_share_pct: None,
+            protocol_version: default_protocol_version(),
+            pow_first_contact: None,
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 0,
+            nip65_updated_at: 0,
+        });
+    if event_ts < cfg.info_updated_at {
+        return;
+    }
+    if !relays.is_empty() && cfg.relays.is_empty() {
+        cfg.relays = relays.to_vec();
+    }
+    cfg.apply_info(info);
+    cfg.info_updated_at = event_ts;
+    store.insert_entry(pk, cfg);
+}
+
+/// Resolve the hosting Mostro daemon for `trade` (fail-closed — never silently
+/// routes an action for Daemon A to Daemon B).
+pub fn resolve_daemon_for_trade(
+    trade: &super::trade_store::Trade,
+) -> Result<ResolvedDaemon, String> {
+    let active = if dioxus_core::Runtime::try_current().is_some() {
+        try_get()
+    } else {
+        None
+    };
+
+    let target_hex = if !trade.daemon_pubkey.trim().is_empty() {
+        trade.daemon_pubkey.trim().to_ascii_lowercase()
+    } else if let Some(ref cfg) = active {
+        cfg.pubkey.trim().to_ascii_lowercase()
+    } else {
+        return Err("Mostro daemon not configured for this trade.".to_string());
+    };
+
+    let pubkey = super::helpers::parse_node_pubkey(&target_hex)
+        .map_err(|e| format!("Invalid hosting daemon pubkey for trade: {e}"))?;
+    let pubkey_hex = pubkey.to_hex();
+
+    // 1. Active daemon matches -> freshest NIP-65 & kind-38385 capabilities.
+    if let Some(cfg) = active
+        && cfg.pubkey.eq_ignore_ascii_case(&pubkey_hex)
+    {
+        return Ok(ResolvedDaemon {
+            pubkey,
+            pubkey_hex,
+            config: cfg,
+        });
+    }
+
+    // 2. Cached metadata from `KNOWN_DAEMONS` (merging trade's snapshotted relays if needed).
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(mut cached) = KNOWN_DAEMONS.resolve().peek_entry(&pubkey_hex)
+    {
+        if cached.relays.is_empty() && !trade.daemon_relays.is_empty() {
+            cached.relays = trade.daemon_relays.clone();
+        }
+        return Ok(ResolvedDaemon {
+            pubkey,
+            pubkey_hex,
+            config: cached,
+        });
+    }
+
+    // 3. Reconstruct from trade's snapshotted `daemon_relays` -> community registry -> default relays.
+    let community = super::communities::find_by_pubkey(&pubkey_hex);
+    let relays = if !trade.daemon_relays.is_empty() {
+        super::discovery::validate_daemon_relays(&trade.daemon_relays).unwrap_or_else(|_| {
+            community
+                .map(|c| c.relays.iter().map(|s| (*s).to_string()).collect())
+                .unwrap_or_else(|| {
+                    crate::stores::relay::specialty::p2p_urls::MOSTRO_DEFAULT_RELAYS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                })
+        })
+    } else if let Some(c) = community {
+        c.relays.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        crate::stores::relay::specialty::p2p_urls::MOSTRO_DEFAULT_RELAYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+
+    let mut cfg = MostroNodeConfig::new(
+        pubkey_hex.clone(),
+        relays,
+        community.map(|c| c.region.to_string()),
+    )?;
+    if let Some(ref mint) = trade.cashu_mint_url {
+        cfg.escrow_mode = Some("cashu".to_string());
+        cfg.cashu_mint_url = Some(mint.clone());
+        cfg.cashu_mint_urls = vec![mint.clone()];
+    }
+    record_known_daemon(&cfg);
+
+    Ok(ResolvedDaemon {
+        pubkey,
+        pubkey_hex,
+        config: cfg,
+    })
+}
+
+/// Union of relay URLs across the active daemon and every daemon hosting a
+/// monitored trade (sorted and deduplicated).
+pub fn monitored_daemon_relays() -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(cfg) = try_get() {
+        urls.extend(cfg.relays);
+    }
+    for trade in super::trade_store::monitored_trades_all_daemons() {
+        if let Ok(resolved) = resolve_daemon_for_trade(&trade) {
+            urls.extend(resolved.config.relays);
+        }
+    }
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+/// Apply node config decoded from `MostroPrefsBlob` into memory, cache, and `KNOWN_DAEMONS`.
+pub fn apply_from_blob(cfg: MostroNodeConfig) {
+    let _ = write_cache(&cfg);
+    record_known_daemon(&cfg);
+    *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+}
+
 /// Load from local cache. Returns `None` if nothing is cached.
 fn read_cache() -> Option<MostroNodeConfig> {
     storage::get::<String>(CACHE_KEY)
@@ -757,6 +993,7 @@ pub fn init_from_cache() {
     }
     if let Some(cfg) = read_cache() {
         let _ = storage::delete(CLEARED_SENTINEL_KEY);
+        record_known_daemon(&cfg);
         *MOSTRO_NODE_CONFIG.write() = Some(cfg);
         return;
     }
@@ -764,6 +1001,7 @@ pub fn init_from_cache() {
         return;
     }
     if let Some(default) = super::communities::default_node_config() {
+        record_known_daemon(&default);
         *MOSTRO_NODE_CONFIG.write() = Some(default);
     }
 }
@@ -787,25 +1025,43 @@ pub fn update_pow_from_event(event: &NostrEvent) {
     let Some(expected_pk) = expected_pk else {
         return;
     };
-    if event.pubkey != expected_pk {
-        log::debug!(
-            "Ignoring kind-38385 info event from non-active daemon {}",
-            event.pubkey
-        );
-        return;
-    }
     let info = match MostroNodeInfo::from_event(event) {
         Some(i) => i,
         None => return,
     };
 
+    // Always record into `KNOWN_DAEMONS` even for non-active daemons so
+    // multi-daemon trade routing inherits fresh capabilities.
+    record_known_daemon_info(&event.pubkey.to_hex(), &info, &[], event_ts);
+
+    if event.pubkey != expected_pk {
+        log::debug!(
+            "Recorded kind-38385 info for non-active daemon {} in KNOWN_DAEMONS",
+            event.pubkey
+        );
+        return;
+    }
+
+    let already_applied = MOSTRO_NODE_CONFIG
+        .peek()
+        .as_ref()
+        .is_some_and(|c| c.info_updated_at > 0 && event_ts <= c.info_updated_at);
+    if already_applied && MOSTRO_NODE_INFO.peek().is_some() {
+        return;
+    }
+
+    let mut updated_cfg = None;
     if let Some(ref mut cfg) = *MOSTRO_NODE_CONFIG.write() {
-        if event_ts < cfg.info_updated_at {
+        if cfg.info_updated_at > 0 && event_ts < cfg.info_updated_at {
             return;
         }
         cfg.apply_info(&info);
         cfg.info_updated_at = event_ts;
         let _ = write_cache(cfg);
+        updated_cfg = Some(cfg.clone());
+    }
+    if let Some(ref cfg) = updated_cfg {
+        record_known_daemon(cfg);
     }
 
     *MOSTRO_NODE_INFO.write() = Some(info);
@@ -823,6 +1079,7 @@ pub async fn save_config(cfg: MostroNodeConfig) -> Result<(), String> {
 
     write_cache(&cfg)?;
     let _ = storage::delete(CLEARED_SENTINEL_KEY);
+    record_known_daemon(&cfg);
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
 
     if super::keys::try_get().is_some() {
@@ -996,37 +1253,27 @@ pub async fn sync_relays_from_nip65() -> Result<(), String> {
         .clone();
     let filter = Filter::new().author(pk).kind(Kind::Custom(10002)).limit(1);
 
-    // Query both the daemon's own relays (GOSSIP-only in pool) AND discovery/
-    // indexer relays so NIP-65 updates are never missed.
-    let mut target_urls: Vec<nostr::types::RelayUrl> = super::client::daemon_relay_urls();
-    for idx_url in crate::stores::relay::nip65::get_indexer_relay_urls() {
-        if let Ok(parsed) = nostr::types::RelayUrl::parse(&idx_url)
-            && !target_urls.contains(&parsed)
-        {
-            target_urls.push(parsed);
-        }
-    }
-    let fetch_target = if target_urls.is_empty() {
-        nostr_client::FetchTarget::Auto(vec![filter])
-    } else {
-        let targets: Vec<_> = target_urls
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        nostr_client::FetchTarget::Targeted(targets)
-    };
-
-    let events = nostr_client::fetch_with_client(
+    // Query BOTH DISCOVERY-only NIP-65 indexers (sanctioned path) AND the
+    // daemon's own relays in parallel so kind-10002 relay updates are never missed.
+    let indexer_fut = crate::stores::relay::nip65::fetch_events_from_indexers(
         &client,
-        fetch_target,
+        filter.clone(),
+        std::time::Duration::from_secs(5),
+    );
+    let daemon_fut = super::client::fetch_from_daemon_relays(
+        &cfg.relays,
+        vec![filter],
         nostr_client::FetchProfile::Ui,
-    )
-    .await
-    .map_err(|e| format!("NIP-65 fetch failed: {e}"))?;
+    );
+    let (indexer_res, daemon_res) = futures::future::join(indexer_fut, daemon_fut).await;
+    let mut events = indexer_res.unwrap_or_default();
+    if let Ok(daemon_events) = daemon_res {
+        events.extend(daemon_events);
+    }
     let Some(event) = events
         .iter()
-        .filter(|e| e.pubkey == pk)
-        .max_by_key(|e| e.created_at)
+        .filter(|e| e.pubkey == pk && e.verify().is_ok())
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| b.id.cmp(&a.id)))
     else {
         return Ok(());
     };
@@ -1131,15 +1378,33 @@ pub async fn clear_config() -> Result<(), String> {
     clear_cache();
     let _ = storage::set(CLEARED_SENTINEL_KEY, &true);
     *MOSTRO_NODE_CONFIG.write() = None;
+    *MOSTRO_NODE_INFO.write() = None;
+
+    // Also update the unified `MostroPrefsBlob` (`node_config: None`) so the
+    // cleared daemon cannot resurrect on the next cross-device sync.
+    if super::keys::try_get().is_some()
+        && let Err(e) = crate::stores::user_prefs::sidecar::publish_mostro_now().await
+    {
+        log::debug!("clear_config: MostroPrefsBlob republish deferred: {e}");
+    }
     Ok(())
 }
 
-/// Wipe the local cache and global signal. Used on logout.
+/// Clear in-memory daemon config and metadata signals only (pure memory — safe
+/// on Web Vault lock and `account_reset::reset_account_signals`).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *MOSTRO_NODE_CONFIG.write() = None;
+        *MOSTRO_NODE_INFO.write() = None;
+        KNOWN_DAEMONS.resolve().clear_entries();
+    }
+}
+
+/// Wipe the local cache and global signals. Used on logout.
 pub fn reset() {
     clear_cache();
     let _ = storage::delete(CLEARED_SENTINEL_KEY);
-    *MOSTRO_NODE_CONFIG.write() = None;
-    *MOSTRO_NODE_INFO.write() = None;
+    clear_memory();
 }
 
 #[cfg(test)]
@@ -1629,5 +1894,25 @@ mod tests {
         assert_eq!(cfg.payer_history_experienced_min_trades, Some(5));
         assert_eq!(cfg.payer_history_experienced_min_days, Some(30));
         assert_eq!(cfg.escrow_deadline_margin_blocks, Some(12));
+    }
+
+    #[test]
+    fn test_resolve_daemon_for_trade_fails_closed_on_invalid_or_missing_daemon() {
+        let mut trade =
+            crate::stores::mostro::trade_store::tests::default_test_trade(
+                crate::stores::mostro::trade_store::TradeStatus::Active,
+            );
+        trade.daemon_pubkey = "not-a-valid-pubkey".to_string();
+        assert!(resolve_daemon_for_trade(&trade).is_err());
+
+        let daemon_a = nostr::key::Keys::generate().public_key().to_hex();
+        trade.daemon_pubkey = daemon_a.clone();
+        trade.daemon_relays = vec!["wss://custom-a.example.com".to_string()];
+        let resolved = resolve_daemon_for_trade(&trade).expect("resolves snapshotted relays");
+        assert_eq!(resolved.pubkey_hex, daemon_a);
+        assert_eq!(
+            resolved.config.relays.as_slice(),
+            &["wss://custom-a.example.com/".to_string()]
+        );
     }
 }

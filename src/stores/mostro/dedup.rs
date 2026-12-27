@@ -30,3 +30,11 @@ pub fn mark_seen(id: EventId) {
         .unwrap_or_else(|e| e.into_inner())
         .put(id, ());
 }
+
+/// Clear all seen event IDs on logout, account switch, or identity seed replacement.
+pub fn clear() {
+    SEEN_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}

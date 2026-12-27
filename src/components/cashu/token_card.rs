@@ -5,8 +5,8 @@
 use crate::components::icons::WalletIcon;
 use crate::stores::nostr_client::HAS_SIGNER;
 use cdk::nuts::CurrencyUnit;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use dioxus::prelude::*;
-use dioxus_core::spawn_forever;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::str::FromStr;
 use std::time::Duration;
@@ -75,18 +75,75 @@ fn parse_token(token: &str) -> Option<ParsedTokenInfo> {
 #[component]
 pub fn CashuTokenCard(token: String) -> Element {
     let mut claim_state = use_signal(|| ClaimState::Idle);
+    let mut confirm_untrusted_mint = use_signal(|| false);
     let mut copied = use_signal(|| false);
     let toast = consume_toast();
     let has_signer = use_memo(move || *HAS_SIGNER.read());
     let token_for_memo = token.clone();
     let parsed = use_memo(move || parse_token(&token_for_memo));
-    let handle_claim = {
+    let mut execute_claim = {
         let token = token.clone();
         let unit_for_claim = parsed
             .read()
             .as_ref()
             .map(|info| unit_display(&info.unit).to_string())
             .unwrap_or_else(|| "sats".to_string());
+        let toast_api = toast;
+        move || {
+            if !matches!(
+                *claim_state.read(),
+                ClaimState::Idle | ClaimState::Failed(_)
+            ) {
+                return;
+            }
+            confirm_untrusted_mint.set(false);
+            let token = token.clone();
+            let unit = unit_for_claim.clone();
+            claim_state.set(ClaimState::Claiming);
+            let session_gen = crate::stores::auth_store::session_generation();
+            spawn_forever_catch_unwind("cashu_token_card_claim", async move {
+                let outcome = crate::stores::cashu::receive_tokens(token).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                match outcome {
+                    Ok(amount) => {
+                        log::info!("Successfully claimed {} {}", amount, unit);
+                        let mounted = claim_state
+                            .try_write()
+                            .map(|mut guard| *guard = ClaimState::Success(amount, unit.clone()))
+                            .is_ok();
+                        if !mounted {
+                            toast_api.success(
+                                format!("Claimed {amount} {unit}"),
+                                ToastOptions::new().duration(Duration::from_secs(4)),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("Failed to claim token: {}", e);
+                        let mounted = claim_state
+                            .try_write()
+                            .map(|mut guard| *guard = ClaimState::Failed(e.clone()))
+                            .is_ok();
+                        if !mounted {
+                            toast_api.error(
+                                format!("Failed to claim token: {e}"),
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    };
+    let handle_claim = {
+        let mint_for_check = parsed
+            .read()
+            .as_ref()
+            .map(|info| info.mint_url.clone())
+            .unwrap_or_default();
+        let mut execute_claim = execute_claim.clone();
         move |e: MouseEvent| {
             e.stop_propagation();
             if !matches!(
@@ -95,35 +152,34 @@ pub fn CashuTokenCard(token: String) -> Element {
             ) {
                 return;
             }
-            let token = token.clone();
-            let unit = unit_for_claim.clone();
-            claim_state.set(ClaimState::Claiming);
-            spawn_forever(async move {
-                match crate::stores::cashu::receive_tokens(token).await {
-                    Ok(amount) => {
-                        log::info!("Successfully claimed {} {}", amount, unit);
-                        claim_state.set(ClaimState::Success(amount, unit));
-                    }
-                    Err(e) => {
-                        log::error!("Failed to claim token: {}", e);
-                        claim_state.set(ClaimState::Failed(e));
-                    }
-                }
-            });
+            let is_known_mint = !mint_for_check.is_empty()
+                && crate::stores::cashu::get_mints()
+                    .iter()
+                    .any(|m| crate::stores::cashu::mint_matches(m, &mint_for_check));
+            if !is_known_mint && !*confirm_untrusted_mint.read() {
+                confirm_untrusted_mint.set(true);
+                return;
+            }
+            execute_claim();
         }
     };
+    #[cfg(feature = "external_payment_uris")]
     let handle_wallet = {
-        #[allow(unused_variables)]
         let wallet_token = token.clone();
+        let toast_api = toast;
         move |e: MouseEvent| {
             e.stop_propagation();
-            #[cfg(feature = "web")]
-            {
-                if let Some(window) = web_sys::window() {
-                    let url = format!("cashu://{}", wallet_token);
-                    let _ = window.open_with_url_and_target(&url, "_blank");
+            // Standard Cashu URI scheme is `cashu:<token>` (not `cashu://`).
+            let url = format!("cashu:{}", wallet_token);
+            spawn_forever_catch_unwind("cashu_token_card_open_wallet", async move {
+                if let Err(err) = crate::platform::payto::open_payment_uri(&url).await {
+                    log::warn!("Failed to open external Cashu wallet URI: {}", err);
+                    toast_api.error(
+                        "Could not open external wallet".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(3)),
+                    );
                 }
-            }
+            });
         }
     };
     let handle_copy = {
@@ -132,12 +188,16 @@ pub fn CashuTokenCard(token: String) -> Element {
         move |e: MouseEvent| {
             e.stop_propagation();
             let token = token.clone();
-            spawn_forever(async move {
+            spawn_forever_catch_unwind("cashu_token_card_copy", async move {
                 match copy_to_clipboard(&token).await {
                     Ok(_) => {
-                        copied.set(true);
+                        if let Ok(mut guard) = copied.try_write() {
+                            *guard = true;
+                        }
                         crate::platform::timer::sleep_ms(2000).await;
-                        copied.set(false);
+                        if let Ok(mut guard) = copied.try_write() {
+                            *guard = false;
+                        }
                     }
                     Err(e) => {
                         log::warn!("Failed to copy to clipboard: {:?}", e);
@@ -193,6 +253,36 @@ pub fn CashuTokenCard(token: String) -> Element {
                         }
                     }
                 }
+                if *confirm_untrusted_mint.read() {
+                    div { class: "mb-3 p-3 bg-amber-500/15 border border-amber-500/35 rounded-xl text-center text-xs space-y-2",
+                        p { class: "font-semibold text-amber-800 dark:text-amber-300",
+                            "Unknown mint: {mint_display}"
+                        }
+                        p { class: "text-muted-foreground",
+                            "This mint is not in your wallet yet. Only claim if you trust it."
+                        }
+                        div { class: "flex items-center justify-center gap-2 pt-1",
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-full font-medium transition cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    execute_claim();
+                                },
+                                "Trust & Claim"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 bg-card border border-border hover:bg-accent rounded-full font-medium transition cursor-pointer",
+                                onclick: move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    confirm_untrusted_mint.set(false);
+                                },
+                                "Cancel"
+                            }
+                        }
+                    }
+                }
                 div { class: "flex items-center justify-center gap-2",
                     match &*claim_state.read() {
                         ClaimState::Success(_, _) => rsx! {
@@ -225,18 +315,21 @@ pub fn CashuTokenCard(token: String) -> Element {
                             }
                         },
                     }
-                    if cfg!(feature = "web") {
-                        button {
-                            class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
-                            onclick: handle_wallet,
-                            "Wallet"
+                    {
+                        #[cfg(feature = "external_payment_uris")]
+                        {
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 rounded-full text-sm font-medium transition cursor-pointer",
+                                    onclick: handle_wallet,
+                                    "Wallet"
+                                }
+                            }
                         }
-                    } else {
-                        button {
-                            class: "px-4 py-2 bg-amber-500/10 text-amber-700 dark:text-amber-300 rounded-full text-sm font-medium opacity-50 cursor-not-allowed",
-                            disabled: true,
-                            title: "Not supported on this platform",
-                            "Wallet"
+                        #[cfg(not(feature = "external_payment_uris"))]
+                        {
+                            rsx! {}
                         }
                     }
                     button {

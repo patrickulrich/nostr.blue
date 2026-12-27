@@ -1,702 +1,1160 @@
-//! Shop Merchant Orders — the seller's incoming orders.
-use crate::components::icons::{MailIcon, SendIcon};
+//! Unified Seller Orders Triage Workbench (`/marketplace/merchant/orders`).
+//!
+//! Features:
+//! - 6-Queue `SellerOrderQueue` triage tabs (`Paid — Fulfill`, `Payment Reported — Verify`,
+//!   `Unpaid — Review`, `Shipped`, `Closed`, `All`) ordered by `seller_priority_rank()`
+//! - Master-detail split layout with O(1) `use_set_compare` selection & `PanelErrorBoundary`
+//! - `BuyerTrustEvidence` card (WoT status, NIP-05, prior completed/cancelled orders, spend)
+//! - 1-click NWC (`generate_and_send_seller_nwc_invoice`), 1-click Cashu mint invoice
+//!   (`generate_and_send_seller_cashu_invoice`), BCH fresh HD receive, Scruple eCash/L1, + manual paste
+//! - Full BCH Fulcrum (DSProof + SPV Merkle) & Scruple Electrum/eCash verification + `"Mark Payment Verified"`
+//! - Flow-aware fulfillment: Physical tracking, Digital delivery (`deliver_digital_order`),
+//!   Event Market handoff (`send_event_handoff_update`), causal `reopen_cancelled_seller_order`
+//! - Chronological `OrderTimelineView` + inline Kind-16 Type-5 `OrderInlineChatPanel`
+
+use crate::components::icons::{
+    ArrowLeftIcon, CheckCircleIcon, MailIcon, RefreshIcon, SendIcon, ShieldIcon, ShoppingBagIcon,
+    ZapOutlineIcon,
+};
+use crate::components::shop::OrderStatusBadge;
 use crate::components::{
-    CopyButton, OrderCard, OrderDetailsModal, OrderSide, OrdersPage, use_shop_orders,
+    flow_kind_badge, order_date, use_shop_orders, CopyButton, OrderDigitalDeliveryCard,
+    OrderInlineChatPanel, OrderListRow, OrderPickupQrCard, OrderSide, OrderTimelineView,
+    PanelErrorBoundary, WotAuthorCue,
 };
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
-use crate::stores::shop_store::{send_seller_payment_request, update_order_status};
-#[cfg(any(feature = "scruple", feature = "bch"))]
-use crate::stores::shop_store::send_seller_payment_options;
-use crate::utils::format::truncate_id;
+use crate::stores::{auth_store, nwc_store, profiles, shop_store};
+use crate::utils::format::{format_npub_short, format_sats_with_separator};
 #[cfg(any(feature = "scruple", feature = "bch"))]
 use crate::utils::nip99::OrderPaymentOption;
-use crate::utils::nip99::{OrderStatus, ShippingStatus, ShopOrder};
+use crate::utils::nip99::{
+    extract_product_name_from_coordinate, OrderFlowKind, OrderStatus, SellerOrderQueue,
+    ShippingStatus, ShopOrder,
+};
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 
-/// Order filter options
-#[derive(Clone, Copy, PartialEq)]
-enum OrderFilter {
-    All,
-    Pending,
-    Confirmed,
-    Processing,
-    Completed,
-}
+const QUEUE_TABS: [SellerOrderQueue; 6] = [
+    SellerOrderQueue::All,
+    SellerOrderQueue::PaidFulfill,
+    SellerOrderQueue::VerifyPayment,
+    SellerOrderQueue::UnpaidReview,
+    SellerOrderQueue::Shipped,
+    SellerOrderQueue::Closed,
+];
 
-impl OrderFilter {
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Pending => "Pending",
-            Self::Confirmed => "Confirmed",
-            Self::Processing => "Processing",
-            Self::Completed => "Completed",
-        }
-    }
-
-    fn admits(self, order: &ShopOrder) -> bool {
-        match self {
-            Self::All => true,
-            Self::Pending => order.status == OrderStatus::Pending,
-            Self::Confirmed => order.status == OrderStatus::Confirmed,
-            Self::Processing => order.status == OrderStatus::Processing,
-            Self::Completed => order.status == OrderStatus::Completed,
-        }
-    }
-}
-
-/// Merchant orders page
 #[component]
 pub fn ShopMerchantOrders() -> Element {
     let navigator = use_navigator();
+    let toast = consume_toast();
     let shop_orders = use_shop_orders(OrderSide::Seller);
-    let mut filter = use_signal(|| OrderFilter::All);
-    let mut selected_order = use_signal(|| None::<ShopOrder>);
-    let updating = use_signal(|| false);
+
+    let mut active_queue = use_signal(|| SellerOrderQueue::All);
+    let mut selected_order_id = use_signal(|| Option::<String>::None);
+    let mut updating = use_signal(|| false);
     let mut tracking_number = use_signal(String::new);
     let mut carrier = use_signal(String::new);
     let mut payment_req_input = use_signal(String::new);
     let mut sending_payment_req = use_signal(|| false);
+    // Digital delivery form state
+    let mut digital_url = use_signal(String::new);
+    let mut digital_license = use_signal(String::new);
+    let mut digital_sha256 = use_signal(String::new);
+    let mut digital_note = use_signal(String::new);
+
     #[cfg(feature = "scruple")]
     let mut scruple_verify_busy = use_signal(|| false);
     #[cfg(feature = "scruple")]
     let mut scruple_verify_status = use_signal(|| None::<Result<String, String>>);
+    #[cfg(feature = "scruple")]
+    let mut scruple_verify_addr_input = use_signal(String::new);
     #[cfg(feature = "bch")]
     let mut bch_verify_busy = use_signal(|| false);
     #[cfg(feature = "bch")]
     let mut bch_verify_status = use_signal(|| None::<Result<String, String>>);
 
-    let shown: Vec<ShopOrder> = shop_orders
-        .orders
-        .read()
+    let active_compare =
+        use_set_compare(move || selected_order_id.read().clone().unwrap_or_default());
+
+    let all_orders = shop_orders.orders.read().clone();
+    let mut shown: Vec<ShopOrder> = all_orders
         .iter()
-        .filter(|order| filter.read().admits(order))
+        .filter(|o| {
+            let q = *active_queue.read();
+            q == SellerOrderQueue::All || o.seller_queue() == q
+        })
         .cloned()
         .collect();
-    let pending_count = shop_orders
-        .orders
+    shown.sort_by(|a, b| {
+        a.seller_priority_rank()
+            .cmp(&b.seller_priority_rank())
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+
+    let selected_order: Option<ShopOrder> = selected_order_id
         .read()
+        .as_ref()
+        .and_then(|id| all_orders.iter().find(|o| &o.order_id == id).cloned());
+    let has_selected = selected_order.is_some();
+
+    let urgent_count = all_orders
         .iter()
-        .filter(|order| order.status == OrderStatus::Pending)
+        .filter(|o| {
+            matches!(
+                o.seller_queue(),
+                SellerOrderQueue::PaidFulfill
+                    | SellerOrderQueue::VerifyPayment
+                    | SellerOrderQueue::UnpaidReview
+            )
+        })
         .count();
 
-    // Change an order's status — and its shipment, when the change is a
-    // shipment — then load the orders again and close the details. A plain
-    // `Fn` closure, so every button can hold it: it holds the signals as
-    // they are, and writes them through its own copies.
-    let for_status = (selected_order, updating, shop_orders.reload);
-    let set_status = move |status: OrderStatus, shipping: Option<ShippingStatus>, tracking: Option<String>, carrier: Option<String>| {
-        let (selected_order, updating, reload) = for_status;
-        let Some(order) = selected_order.read().clone() else { return };
-        let mut updating = updating;
-        updating.set(true);
-        spawn(async move {
-            if let Err(e) = update_order_status(&order.order_id, status, shipping, tracking, carrier).await {
-                log::error!("Failed to update order: {}", e);
-            }
-            reload.call(());
-            updating.set(false);
-            let mut selected_order = selected_order;
-            selected_order.set(None);
-        });
-    };
-
-    // Opening an order: what was already shipped, if anything, is the
-    // starting point of its shipping form.
-    let for_select = (selected_order, tracking_number, carrier);
-    let select = move |order: ShopOrder| {
-        let (selected_order, tracking_number, carrier) = for_select;
-        let mut tracking_number = tracking_number;
-        let mut carrier = carrier;
-        let mut selected_order = selected_order;
-        tracking_number.set(order.tracking_number.clone().unwrap_or_default());
-        carrier.set(order.carrier.clone().unwrap_or_default());
-        selected_order.set(Some(order));
-    };
+    let signed_in = auth_store::is_authenticated();
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        document::Title { "Seller Orders · Marketplace · nostr.blue" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
             ShopHeader { active_tab: ShopHubTab::Seller }
-        if crate::stores::auth_store::is_authenticated() {
-            OrdersPage {
-                title: "My Shop".to_string(),
-                header_extra: rsx! {},
-                below_header: rsx! {
-                    div { class: "flex border-b border-border",
-                        Link {
-                            to: Route::ShopMerchant {},
-                            class: "flex-1 py-3 text-center text-muted-foreground hover:text-foreground transition",
-                            "Products"
-                        }
-                        Link {
-                            to: Route::ShopMerchantOrders {},
-                            class: "flex-1 py-3 text-center font-medium border-b-2 border-blue-500 text-blue-500 relative",
-                            "Orders"
-                            if pending_count > 0 {
-                                span { class: "absolute top-2 ml-1 bg-red-500 text-white text-xs rounded-full px-1.5",
-                                    "{pending_count}"
-                                }
-                            }
-                        }
-                    }
-                    div { class: "flex overflow-x-auto gap-2 px-4 py-3",
-                        for f in [OrderFilter::All, OrderFilter::Pending, OrderFilter::Confirmed, OrderFilter::Processing, OrderFilter::Completed] {
-                            button {
-                                key: "{f.label()}",
-                                class: if *filter.read() == f { "px-3 py-1 text-sm bg-blue-500 text-white rounded-full whitespace-nowrap" } else { "px-3 py-1 text-sm text-muted-foreground hover:text-foreground rounded-full whitespace-nowrap" },
-                                onclick: move |_| filter.set(f),
-                                "{f.label()}"
-                            }
-                        }
-                    }
-                },
-                loading: *shop_orders.loading.read(),
-                error: shop_orders.error.read().clone(),
-                on_retry: shop_orders.reload,
-                on_refresh: shop_orders.reload,
-                count: shown.len(),
-                empty: rsx! {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "📦" }
-                        h2 { class: "text-xl font-semibold mb-2",
-                            if *filter.read() == OrderFilter::All { "No Incoming Orders" } else { "No Orders" }
-                        }
-                        p { class: "text-muted-foreground",
-                            if *filter.read() == OrderFilter::All {
-                                "Orders from buyers will appear here"
-                            } else {
-                                "No orders match this filter"
-                            }
-                        }
-                    }
-                },
-                div { class: "space-y-4",
-                    for order in shown.iter() {
-                        {
-                            let buyer = if order.buyer_pubkey.len() > 8 {
-                                format!("{}...", truncate_id(&order.buyer_pubkey, 8))
-                            } else {
-                                order.buyer_pubkey.clone()
-                            };
-                            rsx! {
-                                OrderCard {
-                                    order: order.clone(),
-                                    on_select: select,
-                                    beside_total: rsx! {
-                                        span { class: "text-xs text-muted-foreground", "from {buyer}" }
-                                    },
-                                    div { class: "text-sm text-muted-foreground mb-2",
-                                        "{order.items.len()} item(s)"
-                                    }
-                                }
-                            }
-                        }
+
+            if !signed_in {
+                div { class: "max-w-xl mx-auto px-4 py-12",
+                    crate::components::ApiAuthRequiredState {
+                        description: Some("Sign in to triage and fulfill your incoming shop orders.".to_string()),
+                        back_to: Some(Route::ShopMerchant {}),
+                        back_label: "Back to Seller Studio".to_string(),
                     }
                 }
-            }
-            if let Some(order) = selected_order.read().clone() {
-                {
-                    let on_close = move |_| {
-                        selected_order.set(None);
-                        #[cfg(feature = "scruple")]
-                        scruple_verify_status.set(None);
-                        #[cfg(feature = "bch")]
-                        bch_verify_status.set(None);
-                    };
-                    rsx! {
-                        OrderDetailsModal { order: order.clone(), on_close,
-                            div { class: "border-t border-border pt-4 flex items-center justify-between gap-2",
-                                div { class: "min-w-0",
-                                    h3 { class: "font-medium mb-1", "Buyer" }
-                                    p { class: "text-xs font-mono text-muted-foreground truncate", "{order.buyer_pubkey}" }
-                                }
-                                {
-                                    let buyer_pk = order.buyer_pubkey.clone();
-                                    rsx! {
-                                        button {
-                                            r#type: "button",
-                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-border hover:bg-accent transition shrink-0 cursor-pointer",
-                                            onclick: move |_| {
-                                                selected_order.set(None);
-                                                crate::stores::dms::open_conversation_with(buyer_pk.clone());
-                                                navigator.push(Route::DMs {});
-                                            },
-                                            MailIcon { class: "w-3.5 h-3.5" }
-                                            "Chat with Buyer"
-                                        }
+            } else {
+                div { class: "max-w-6xl mx-auto px-4 py-5 space-y-5",
+                    // Studio / Orders sub-navigation bar
+                    div { class: "flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-3",
+                        div { class: "flex items-center gap-2",
+                            Link {
+                                to: Route::ShopMerchant {},
+                                class: "px-3.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                "Studio & Catalog"
+                            }
+                            Link {
+                                to: Route::ShopMerchantOrders {},
+                                class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-foreground text-background transition",
+                                "Orders Triage"
+                                if urgent_count > 0 {
+                                    span { class: "px-1.5 py-0.5 rounded-full text-[10px] leading-none font-bold bg-background/20 text-background tabular-nums",
+                                        "{urgent_count}"
                                     }
                                 }
                             }
-                            if order.paid_at.is_none() && order.status == OrderStatus::Pending {
-                                {
-                                    let oid_for_req = order.order_id.clone();
-                                    let reload_cb = shop_orders.reload;
-                                    #[cfg(feature = "scruple")]
-                                    let oid_for_scruple_opts = order.order_id.clone();
-                                    #[cfg(feature = "scruple")]
-                                    let is_scruple_order = order.is_scruple();
-                                    #[cfg(feature = "bch")]
-                                    let oid_for_bch_opts = order.order_id.clone();
-                                    #[cfg(feature = "bch")]
-                                    let is_bch_order = order.is_bch();
-                                    rsx! {
-                                        div { class: "border-t border-border pt-4 space-y-2",
-                                            h3 { class: "font-medium text-sm", "Send Payment Request (Kind 16)" }
-                                            p { class: "text-xs text-muted-foreground",
-                                                "Paste a BOLT11 Lightning invoice, Cashu request, Bitcoin Cash CashAddr (bitcoincash:q...), or Scruple L1 address (xsl1...) for this Pay-Later order."
-                                            }
-                                            div { class: "flex gap-2",
-                                                input {
-                                                    r#type: "text",
-                                                    class: "flex-1 px-3 py-2 rounded-lg border border-border bg-background text-xs font-mono",
-                                                    placeholder: "lnbc1..., creq..., bitcoincash:q..., or xsl1p...",
-                                                    value: "{payment_req_input}",
-                                                    oninput: move |e| payment_req_input.set(e.value()),
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    disabled: *sending_payment_req.read() || payment_req_input.read().trim().is_empty(),
-                                                    class: "inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer shrink-0",
-                                                    onclick: move |_| {
-                                                        let req = payment_req_input.read().trim().to_string();
-                                                        if req.is_empty() {
-                                                            return;
-                                                        }
-                                                        let low = req.to_ascii_lowercase();
-                                                        let method = if low.starts_with("creq") {
-                                                            "cashu"
-                                                        } else if low.starts_with("xsl1") || low.starts_with("scruple:") {
-                                                            "scruple"
-                                                        } else if nostrblue_protocol::bch_tips::normalize_cashaddr(&req).is_ok() {
-                                                            "bch"
-                                                        } else {
-                                                            "lightning"
-                                                        };
-                                                        let oid = oid_for_req.clone();
-                                                        sending_payment_req.set(true);
-                                                        spawn(async move {
-                                                            if send_seller_payment_request(&oid, method, &req).await.is_ok() {
-                                                                payment_req_input.set(String::new());
-                                                                reload_cb.call(());
-                                                            }
-                                                            sending_payment_req.set(false);
-                                                        });
-                                                    },
-                                                    SendIcon { class: "w-3.5 h-3.5" }
-                                                    if *sending_payment_req.read() { "Sending..." } else { "Send" }
-                                                }
-                                            }
-                                            {
-                                                #[cfg(feature = "scruple")]
-                                                {
-                                                    use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
-                                                    let ready = crate::stores::scruple::is_wallet_ready();
-                                                    if is_scruple_order && ready {
-                                                        let store = SCRUPLE_WALLET.resolve();
-                                                        let feds = store.federations().read().clone();
-                                                        let lock_pk = store.tip_sqisign_pk().read().clone();
-                                                        let l1_addr = store.current_l1_address().read().clone();
-                                                        let has_any = (lock_pk.is_some() && !feds.is_empty()) || l1_addr.is_some();
-                                                        rsx! {
-                                                            if has_any {
-                                                                button {
-                                                                    r#type: "button",
-                                                                    disabled: *sending_payment_req.read(),
-                                                                    class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-600 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 transition cursor-pointer",
-                                                                    onclick: move |_| {
-                                                                        let mut opts: Vec<OrderPaymentOption> = Vec::new();
-                                                                        if let Some(ref pk) = lock_pk {
-                                                                            for fed in &feds {
-                                                                                opts.push(OrderPaymentOption {
-                                                                                    medium: "scruple".to_string(),
-                                                                                    reference: "ecash".to_string(),
-                                                                                    detail: Some(format!("{}:{}", fed.federation_id, pk)),
-                                                                                });
-                                                                            }
-                                                                        }
-                                                                        if let Some(ref addr) = l1_addr {
-                                                                            opts.push(OrderPaymentOption {
-                                                                                medium: "scruple".to_string(),
-                                                                                reference: "onchain".to_string(),
-                                                                                detail: Some(addr.clone()),
-                                                                            });
-                                                                        }
-                                                                        if opts.is_empty() {
-                                                                            return;
-                                                                        }
-                                                                        let oid = oid_for_scruple_opts.clone();
-                                                                        sending_payment_req.set(true);
-                                                                        spawn(async move {
-                                                                            if send_seller_payment_options(&oid, opts).await.is_ok() {
-                                                                                reload_cb.call(());
-                                                                            }
-                                                                            sending_payment_req.set(false);
-                                                                        });
-                                                                    },
-                                                                    "Send My Scruple Payment Options (eCash + L1)"
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
-                                                        rsx! {}
-                                                    }
-                                                }
-                                                #[cfg(not(feature = "scruple"))]
-                                                {
-                                                    rsx! {}
-                                                }
-                                            }
-                                            {
-                                                #[cfg(feature = "bch")]
-                                                {
-                                                    let bch_ready = crate::stores::bch::is_wallet_ready();
-                                                    if is_bch_order && bch_ready {
-                                                        rsx! {
-                                                            button {
-                                                                r#type: "button",
-                                                                disabled: *sending_payment_req.read(),
-                                                                class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition cursor-pointer",
-                                                                onclick: move |_| {
-                                                                    let oid = oid_for_bch_opts.clone();
-                                                                    sending_payment_req.set(true);
-                                                                    spawn(async move {
-                                                                        if let Ok(fresh_addr) = crate::stores::bch::allocate_receive_address().await {
-                                                                            let opts = vec![OrderPaymentOption {
-                                                                                medium: "bch".to_string(),
-                                                                                reference: "onchain".to_string(),
-                                                                                detail: Some(fresh_addr),
-                                                                            }];
-                                                                            if send_seller_payment_options(&oid, opts).await.is_ok() {
-                                                                                reload_cb.call(());
-                                                                            }
-                                                                        }
-                                                                        sending_payment_req.set(false);
-                                                                    });
-                                                                },
-                                                                "Send My BCH Payment Address (Fresh HD Receive)"
-                                                            }
-                                                        }
-                                                    } else {
-                                                        rsx! {}
-                                                    }
-                                                }
-                                                #[cfg(not(feature = "bch"))]
-                                                {
-                                                    rsx! {}
-                                                }
-                                            }
-                                        }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *shop_orders.loading.read(),
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| shop_orders.reload.call(()),
+                            RefreshIcon { class: "w-3.5 h-3.5" }
+                            if *shop_orders.loading.read() { "Syncing..." } else { "Refresh" }
+                        }
+                    }
+
+                    // 6-Queue Seller Triage Strip
+                    div { class: "flex items-center gap-1.5 overflow-x-auto scrollbar-hide pb-0.5",
+                        for q in QUEUE_TABS {
+                            {
+                                let count = if q == SellerOrderQueue::All {
+                                    all_orders.len()
+                                } else {
+                                    all_orders.iter().filter(|o| o.seller_queue() == q).count()
+                                };
+                                let is_act = *active_queue.read() == q;
+                                rsx! {
+                                    button {
+                                        key: "sq-{q.label()}",
+                                        r#type: "button",
+                                        class: if is_act {
+                                            "px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground shrink-0 cursor-pointer transition"
+                                        } else {
+                                            "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer transition"
+                                        },
+                                        onclick: move |_| active_queue.set(q),
+                                        "{q.label()} "
+                                        span { class: "opacity-70 tabular-nums", "({count})" }
                                     }
                                 }
                             }
-                            if let Some(ref proof) = order.payment_proof {
-                                div { class: "border-t border-border pt-4 space-y-2.5",
-                                    div { class: "flex items-center justify-between gap-2",
-                                        h3 { class: "font-medium text-sm", "Payment Receipt Proof" }
-                                        if let Some(ref method) = order.payment_method {
-                                            span { class: "text-[11px] font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground",
-                                                "{method}"
-                                            }
-                                        }
+                        }
+                    }
+
+                    if *shop_orders.loading.read() && all_orders.is_empty() {
+                        div { class: "grid grid-cols-1 lg:grid-cols-12 gap-5 animate-pulse",
+                            div { class: "lg:col-span-5 space-y-3",
+                                for i in 0..4 {
+                                    div { key: "mskel-{i}", class: "h-28 rounded-2xl bg-muted/60" }
+                                }
+                            }
+                            div { class: "hidden lg:block lg:col-span-7 h-96 rounded-2xl bg-muted/40" }
+                        }
+                    } else if all_orders.is_empty() {
+                        div { class: "rounded-3xl border border-border/80 bg-card p-12 text-center space-y-3",
+                            div { class: "w-14 h-14 mx-auto rounded-2xl bg-muted flex items-center justify-center text-muted-foreground",
+                                ShoppingBagIcon { class: "w-7 h-7" }
+                            }
+                            h2 { class: "text-lg font-bold text-foreground", "No Incoming Orders Yet" }
+                            p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
+                                "Incoming buyer orders, payment proofs, and fulfillment queues will appear here automatically."
+                            }
+                        }
+                    } else {
+                        div { class: "grid grid-cols-1 lg:grid-cols-12 gap-5 items-start",
+                            // Left Column: Priority-sorted triage queue
+                            div {
+                                class: if has_selected {
+                                    "hidden lg:block lg:col-span-5 space-y-2.5"
+                                } else {
+                                    "lg:col-span-5 space-y-2.5"
+                                },
+                                if shown.is_empty() {
+                                    div { class: "rounded-2xl border border-border bg-card p-8 text-center text-xs text-muted-foreground",
+                                        "No orders in this queue."
                                     }
-                                    div { class: "flex items-center gap-2",
-                                        code { class: "text-[11px] font-mono break-all flex-1 bg-muted/50 px-2.5 py-1.5 rounded border border-border",
-                                            "{nostrblue_protocol::format::truncate_mid(proof, 36, 24, \"...\")}"
-                                        }
-                                        CopyButton {
-                                            value: proof.clone(),
-                                            icon: true,
-                                            label: String::new(),
-                                            copied_label: String::new(),
-                                            title: "Copy payment proof".to_string(),
-                                            class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
-                                        }
-                                    }
-                                    {
-                                        #[cfg(feature = "scruple")]
+                                } else {
+                                    for order in shown.iter() {
                                         {
-                                            let is_scash = proof.starts_with("scashA");
-                                            let is_l1_txid = order.is_scruple()
-                                                && proof.len() == 64
-                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
-                                            let proof_for_claim = proof.clone();
-                                            let proof_for_verify = proof.clone();
-                                            let expected_grains = order.amount_grains.unwrap_or(0);
-                                            let verify_l1_addr = {
-                                                use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
-                                                order
-                                                    .scruple_l1_option()
-                                                    .or_else(|| SCRUPLE_WALLET.resolve().current_l1_address().read().clone())
-                                            };
+                                            let row_track = order.tracking_number.clone().unwrap_or_default();
+                                            let row_carrier = order.carrier.clone().unwrap_or_default();
+                                            let row_dl_url = order.download_url.clone().unwrap_or_default();
+                                            let row_dl_lic = order.license_key.clone().unwrap_or_default();
+                                            let row_dl_sha = order.digital_content_hash.clone().unwrap_or_default();
                                             rsx! {
-                                                if is_scash {
+                                                OrderListRow {
+                                                    key: "so-{order.order_id}",
+                                                    order: order.clone(),
+                                                    side: OrderSide::Seller,
+                                                    active_compare,
+                                                    on_select: move |id: String| {
+                                                        tracking_number.set(row_track.clone());
+                                                        carrier.set(row_carrier.clone());
+                                                        digital_url.set(row_dl_url.clone());
+                                                        digital_license.set(row_dl_lic.clone());
+                                                        digital_sha256.set(row_dl_sha.clone());
+                                                        #[cfg(feature = "scruple")]
+                                                        scruple_verify_status.set(None);
+                                                        #[cfg(feature = "bch")]
+                                                        bch_verify_status.set(None);
+                                                        selected_order_id.set(Some(id));
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right Column: Seller Fulfillment Workbench
+                            div {
+                                class: if has_selected {
+                                    "lg:col-span-7 lg:sticky lg:top-28"
+                                } else {
+                                    "hidden lg:block lg:col-span-7 lg:sticky lg:top-28"
+                                },
+                                PanelErrorBoundary { label: "seller order detail",
+                                    if let Some(order) = selected_order {
+                                        {
+                                            let buyer_pk = order.buyer_pubkey.clone();
+                                            let buyer_name = profiles::get_profile_tracked(&buyer_pk)
+                                                .and_then(|p| p.display_name.or(p.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| format_npub_short(&buyer_pk));
+                                            let buyer_trust = shop_store::collect_buyer_trust_evidence(
+                                                &buyer_pk,
+                                                &all_orders,
+                                            );
+                                            let (flow_lbl, flow_cls) = flow_kind_badge(order.flow_kind());
+                                            let flow = order.flow_kind();
+                                            let oid = order.order_id.clone();
+                                            let reload_cb = shop_orders.reload;
+                                            let dm_pk = buyer_pk.clone();
+
+                                            rsx! {
+                                                div { class: "rounded-3xl border border-border/80 bg-card p-5 space-y-5",
                                                     button {
                                                         r#type: "button",
-                                                        disabled: *scruple_verify_busy.read(),
-                                                        class: "w-full py-2 px-3 rounded-lg text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 transition cursor-pointer",
-                                                        onclick: move |_| {
-                                                            let tok = proof_for_claim.clone();
-                                                            scruple_verify_busy.set(true);
-                                                            scruple_verify_status.set(None);
-                                                            spawn(async move {
-                                                                match crate::stores::scruple::receive_ecash_token(&tok).await {
-                                                                    Ok(note) => {
-                                                                        let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(note.amount);
-                                                                        scruple_verify_status.set(Some(Ok(format!(
-                                                                            "Claimed ℈ {amt} into your Scruple eCash wallet!"
-                                                                        ))));
-                                                                    }
-                                                                    Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                        class: "lg:hidden inline-flex items-center gap-1.5 text-xs font-semibold text-primary cursor-pointer",
+                                                        onclick: move |_| selected_order_id.set(None),
+                                                        ArrowLeftIcon { class: "w-3.5 h-3.5" }
+                                                        "All Orders"
+                                                    }
+
+                                                    // Header
+                                                    div { class: "flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-border/70",
+                                                        div { class: "space-y-1 min-w-0",
+                                                            div { class: "flex items-center gap-2 flex-wrap",
+                                                                h2 { class: "text-base font-bold text-foreground font-mono",
+                                                                    "Order #{order.order_id}"
                                                                 }
-                                                                scruple_verify_busy.set(false);
-                                                            });
-                                                        },
-                                                        if *scruple_verify_busy.read() { "Claiming..." } else { "Claim Scruple eCash Token" }
-                                                    }
-                                                } else if is_l1_txid {
-                                                    div { class: "flex flex-wrap items-center gap-2",
-                                                        a {
-                                                            href: "{nostrblue_protocol::scruple_uri::explorer_tx_url(&proof)}",
-                                                            target: "_blank",
-                                                            rel: "noopener noreferrer",
-                                                            class: "text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
-                                                            "View on Scruple Explorer ↗"
+                                                                CopyButton {
+                                                                    value: order.order_id.clone(),
+                                                                    icon: true,
+                                                                    label: String::new(),
+                                                                    copied_label: String::new(),
+                                                                    title: "Copy order ID".to_string(),
+                                                                    class: "p-1 hover:bg-accent rounded transition".to_string(),
+                                                                }
+                                                            }
+                                                            div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                                                                span { class: "px-2 py-0.5 rounded-full text-[11px] font-semibold {flow_cls}", "{flow_lbl}" }
+                                                                span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-foreground",
+                                                                    "{order.seller_queue().label()}"
+                                                                }
+                                                                span { "· {order_date(order.created_at)}" }
+                                                            }
+                                                        }
+                                                        div { class: "text-right space-y-1",
+                                                            OrderStatusBadge { status: order.status }
+                                                            p { class: "text-sm font-bold font-mono text-foreground tabular-nums",
+                                                                "{order.display_total()}"
+                                                            }
                                                         }
                                                     }
-                                                    if let Some(target_addr) = verify_l1_addr {
-                                                        button {
-                                                            r#type: "button",
-                                                            disabled: *scruple_verify_busy.read(),
-                                                            class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-600 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 transition cursor-pointer",
-                                                            onclick: move |_| {
-                                                                let txid = proof_for_verify.clone();
-                                                                let addr = target_addr.clone();
-                                                                scruple_verify_busy.set(true);
-                                                                scruple_verify_status.set(None);
-                                                                spawn(async move {
-                                                                    match crate::stores::scruple::verify_l1_payment_detailed(&txid, &addr, expected_grains).await {
-                                                                        Ok(Some(v)) if v.double_spend_detected => {
-                                                                            scruple_verify_status.set(Some(Err(format!(
-                                                                                "DANGER — DOUBLE-SPEND DETECTED (DSProof) on 0-conf tx {}! DO NOT ship or approve this order.",
-                                                                                &v.txid[..v.txid.len().min(14)]
-                                                                            ))));
-                                                                        }
-                                                                        Ok(Some(v)) => {
-                                                                            let amt = nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains);
-                                                                            let conf_txt = if v.confirmed {
-                                                                                format!("confirmed ({} conf)", v.confirmations)
-                                                                            } else {
-                                                                                "0-conf mempool — wait for 1+ block before shipping high-value items".to_string()
-                                                                            };
-                                                                            scruple_verify_status.set(Some(Ok(format!(
-                                                                                "Verified {amt} to your L1 address ({conf_txt})."
-                                                                            ))));
-                                                                        }
-                                                                        Ok(None) => scruple_verify_status.set(Some(Err(
-                                                                            "Transaction not yet found or output below expected amount.".to_string()
-                                                                        ))),
-                                                                        Err(e) => scruple_verify_status.set(Some(Err(e))),
+
+                                                    // Buyer Trust Evidence Card
+                                                    div { class: "rounded-2xl border border-border/70 bg-muted/25 p-3.5 space-y-2 text-xs",
+                                                        div { class: "flex items-center justify-between gap-2",
+                                                            div { class: "flex items-center gap-2 min-w-0",
+                                                                ShieldIcon { class: "w-4 h-4 text-primary shrink-0" }
+                                                                span { class: "font-bold text-foreground truncate", "{buyer_name}" }
+                                                                WotAuthorCue { author_pubkey: buyer_pk.clone() }
+                                                                if buyer_trust.wot_trusted {
+                                                                    span { class: "px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold",
+                                                                        "In WoT"
                                                                     }
-                                                                    scruple_verify_busy.set(false);
-                                                                });
-                                                            },
-                                                            if *scruple_verify_busy.read() { "Verifying on Electrum..." } else { "Verify L1 Payment on Electrum" }
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-semibold cursor-pointer shrink-0",
+                                                                onclick: move |_| {
+                                                                    crate::stores::dms::open_conversation_with(dm_pk.clone());
+                                                                    navigator.push(Route::DMs {});
+                                                                },
+                                                                MailIcon { class: "w-3 h-3" }
+                                                                "DM Buyer"
+                                                            }
+                                                        }
+                                                        div { class: "flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground tabular-nums",
+                                                            span { "Orders with you: {buyer_trust.total_orders_with_us}" }
+                                                            span { "Completed: {buyer_trust.completed_orders_with_us}" }
+                                                            if buyer_trust.cancelled_orders_with_us > 0 {
+                                                                span { class: "text-amber-600 dark:text-amber-400",
+                                                                    "Cancelled: {buyer_trust.cancelled_orders_with_us}"
+                                                                }
+                                                            }
+                                                            if buyer_trust.total_sats_spent > 0 {
+                                                                span { "History: {format_sats_with_separator(buyer_trust.total_sats_spent)} sats" }
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                if let Some(ref res) = *scruple_verify_status.read() {
-                                                    match res {
-                                                        Ok(msg) => rsx! {
-                                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 p-2 rounded-lg", "{msg}" }
-                                                        },
-                                                        Err(err) => rsx! {
-                                                            p { class: "text-xs text-destructive bg-destructive/10 p-2 rounded-lg", "{err}" }
-                                                        },
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        #[cfg(not(feature = "scruple"))]
-                                        {
-                                            rsx! {}
-                                        }
-                                    }
-                                    {
-                                        #[cfg(feature = "bch")]
-                                        {
-                                            let is_bch_txid = order.is_bch()
-                                                && proof.len() == 64
-                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
-                                            let proof_for_bch_verify = proof.clone();
-                                            let expected_bch_sats = order.amount_bch_sats.unwrap_or(0);
-                                            let verify_bch_addrs: Vec<String> = {
-                                                use crate::stores::bch::{BchWalletStoreStoreExt, BCH_WALLET};
-                                                let mut addrs = Vec::new();
-                                                if let Some(opt_addr) = order.bch_onchain_option() {
-                                                    addrs.push(opt_addr);
-                                                }
-                                                if addrs.is_empty() {
-                                                    let store = BCH_WALLET.resolve();
-                                                    if let Some(pub_addr) = store.published_tip_address().read().clone() {
-                                                        addrs.push(pub_addr);
-                                                    }
-                                                    if let Some(cur_addr) = store.current_receive_address().read().clone()
-                                                        && !addrs.contains(&cur_addr)
-                                                    {
-                                                        addrs.push(cur_addr);
-                                                    }
-                                                }
-                                                addrs
-                                            };
-                                            rsx! {
-                                                if is_bch_txid {
-                                                    div { class: "flex flex-wrap items-center gap-2",
-                                                        a {
-                                                            href: "{nostrblue_protocol::bch_uri::explorer_tx_url(proof)}",
-                                                            target: "_blank",
-                                                            rel: "noopener noreferrer",
-                                                            class: "text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline",
-                                                            "View on BCH Block Explorer ↗"
+
+                                                    // Items & Shipping Address
+                                                    div { class: "space-y-2 text-xs",
+                                                        div { class: "rounded-2xl border border-border/70 bg-background/60 divide-y divide-border/50",
+                                                            for (idx, item) in order.items.iter().enumerate() {
+                                                                div {
+                                                                    key: "soi-{idx}-{item.product_coordinate}",
+                                                                    class: "px-3.5 py-2 flex items-center justify-between gap-2",
+                                                                    span { class: "font-medium text-foreground truncate",
+                                                                        "{extract_product_name_from_coordinate(&item.product_coordinate)}"
+                                                                    }
+                                                                    span { class: "font-mono text-muted-foreground shrink-0", "×{item.quantity}" }
+                                                                }
+                                                            }
+                                                        }
+                                                        if let Some(ref addr) = order.shipping_address {
+                                                            div { class: "rounded-xl border border-border/60 bg-muted/20 p-3 space-y-1",
+                                                                span { class: "text-[11px] font-bold uppercase tracking-wider text-muted-foreground", "Ship To" }
+                                                                p { class: "whitespace-pre-line text-foreground", "{addr}" }
+                                                            }
                                                         }
                                                     }
-                                                    if !verify_bch_addrs.is_empty() {
-                                                        button {
-                                                            r#type: "button",
-                                                            disabled: *bch_verify_busy.read(),
-                                                            class: "w-full py-2 px-3 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 transition cursor-pointer",
-                                                            onclick: move |_| {
-                                                                let txid = proof_for_bch_verify.clone();
-                                                                let addrs = verify_bch_addrs.clone();
-                                                                bch_verify_busy.set(true);
-                                                                bch_verify_status.set(None);
-                                                                spawn(async move {
-                                                                    match crate::stores::bch::verify_bch_payment(
-                                                                        &txid,
-                                                                        &addrs,
-                                                                        expected_bch_sats,
-                                                                        true,
-                                                                    )
-                                                                    .await
-                                                                    {
-                                                                        Ok(v) if v.double_spend_detected => {
-                                                                            bch_verify_status.set(Some(Err(format!(
-                                                                                "DANGER — DOUBLE-SPEND DETECTED (DSProof) on 0-conf tx {}! DO NOT ship or approve this order.",
-                                                                                &v.txid[..v.txid.len().min(14)]
-                                                                            ))));
+
+                                                    // Event Pickup Claim Code (for merchant verification at booth)
+                                                    OrderPickupQrCard { order: order.clone() }
+                                                    OrderDigitalDeliveryCard { order: order.clone() }
+
+                                                    // ── 1-Click & Manual Invoicing (unpaid Pending orders) ──
+                                                    if order.paid_at.is_none() && order.status == OrderStatus::Pending {
+                                                        {
+                                                            let oid_nwc = oid.clone();
+                                                            #[cfg(feature = "cashu")]
+                                                            let oid_cashu = oid.clone();
+                                                            let oid_req = oid.clone();
+                                                            #[cfg(feature = "bch")]
+                                                            let oid_bch = oid.clone();
+                                                            #[cfg(feature = "scruple")]
+                                                            let oid_xsl = oid.clone();
+                                                            let sats = order.amount_sats;
+                                                            let is_btc = !order.is_bch() && !order.is_scruple();
+                                                            rsx! {
+                                                                div { class: "rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-3 text-xs",
+                                                                    h3 { class: "font-bold text-foreground", "Send Payment Request (Kind 16)" }
+
+                                                                    // 1-Click instant invoice generation buttons
+                                                                    div { class: "flex flex-wrap gap-2",
+                                                                        if is_btc && nwc_store::is_connected() && sats > 0 {
+                                                                            button {
+                                                                                r#type: "button",
+                                                                                disabled: *sending_payment_req.read(),
+                                                                                class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                                onclick: move |_| {
+                                                                                    let o = oid_nwc.clone();
+                                                                                    let t = toast;
+                                                                                    sending_payment_req.set(true);
+                                                                                    spawn(async move {
+                                                                                        match shop_store::generate_and_send_seller_nwc_invoice(&o, sats, &format!("Order {o}")).await {
+                                                                                            Ok(_) => {
+                                                                                                t.success("NWC Lightning invoice sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                reload_cb.call(());
+                                                                                            }
+                                                                                            Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                        }
+                                                                                        sending_payment_req.set(false);
+                                                                                    });
+                                                                                },
+                                                                                ZapOutlineIcon { class: "w-3.5 h-3.5" }
+                                                                                "1-Click NWC Invoice ({format_sats_with_separator(sats)} sats)"
+                                                                            }
                                                                         }
-                                                                        Ok(v) if v.paid_sats < expected_bch_sats => {
-                                                                            bch_verify_status.set(Some(Err(format!(
-                                                                                "UNDERPAID — Received {} but expected {} (shortfall of {} sats).",
-                                                                                nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats),
-                                                                                nostrblue_protocol::bch_tips::format_bch_auto(expected_bch_sats),
-                                                                                expected_bch_sats.saturating_sub(v.paid_sats),
-                                                                            ))));
-                                                                        }
-                                                                        Ok(v) => {
-                                                                            let amt = nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats);
-                                                                            let conf_txt = if v.confirmed {
-                                                                                if v.spv_merkle_verified {
-                                                                                    format!("{} confirmations (SPV Merkle verified)", v.confirmations)
+                                                                        {
+                                                                            #[cfg(feature = "cashu")]
+                                                                            {
+                                                                                let mint_opt = crate::stores::cashu::get_mints().into_iter().next();
+                                                                                if is_btc && sats > 0 && let Some(mint_url) = mint_opt {
+                                                                                    rsx! {
+                                                                                        button {
+                                                                                            r#type: "button",
+                                                                                            disabled: *sending_payment_req.read(),
+                                                                                            class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold border border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300 hover:bg-purple-500/20 disabled:opacity-50 cursor-pointer",
+                                                                                            onclick: move |_| {
+                                                                                                let o = oid_cashu.clone();
+                                                                                                let m = mint_url.clone();
+                                                                                                let t = toast;
+                                                                                                sending_payment_req.set(true);
+                                                                                                spawn(async move {
+                                                                                                    match shop_store::generate_and_send_seller_cashu_invoice(&o, m, sats, &format!("Order {o}")).await {
+                                                                                                        Ok(_) => {
+                                                                                                            t.success("Cashu mint Lightning invoice sent".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                            reload_cb.call(());
+                                                                                                        }
+                                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                                    }
+                                                                                                    sending_payment_req.set(false);
+                                                                                                });
+                                                                                            },
+                                                                                            "1-Click Cashu Invoice"
+                                                                                        }
+                                                                                    }
                                                                                 } else {
-                                                                                    format!("{} confirmations", v.confirmations)
+                                                                                    rsx! {}
+                                                                                }
+                                                                            }
+                                                                            #[cfg(not(feature = "cashu"))]
+                                                                            {
+                                                                                rsx! {}
+                                                                            }
+                                                                        }
+                                                                        {
+                                                                            #[cfg(feature = "bch")]
+                                                                            if order.is_bch() && crate::stores::bch::is_wallet_ready() {
+                                                                                rsx! {
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *sending_payment_req.read(),
+                                                                                        class: "px-3 py-2 rounded-xl font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            let o = oid_bch.clone();
+                                                                                            sending_payment_req.set(true);
+                                                                                            spawn(async move {
+                                                                                                if let Ok(addr) = crate::stores::bch::allocate_receive_address().await {
+                                                                                                    let opts = vec![OrderPaymentOption {
+                                                                                                        medium: "bch".into(),
+                                                                                                        reference: "onchain".into(),
+                                                                                                        detail: Some(addr),
+                                                                                                    }];
+                                                                                                    if shop_store::send_seller_payment_options(&o, opts).await.is_ok() {
+                                                                                                        reload_cb.call(());
+                                                                                                    }
+                                                                                                }
+                                                                                                sending_payment_req.set(false);
+                                                                                            });
+                                                                                        },
+                                                                                        "Send Fresh BCH HD Address"
+                                                                                    }
                                                                                 }
                                                                             } else {
-                                                                                "0-conf mempool (no DSProof) — wait for 1+ block before shipping high-value items".to_string()
-                                                                            };
-                                                                            bch_verify_status.set(Some(Ok(format!(
-                                                                                "Verified {amt} to your BCH address ({conf_txt})."
-                                                                            ))));
+                                                                                rsx! {}
+                                                                            }
+                                                                            #[cfg(not(feature = "bch"))]
+                                                                            {
+                                                                                rsx! {}
+                                                                            }
                                                                         }
-                                                                        Err(e) => bch_verify_status.set(Some(Err(e))),
+                                                                        {
+                                                                            #[cfg(feature = "scruple")]
+                                                                            if order.is_scruple() && crate::stores::scruple::is_wallet_ready() {
+                                                                                use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+                                                                                let store = SCRUPLE_WALLET.resolve();
+                                                                                let feds = store.federations().read().clone();
+                                                                                let lock_pk = store.tip_sqisign_pk().read().clone();
+                                                                                let l1_addr = store.current_l1_address().read().clone();
+                                                                                let has_sp_connector = store.scruplepay_connector().read().is_some();
+                                                                                let order_grains = order.amount_grains.unwrap_or(0);
+                                                                                let oid_sp = oid_xsl.clone();
+                                                                                rsx! {
+                                                                                    if has_sp_connector && order_grains >= 2 {
+                                                                                        button {
+                                                                                            r#type: "button",
+                                                                                            disabled: *sending_payment_req.read(),
+                                                                                            class: "px-3 py-2 rounded-xl font-semibold bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50 cursor-pointer",
+                                                                                            onclick: move |_| {
+                                                                                                let o = oid_sp.clone();
+                                                                                                let t = toast;
+                                                                                                sending_payment_req.set(true);
+                                                                                                spawn(async move {
+                                                                                                    match crate::stores::scruple::scruplepay::create_merchant_scruplepay_invoice(
+                                                                                                        &o,
+                                                                                                        order_grains,
+                                                                                                        &format!("Order #{o}"),
+                                                                                                    )
+                                                                                                    .await
+                                                                                                    {
+                                                                                                        Ok((_, checkout_url)) => {
+                                                                                                            match shop_store::send_seller_payment_request(&o, "scruple", &checkout_url).await {
+                                                                                                                Ok(_) => {
+                                                                                                                    t.success("ScruplePay hosted checkout sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                                    reload_cb.call(());
+                                                                                                                }
+                                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                                            }
+                                                                                                        }
+                                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                                    }
+                                                                                                    sending_payment_req.set(false);
+                                                                                                });
+                                                                                            },
+                                                                                            "1-Click ScruplePay Checkout"
+                                                                                        }
+                                                                                    }
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *sending_payment_req.read(),
+                                                                                        class: "px-3 py-2 rounded-xl font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            let mut opts = Vec::new();
+                                                                                            if let Some(ref pk) = lock_pk {
+                                                                                                for fed in &feds {
+                                                                                                    opts.push(OrderPaymentOption {
+                                                                                                        medium: "scruple".into(),
+                                                                                                        reference: "ecash".into(),
+                                                                                                        detail: Some(format!("{}:{}", fed.federation_id, pk)),
+                                                                                                    });
+                                                                                                }
+                                                                                            }
+                                                                                            if let Some(ref addr) = l1_addr {
+                                                                                                opts.push(OrderPaymentOption {
+                                                                                                    medium: "scruple".into(),
+                                                                                                    reference: "onchain".into(),
+                                                                                                    detail: Some(addr.clone()),
+                                                                                                });
+                                                                                            }
+                                                                                            if opts.is_empty() { return; }
+                                                                                            let o = oid_xsl.clone();
+                                                                                            sending_payment_req.set(true);
+                                                                                            spawn(async move {
+                                                                                                if shop_store::send_seller_payment_options(&o, opts).await.is_ok() {
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                sending_payment_req.set(false);
+                                                                                            });
+                                                                                        },
+                                                                                        "Send Scruple eCash + L1 Options"
+                                                                                    }
+                                                                                }
+                                                                            } else {
+                                                                                rsx! {}
+                                                                            }
+                                                                            #[cfg(not(feature = "scruple"))]
+                                                                            {
+                                                                                rsx! {}
+                                                                            }
+                                                                        }
                                                                     }
-                                                                    bch_verify_busy.set(false);
-                                                                });
-                                                            },
-                                                            if *bch_verify_busy.read() { "Verifying on Fulcrum..." } else { "Verify BCH Payment on Fulcrum" }
+
+                                                                    // Manual invoice paste input
+                                                                    div { class: "flex gap-2",
+                                                                        input {
+                                                                            r#type: "text",
+                                                                            class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                            placeholder: "Or paste lnbc1..., creq..., bitcoincash:q..., xsl1..., scruple-ecash:..., https://pay.../i/...",
+                                                                            value: "{payment_req_input}",
+                                                                            oninput: move |e| payment_req_input.set(e.value()),
+                                                                        }
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            disabled: *sending_payment_req.read() || payment_req_input.read().trim().is_empty(),
+                                                                            class: "inline-flex items-center gap-1 px-3 py-2 rounded-xl font-semibold bg-secondary text-secondary-foreground hover:bg-secondary/80 disabled:opacity-50 cursor-pointer shrink-0",
+                                                                            onclick: move |_| {
+                                                                                let req = payment_req_input.read().trim().to_string();
+                                                                                if req.is_empty() { return; }
+                                                                                let low = req.to_ascii_lowercase();
+                                                                                let is_scruple_req = low.starts_with("xsl1")
+                                                                                    || low.starts_with("scruple:")
+                                                                                    || low.starts_with("scruple-ecash:")
+                                                                                    || matches!(
+                                                                                        nostrblue_protocol::scruple_uri::parse_scruple_input(&req),
+                                                                                        Ok(
+                                                                                            nostrblue_protocol::scruple_uri::ParsedScrupleInput::ScruplePayCheckoutUrl { .. }
+                                                                                                | nostrblue_protocol::scruple_uri::ParsedScrupleInput::EcashPaymentRequest { .. }
+                                                                                                | nostrblue_protocol::scruple_uri::ParsedScrupleInput::L1PaymentRequest { .. }
+                                                                                        )
+                                                                                    );
+                                                                                let method = if low.starts_with("creq") {
+                                                                                    "cashu"
+                                                                                } else if is_scruple_req {
+                                                                                    "scruple"
+                                                                                } else if nostrblue_protocol::bch_tips::normalize_cashaddr(&req).is_ok() {
+                                                                                    "bch"
+                                                                                } else {
+                                                                                    "lightning"
+                                                                                };
+                                                                                let o = oid_req.clone();
+                                                                                sending_payment_req.set(true);
+                                                                                spawn(async move {
+                                                                                    if shop_store::send_seller_payment_request(&o, method, &req).await.is_ok() {
+                                                                                        payment_req_input.set(String::new());
+                                                                                        reload_cb.call(());
+                                                                                    }
+                                                                                    sending_payment_req.set(false);
+                                                                                });
+                                                                            },
+                                                                            SendIcon { class: "w-3.5 h-3.5" }
+                                                                            "Send"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                if let Some(ref res) = *bch_verify_status.read() {
-                                                    match res {
-                                                        Ok(msg) => rsx! {
-                                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 p-2 rounded-lg", "{msg}" }
-                                                        },
-                                                        Err(err) => rsx! {
-                                                            p { class: "text-xs font-semibold text-destructive bg-destructive/10 border border-destructive/30 p-2.5 rounded-lg", "{err}" }
-                                                        },
+
+                                                    // ── Payment Proof & Multi-Asset Verification ──
+                                                    if let Some(ref proof) = order.payment_proof {
+                                                        {
+                                                            let oid_verify = oid.clone();
+                                                            rsx! {
+                                                                div { class: "rounded-2xl border border-border/80 bg-muted/20 p-4 space-y-2.5 text-xs",
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "font-bold text-foreground", "Payment Proof" }
+                                                                        if let Some(ref m) = order.payment_method {
+                                                                            span { class: "font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground", "{m}" }
+                                                                        }
+                                                                    }
+                                                                    div { class: "flex items-center gap-2",
+                                                                        code { class: "text-[11px] font-mono break-all flex-1 bg-background px-2.5 py-1.5 rounded-lg border border-border",
+                                                                            "{nostrblue_protocol::format::truncate_mid(proof, 32, 20, \"...\")}"
+                                                                        }
+                                                                        CopyButton {
+                                                                            value: proof.clone(),
+                                                                            icon: true,
+                                                                            label: String::new(),
+                                                                            copied_label: String::new(),
+                                                                            title: "Copy proof".to_string(),
+                                                                            class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
+                                                                        }
+                                                                    }
+
+                                                                    // On-chain BCH Fulcrum DSProof + SPV verification
+                                                                    {
+                                                                        #[cfg(feature = "bch")]
+                                                                        {
+                                                                            let is_bch_txid = order.is_bch()
+                                                                                && proof.len() == 64
+                                                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
+                                                                            let p_bch = proof.clone();
+                                                                            let exp_bch = order.amount_bch_sats.unwrap_or(0);
+                                                                            let addrs: Vec<String> = {
+                                                                                use crate::stores::bch::{BchWalletStoreStoreExt, BCH_WALLET};
+                                                                                let mut list = Vec::new();
+                                                                                if let Some(a) = order.bch_onchain_option() { list.push(a); }
+                                                                                if list.is_empty() {
+                                                                                    let s = BCH_WALLET.resolve();
+                                                                                    if let Some(a) = s.published_tip_address().read().clone() { list.push(a); }
+                                                                                    if let Some(a) = s.current_receive_address().read().clone() && !list.contains(&a) { list.push(a); }
+                                                                                }
+                                                                                list
+                                                                            };
+                                                                            rsx! {
+                                                                                if is_bch_txid && !addrs.is_empty() {
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *bch_verify_busy.read(),
+                                                                                        class: "w-full py-2 rounded-xl font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            let tx = p_bch.clone();
+                                                                                            let ad = addrs.clone();
+                                                                                            bch_verify_busy.set(true);
+                                                                                            bch_verify_status.set(None);
+                                                                                            spawn(async move {
+                                                                                                match crate::stores::bch::verify_bch_payment(&tx, &ad, exp_bch, true).await {
+                                                                                                    Ok(v) if v.double_spend_detected => bch_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED (DSProof)! Do NOT fulfill.".into()))),
+                                                                                                    Ok(v) if v.paid_sats < exp_bch => bch_verify_status.set(Some(Err(format!("Underpaid: received {} sats.", v.paid_sats)))),
+                                                                                                    Ok(v) => bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations)))),
+                                                                                                    Err(e) => bch_verify_status.set(Some(Err(e))),
+                                                                                                }
+                                                                                                bch_verify_busy.set(false);
+                                                                                            });
+                                                                                        },
+                                                                                        if *bch_verify_busy.read() { "Verifying on Fulcrum..." } else { "Verify BCH Payment on Fulcrum" }
+                                                                                    }
+                                                                                }
+                                                                                if let Some(ref res) = *bch_verify_status.read() {
+                                                                                    match res {
+                                                                                        Ok(m) => rsx! { p { class: "text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 p-2 rounded-lg", "{m}" } },
+                                                                                        Err(e) => rsx! { p { class: "text-destructive bg-destructive/10 p-2 rounded-lg font-semibold", "{e}" } },
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        #[cfg(not(feature = "bch"))]
+                                                                        { rsx! {} }
+                                                                    }
+
+                                                                    // Scruple eCash claim + L1 Electrum verification
+                                                                    {
+                                                                        #[cfg(feature = "scruple")]
+                                                                        {
+                                                                            let is_scash = proof.starts_with("scashA");
+                                                                            let is_l1_txid = order.is_scruple()
+                                                                                && proof.len() == 64
+                                                                                && proof.chars().all(|c| c.is_ascii_hexdigit());
+                                                                            let p_sc = proof.clone();
+                                                                            let p_l1 = proof.clone();
+                                                                            let exp_g = order.amount_grains.unwrap_or(0);
+                                                                            let oid_sc = oid.clone();
+                                                                            let accepted_feds_sc: Vec<String> = order
+                                                                                .scruple_ecash_option()
+                                                                                .map(|(fid, _)| vec![fid])
+                                                                                .unwrap_or_default();
+                                                                            // Never fall back to `SCRUPLE_WALLET.current_l1_address()` (breaks after address
+                                                                            // rotation — `P2-2`): require the order's stored L1 address or explicit merchant entry.
+                                                                            let stored_l1_addr = order.scruple_l1_option().or_else(|| {
+                                                                                order
+                                                                                    .payment_request
+                                                                                    .as_deref()
+                                                                                    .and_then(|r| {
+                                                                                        nostrblue_protocol::scruple_uri::parse_scruple_input(r).ok()
+                                                                                    })
+                                                                                    .and_then(|p| match p {
+                                                                                        nostrblue_protocol::scruple_uri::ParsedScrupleInput::L1PaymentRequest {
+                                                                                            address,
+                                                                                            ..
+                                                                                        } => Some(address),
+                                                                                        _ => None,
+                                                                                    })
+                                                                            });
+                                                                            let manual_addr_trim = scruple_verify_addr_input.read().trim().to_string();
+                                                                            let l1_addr = stored_l1_addr.clone().or_else(|| {
+                                                                                nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(&manual_addr_trim)
+                                                                                    .then_some(manual_addr_trim)
+                                                                            });
+                                                                            rsx! {
+                                                                                if is_scash {
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *scruple_verify_busy.read(),
+                                                                                        class: "w-full py-2 rounded-xl font-semibold bg-teal-600 text-white hover:bg-teal-700 cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            let tok = p_sc.clone();
+                                                                                            let oid_inner = oid_sc.clone();
+                                                                                            let feds_inner = accepted_feds_sc.clone();
+                                                                                            scruple_verify_busy.set(true);
+                                                                                            scruple_verify_status.set(None);
+                                                                                            spawn(async move {
+                                                                                                let excluded_nfs: Vec<String> = shop_store::SELLER_ORDERS
+                                                                                                    .peek()
+                                                                                                    .iter()
+                                                                                                    .filter(|o| o.order_id != oid_inner)
+                                                                                                    .filter_map(|o| o.payment_proof.as_deref())
+                                                                                                    .filter(|p| p.trim().starts_with("scashA"))
+                                                                                                    .flat_map(crate::stores::scruple::extract_token_nullifiers_offline)
+                                                                                                    .collect();
+                                                                                                match crate::stores::scruple::receive_ecash_token_for_settlement(
+                                                                                                    &tok,
+                                                                                                    exp_g,
+                                                                                                    &feds_inner,
+                                                                                                    &excluded_nfs,
+                                                                                                )
+                                                                                                .await
+                                                                                                {
+                                                                                                    Ok(n) => {
+                                                                                                        let _ = shop_store::mark_seller_payment_verified(&oid_inner).await;
+                                                                                                        reload_cb.call(());
+                                                                                                        scruple_verify_status.set(Some(Ok(format!(
+                                                                                                            "Claimed ℈ {} into Scruple wallet and marked order paid.",
+                                                                                                            nostrblue_protocol::scruple_tips::format_scruple_auto(n.amount)
+                                                                                                        ))));
+                                                                                                    }
+                                                                                                    Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                                                                }
+                                                                                                scruple_verify_busy.set(false);
+                                                                                            });
+                                                                                        },
+                                                                                        if *scruple_verify_busy.read() { "Claiming..." } else { "Claim Scruple eCash Token" }
+                                                                                    }
+                                                                                } else if is_l1_txid && stored_l1_addr.is_none() && l1_addr.is_none() {
+                                                                                    div { class: "space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3",
+                                                                                        p { class: "text-[11px] text-amber-800 dark:text-amber-200 font-medium",
+                                                                                            "No L1 address was stored on this order — enter the exact Bech32m settlement address (xsl1p…/xsl1z…) to verify this TXID:"
+                                                                                        }
+                                                                                        input {
+                                                                                            r#type: "text",
+                                                                                            class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-[11px]",
+                                                                                            placeholder: "xsl1p… or xsl1z…",
+                                                                                            value: "{scruple_verify_addr_input}",
+                                                                                            oninput: move |e| scruple_verify_addr_input.set(e.value()),
+                                                                                        }
+                                                                                    }
+                                                                                } else if is_l1_txid && let Some(addr) = l1_addr {
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        disabled: *scruple_verify_busy.read(),
+                                                                                        class: "w-full py-2 rounded-xl font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 cursor-pointer",
+                                                                                        onclick: move |_| {
+                                                                                            let tx = p_l1.clone();
+                                                                                            let a = addr.clone();
+                                                                                            scruple_verify_busy.set(true);
+                                                                                            scruple_verify_status.set(None);
+                                                                                            spawn(async move {
+                                                                                                match crate::stores::scruple::verify_l1_payment_detailed(&tx, &a, exp_g).await {
+                                                                                                    Ok(Some(v)) if v.double_spend_detected => scruple_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED!".into()))),
+                                                                                                    Ok(Some(v)) => {
+                                                                                                        let spv = if v.spv_merkle_verified { ", SPV Merkle Verified" } else { "" };
+                                                                                                        scruple_verify_status.set(Some(Ok(format!("Verified {} ({} conf{}).", nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains), v.confirmations, spv))));
+                                                                                                    }
+                                                                                                    Ok(None) => scruple_verify_status.set(Some(Err("Transaction not found or underpaid.".into()))),
+                                                                                                    Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                                                                }
+                                                                                                scruple_verify_busy.set(false);
+                                                                                            });
+                                                                                        },
+                                                                                        if *scruple_verify_busy.read() { "Verifying..." } else { "Verify Scruple L1 Payment" }
+                                                                                    }
+                                                                                }
+                                                                                if let Some(ref res) = *scruple_verify_status.read() {
+                                                                                    match res {
+                                                                                        Ok(m) => rsx! { p { class: "text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 p-2 rounded-lg", "{m}" } },
+                                                                                        Err(e) => rsx! { p { class: "text-destructive bg-destructive/10 p-2 rounded-lg font-semibold", "{e}" } },
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        #[cfg(not(feature = "scruple"))]
+                                                                        { rsx! {} }
+                                                                    }
+
+                                                                    if order.payment_verified_at.is_none() {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            disabled: *updating.read(),
+                                                                            class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
+                                                                            onclick: move |_| {
+                                                                                let o = oid_verify.clone();
+                                                                                updating.set(true);
+                                                                                spawn(async move {
+                                                                                    let _ = shop_store::mark_seller_payment_verified(&o).await;
+                                                                                    reload_cb.call(());
+                                                                                    updating.set(false);
+                                                                                });
+                                                                            },
+                                                                            CheckCircleIcon { class: "w-3.5 h-3.5" }
+                                                                            "Mark Payment Verified"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // ── Flow-Aware Fulfillment Actions ──
+                                                    div { class: "pt-3 border-t border-border/70 space-y-3 text-xs",
+                                                        h3 { class: "font-bold uppercase tracking-wider text-muted-foreground", "Fulfillment Actions" }
+
+                                                        // Causal reopen for cancelled orders
+                                                        if order.status == OrderStatus::Cancelled {
+                                                            {
+                                                                let oid_reopen = oid.clone();
+                                                                let cancel_ev_id = order
+                                                                    .timeline
+                                                                    .iter()
+                                                                    .rev()
+                                                                    .find(|t| t.status.as_deref() == Some("cancelled"))
+                                                                    .map(|t| t.event_id.clone())
+                                                                    .unwrap_or_else(|| format!("cancel:{oid}"));
+                                                                rsx! {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *updating.read(),
+                                                                        class: "px-4 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                        onclick: move |_| {
+                                                                            let o = oid_reopen.clone();
+                                                                            let ce = cancel_ev_id.clone();
+                                                                            updating.set(true);
+                                                                            spawn(async move {
+                                                                                let _ = shop_store::reopen_cancelled_seller_order(&o, OrderStatus::Confirmed, &ce).await;
+                                                                                reload_cb.call(());
+                                                                                updating.set(false);
+                                                                            });
+                                                                        },
+                                                                        "Reopen Order (Restore to Confirmed)"
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if flow == OrderFlowKind::EventPickup {
+                                                            // Event Market Pickup Handoff buttons
+                                                            div { class: "flex flex-wrap gap-2",
+                                                                for (ev_code, lbl, cls) in [
+                                                                    ("future_market_ready", "Mark Ready for Pickup", "bg-primary text-primary-foreground"),
+                                                                    ("future_market_handed_out", "Handed Out / Complete", "bg-emerald-600 text-white"),
+                                                                    ("future_market_revoked", "Revoke Pickup Slot", "border border-destructive/40 text-destructive"),
+                                                                ] {
+                                                                    {
+                                                                        let o = oid.clone();
+                                                                        rsx! {
+                                                                            button {
+                                                                                key: "eh-{ev_code}",
+                                                                                r#type: "button",
+                                                                                disabled: *updating.read(),
+                                                                                class: "px-3.5 py-2 rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer {cls}",
+                                                                                onclick: move |_| {
+                                                                                    let o_c = o.clone();
+                                                                                    updating.set(true);
+                                                                                    spawn(async move {
+                                                                                        let _ = shop_store::send_event_handoff_update(&o_c, ev_code, Some(lbl)).await;
+                                                                                        reload_cb.call(());
+                                                                                        updating.set(false);
+                                                                                    });
+                                                                                },
+                                                                                "{lbl}"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if flow == OrderFlowKind::Digital && order.status != OrderStatus::Completed {
+                                                            // Digital Goods Delivery form
+                                                            {
+                                                                let oid_dig = oid.clone();
+                                                                rsx! {
+                                                                    div { class: "rounded-2xl border border-border/70 bg-background/60 p-3.5 space-y-2.5",
+                                                                        input {
+                                                                            r#type: "url",
+                                                                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                            placeholder: "Download URL (https://...)",
+                                                                            value: "{digital_url}",
+                                                                            oninput: move |e| digital_url.set(e.value()),
+                                                                        }
+                                                                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                                            input {
+                                                                                r#type: "text",
+                                                                                class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                placeholder: "License key (optional)",
+                                                                                value: "{digital_license}",
+                                                                                oninput: move |e| digital_license.set(e.value()),
+                                                                            }
+                                                                            input {
+                                                                                r#type: "text",
+                                                                                class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                placeholder: "SHA-256 hash (optional)",
+                                                                                value: "{digital_sha256}",
+                                                                                oninput: move |e| digital_sha256.set(e.value()),
+                                                                            }
+                                                                        }
+                                                                        input {
+                                                                            r#type: "text",
+                                                                            class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                            placeholder: "Delivery note for buyer (optional)",
+                                                                            value: "{digital_note}",
+                                                                            oninput: move |e| digital_note.set(e.value()),
+                                                                        }
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            disabled: *updating.read() || (digital_url.read().trim().is_empty() && digital_license.read().trim().is_empty()),
+                                                                            class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                            onclick: move |_| {
+                                                                                let o = oid_dig.clone();
+                                                                                let url = { let s = digital_url.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                let lic = { let s = digital_license.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                let sha = { let s = digital_sha256.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                let note = { let s = digital_note.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                updating.set(true);
+                                                                                spawn(async move {
+                                                                                    let _ = shop_store::deliver_digital_order(&o, url, lic, sha, note).await;
+                                                                                    reload_cb.call(());
+                                                                                    updating.set(false);
+                                                                                });
+                                                                            },
+                                                                            "Deliver Digital Goods & Complete"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else {
+                                                            // Standard physical status & tracking progression
+                                                            div { class: "space-y-3",
+                                                                div { class: "flex flex-wrap gap-2",
+                                                                    if order.status == OrderStatus::Pending {
+                                                                        {
+                                                                            let o = oid.clone();
+                                                                            rsx! {
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read(),
+                                                                                    class: "px-3.5 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o_c = o.clone();
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Confirmed, None, None, None).await;
+                                                                                            reload_cb.call(());
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Confirm Order"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if order.status == OrderStatus::Confirmed {
+                                                                        {
+                                                                            let o = oid.clone();
+                                                                            rsx! {
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read(),
+                                                                                    class: "px-3.5 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o_c = o.clone();
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Processing, None, None, None).await;
+                                                                                            reload_cb.call(());
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Start Processing"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if order.status != OrderStatus::Completed {
+                                                                        {
+                                                                            let o = oid.clone();
+                                                                            rsx! {
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read(),
+                                                                                    class: "px-3.5 py-2 rounded-xl font-semibold border border-destructive/40 text-destructive hover:bg-destructive/10 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o_c = o.clone();
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Cancelled, None, None, None).await;
+                                                                                            reload_cb.call(());
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Cancel Order"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if order.status == OrderStatus::Processing || order.status == OrderStatus::Confirmed {
+                                                                    {
+                                                                        let o_ship = oid.clone();
+                                                                        let o_del = oid.clone();
+                                                                        rsx! {
+                                                                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                                                input {
+                                                                                    r#type: "text",
+                                                                                    class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                    placeholder: "Tracking number",
+                                                                                    value: "{tracking_number}",
+                                                                                    oninput: move |e| tracking_number.set(e.value()),
+                                                                                }
+                                                                                input {
+                                                                                    r#type: "text",
+                                                                                    class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                    placeholder: "Carrier (USPS, DHL, FedEx...)",
+                                                                                    value: "{carrier}",
+                                                                                    oninput: move |e| carrier.set(e.value()),
+                                                                                }
+                                                                            }
+                                                                            div { class: "flex flex-wrap gap-2",
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read(),
+                                                                                    class: "px-4 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o_c = o_ship.clone();
+                                                                                        let trk = { let s = tracking_number.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let car = { let s = carrier.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Processing, Some(ShippingStatus::Shipped), trk, car).await;
+                                                                                            reload_cb.call(());
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Mark as Shipped"
+                                                                                }
+                                                                                button {
+                                                                                    r#type: "button",
+                                                                                    disabled: *updating.read(),
+                                                                                    class: "px-4 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
+                                                                                    onclick: move |_| {
+                                                                                        let o_c = o_del.clone();
+                                                                                        updating.set(true);
+                                                                                        spawn(async move {
+                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Completed, Some(ShippingStatus::Delivered), None, None).await;
+                                                                                            reload_cb.call(());
+                                                                                            updating.set(false);
+                                                                                        });
+                                                                                    },
+                                                                                    "Mark Delivered / Complete"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Timeline & Inline Encrypted Chat
+                                                    OrderTimelineView { order: order.clone() }
+                                                    OrderInlineChatPanel {
+                                                        order: order.clone(),
+                                                        is_seller_side: true,
+                                                        on_updated: move |_| reload_cb.call(()),
                                                     }
                                                 }
                                             }
                                         }
-                                        #[cfg(not(feature = "bch"))]
-                                        {
-                                            rsx! {}
+                                    } else {
+                                        div { class: "rounded-3xl border border-border/70 bg-card/60 p-12 text-center space-y-2 text-xs text-muted-foreground",
+                                            ShoppingBagIcon { class: "w-9 h-9 mx-auto text-muted-foreground/40" }
+                                            p { class: "text-sm font-semibold text-foreground", "Select an order to triage" }
+                                            p { "Review buyer trust evidence, send 1-click NWC/Cashu/BCH/Scruple invoices, verify proofs, update tracking, or message buyers privately." }
                                         }
-                                    }
-                                }
-                            }
-                            div { class: "border-t border-border pt-4 space-y-4",
-                                h3 { class: "font-medium", "Update Status" }
-                                div { class: "flex flex-wrap gap-2",
-                                    if order.status == OrderStatus::Pending {
-                                        button {
-                                            class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                            disabled: *updating.read(),
-                                            onclick: move |_| set_status(OrderStatus::Confirmed, None, None, None),
-                                            "Confirm Order"
-                                        }
-                                    }
-                                    if order.status == OrderStatus::Confirmed {
-                                        button {
-                                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                            disabled: *updating.read(),
-                                            onclick: move |_| set_status(OrderStatus::Processing, None, None, None),
-                                            "Start Processing"
-                                        }
-                                    }
-                                    if order.status == OrderStatus::Processing {
-                                        div { class: "w-full space-y-3",
-                                            div { class: "grid grid-cols-2 gap-2",
-                                                input {
-                                                    r#type: "text",
-                                                    class: "px-3 py-2 bg-muted rounded-lg text-sm",
-                                                    placeholder: "Tracking number",
-                                                    value: "{tracking_number}",
-                                                    oninput: move |e| tracking_number.set(e.value()),
-                                                }
-                                                input {
-                                                    r#type: "text",
-                                                    class: "px-3 py-2 bg-muted rounded-lg text-sm",
-                                                    placeholder: "Carrier (USPS, FedEx...)",
-                                                    value: "{carrier}",
-                                                    oninput: move |e| carrier.set(e.value()),
-                                                }
-                                            }
-                                            button {
-                                                class: "w-full py-2 bg-purple-500 hover:bg-purple-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                                disabled: *updating.read(),
-                                                onclick: move |_| {
-                                                    let tracking = (!tracking_number.read().is_empty()).then(|| tracking_number.read().clone());
-                                                    let carrier = (!carrier.read().is_empty()).then(|| carrier.read().clone());
-                                                    set_status(OrderStatus::Processing, Some(ShippingStatus::Shipped), tracking, carrier)
-                                                },
-                                                "Mark as Shipped"
-                                            }
-                                        }
-                                    }
-                                    {
-                                        // Something that ships can only be completed once it is shipped.
-                                        let ships = order.shipping_address.is_some();
-                                        let shipped = order.shipping_status == Some(ShippingStatus::Shipped);
-                                        (order.status == OrderStatus::Processing && (!ships || shipped)).then(|| rsx! {
-                                            button {
-                                                class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                                disabled: *updating.read(),
-                                                onclick: move |_| set_status(OrderStatus::Completed, Some(ShippingStatus::Delivered), None, None),
-                                                if ships { "Mark Delivered" } else { "Complete Order" }
-                                            }
-                                        })
                                     }
                                 }
                             }
@@ -704,13 +1162,6 @@ pub fn ShopMerchantOrders() -> Element {
                     }
                 }
             }
-        } else {
-            crate::components::ApiAuthRequiredState {
-                description: Some("Sign in to see your shop's orders".to_string()),
-                back_to: Some(Route::ShopMerchant {}),
-                back_label: "Back to My Shop".to_string(),
-            }
-        }
         }
     }
 }

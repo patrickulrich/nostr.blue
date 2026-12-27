@@ -307,6 +307,35 @@ pub fn Notifications() -> Element {
         feed_reset_generation.bump();
     });
 
+    // Re-classify cached notifications when Mode-2 Scruple tip verification finishes
+    // so verified `kind:9322` tips that initially returned `None` appear immediately (`P0-8`).
+    #[cfg(feature = "scruple")]
+    use_effect(move || {
+        let ver = *crate::stores::scruple::VERIFIED_TIP_COMMITMENTS_VERSION.read();
+        if ver == 0 {
+            return;
+        }
+        spawn(async move {
+            let refreshed = load_cached_notifications().await;
+            if refreshed.is_empty() {
+                return;
+            }
+            notifications.with_mut(|current| {
+                let mut existing: HashSet<nostr::event::EventId> =
+                    current.iter().map(get_event_id).collect();
+                let prev_len = current.len();
+                current.extend(
+                    refreshed
+                        .into_iter()
+                        .filter(|n| existing.insert(get_event_id(n))),
+                );
+                if current.len() != prev_len {
+                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                }
+            });
+        });
+    });
+
     // Mark notifications as read on leave (only if the active account still
     // matches the account whose notifications were loaded — `D9`).
     use_drop(move || {
@@ -1010,10 +1039,7 @@ pub fn Notifications() -> Element {
 
     #[cfg(feature = "mostro")]
     let mostro_unread: usize = {
-        let active_daemon = crate::stores::mostro::try_get_node_config().map(|c| c.pubkey);
-        let n = crate::stores::mostro::notification_store::unread_count_for_daemon(
-            active_daemon.as_deref(),
-        );
+        let n = crate::stores::mostro::notification_store::unread_count_for_daemon(None);
         let c = crate::stores::mostro::chat_read_state::total_unread_count();
         n.saturating_add(c)
     };

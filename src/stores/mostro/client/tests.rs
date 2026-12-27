@@ -199,6 +199,52 @@ fn test_buyer_invoice_accepted_is_no_op() {
     );
 }
 
+#[test]
+fn test_post_retry_add_invoice_recovers_from_settled_or_success_and_pay_bond_migrates_uuid() {
+    let mut trade = default_test_trade(TradeStatus::Success);
+    let my_pk = "deadbeef".to_string();
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::AddInvoice,
+        &None,
+        test_sender(),
+        &test_sender(),
+        &my_pk,
+    );
+    assert_eq!(
+        status,
+        Some(TradeStatus::PaymentFailed),
+        "DM Action::AddInvoice after Success must recover into PaymentFailed"
+    );
+
+    // PayBondInvoice carrying an order UUID must migrate placeholder maker-{N} -> UUID.
+    let mut placeholder = default_test_trade(TradeStatus::Pending);
+    placeholder.role = super::super::trade_store::TradeRole::Maker;
+    placeholder.order_id = "maker-7".to_string();
+    placeholder.d_tag = String::new();
+    let real_uuid = uuid::Uuid::new_v4();
+    let so = mostro_core::order::SmallOrder {
+        id: Some(real_uuid),
+        ..Default::default()
+    };
+    let payload = Some(P::PaymentRequest(
+        Some(so),
+        "lnbc1bondstub".to_string(),
+        None,
+    ));
+    let (bond_status, _) = apply_mostro_action_from(
+        &mut placeholder,
+        A::PayBondInvoice,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        &my_pk,
+    );
+    assert_eq!(bond_status, Some(TradeStatus::WaitingMakerBond));
+    assert_eq!(placeholder.order_id, real_uuid.to_string());
+    assert_eq!(placeholder.d_tag, real_uuid.to_string());
+}
+
 /// `AddInvoice` (server-push) should still transition to
 /// `WaitingBuyerInvoice` and stash the bolt11 for the buyer to act on.
 /// Starting from `Pending` since `Active → WaitingBuyerInvoice` would

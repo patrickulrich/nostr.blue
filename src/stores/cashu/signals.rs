@@ -193,6 +193,25 @@ pub async fn persist_single_in_flight_request(
     );
     Ok(())
 }
+/// Compute `(available, pending)` satoshi balances from wallet token events.
+///
+/// Strictly filters to `token.unit == "sat"` so multi-unit mint tokens (e.g. `msat`,
+/// `usd`) never inflate satoshi balances, and uses saturating addition.
+pub(crate) fn compute_sat_balances(tokens: &[super::types::TokenData]) -> (u64, u64) {
+    tokens
+        .iter()
+        .filter(|t| t.unit == "sat")
+        .flat_map(|t| &t.proofs)
+        .fold((0u64, 0u64), |(avail, pend), proof| {
+            if proof.state.is_spendable() {
+                (avail.saturating_add(proof.amount), pend)
+            } else if proof.state.is_pending() {
+                (avail, pend.saturating_add(proof.amount))
+            } else {
+                (avail, pend)
+            }
+        })
+}
 /// Atomically update tokens and recalculate balance
 ///
 /// Holds WALLET_TOKENS lock during entire operation and updates
@@ -210,22 +229,10 @@ where
     let mut working_copy = tokens_write.clone();
     mutate_fn(&mut working_copy)?;
     *tokens_write = working_copy;
-    let (available, pending) =
-        tokens_write
-            .iter()
-            .flat_map(|t| &t.proofs)
-            .fold((0u64, 0u64), |(avail, pend), proof| {
-                if proof.state.is_spendable() {
-                    (avail + proof.amount, pend)
-                } else if proof.state.is_pending() {
-                    (avail, pend + proof.amount)
-                } else {
-                    (avail, pend)
-                }
-            });
+    let (available, pending) = compute_sat_balances(&tokens_write);
     *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
         crate::stores::cashu_cdk_bridge::WalletBalances {
-            total: available + pending,
+            total: available.saturating_add(pending),
             available,
             pending,
         };
@@ -258,20 +265,8 @@ pub fn update_wallet_balances() {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
-    let (available, pending) =
-        tokens
-            .iter()
-            .flat_map(|t| &t.proofs)
-            .fold((0u64, 0u64), |(avail, pend), proof| {
-                if proof.state.is_spendable() {
-                    (avail + proof.amount, pend)
-                } else if proof.state.is_pending() {
-                    (avail, pend + proof.amount)
-                } else {
-                    (avail, pend)
-                }
-            });
-    let total = available + pending;
+    let (available, pending) = compute_sat_balances(&tokens);
+    let total = available.saturating_add(pending);
     *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
         crate::stores::cashu_cdk_bridge::WalletBalances {
             total,
@@ -581,6 +576,8 @@ pub fn reset_wallet_state() {
         data.write().clear();
     }
     super::nutzap_signals::clear_nutzap_state();
+    super::internal::clear_mint_recovery_state();
+    super::mpp::clear_mpp_cache();
     log::info!("Reset all wallet state");
 }
 
@@ -603,7 +600,61 @@ pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::mint_lock_key;
+    use super::{compute_sat_balances, mint_lock_key};
+    use crate::stores::cashu::types::{ProofData, ProofState, TokenData};
+
+    fn proof(amount: u64, state: ProofState) -> ProofData {
+        ProofData {
+            id: "00ad268c4d1f5826".to_string(),
+            amount,
+            secret: format!("sec-{amount}-{state:?}"),
+            c: "02".to_string(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
+    #[test]
+    fn compute_sat_balances_filters_unit_and_proof_states() {
+        let tokens = vec![
+            TokenData {
+                event_id: "evt-sat".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![
+                    proof(100, ProofState::Unspent),
+                    proof(50, ProofState::Pending),
+                    proof(25, ProofState::Reserved),
+                    proof(15, ProofState::PendingSpent),
+                    proof(999, ProofState::Spent),
+                ],
+                created_at: 1,
+            },
+            TokenData {
+                event_id: "evt-msat".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "msat".to_string(),
+                proofs: vec![
+                    proof(50_000, ProofState::Unspent),
+                    proof(10_000, ProofState::Pending),
+                ],
+                created_at: 2,
+            },
+            TokenData {
+                event_id: "evt-usd".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "usd".to_string(),
+                proofs: vec![proof(500, ProofState::Unspent)],
+                created_at: 3,
+            },
+        ];
+
+        assert_eq!(compute_sat_balances(&tokens), (100, 90));
+    }
 
     #[test]
     fn mint_lock_key_treats_trailing_slash_and_bare_host_as_the_same_mint() {

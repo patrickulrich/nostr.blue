@@ -73,6 +73,9 @@ android-release-credentials.txt
 /public/scruple-prover-worker.js
 /public/scruple-prover/
 crates/scruple-prover-wasm/target/
+/public/spark-worker.js
+/public/spark-sdk/
+crates/spark-wasm/target/
 vendor/ndk-context/target/
 scripts/cldr-cache/
 

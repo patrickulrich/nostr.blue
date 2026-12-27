@@ -9,15 +9,164 @@ use std::collections::BTreeSet;
 use scruple_cash_core::{
     address_hash_from_pubkey, blake3_domain, check_signature_hints_fast, is_supported_addr_version,
     multisig_address_hash, sign_message, validate_public_key_curve, verify_signature, Decoder,
-    Encoder, Hash32, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, MAX_MULTISIG_KEYS,
-    PK_LEN, SIG_LEN,
+    Encoder, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    MAX_MULTISIG_KEYS, PK_LEN, SIG_LEN,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub const MAX_TX_IO: usize = 1_024;
 pub const MAX_TX_SIZE: usize = 100_000;
 pub const MIN_TX_AUTH_BYTES: usize = 1 + PK_LEN + SIG_LEN;
 pub const MAX_RBF_SHRINK_PROOFS: usize = 4;
+pub const BLOCK_VERSION: u8 = 1;
+pub const BLOCK_HEADER_BYTES: usize = 85;
+pub const MAX_SIGN_ATTEMPTS: usize = 4;
+
+/// Sign a message with an SQIsign Level 1 secret key, retrying up to [`MAX_SIGN_ATTEMPTS`]
+/// times on probabilistic rejection events and verifying canonical fast-path signature hints.
+pub fn sign_message_checked(
+    pubkey: &[u8; PK_LEN],
+    sk: &[u8],
+    msg: &[u8],
+) -> Result<[u8; SIG_LEN], String> {
+    let mut last_err = String::from("SQIsign signing failed");
+    for _ in 0..MAX_SIGN_ATTEMPTS {
+        match sign_message(sk, msg) {
+            Ok(sig) => match check_signature_hints_fast(pubkey, &sig) {
+                Ok(()) => return Ok(sig),
+                Err(e) => last_err = format!("SQIsign fast hint check failed: {e}"),
+            },
+            Err(e) => last_err = format!("SQIsign sign failed: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+/// Deterministic genesis block hash (`BLAKE3("scruple-header-v1", header_85_bytes)`) for
+/// Scruple Mainnet, Testnet, and Devnet — matching consensus `genesis_block` bit-for-bit.
+pub fn expected_genesis_hash(network: Network) -> Hash32 {
+    let (seed, timestamp, initial_target_bits): (&[u8], u64, u32) = match network {
+        Network::Mainnet => (b"scruple-mainnet-genesis-v1", 1_796_421_600, 0x1e0f_ffff),
+        Network::Testnet => (b"scruple-testnet-genesis-v1", 1_796_256_000, 0x1f0f_ffff),
+        Network::Devnet => (b"scruple-devnet-genesis-v1", 1_796_256_000, 0x200f_ffff),
+    };
+    let mut commit_data = Vec::with_capacity(seed.len() + 8);
+    commit_data.extend_from_slice(seed);
+    commit_data.extend_from_slice(&timestamp.to_le_bytes());
+    let commitment = blake3_domain(b"scruple-genesis-v1", &commit_data);
+
+    let coinbase = Transaction::new_coinbase(0, commitment, crate::GRAINS_PER_SCRUPLE);
+    let tx_root = blake3_domain(b"scruple-merkle-leaf", &coinbase.txid());
+    let wt_root = blake3_domain(b"scruple-merkle-leaf", &coinbase.wtxid());
+    let mut combined = [0u8; 64];
+    combined[..32].copy_from_slice(&tx_root);
+    combined[32..].copy_from_slice(&wt_root);
+    let merkle_root = blake3_domain(b"scruple-block-root-v1", &combined);
+
+    let mut header = [0u8; BLOCK_HEADER_BYTES];
+    header[0] = BLOCK_VERSION;
+    header[1..33].copy_from_slice(&commitment);
+    header[33..65].copy_from_slice(&merkle_root);
+    header[65..73].copy_from_slice(&timestamp.to_le_bytes());
+    header[73..77].copy_from_slice(&initial_target_bits.to_le_bytes());
+    header[77..85].copy_from_slice(&0u64.to_le_bytes());
+    blake3_domain(b"scruple-header-v1", &header)
+}
+
+/// Validate compact PoW `target_bits` (Bitcoin nBits style) encodes a non-zero positive 256-bit target.
+pub fn validate_compact_target_bits(bits: u32) -> bool {
+    let exp = (bits >> 24) as usize;
+    let mant = bits & 0x00ff_ffff;
+    if exp == 0 || exp > 32 || mant == 0 || (mant & 0x0080_0000) != 0 {
+        return false;
+    }
+    let mut bytes = [0u8; 32];
+    let mant_bytes = [(mant >> 16) as u8, (mant >> 8) as u8, mant as u8];
+    let start = 32usize.saturating_sub(exp);
+    for (i, &b) in mant_bytes.iter().enumerate() {
+        let idx = start + i;
+        if idx < 32 {
+            bytes[idx] = b;
+        }
+    }
+    bytes.iter().any(|&b| b != 0)
+}
+
+/// Cryptographically verify a serialized 85-byte Scruple block header hex against its reported
+/// `hash`, `prev_hash`, `merkle_root`, `timestamp`, `target_bits`, and `nonce`.
+pub fn verify_block_header_hex(
+    hex_str: &str,
+    expected_hash_hex: &str,
+    expected_prev_hash_hex: &str,
+    expected_merkle_root_hex: &str,
+    expected_timestamp: u64,
+    expected_target_bits: Option<u32>,
+    expected_nonce: Option<u64>,
+) -> Result<(), String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid header hex: {e}"))?;
+    if raw.len() != BLOCK_HEADER_BYTES {
+        return Err(format!(
+            "block header length {} != expected {BLOCK_HEADER_BYTES} bytes",
+            raw.len()
+        ));
+    }
+    if raw[0] != BLOCK_VERSION {
+        return Err(format!("unsupported block header version {}", raw[0]));
+    }
+    let computed_hash = hex::encode(blake3_domain(b"scruple-header-v1", &raw));
+    if !computed_hash.eq_ignore_ascii_case(expected_hash_hex.trim()) {
+        return Err("block header BLAKE3 hash mismatch".into());
+    }
+    let prev_hex = hex::encode(&raw[1..33]);
+    if !prev_hex.eq_ignore_ascii_case(expected_prev_hash_hex.trim()) {
+        return Err("block header prev_hash mismatch".into());
+    }
+    let merkle_hex = hex::encode(&raw[33..65]);
+    if !merkle_hex.eq_ignore_ascii_case(expected_merkle_root_hex.trim()) {
+        return Err("block header merkle_root mismatch".into());
+    }
+    let ts = u64::from_le_bytes(
+        raw[65..73]
+            .try_into()
+            .map_err(|_| "header timestamp slice error")?,
+    );
+    if ts != expected_timestamp {
+        return Err(format!(
+            "block header timestamp {ts} != reported {expected_timestamp}"
+        ));
+    }
+    let target_bits = u32::from_le_bytes(
+        raw[73..77]
+            .try_into()
+            .map_err(|_| "header target_bits slice error")?,
+    );
+    if !validate_compact_target_bits(target_bits) {
+        return Err(format!(
+            "block header has invalid compact target_bits 0x{target_bits:08x}"
+        ));
+    }
+    if let Some(exp_bits) = expected_target_bits
+        && exp_bits != target_bits
+    {
+        return Err(format!(
+            "block header target_bits 0x{target_bits:08x} != reported 0x{exp_bits:08x}"
+        ));
+    }
+    let nonce = u64::from_le_bytes(
+        raw[77..85]
+            .try_into()
+            .map_err(|_| "header nonce slice error")?,
+    );
+    if let Some(exp_nonce) = expected_nonce
+        && exp_nonce != nonce
+    {
+        return Err(format!(
+            "block header nonce {nonce} != reported {exp_nonce}"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OutPoint {
@@ -210,6 +359,10 @@ impl TxAuth {
                         "multisig threshold {threshold} exceeds key count {n}"
                     ));
                 }
+                let min_needed = (n as usize) * PK_LEN + 1 + (threshold as usize) * (1 + SIG_LEN);
+                if dec.remaining() < min_needed {
+                    return Err("unexpected EOF decoding multisig auth".into());
+                }
                 let mut pubkeys = Vec::with_capacity(n as usize);
                 for i in 0..(n as usize) {
                     let pk = dec.read_array::<PK_LEN>().map_err(|e| e.to_string())?;
@@ -223,6 +376,9 @@ impl TxAuth {
                     return Err(format!(
                         "multisig signature count {m} != threshold {threshold}"
                     ));
+                }
+                if dec.remaining() < (m as usize) * (1 + SIG_LEN) {
+                    return Err("unexpected EOF decoding multisig signatures".into());
                 }
                 let mut sigs: Vec<(u8, [u8; SIG_LEN])> = Vec::with_capacity(m as usize);
                 for i in 0..(m as usize) {
@@ -284,7 +440,7 @@ impl TxAuth {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Utxo {
     pub txid: Hash32,
     pub output: Output,
@@ -302,6 +458,19 @@ pub struct Transaction {
 impl Transaction {
     pub fn is_coinbase(&self) -> bool {
         self.coinbase_height.is_some()
+    }
+
+    pub fn new_coinbase(height: u64, reward_addr: Hash32, amount: u64) -> Self {
+        Self {
+            coinbase_height: Some(height),
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                addr_version: ADDR_VERSION_SQISIGN_L1,
+                addr_hash: reward_addr,
+                amount,
+            }],
+            auth: Vec::new(),
+        }
     }
 
     pub fn encode_body(&self, enc: &mut Encoder) {
@@ -400,6 +569,10 @@ impl Transaction {
         let mut enc = Encoder::with_capacity(128);
         self.encode_body(&mut enc);
         blake3_domain(b"scruple-txid-v1", enc.as_slice())
+    }
+
+    pub fn wtxid(&self) -> Hash32 {
+        blake3_domain(b"scruple-wtxid-v1", &self.to_bytes())
     }
 
     pub fn sighash(&self, spent_utxos: &[Utxo]) -> Result<Hash32, String> {
@@ -559,6 +732,41 @@ impl RbfShrinkProof {
     }
 }
 
+/// Maximum serialized wire size of an Ownership-Proven FSS-RBF `TxBump` envelope (116,384 B).
+pub const MAX_TX_BUMP_LEN: usize = 116_384;
+
+/// Compute the minimum valid Ownership-Proven FSS-RBF fee for a replacement transaction of
+/// `new_size` bytes replacing `old_fee` / `old_size` at `new_fee_rate` and `min_relay_fee_per_byte`.
+///
+/// Enforces ALL THREE Scruple mempool RBF rules using exact `u128` cross-multiplication:
+/// 1. Target rate: `new_fee >= new_size * max(new_fee_rate, min_relay)`
+/// 2. Absolute fee bump: `new_fee >= old_fee + new_size * min_relay`
+/// 3. Strict fee-rate bump: `new_fee * old_size >= old_fee * new_size + min_relay * new_size * old_size`
+pub fn rbf_required_fee(
+    old_fee: u64,
+    old_size: usize,
+    new_size: usize,
+    new_fee_rate: u64,
+    min_relay_fee_per_byte: u64,
+) -> Result<u64, String> {
+    let min_relay = min_relay_fee_per_byte.max(1);
+    let rate = new_fee_rate.max(min_relay);
+    let old_sz = old_size.max(1) as u128;
+    let new_sz = new_size.max(1) as u128;
+
+    let by_rate = (new_size as u64)
+        .checked_mul(rate)
+        .ok_or_else(|| "RBF target fee overflow".to_string())?;
+    let by_abs = old_fee.saturating_add((new_size as u64).saturating_mul(min_relay));
+    let min_by_old_rate_num = (old_fee as u128)
+        .saturating_mul(new_sz)
+        .saturating_add((min_relay as u128).saturating_mul(new_sz).saturating_mul(old_sz));
+    let by_old_rate_u128 = min_by_old_rate_num.div_ceil(old_sz);
+    let by_old_rate = u64::try_from(by_old_rate_u128)
+        .map_err(|_| "RBF fee-rate calculation overflow".to_string())?;
+    Ok(by_rate.max(by_abs).max(by_old_rate))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxBump {
     pub tx: Transaction,
@@ -586,7 +794,8 @@ impl TxBump {
         let count = dec
             .read_varint_usize(MAX_RBF_SHRINK_PROOFS)
             .map_err(|e| e.to_string())?;
-        let mut shrink_proofs = Vec::with_capacity(count);
+        let mut shrink_proofs =
+            Vec::with_capacity(count.min(dec.remaining() / (32 + MIN_TX_AUTH_BYTES)));
         for _ in 0..count {
             shrink_proofs.push(RbfShrinkProof::decode(&mut dec)?);
         }
@@ -599,7 +808,7 @@ pub struct SingleSigInputSpec {
     pub outpoint: OutPoint,
     pub utxo: Utxo,
     pub pubkey: [u8; PK_LEN],
-    pub secret_key: Vec<u8>,
+    pub secret_key: Zeroizing<Vec<u8>>,
 }
 
 /// Build, canonically sort, and sign a single-sig v1 Scruple transaction.
@@ -642,7 +851,8 @@ pub fn build_and_sign_single_sig_tx(
     outputs.sort();
 
     let mut total_in: u64 = 0;
-    let mut unique_signers: BTreeMap<(u8, Hash32), ([u8; PK_LEN], Vec<u8>)> = BTreeMap::new();
+    type UniqueSignerMap = BTreeMap<(u8, Hash32), ([u8; PK_LEN], Zeroizing<Vec<u8>>)>;
+    let mut unique_signers: UniqueSignerMap = BTreeMap::new();
     for spec in &inputs_spec {
         if spec.utxo.output.addr_version != ADDR_VERSION_SQISIGN_L1 {
             return Err(format!(
@@ -678,7 +888,7 @@ pub fn build_and_sign_single_sig_tx(
 
     let sighash = tx.sighash(&spent_utxos)?;
     for ((_, _), (pubkey, sk)) in unique_signers {
-        let sig = sign_message(&sk, &sighash).map_err(|e| format!("SQIsign sign failed: {e}"))?;
+        let sig = sign_message_checked(&pubkey, &sk, &sighash)?;
         tx.auth.push(TxAuth::SingleSig { pubkey, sig });
     }
 
@@ -740,7 +950,7 @@ pub fn build_and_sign_rbf_bump(
     let old_txid = old_tx.txid();
     let new_txid = new_tx.txid();
     let shrink_digest = rbf_shrink_sighash(&old_txid, &new_txid);
-    let shrink_sig = sign_message(change_secret_key, &shrink_digest)
+    let shrink_sig = sign_message_checked(&change_pubkey, change_secret_key, &shrink_digest)
         .map_err(|e| format!("SQIsign shrink proof sign failed: {e}"))?;
 
     let bump = TxBump {
@@ -753,6 +963,54 @@ pub fn build_and_sign_rbf_bump(
             },
         }],
     };
+    let bump_len = bump.to_bytes().len();
+    if bump_len > MAX_TX_BUMP_LEN {
+        return Err(format!(
+            "RBF TxBump size {bump_len} exceeds MAX_TX_BUMP_LEN ({MAX_TX_BUMP_LEN})"
+        ));
+    }
+    Ok((bump, new_fee))
+}
+
+/// Build and sign a **Strategy 2 (Pure FSS-RBF Top-Up)** replacement (`TxBump`) with **zero**
+/// shrink proofs (`P1-3`): preserves EVERY output of `old_tx` verbatim, adds extra confirmed
+/// input(s) (+ optional new change output), and enforces exact `u128` fee-rate bump,
+/// `MAX_TX_SIZE`, and `MAX_TX_BUMP_LEN`.
+pub fn build_and_sign_rbf_topup_bump(
+    old_tx: &Transaction,
+    combined_inputs_spec: Vec<SingleSigInputSpec>,
+    new_change_output: Option<Output>,
+    old_fee: u64,
+    min_relay_fee_per_byte: u64,
+) -> Result<(TxBump, u64), String> {
+    if old_tx.outputs.is_empty() {
+        return Err("original transaction has no outputs".into());
+    }
+    let old_size = old_tx.to_bytes().len().max(1);
+    let mut new_outputs = old_tx.outputs.clone();
+    if let Some(chg) = new_change_output {
+        new_outputs.push(chg);
+    }
+
+    let (new_tx, new_fee) = build_and_sign_single_sig_tx(combined_inputs_spec, new_outputs)?;
+    let new_size = new_tx.to_bytes().len();
+    let min_req = rbf_required_fee(old_fee, old_size, new_size, min_relay_fee_per_byte, min_relay_fee_per_byte)?;
+    if new_fee < min_req {
+        return Err(format!(
+            "FSS-RBF Strategy 2 fee {new_fee} grains is below required {min_req} grains for {new_size} B (old {old_fee} grains / {old_size} B)"
+        ));
+    }
+
+    let bump = TxBump {
+        tx: new_tx,
+        shrink_proofs: Vec::new(),
+    };
+    let bump_len = bump.to_bytes().len();
+    if bump_len > MAX_TX_BUMP_LEN {
+        return Err(format!(
+            "RBF TxBump size {bump_len} exceeds MAX_TX_BUMP_LEN ({MAX_TX_BUMP_LEN})"
+        ));
+    }
     Ok((bump, new_fee))
 }
 
@@ -797,7 +1055,7 @@ mod tests {
                 outpoint,
                 utxo: utxo.clone(),
                 pubkey: in_pk,
-                secret_key: in_sk.to_vec(),
+                secret_key: Zeroizing::new(in_sk.to_vec()),
             }],
             vec![
                 Output {
@@ -825,7 +1083,7 @@ mod tests {
                 outpoint,
                 utxo: utxo.clone(),
                 pubkey: in_pk,
-                secret_key: in_sk.to_vec(),
+                secret_key: Zeroizing::new(in_sk.to_vec()),
             }],
             chg_hash,
             chg_pk,
@@ -842,5 +1100,72 @@ mod tests {
         bump_dec.tx.verify_consensus_signatures(&[utxo]).unwrap();
         let shrink_msg = rbf_shrink_sighash(&tx.txid(), &bump_dec.tx.txid());
         bump_dec.shrink_proofs[0].auth.verify(&shrink_msg).unwrap();
+    }
+
+    #[test]
+    fn tx_auth_decode_rejects_oom_varint_before_alloc() {
+        // Claim 15-of-15 multisig with zero trailing pubkey/signature bytes.
+        let truncated = [ADDR_VERSION_MULTISIG_SQISIGN_L1, 15, 15];
+        let mut dec = Decoder::new(&truncated);
+        let err = TxAuth::decode(&mut dec).unwrap_err();
+        assert!(err.contains("EOF"), "expected EOF error, got: {err}");
+    }
+
+    #[test]
+    fn expected_genesis_hashes_are_distinct_and_deterministic() {
+        let main = expected_genesis_hash(Network::Mainnet);
+        let test = expected_genesis_hash(Network::Testnet);
+        let dev = expected_genesis_hash(Network::Devnet);
+        assert_ne!(main, [0u8; 32]);
+        assert_ne!(main, test);
+        assert_ne!(main, dev);
+        assert_ne!(test, dev);
+        assert_eq!(main, expected_genesis_hash(Network::Mainnet));
+    }
+
+    #[test]
+    fn verify_block_header_hex_validates_hash_and_target_bits() {
+        let prev = [0x11u8; 32];
+        let merkle = [0x22u8; 32];
+        let ts = 1_796_421_600u64;
+        let bits = 0x1e0f_ffffu32;
+        let nonce = 42u64;
+        let mut header = [0u8; BLOCK_HEADER_BYTES];
+        header[0] = BLOCK_VERSION;
+        header[1..33].copy_from_slice(&prev);
+        header[33..65].copy_from_slice(&merkle);
+        header[65..73].copy_from_slice(&ts.to_le_bytes());
+        header[73..77].copy_from_slice(&bits.to_le_bytes());
+        header[77..85].copy_from_slice(&nonce.to_le_bytes());
+        let hash = hex::encode(blake3_domain(b"scruple-header-v1", &header));
+        let hex_hdr = hex::encode(header);
+
+        verify_block_header_hex(
+            &hex_hdr,
+            &hash,
+            &hex::encode(prev),
+            &hex::encode(merkle),
+            ts,
+            Some(bits),
+            Some(nonce),
+        )
+        .unwrap();
+
+        // Tampered hash fails closed.
+        assert!(verify_block_header_hex(
+            &hex_hdr,
+            &"00".repeat(32),
+            &hex::encode(prev),
+            &hex::encode(merkle),
+            ts,
+            Some(bits),
+            Some(nonce),
+        )
+        .is_err());
+
+        // Invalid compact target_bits (0) fails closed.
+        assert!(!validate_compact_target_bits(0));
+        assert!(!validate_compact_target_bits(0x1e80_0000)); // negative mantissa bit set
+        assert!(validate_compact_target_bits(0x1e0f_ffff));
     }
 }

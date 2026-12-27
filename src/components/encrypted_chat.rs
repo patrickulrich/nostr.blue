@@ -1,48 +1,75 @@
-//! A Mostro chat: with a trade's counterparty, or with a dispute's solver.
-//! The messages come from elsewhere (the subscription hooks); this is the
-//! list, the box to write in, and the way to attach a file.
+//! Conversational End-to-End Encrypted Mostro Chat component.
+//!
+//! Shared across Counterparty Trade Chat, Solver / Serbero Dispute Chat, and
+//! read-only Observer Mode chat. Features:
+//! - Semantic [`ChatSenderRole`] pills & aligned conversational bubbles
+//!   (`You` right-aligned primary, `Counterparty` left-aligned card, `Solver` /
+//!   `Serbero AI` violet/sky, `Buyer` / `Seller` emerald/amber).
+//! - `ChatTimeline` bottom-anchored auto-scroll + `"Jump to latest"` pill.
+//! - 1-click Copy button on every message bubble.
+//! - Bounded inline decrypted image thumbnails (`image/png|jpeg|webp|gif` ONLY)
+//!   with `open_lightbox` + clean `revoke_object_url` on unmount.
+//! - Unified `10 MiB` (`MAX_ATTACHMENT_BYTES`) file cap & safe MIME allowlist.
 
-use crate::components::mostro::attachment_download::AttachmentDownloadButton;
+use crate::components::chat::timeline::ChatTimeline;
+use crate::components::icons::{CheckIcon, CopyIcon, FileIcon, LockIcon, SendIcon, SpinnerIcon};
+use crate::components::mostro::attachment_download::InlineAttachmentPreview;
 use crate::hooks::{use_file_picker, FilePicked, FileSpec};
 use crate::stores::mostro::chat_log::ChatMsg;
 use crate::utils::validation::safe_external_href;
 use dioxus::prelude::*;
+use nostrblue_mostro::encrypted_attachment::MAX_ATTACHMENT_BYTES;
 
-/// What a chat attachment may be.
+/// Unified chat attachment limits matching `crates/mostro/src/encrypted_attachment.rs`.
 pub const ATTACHMENT_SPEC: FileSpec = FileSpec {
-    accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
-    max_bytes: 25 * 1024 * 1024,
+    accept: "image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,.png,.jpg,.jpeg,.webp,.gif,.pdf,.txt,.csv,.json",
+    max_bytes: MAX_ATTACHMENT_BYTES,
 };
 
-const SENDER_COLORS: &[&str] = &[
-    "text-red-500",
-    "text-orange-500",
-    "text-amber-500",
-    "text-lime-500",
-    "text-green-500",
-    "text-teal-500",
-    "text-cyan-500",
-    "text-blue-500",
-    "text-indigo-500",
-    "text-violet-500",
-    "text-purple-500",
-    "text-pink-500",
-];
-
-/// A sender's colour follows from their key, so the same sender reads the
-/// same on every device.
-fn sender_color(pubkey: &str) -> &'static str {
-    let hash = pubkey.bytes().fold(0u32, |acc, byte| acc.wrapping_add(byte as u32));
-    SENDER_COLORS[(hash as usize) % SENDER_COLORS.len()]
+/// Semantic participant role rendered as a badge on conversational bubbles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatSenderRole {
+    You,
+    Counterparty,
+    Solver,
+    SerberoAi,
+    Buyer,
+    Seller,
 }
 
-/// Which chat this is. The words and the colour differ; nothing else does.
+impl ChatSenderRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::You => "You",
+            Self::Counterparty => "Counterparty",
+            Self::Solver => "Solver",
+            Self::SerberoAi => "Serbero AI",
+            Self::Buyer => "Buyer",
+            Self::Seller => "Seller",
+        }
+    }
+
+    pub fn pill_class(self) -> &'static str {
+        match self {
+            Self::You => "bg-primary/15 text-primary",
+            Self::Counterparty => "bg-muted text-foreground/85",
+            Self::Solver => "bg-violet-500/15 text-violet-700 dark:text-violet-300",
+            Self::SerberoAi => "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+            Self::Buyer => "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            Self::Seller => "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+        }
+    }
+}
+
+/// Which chat this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatFlavor {
     /// With the other side of a trade.
     Trade,
     /// With the solver of a dispute.
     Dispute,
+    /// Read-only observer transcript of buyer↔seller chat during dispute resolution.
+    Observer,
 }
 
 impl ChatFlavor {
@@ -50,27 +77,25 @@ impl ChatFlavor {
         match self {
             Self::Trade => "Chat",
             Self::Dispute => "Dispute Chat (Solver)",
-        }
-    }
-
-    fn title_class(self) -> &'static str {
-        match self {
-            Self::Trade => "text-sm font-semibold mb-3",
-            Self::Dispute => "text-sm font-semibold mb-3 text-amber-500",
+            Self::Observer => "Observer Trade Chat (Read-Only)",
         }
     }
 
     fn border_class(self) -> &'static str {
         match self {
             Self::Trade => "border-border",
-            Self::Dispute => "border-amber-500/30",
+            Self::Dispute => "border-amber-500/35",
+            Self::Observer => "border-violet-500/35",
         }
     }
 
     fn locked_text(self) -> &'static str {
         match self {
-            Self::Trade => "Chat will be available once the trade is active and counterparty is revealed.",
-            Self::Dispute => "Dispute chat will be available once a solver is assigned.",
+            Self::Trade => {
+                "Chat will unlock automatically once the trade is active and counterparty is revealed."
+            }
+            Self::Dispute => "Dispute chat will unlock once a solver is assigned.",
+            Self::Observer => "Waiting for a party to share the read-only trade chat key.",
         }
     }
 
@@ -78,16 +103,168 @@ impl ChatFlavor {
         match self {
             Self::Trade => "No messages yet",
             Self::Dispute => "No dispute messages yet",
+            Self::Observer => "No trade messages observed yet",
         }
     }
 
+    fn empty_subtitle(self) -> &'static str {
+        match self {
+            Self::Trade => "Messages and payment proofs here are end-to-end encrypted via NIP-44.",
+            Self::Dispute => "Share payment proofs and context privately with the assigned solver.",
+            Self::Observer => "Buyer and seller messages decrypt locally in read-only mode.",
+        }
+    }
 }
 
-/// A Mostro chat. `messages` is the saved history; `on_send` a message typed
-/// in; `on_upload_file` a file attached, as `(name, bytes, MIME type)`. While
-/// `locked` nothing can be written. `shared_key_hex` is the hex ECDH key that
-/// decrypts attachments on download; without it a download opens the blob as
-/// it is, still encrypted.
+fn resolve_sender_role(
+    msg: &ChatMsg,
+    flavor: ChatFlavor,
+    is_serbero: bool,
+    buyer_pubkey: Option<&str>,
+    seller_pubkey: Option<&str>,
+) -> ChatSenderRole {
+    if flavor == ChatFlavor::Observer {
+        if buyer_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(&msg.sender_hex)) {
+            return ChatSenderRole::Buyer;
+        }
+        if seller_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(&msg.sender_hex)) {
+            return ChatSenderRole::Seller;
+        }
+        return ChatSenderRole::Counterparty;
+    }
+    if msg.is_me {
+        return ChatSenderRole::You;
+    }
+    match flavor {
+        ChatFlavor::Trade => ChatSenderRole::Counterparty,
+        ChatFlavor::Dispute => {
+            if is_serbero {
+                ChatSenderRole::SerberoAi
+            } else {
+                ChatSenderRole::Solver
+            }
+        }
+        ChatFlavor::Observer => ChatSenderRole::Counterparty,
+    }
+}
+
+#[component]
+fn ChatBubble(
+    msg: ChatMsg,
+    role: ChatSenderRole,
+    shared_key_hex: Option<String>,
+) -> Element {
+    let mut copied = use_signal(|| false);
+    let align_right = role == ChatSenderRole::You;
+    let bubble_cls = match role {
+        ChatSenderRole::You => {
+            "bg-primary text-primary-foreground rounded-2xl rounded-tr-sm px-3.5 py-2.5 shadow-xs"
+        }
+        ChatSenderRole::SerberoAi => {
+            "bg-sky-500/10 border border-sky-500/25 text-foreground rounded-2xl rounded-tl-sm px-3.5 py-2.5"
+        }
+        ChatSenderRole::Solver => {
+            "bg-violet-500/10 border border-violet-500/25 text-foreground rounded-2xl rounded-tl-sm px-3.5 py-2.5"
+        }
+        ChatSenderRole::Buyer => {
+            "bg-emerald-500/10 border border-emerald-500/25 text-foreground rounded-2xl rounded-tl-sm px-3.5 py-2.5"
+        }
+        ChatSenderRole::Seller => {
+            "bg-amber-500/10 border border-amber-500/25 text-foreground rounded-2xl rounded-tl-sm px-3.5 py-2.5"
+        }
+        ChatSenderRole::Counterparty => {
+            "bg-muted/70 border border-border/70 text-foreground rounded-2xl rounded-tl-sm px-3.5 py-2.5"
+        }
+    };
+
+    let content_for_copy = msg.content.clone();
+    let has_text = !msg.content.trim().is_empty();
+
+    rsx! {
+        div {
+            class: if align_right {
+                "flex flex-col items-end space-y-1"
+            } else {
+                "flex flex-col items-start space-y-1"
+            },
+            // Role pill + timestamp + 1-click Copy action
+            div { class: "flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground",
+                span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-semibold {role.pill_class()}",
+                    "{role.label()}"
+                }
+                span { class: "tabular-nums",
+                    {crate::utils::time::format_time_ago(msg.timestamp as u64)}
+                }
+                if has_text {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md hover:bg-accent hover:text-foreground transition cursor-pointer",
+                        title: "Copy message text",
+                        aria_label: "Copy message",
+                        onclick: move |_| {
+                            let text = content_for_copy.clone();
+                            spawn(async move {
+                                if crate::platform::clipboard::copy_to_clipboard(&text)
+                                    .await
+                                    .is_ok()
+                                {
+                                    copied.set(true);
+                                    crate::platform::timer::sleep_ms(1500).await;
+                                    copied.set(false);
+                                }
+                            });
+                        },
+                        if *copied.read() {
+                            CheckIcon { class: "w-3 h-3 text-emerald-500".to_string() }
+                            span { class: "text-[10px] text-emerald-600 dark:text-emerald-400", "Copied" }
+                        } else {
+                            CopyIcon { class: "w-3 h-3".to_string() }
+                        }
+                    }
+                }
+            }
+
+            div { class: "max-w-[88%] sm:max-w-[82%] {bubble_cls}",
+                if has_text {
+                    p { class: "text-sm whitespace-pre-wrap break-words leading-relaxed",
+                        "{msg.content}"
+                    }
+                }
+                for att in msg.attachments.iter() {
+                    if let Some(ref key_hex) = shared_key_hex {
+                        InlineAttachmentPreview {
+                            key: "{att.blossom_url}-{att.nonce}",
+                            att: att.clone(),
+                            shared_key_hex: key_hex.clone(),
+                            is_me: align_right,
+                        }
+                    } else {
+                        div {
+                            key: "{att.blossom_url}-{att.nonce}",
+                            class: "mt-1.5 p-2 rounded-lg bg-background/60 border border-border text-xs",
+                            p { class: "text-muted-foreground",
+                                "{att.mime_type} ({crate::utils::format::format_bytes(att.original_size as usize)})"
+                            }
+                            if let Some(href) = safe_external_href(&att.blossom_url) {
+                                a {
+                                    class: "text-primary hover:underline",
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    "Download (encrypted)"
+                                }
+                            } else {
+                                span { class: "text-muted-foreground", "Encrypted attachment" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Conversational E2E Mostro chat component.
 #[component]
 pub fn EncryptedChat(
     flavor: ChatFlavor,
@@ -105,13 +282,26 @@ pub fn EncryptedChat(
     title_override: Option<String>,
     #[props(default)]
     header_badge: Option<String>,
+    /// Stable scope key for `ChatTimeline` auto-scroll resets on room switches.
+    #[props(default)]
+    room_key: Option<String>,
+    /// True when the assigned solver in `ChatFlavor::Dispute` is Serbero AI.
+    #[props(default = false)]
+    is_serbero: bool,
+    /// Optional buyer/seller pubkeys for `ChatFlavor::Observer` role badges.
+    #[props(default)]
+    buyer_pubkey: Option<String>,
+    #[props(default)]
+    seller_pubkey: Option<String>,
+    /// Show bottom text/file composer bar (`false` for read-only Observer Mode).
+    #[props(default = true)]
+    show_composer: bool,
 ) -> Element {
     let mut input = use_signal(String::new);
     let local_error = use_signal(|| Option::<String>::None);
     let picker = use_file_picker();
+    let container_id = use_hook(|| format!("nb-mostro-chat-{}", uuid::Uuid::new_v4()));
 
-    // A file chosen, by either picker: hand it off to the async upload
-    // handler; `props.uploading` reflects actual in-flight Blossom upload state.
     let picked = move |answer: FilePicked| {
         let mut local_error = local_error;
         match answer {
@@ -133,111 +323,122 @@ pub fn EncryptedChat(
 
     let active_error = upload_error.or_else(|| local_error.read().clone());
     let heading = title_override.as_deref().unwrap_or_else(|| flavor.title());
+    let effective_room_key = room_key.unwrap_or_else(|| format!("{flavor:?}-{heading}"));
+    let msg_count = messages.len();
 
     rsx! {
-        div { class: "p-4 bg-card border {flavor.border_class()} rounded-lg flex flex-col",
-            div { class: "flex items-center justify-between gap-2 mb-3",
-                h3 { class: "{flavor.title_class()} !mb-0", "{heading}" }
+        div { class: "bg-card border {flavor.border_class()} rounded-2xl flex flex-col h-[440px] lg:h-[calc(100vh-14rem)] min-h-[360px] overflow-hidden",
+            // Header
+            div { class: "px-4 py-3 border-b border-border/70 flex items-center justify-between gap-2 shrink-0",
+                div { class: "flex items-center gap-2 min-w-0",
+                    LockIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
+                    h3 { class: "text-sm font-semibold text-foreground truncate", "{heading}" }
+                }
                 if let Some(badge) = header_badge.as_deref() {
-                    span { class: "text-[11px] font-medium px-2 py-0.5 rounded bg-muted text-muted-foreground",
+                    span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground shrink-0",
                         "{badge}"
                     }
                 }
             }
+
+            // Locked notice
             if locked {
-                p { class: "text-xs text-muted-foreground mb-3", "{flavor.locked_text()}" }
+                div { class: "px-4 py-2.5 bg-muted/40 border-b border-border/60 text-xs text-muted-foreground shrink-0",
+                    "{flavor.locked_text()}"
+                }
             }
-            div { class: "max-h-72 overflow-y-auto scrollbar-styled space-y-2 mb-3",
-                for msg in &messages {
-                    {
-                        // One's own messages are the page's colour; everyone else keeps theirs.
-                        let color = if msg.is_me { "text-primary" } else { sender_color(&msg.sender_hex) };
-                        let short = msg.sender_hex.get(..8).filter(|_| msg.sender_hex.is_char_boundary(8)).unwrap_or(&msg.sender_hex);
-                        rsx! {
-                            div { class: "text-sm",
-                                span { class: "text-xs font-medium {color}", "{short}" }
-                                span { class: "text-xs text-muted-foreground ml-2",
-                                    {crate::utils::time::format_time_ago(msg.timestamp as u64)}
-                                }
-                                if !msg.content.is_empty() {
-                                    p { class: "text-foreground mt-0.5 break-words", "{msg.content}" }
-                                }
-                                for att in &msg.attachments {
-                                    div { class: "mt-1 p-2 bg-accent/50 rounded text-xs",
-                                        p { class: "text-muted-foreground",
-                                            "{att.mime_type} ({crate::utils::format::format_bytes(att.original_size as usize)})"
-                                        }
-                                        if let Some(key_hex) = shared_key_hex.as_ref() {
-                                            // Decrypt on download.
-                                            AttachmentDownloadButton {
-                                                att: att.clone(),
-                                                shared_key_hex: key_hex.clone(),
-                                            }
-                                        } else if let Some(href) = safe_external_href(&att.blossom_url) {
-                                            a {
-                                                class: "text-primary hover:underline",
-                                                href: "{href}",
-                                                target: "_blank",
-                                                rel: "noopener noreferrer",
-                                                "Download (encrypted)"
-                                            }
-                                        } else {
-                                            span { class: "text-primary", "Download (encrypted)" }
-                                        }
+
+            // Bottom-anchored conversational timeline with auto-scroll & Jump to latest pill
+            div { class: "flex-1 min-h-0 flex flex-col",
+                ChatTimeline {
+                    container_id: container_id.clone(),
+                    room_key: effective_room_key,
+                    message_count: msg_count,
+                    empty_title: flavor.empty_text().to_string(),
+                    empty_subtitle: flavor.empty_subtitle().to_string(),
+                    div { class: "px-3.5 py-3 space-y-3",
+                        for (idx, msg) in messages.iter().enumerate() {
+                            {
+                                let role = resolve_sender_role(
+                                    msg,
+                                    flavor,
+                                    is_serbero,
+                                    buyer_pubkey.as_deref(),
+                                    seller_pubkey.as_deref(),
+                                );
+                                rsx! {
+                                    ChatBubble {
+                                        key: "{msg.timestamp}-{msg.sender_hex}-{idx}",
+                                        msg: msg.clone(),
+                                        role,
+                                        shared_key_hex: shared_key_hex.clone(),
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if messages.is_empty() {
-                    p { class: "text-xs text-muted-foreground text-center py-4", "{flavor.empty_text()}" }
-                }
             }
+
+            // Inline upload / validation error
             if let Some(reason) = active_error.as_ref() {
-                p { class: "text-xs text-red-500 mb-2", "{reason}" }
+                div { class: "px-3.5 py-1.5 bg-destructive/10 border-t border-destructive/25 text-xs text-destructive shrink-0",
+                    "{reason}"
+                }
             }
-            div { class: "flex gap-2",
-                // The page's file input: `pick` clicks it on the web.
-                input {
-                    id: "{picker.input_id()}",
-                    class: "hidden",
-                    r#type: "file",
-                    accept: "{ATTACHMENT_SPEC.accept}",
-                    onchange: move |_| picker.take_input(ATTACHMENT_SPEC, picked),
-                }
-                input {
-                    class: "flex-1 p-2 border border-border rounded-lg bg-background text-sm disabled:opacity-50",
-                    r#type: "text",
-                    placeholder: if uploading { "Uploading file..." } else if locked { "Locked" } else { "Type a message..." },
-                    disabled: locked || uploading,
-                    value: "{input}",
-                    oninput: move |event| input.set(event.value()),
-                    onkeydown: move |event: KeyboardEvent| {
-                        if event.key() == Key::Enter {
-                            send();
-                        }
-                    },
-                }
-                button {
-                    class: "p-2 hover:bg-accent rounded-lg text-sm disabled:opacity-50",
-                    r#type: "button",
-                    disabled: locked || uploading,
-                    title: "Attach file",
-                    "aria-label": "Attach file",
-                    onclick: move |_| picker.pick(ATTACHMENT_SPEC, picked),
-                    if uploading {
-                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin text-muted-foreground" }
-                    } else {
-                        crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
+
+            // Composer bar
+            if show_composer {
+                div { class: "p-3 border-t border-border/70 bg-card flex items-center gap-2 shrink-0",
+                    input {
+                        id: "{picker.input_id()}",
+                        class: "hidden",
+                        r#type: "file",
+                        accept: "{ATTACHMENT_SPEC.accept}",
+                        onchange: move |_| picker.take_input(ATTACHMENT_SPEC, picked),
                     }
-                }
-                button {
-                    class: "px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
-                    r#type: "button",
-                    disabled: locked || uploading || input.read().trim().is_empty(),
-                    onclick: move |_| send(),
-                    "Send"
+                    button {
+                        class: "p-2 rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-50 cursor-pointer shrink-0",
+                        r#type: "button",
+                        disabled: locked || uploading,
+                        title: "Attach encrypted receipt or file (max 10 MB)",
+                        "aria-label": "Attach file",
+                        onclick: move |_| picker.pick(ATTACHMENT_SPEC, picked),
+                        if uploading {
+                            SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                        } else {
+                            FileIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                    input {
+                        class: "flex-1 px-3 py-2 border border-border rounded-xl bg-background text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40 disabled:opacity-50",
+                        r#type: "text",
+                        placeholder: if uploading {
+                            "Encrypting & uploading…"
+                        } else if locked {
+                            "Chat locked"
+                        } else {
+                            "Write an encrypted message…"
+                        },
+                        disabled: locked || uploading,
+                        value: "{input}",
+                        oninput: move |event| input.set(event.value()),
+                        onkeydown: move |event: KeyboardEvent| {
+                            if event.key() == Key::Enter {
+                                event.prevent_default();
+                                send();
+                            }
+                        },
+                    }
+                    button {
+                        class: "inline-flex items-center justify-center p-2 sm:px-3.5 sm:py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer shrink-0",
+                        r#type: "button",
+                        aria_label: "Send message",
+                        disabled: locked || uploading || input.read().trim().is_empty(),
+                        onclick: move |_| send(),
+                        SendIcon { class: "w-4 h-4 sm:hidden".to_string() }
+                        span { class: "hidden sm:inline", "Send" }
+                    }
                 }
             }
         }
@@ -248,16 +449,16 @@ pub fn EncryptedChat(
 mod tests {
     use super::*;
 
-    /// The two chats differ in their words only where the user can tell them
-    /// apart: the title, the frame, what being locked means, and the empty
-    /// list.
     #[test]
-    fn the_flavors_name_themselves() {
+    fn flavors_and_sender_roles_are_distinct_and_attachment_limit_is_10mib() {
         assert_eq!(ChatFlavor::Trade.title(), "Chat");
         assert_eq!(ChatFlavor::Dispute.title(), "Dispute Chat (Solver)");
         assert_ne!(ChatFlavor::Trade.locked_text(), ChatFlavor::Dispute.locked_text());
         assert_ne!(ChatFlavor::Trade.empty_text(), ChatFlavor::Dispute.empty_text());
-        // A sender keeps one colour, whatever it is.
-        assert_eq!(sender_color("abc"), sender_color("abc"));
+        assert_eq!(ATTACHMENT_SPEC.max_bytes, 10 * 1024 * 1024);
+        assert_eq!(ChatSenderRole::You.label(), "You");
+        assert_eq!(ChatSenderRole::SerberoAi.label(), "Serbero AI");
+        assert_eq!(ChatSenderRole::Buyer.label(), "Buyer");
+        assert_eq!(ChatSenderRole::Seller.label(), "Seller");
     }
 }

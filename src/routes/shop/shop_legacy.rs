@@ -189,7 +189,7 @@ pub fn ShopLegacy() -> Element {
                             "Refresh"
                         }
                         Link {
-                            to: Route::ShopHome {},
+                            to: Route::ShopHome { query: Default::default() },
                             class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition",
                             ShoppingBagIcon { class: "w-3.5 h-3.5" }
                             "NIP-99 Marketplace"

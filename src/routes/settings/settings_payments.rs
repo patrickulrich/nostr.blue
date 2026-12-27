@@ -13,9 +13,9 @@ use std::collections::HashMap;
 
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
-#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::components::icons::ExternalLinkIcon;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::components::icons::{KeyIcon, ShieldIcon};
 #[cfg(feature = "bch")]
 use crate::components::icons::BchIcon;
@@ -31,9 +31,9 @@ use crate::components::SettingsNavRow;
 use crate::components::{NwcSetupModal, SettingsStatusPill, SettingsTone};
 #[cfg(feature = "web")]
 use crate::platform::lightning;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::routes::Route;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use crate::stores::onboarding;
 use crate::stores::{nwc_store, settings_store};
 use dioxus::prelude::*;
@@ -42,7 +42,7 @@ use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 #[cfg(feature = "scruple")]
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
 use nostrblue_protocol::wallet_keys::derivation_paths;
 use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids, PaymentAssetKind};
 
@@ -75,6 +75,10 @@ pub fn SettingsPayments() -> Element {
     let mut bch_publish_busy = use_signal(|| false);
     #[cfg(feature = "bch")]
     let mut bch_publish_status = use_signal(|| Option::<Result<String, String>>::None);
+    #[cfg(feature = "spark")]
+    let mut spark_publish_busy = use_signal(|| false);
+    #[cfg(feature = "spark")]
+    let mut spark_publish_status = use_signal(|| Option::<Result<String, String>>::None);
 
     let settings = settings_store::SETTINGS.read().clone();
     let payments = settings.payments.clone();
@@ -83,7 +87,7 @@ pub fn SettingsPayments() -> Element {
     #[cfg(feature = "web")]
     let has_webln = lightning::webln_available();
 
-    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
     let (has_funds_key, is_pq_funds_key) = {
         let _fk_modal_tick = *onboarding::FUNDS_KEY_MODAL_OPEN.read();
         let funds_word_count = onboarding::funds_mnemonic_word_count();
@@ -94,6 +98,32 @@ pub fn SettingsPayments() -> Element {
     let cashu_balance_sats = crate::services::payments::coordinator::total_cashu_balance_sats();
     #[cfg(feature = "cashu")]
     let cashu_mint_count = crate::stores::cashu::get_mints().len();
+    #[cfg(feature = "spark")]
+    let (spark_status, spark_balance_sats, spark_ln_addr, spark_key_source, spark_published_lud16) = {
+        use crate::stores::spark::{SparkWalletStoreStoreExt, SPARK_WALLET};
+        let store = SPARK_WALLET.resolve();
+        let st = store.status().read().clone();
+        let bal = *store.balance_sats().read();
+        let ln = store
+            .lightning_address()
+            .read()
+            .as_ref()
+            .map(|a| a.lightning_address.clone());
+        let src = *store.key_source().read();
+        let pub_lud16 = store.prefs().read().last_published_lud16.clone();
+        (st, bal, ln, src, pub_lud16)
+    };
+    #[cfg(feature = "spark")]
+    let spark_fiat_text = crate::services::payments::btc_price::sats_to_fiat(
+        spark_balance_sats,
+        &payments.display_currency,
+    )
+    .map(|v| {
+        nostrblue_protocol::nip99_commerce::format_market_price_compact(
+            v,
+            &payments.display_currency,
+        )
+    });
     #[cfg(feature = "scruple")]
     let (scruple_total_grains, scruple_fed_count) = {
         use crate::stores::scruple::SCRUPLE_WALLET;
@@ -183,8 +213,8 @@ pub fn SettingsPayments() -> Element {
         "Bitcoin & Bitcoin Cash providers, priority order, display currency, and funding key"
     } else if cfg!(feature = "scruple") {
         "Bitcoin & Scruple providers, priority order, display currency, and funding key"
-    } else if cfg!(feature = "cashu") {
-        "Bitcoin providers (Cashu, NWC, QR), priority order, currency, and funding key"
+    } else if cfg!(any(feature = "cashu", feature = "spark")) {
+        "Bitcoin providers (Spark Lightning, Cashu, NWC, QR), priority order, currency, and funding key"
     } else {
         "Bitcoin providers (NWC, QR invoices), priority order, and display currency"
     };
@@ -353,6 +383,148 @@ pub fn SettingsPayments() -> Element {
 
                         // Nested Bitcoin providers
                         div { class: "space-y-3",
+                            // 0. Spark Bitcoin Lightning (Full / FOSS builds only)
+                            {
+                                #[cfg(feature = "spark")]
+                                {
+                                    use crate::stores::spark::{SparkKeySource, SparkWalletStatus};
+                                    let spark_on = is_effective_rail(rail_ids::SPARK);
+                                    let spark_ready = spark_status == SparkWalletStatus::Ready;
+                                    let spark_badge = match &spark_status {
+                                        SparkWalletStatus::Ready => match &spark_fiat_text {
+                                            Some(fiat) => format!("{} · ≈ {fiat}", format_sats_exact(spark_balance_sats)),
+                                            None => format_sats_exact(spark_balance_sats),
+                                        },
+                                        SparkWalletStatus::Loading => "Connecting…".to_string(),
+                                        SparkWalletStatus::NeedsKey => "Needs Key".to_string(),
+                                        SparkWalletStatus::NeedsApiKey => "Needs API Key".to_string(),
+                                        SparkWalletStatus::Error(_) => "Error".to_string(),
+                                        SparkWalletStatus::Uninitialized => "Standby".to_string(),
+                                    };
+                                    let key_source_label = match spark_key_source {
+                                        SparkKeySource::UnifiedFundingKey => "24-Word Funding Key",
+                                        SparkKeySource::StandaloneImported => "Imported Spark Key",
+                                    };
+                                    let ln_addr_for_pub = spark_ln_addr.clone();
+                                    let is_lud16_synced = spark_ln_addr.is_some()
+                                        && spark_published_lud16.as_deref() == spark_ln_addr.as_deref();
+                                    rsx! {
+                                        div { class: "rounded-xl border border-border/75 bg-card/90 p-3.5 space-y-3",
+                                            div { class: "flex items-start justify-between gap-3",
+                                                div { class: "flex items-start gap-2.5 min-w-0",
+                                                    div { class: "w-8 h-8 rounded-lg bg-orange-500/12 border border-orange-500/25 flex items-center justify-center shrink-0",
+                                                        BoltIcon { class: "w-4 h-4 text-orange-500" }
+                                                    }
+                                                    div { class: "min-w-0",
+                                                        div { class: "flex flex-wrap items-center gap-2",
+                                                            span { class: "text-sm font-semibold text-foreground",
+                                                                "Spark Bitcoin Lightning"
+                                                            }
+                                                            span {
+                                                                class: if spark_ready {
+                                                                    "text-[11px] font-medium px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300"
+                                                                } else {
+                                                                    "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground"
+                                                                },
+                                                                "{spark_badge}"
+                                                            }
+                                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-muted text-muted-foreground",
+                                                                "{key_source_label}"
+                                                            }
+                                                        }
+                                                        p { class: "text-xs text-muted-foreground mt-0.5",
+                                                            "Self-custodial Bitcoin L2 & Lightning wallet with hosted Lightning Addresses and zero-fee Spark transfers."
+                                                        }
+                                                    }
+                                                }
+                                                label { class: "relative inline-flex items-center cursor-pointer shrink-0",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        class: "sr-only peer",
+                                                        checked: spark_on,
+                                                        disabled: !payments.enabled,
+                                                        onchange: move |evt| {
+                                                            let on = evt.checked();
+                                                            spawn(async move {
+                                                                settings_store::toggle_payment_rail(rail_ids::SPARK, on).await;
+                                                            });
+                                                        },
+                                                    }
+                                                    div { class: "w-9 h-5 bg-muted rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-primary peer-disabled:opacity-50" }
+                                                }
+                                            }
+
+                                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                div { class: "flex flex-wrap items-center gap-2 min-w-0",
+                                                    if let Some(ref addr) = spark_ln_addr {
+                                                        span { class: "text-xs font-mono text-foreground bg-muted/40 border border-border/70 px-2.5 py-1 rounded-lg truncate max-w-full",
+                                                            "{addr}"
+                                                        }
+                                                        if is_lud16_synced {
+                                                            span { class: "inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                                                CheckCircleIcon { class: "w-3 h-3" }
+                                                                "Nostr Profile Synced"
+                                                            }
+                                                        } else {
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: *spark_publish_busy.read(),
+                                                                class: "px-2.5 py-1 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-50 transition cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let Some(target_addr) = ln_addr_for_pub.clone() else {
+                                                                        return;
+                                                                    };
+                                                                    spark_publish_busy.set(true);
+                                                                    spark_publish_status.set(None);
+                                                                    spawn(async move {
+                                                                        let res = crate::stores::spark::publish_lightning_address_to_nostr(&target_addr).await;
+                                                                        spark_publish_status.set(Some(res));
+                                                                        spark_publish_busy.set(false);
+                                                                    });
+                                                                },
+                                                                if *spark_publish_busy.read() {
+                                                                    "Publishing…"
+                                                                } else {
+                                                                    "Publish to Nostr Profile"
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        span { class: "text-xs text-muted-foreground",
+                                                            "Open Spark Wallet to initialize or claim a Lightning Address."
+                                                        }
+                                                    }
+                                                }
+
+                                                Link {
+                                                    to: Route::SparkWallet { tab: None },
+                                                    class: "shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
+                                                    "Open Spark"
+                                                    ExternalLinkIcon { class: "w-3.5 h-3.5" }
+                                                }
+                                            }
+
+                                            if let Some(ref res) = *spark_publish_status.read() {
+                                                match res {
+                                                    Ok(addr) => rsx! {
+                                                        p { class: "text-xs text-emerald-600 dark:text-emerald-400",
+                                                            "Published {addr} to Nostr profile (kind:0 lud16 + NIP-A3)."
+                                                        }
+                                                    },
+                                                    Err(err) => rsx! {
+                                                        p { class: "text-xs text-destructive break-words", "{err}" }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "spark"))]
+                                {
+                                    rsx! {}
+                                }
+                            }
+
                             // 1. Cashu eCash (Full / FOSS builds only)
                             {
                                 #[cfg(feature = "cashu")]
@@ -998,7 +1170,7 @@ pub fn SettingsPayments() -> Element {
 
                 // ── 4. Unified 24-Word BIP-39 Funding Key (omitted on playstore) ──
                 {
-                    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+                    #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))]
                     {
                         rsx! {
                             section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
@@ -1051,6 +1223,26 @@ pub fn SettingsPayments() -> Element {
 
                                 // Active Derived Wallets
                                 div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
+                                    {
+                                        #[cfg(feature = "spark")]
+                                        {
+                                            rsx! {
+                                                div { class: "p-3 rounded-xl border border-border/70 bg-muted/15 space-y-1 sm:col-span-2",
+                                                    div { class: "flex items-center justify-between gap-2",
+                                                        span { class: "text-xs font-semibold text-foreground", "Spark Bitcoin Lightning (L2 + LN)" }
+                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-orange-500/12 text-orange-700 dark:text-orange-300", "12 / 24 Words" }
+                                                    }
+                                                    p { class: "text-[11px] font-mono text-muted-foreground",
+                                                        "{derivation_paths::SPARK_BIP32_PATH}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(feature = "spark"))]
+                                        {
+                                            rsx! {}
+                                        }
+                                    }
                                     {
                                         #[cfg(feature = "cashu")]
                                         {
@@ -1135,7 +1327,7 @@ pub fn SettingsPayments() -> Element {
                             }
                         }
                     }
-                    #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch")))]
+                    #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark")))]
                     {
                         rsx! {}
                     }
@@ -1221,7 +1413,11 @@ pub fn SettingsPayments() -> Element {
                                 "Receiving Payments & Seller Payouts"
                             }
                             span { class: "text-xs text-muted-foreground",
-                                "Configure your Lightning address (`lud16`) in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
+                                if cfg!(feature = "spark") {
+                                    "Claim and publish a hosted Spark Lightning Address in /sparkwallet, set a custom `lud16` in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
+                                } else {
+                                    "Configure your Lightning address (`lud16`) in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
+                                }
                             }
                         }
                     }

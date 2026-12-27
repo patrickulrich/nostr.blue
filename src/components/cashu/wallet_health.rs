@@ -36,7 +36,11 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
         div { class: "mt-2 space-y-2",
             div { class: "flex flex-wrap items-center gap-2 text-sm",
                 if health.pending_count > 0 {
-                    div { class: "flex items-center gap-1 text-yellow-300",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-yellow-200 rounded-full text-xs font-medium transition cursor-pointer",
+                        aria_label: "Open wallet health modal for pending proofs",
+                        onclick: move |_| on_open_modal.call(()),
                         span { class: "animate-pulse", aria_hidden: "true", "..." }
                         span { "{health.pending_balance} sats pending" }
                         span { class: "sr-only", "pending balance: {health.pending_balance} sats" }

@@ -59,6 +59,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 // kept them under the old URL after a rename.
                 STORE_MELT_QUOTES,
                 STORE_TRANSACTIONS,
+                // Incomplete sagas carry `mint_url` too; migrate them so crash
+                // recovery still matches the renamed mint.
+                STORE_SAGAS,
             ])
             .with_mode(TransactionMode::Readwrite)
             .build()
@@ -157,14 +160,25 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .get_all_keys::<JsValue>()
                     .build()
                     .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-                let all_values = get_all_request
+                let all_values: Vec<JsValue> = get_all_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let all_keys = get_all_keys_request
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Value decode error: {:?}", e)))?;
+                let all_keys: Vec<JsValue> = get_all_keys_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+                if all_keys.len() != all_values.len() {
+                    return Err(Self::make_error(format!(
+                        "STORE_PROOFS key/value length mismatch: {} vs {}",
+                        all_keys.len(),
+                        all_values.len()
+                    )));
+                }
                 let mut migrated_count = 0;
-                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
+                for (key, value) in all_keys.into_iter().zip(all_values) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -202,14 +216,25 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .get_all_keys::<JsValue>()
                     .build()
                     .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-                let all_values = get_all_request
+                let all_values: Vec<JsValue> = get_all_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let all_keys = get_all_keys_request
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Value decode error: {:?}", e)))?;
+                let all_keys: Vec<JsValue> = get_all_keys_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+                if all_keys.len() != all_values.len() {
+                    return Err(Self::make_error(format!(
+                        "STORE_MINT_QUOTES key/value length mismatch: {} vs {}",
+                        all_keys.len(),
+                        all_values.len()
+                    )));
+                }
                 let mut migrated_count = 0;
-                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
+                for (key, value) in all_keys.into_iter().zip(all_values) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -249,14 +274,25 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .get_all_keys::<JsValue>()
                     .build()
                     .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-                let all_values = get_all_request
+                let all_values: Vec<JsValue> = get_all_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let all_keys = get_all_keys_request
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Value decode error: {:?}", e)))?;
+                let all_keys: Vec<JsValue> = get_all_keys_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+                if all_keys.len() != all_values.len() {
+                    return Err(Self::make_error(format!(
+                        "STORE_MELT_QUOTES key/value length mismatch: {} vs {}",
+                        all_keys.len(),
+                        all_values.len()
+                    )));
+                }
                 let mut migrated_count = 0;
-                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
+                for (key, value) in all_keys.into_iter().zip(all_values) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -293,14 +329,25 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .get_all_keys::<JsValue>()
                     .build()
                     .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
-                let all_values = get_all_request
+                let all_values: Vec<JsValue> = get_all_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let all_keys = get_all_keys_request
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Value decode error: {:?}", e)))?;
+                let all_keys: Vec<JsValue> = get_all_keys_request
                     .await
-                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+                if all_keys.len() != all_values.len() {
+                    return Err(Self::make_error(format!(
+                        "STORE_TRANSACTIONS key/value length mismatch: {} vs {}",
+                        all_keys.len(),
+                        all_values.len()
+                    )));
+                }
                 let mut migrated_count = 0;
-                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
+                for (key, value) in all_keys.into_iter().zip(all_values) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -326,6 +373,61 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     }
                 }
                 log::debug!("Migrated {} transactions", migrated_count);
+            }
+            {
+                let store = tx
+                    .object_store(STORE_SAGAS)
+                    .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+                let get_all_request = store
+                    .get_all::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+                let all_values: Vec<JsValue> = get_all_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Value decode error: {:?}", e)))?;
+                let all_keys: Vec<JsValue> = get_all_keys_request
+                    .await
+                    .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+                if all_keys.len() != all_values.len() {
+                    return Err(Self::make_error(format!(
+                        "STORE_SAGAS key/value length mismatch: {} vs {}",
+                        all_keys.len(),
+                        all_values.len()
+                    )));
+                }
+                let mut migrated_count = 0;
+                for (key, value) in all_keys.into_iter().zip(all_values) {
+                    if !key.is_undefined() && !key.is_null() {
+                        let json_str = value
+                            .as_string()
+                            .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                        let mut saga: WalletSaga = serde_json::from_str(&json_str).map_err(|e| {
+                            Self::make_error(format!("JSON deserialization error: {}", e))
+                        })?;
+                        if saga.mint_url == old_mint_url {
+                            saga.mint_url = new_mint_url.clone();
+                            let json = serde_json::to_string(&saga).map_err(|e| {
+                                Self::make_error(format!("JSON serialization error: {}", e))
+                            })?;
+                            drop(store
+                                .put(json.as_str())
+                                .with_key(&key)
+                                .without_key_type()
+                                .build()
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+                            migrated_count += 1;
+                        }
+                    }
+                }
+                log::debug!("Migrated {} sagas", migrated_count);
             }
             Ok(())
         }
@@ -517,6 +619,11 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             if existing.version != quote_to_save.version {
                 return Err(database::Error::ConcurrentUpdate);
             }
+            // CDK PR #2831: preserve an existing payment preimage when a later
+            // status update omits `payment_proof`.
+            if quote_to_save.payment_proof.is_none() {
+                quote_to_save.payment_proof = existing.payment_proof;
+            }
             quote_to_save.version = quote_to_save.version.wrapping_add(1);
         }
         let json_str = serde_json::to_string(&quote_to_save)
@@ -543,6 +650,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         self.delete_value(STORE_MELT_QUOTES, quote_id).await
     }
     async fn add_keys(&self, keyset: KeySet) -> Result<(), database::Error> {
+        keyset.verify_id()?;
         let key = keyset.id.to_string();
         self.put_value(STORE_KEYS, &key, &keyset.keys).await
     }
@@ -579,7 +687,19 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         let current: u32 = if let Some(value) = value_opt {
-            value.as_f64().map(|f| f as u32).unwrap_or(0)
+            let num = value.as_f64().ok_or_else(|| {
+                Self::make_error(format!(
+                    "Corrupt keyset counter for {}: expected numeric value, got {:?}",
+                    key, value
+                ))
+            })?;
+            if !num.is_finite() || num < 0.0 || num > u32::MAX as f64 || num.fract() != 0.0 {
+                return Err(Self::make_error(format!(
+                    "Corrupt keyset counter for {}: invalid number {}",
+                    key, num
+                )));
+            }
+            num as u32
         } else {
             0
         };
@@ -633,7 +753,19 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         let current: u32 = if let Some(value) = value_opt {
-            value.as_f64().map(|f| f as u32).unwrap_or(0)
+            let num = value.as_f64().ok_or_else(|| {
+                Self::make_error(format!(
+                    "Corrupt derivation counter for {}: expected numeric value, got {:?}",
+                    namespace, value
+                ))
+            })?;
+            if !num.is_finite() || num < 0.0 || num > u32::MAX as f64 || num.fract() != 0.0 {
+                return Err(Self::make_error(format!(
+                    "Corrupt derivation counter for {}: invalid number {}",
+                    namespace, num
+                )));
+            }
+            num as u32
         } else {
             0
         };
@@ -725,34 +857,13 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         spending_conditions: Option<Vec<SpendingConditions>>,
     ) -> Result<Vec<ProofInfo>, database::Error> {
         let all_proofs: Vec<ProofInfo> = self.get_all_values(STORE_PROOFS).await?;
+        // Delegate to CDK's canonical `ProofInfo::matches_conditions` so edge
+        // cases like `spending_conditions == Some(vec![])` (bearer-only
+        // selection in `SendSaga`) match `cdk-redb` identically.
         let filtered: Vec<ProofInfo> = all_proofs
             .into_iter()
             .filter(|proof_info| {
-                if let Some(ref filter_mint_url) = mint_url
-                    && &proof_info.mint_url != filter_mint_url {
-                        return false;
-                    }
-                if let Some(ref filter_unit) = unit
-                    && &proof_info.unit != filter_unit {
-                        return false;
-                    }
-                if let Some(ref states) = state
-                    && !states.contains(&proof_info.state) {
-                        return false;
-                    }
-                if let Some(ref filter_conditions) = spending_conditions {
-                    match &proof_info.spending_condition {
-                        Some(proof_condition) => {
-                            if !filter_conditions.contains(proof_condition) {
-                                return false;
-                            }
-                        }
-                        None => {
-                            return false;
-                        }
-                    }
-                }
-                true
+                proof_info.matches_conditions(&mint_url, &unit, &state, &spending_conditions)
             })
             .collect();
         Ok(filtered)
@@ -832,21 +943,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let all_transactions: Vec<Transaction> = self.get_all_values(STORE_TRANSACTIONS).await?;
         let filtered: Vec<Transaction> = all_transactions
             .into_iter()
-            .filter(|transaction| {
-                if let Some(ref filter_mint_url) = mint_url
-                    && &transaction.mint_url != filter_mint_url {
-                        return false;
-                    }
-                if let Some(ref filter_direction) = direction
-                    && &transaction.direction != filter_direction {
-                        return false;
-                    }
-                if let Some(ref filter_unit) = unit
-                    && &transaction.unit != filter_unit {
-                        return false;
-                    }
-                true
-            })
+            .filter(|transaction| transaction.matches_conditions(&mint_url, &direction, &unit))
             .collect();
         Ok(filtered)
     }
@@ -858,12 +955,16 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         self.delete_value(STORE_TRANSACTIONS, &key).await
     }
     async fn get_unissued_mint_quotes(&self) -> Result<Vec<MintQuote>, database::Error> {
+        // CDK PR #2814: retain unpaid/unissued quotes, partially-issued quotes
+        // (`amount_paid > amount_issued`), and all non-BOLT11 quotes (BOLT12,
+        // NUT-30 on-chain deposits, custom methods) that may accept multiple payments.
         let all: Vec<MintQuote> = self.get_all_values(STORE_MINT_QUOTES).await?;
         Ok(all
             .into_iter()
             .filter(|q| {
                 q.amount_issued == cdk_common::Amount::ZERO
-                    || q.payment_method == cdk_common::nuts::PaymentMethod::BOLT12
+                    || q.amount_paid > q.amount_issued
+                    || !q.payment_method.is_bolt11()
             })
             .collect())
     }
@@ -871,12 +972,37 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         &self,
         ys: Vec<CashuPublicKey>,
     ) -> Result<Vec<ProofInfo>, database::Error> {
-        let all: Vec<ProofInfo> = self.get_all_values(STORE_PROOFS).await?;
-        let y_strs: std::collections::HashSet<String> = ys.iter().map(|y| y.to_string()).collect();
-        Ok(all
-            .into_iter()
-            .filter(|p| y_strs.contains(&p.y.to_string()))
-            .collect())
+        if ys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .db
+            .transaction(STORE_PROOFS)
+            .with_mode(TransactionMode::Readonly)
+            .build()
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        let store = tx
+            .object_store(STORE_PROOFS)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        let mut results = Vec::with_capacity(ys.len());
+        for y in ys {
+            let key = y.to_string();
+            if let Some(val) = store
+                .get::<JsValue, _, _>(key.as_str())
+                .await
+                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                && !val.is_undefined()
+                && !val.is_null()
+            {
+                let json_str = val.as_string().ok_or_else(|| {
+                    Self::make_error(format!("Corrupt proof row for {key}: not a string"))
+                })?;
+                let proof_info: ProofInfo = serde_json::from_str(&json_str)
+                    .map_err(|e| Self::make_error(format!("Corrupt proof JSON for {key}: {e}")))?;
+                results.push(proof_info);
+            }
+        }
+        Ok(results)
     }
     async fn add_saga(&self, saga: WalletSaga) -> Result<(), database::Error> {
         let key = saga.id.to_string();
@@ -935,7 +1061,8 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         self.delete_value(STORE_SAGAS, &key).await
     }
     async fn get_incomplete_sagas(&self) -> Result<Vec<WalletSaga>, database::Error> {
-        let all: Vec<WalletSaga> = self.get_all_values(STORE_SAGAS).await?;
+        let mut all: Vec<WalletSaga> = self.get_all_values(STORE_SAGAS).await?;
+        all.sort_by_key(|s| s.created_at);
         Ok(all)
     }
     async fn reserve_proofs(
@@ -1204,7 +1331,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     }
     async fn latest_p2pk(&self) -> Result<Option<P2PKSigningKey>, database::Error> {
         let all: Vec<P2PKSigningKey> = self.get_all_values(STORE_P2PK_KEYS).await?;
-        Ok(all.into_iter().max_by_key(|k| k.created_time))
+        Ok(all.into_iter().max_by_key(|k| k.derivation_index))
     }
 }
 

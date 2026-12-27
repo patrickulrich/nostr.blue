@@ -483,7 +483,11 @@ async fn dispatch_rpc(
                     r.readiness.is_ready()
                         && r.rail_id != nostrblue_protocol::wallet_keys::rail_ids::EXTERNAL_QR
                 })
-                .ok_or("No instant wallet rail ready — configure Cashu, NWC, or WebLN in /settings/payments")?;
+                .ok_or(if cfg!(feature = "spark") {
+                    "No instant wallet rail ready — configure Spark, Cashu, NWC, or WebLN in /settings/payments"
+                } else {
+                    "No instant wallet rail ready — configure Cashu, NWC, or WebLN in /settings/payments"
+                })?;
             match crate::services::payments::coordinator::pay_via_rail(
                 &ready.rail_id,
                 &target,

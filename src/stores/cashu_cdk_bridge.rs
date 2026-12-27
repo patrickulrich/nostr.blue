@@ -57,8 +57,6 @@ pub async fn init_multi_wallet(
     localstore: super::wallet_database::SharedLocalstore,
     seed: [u8; 64],
 ) -> Result<Arc<WalletRepository>, String> {
-    *MULTI_WALLET.write() = None;
-    *WALLET_BALANCES.write() = WalletBalances::default();
     log::info!("Initializing WalletRepository");
     let mut builder = WalletRepositoryBuilder::new()
         .localstore(localstore.erased())
@@ -152,8 +150,10 @@ pub async fn reapply_proxy() -> Result<(), String> {
     let _ = sync_wallet_state().await;
     Ok(())
 }
-/// Add a mint to the WalletRepository
-pub async fn add_mint(mint_url: &str) -> Result<(), String> {
+/// Add a mint to the WalletRepository without triggering a full state sync
+/// (used when registering a batch of mints during startup before NIP-60 proofs
+/// are fetched and injected).
+pub async fn add_mint_without_sync(mint_url: &str) -> Result<(), String> {
     let repo = MULTI_WALLET
         .read()
         .as_ref()
@@ -166,6 +166,11 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     repo.add_wallet_with_config(mint_url, Some(config))
         .await
         .map_err(|e| format!("Failed to add mint: {}", e))?;
+    Ok(())
+}
+/// Add a mint to the WalletRepository and sync wallet state
+pub async fn add_mint(mint_url: &str) -> Result<(), String> {
+    add_mint_without_sync(mint_url).await?;
     sync_wallet_state().await?;
     Ok(())
 }
@@ -195,17 +200,49 @@ pub async fn has_mint(mint_url: &str) -> bool {
     };
     repo.has_mint(&mint_url).await
 }
+fn should_skip_locked_mint(
+    mint_norm: &str,
+    allowed_locked_mints: &std::collections::HashSet<String>,
+) -> bool {
+    !allowed_locked_mints.contains(mint_norm) && super::cashu::signals::is_mint_locked(mint_norm)
+}
+
 /// Sync CDK state to Dioxus signals
 ///
 /// Scopes reconciliation per unlocked mint against `SHARED_LOCALSTORE` so:
-/// 1. Mints currently holding an active `MintOperationGuard` keep their in-flight
-///    `WALLET_TOKENS` entries untouched (preventing sync races from clobbering
-///    active sends/melts).
+/// 1. Mints currently holding an active `MintOperationGuard` owned by ANOTHER
+///    task keep their in-flight `WALLET_TOKENS` entries untouched (preventing
+///    sync races from clobbering active sends/melts).
 /// 2. All non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
 ///    are retained with their true `ProofState` (CDK's `WalletRepository::list_proofs()`
 ///    only returns `State::Unspent`).
 /// 3. Local `pending_*` entries not yet confirmed on relays are preserved.
 pub async fn sync_wallet_state() -> Result<(), String> {
+    sync_wallet_state_inner(&std::collections::HashSet::new()).await
+}
+
+/// Sync CDK state to Dioxus signals while reconciling `mint_url` even though
+/// the calling operation currently holds its `MintOperationGuard`.
+pub async fn sync_wallet_state_for_mint(mint_url: &str) -> Result<(), String> {
+    let mut allowed = std::collections::HashSet::with_capacity(1);
+    allowed.insert(super::cashu::normalize_mint_url(mint_url));
+    sync_wallet_state_inner(&allowed).await
+}
+
+/// Sync CDK state to Dioxus signals while reconciling all `mint_urls` whose
+/// `MintOperationGuard`s are currently held by the caller (e.g. multi-mint MPP
+/// or cross-mint transfers).
+pub async fn sync_wallet_state_for_mints(mint_urls: &[String]) -> Result<(), String> {
+    let allowed: std::collections::HashSet<String> = mint_urls
+        .iter()
+        .map(|m| super::cashu::normalize_mint_url(m))
+        .collect();
+    sync_wallet_state_inner(&allowed).await
+}
+
+async fn sync_wallet_state_inner(
+    allowed_locked_mints: &std::collections::HashSet<String>,
+) -> Result<(), String> {
     let repo = match MULTI_WALLET.read().as_ref() {
         Some(w) => w.clone(),
         None => {
@@ -236,8 +273,8 @@ pub async fn sync_wallet_state() -> Result<(), String> {
         .map_err(|e| format!("Failed to list non-spent proofs from localstore: {}", e))?;
 
     let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
-    // Preserve every TokenData entry belonging to a mint with an active operation lock,
-    // and collect secret -> (event_id, created_at) metadata for unlocked mints.
+    // Preserve every TokenData entry belonging to a mint locked by another task,
+    // and collect secret -> (event_id, created_at) metadata for mints we reconcile.
     let mut secret_to_owner: std::collections::HashMap<String, (String, u64)> =
         std::collections::HashMap::new();
     let mut tokens: Vec<TokenData> = Vec::new();
@@ -245,7 +282,7 @@ pub async fn sync_wallet_state() -> Result<(), String> {
         std::collections::HashSet::new();
     for existing in &existing_tokens {
         let mint_norm = super::cashu::normalize_mint_url(&existing.mint);
-        if super::cashu::signals::is_mint_locked(&mint_norm) {
+        if should_skip_locked_mint(&mint_norm, allowed_locked_mints) {
             preserved_locked_mints.insert(mint_norm);
             tokens.push(existing.clone());
             continue;
@@ -261,13 +298,13 @@ pub async fn sync_wallet_state() -> Result<(), String> {
     }
 
     type GroupedMintProofs = BTreeMap<(String, String), BTreeMap<(String, u64), Vec<ProofData>>>;
-    // Group unlocked-mint non-spent proofs by (mint_url, unit) -> (event_id, created_at).
+    // Group reconciled non-spent proofs by (mint_url, unit) -> (event_id, created_at).
     let mut by_mint_unit: GroupedMintProofs = BTreeMap::new();
     let mut synced_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
     for info in all_non_spent {
         let mint_str = super::cashu::normalize_mint_url(&info.mint_url.to_string());
         if preserved_locked_mints.contains(&mint_str)
-            || super::cashu::signals::is_mint_locked(&mint_str)
+            || should_skip_locked_mint(&mint_str, allowed_locked_mints)
         {
             continue;
         }
@@ -364,6 +401,7 @@ pub async fn sync_wallet_state() -> Result<(), String> {
     *WALLET_TOKENS.resolve().data().write() = tokens;
     super::cashu::proofs::rebuild_proof_event_map();
     super::cashu::signals::update_wallet_balances();
+    super::cashu::migration::prune_unswept_legacy_secrets_from_wallet();
     *WALLET_STATUS.write() = WalletStatus::Ready;
     let balance = WALLET_BALANCES.read().available;
     log::debug!("Synced wallet state: {} sats available", balance);
@@ -381,4 +419,39 @@ pub fn clear_multi_wallet() {
 /// Check if WalletRepository is initialized
 pub fn is_initialized() -> bool {
     MULTI_WALLET.read().is_some()
+}
+
+#[cfg(test)]
+mod sync_lock_tests {
+    use super::should_skip_locked_mint;
+    use dioxus::prelude::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sync_reconciles_caller_locked_mint_while_skipping_other_locked_mints() {
+        let dom = VirtualDom::new(VNode::empty);
+        dom.in_scope(ScopeId::ROOT, || {
+            let mint_a = "https://mint-a.example";
+            let mint_b = "https://mint-b.example";
+            let _guard_a = crate::stores::cashu::signals::try_acquire_mint_lock(mint_a)
+                .expect("acquire lock on mint_a");
+            let _guard_b = crate::stores::cashu::signals::try_acquire_mint_lock(mint_b)
+                .expect("acquire lock on mint_b");
+
+            let empty = HashSet::new();
+            assert!(should_skip_locked_mint(mint_a, &empty));
+            assert!(should_skip_locked_mint(mint_b, &empty));
+
+            let mut allowed_a = HashSet::new();
+            allowed_a.insert(mint_a.to_string());
+            assert!(
+                !should_skip_locked_mint(mint_a, &allowed_a),
+                "caller holding mint_a's lock must reconcile mint_a"
+            );
+            assert!(
+                should_skip_locked_mint(mint_b, &allowed_a),
+                "unrelated locked mint_b must still be skipped"
+            );
+        });
+    }
 }

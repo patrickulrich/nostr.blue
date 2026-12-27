@@ -8,9 +8,8 @@ use crate::components::icons::{GlobeIcon, ShoppingBagIcon};
 use crate::components::{ResilientImage, WotAuthorCue};
 use crate::hooks::use_stale_guard;
 use crate::routes::Route;
-use crate::stores::social::wot_store::{self, TrustVerdict};
 use crate::stores::{nostr_client, profiles, shop_store};
-use crate::utils::format::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use crate::utils::nip99::ProductCollection;
 use dioxus::prelude::*;
 
@@ -30,7 +29,7 @@ pub fn ShopCollections() -> Element {
         loading.set(true);
         spawn(async move {
             if let Ok(list) = shop_store::fetch_all_collections(80).await {
-                if load_guard.current() != stamp {
+                if load_guard.is_stale(stamp) {
                     return;
                 }
                 let pks: Vec<String> = list.iter().map(|c| c.pubkey.clone()).take(32).collect();
@@ -39,7 +38,7 @@ pub fn ShopCollections() -> Element {
                 });
                 collections.set(list);
             }
-            if load_guard.current() == stamp {
+            if !load_guard.is_stale(stamp) {
                 loading.set(false);
             }
         });
@@ -52,20 +51,7 @@ pub fn ShopCollections() -> Element {
             .read()
             .iter()
             .filter(|c| !c.products.is_empty())
-            .filter(|c| {
-                if !wot || !wot_store::is_wot_active() {
-                    return true;
-                }
-                let v = wot_store::get_trust_snapshot(&c.pubkey)
-                    .verdict(wot_store::configured_min_score());
-                matches!(
-                    v,
-                    TrustVerdict::SelfUser
-                        | TrustVerdict::DirectFollow { .. }
-                        | TrustVerdict::SecondHop { .. }
-                        | TrustVerdict::Nip85Trusted { .. }
-                )
-            })
+            .filter(|c| !wot || shop_store::is_wot_trusted(&c.pubkey))
             .filter(|c| {
                 q.is_empty()
                     || c.title.to_ascii_lowercase().contains(&q)
@@ -80,7 +66,8 @@ pub fn ShopCollections() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        document::Title { "Collections · Marketplace · nostr.blue" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
             ShopHeader {
                 active_tab: ShopHubTab::Collections,
                 wot_only: Some(*wot_only.read()),
@@ -99,7 +86,7 @@ pub fn ShopCollections() -> Element {
                             "Lookbooks, seasonal drops, and hand-picked NIP-99 collections (kind 30405)."
                         }
                     }
-                    span { class: "text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-muted-foreground",
+                    span { class: "text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-muted-foreground tabular-nums",
                         "{visible.len()} collections"
                     }
                 }
@@ -135,7 +122,7 @@ pub fn ShopCollections() -> Element {
                                     .as_ref()
                                     .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| truncate_pubkey(&col.pubkey));
+                                    .unwrap_or_else(|| format_npub_short(&col.pubkey));
                                 rsx! {
                                     Link {
                                         key: "col-{col.coordinate}",
@@ -153,7 +140,7 @@ pub fn ShopCollections() -> Element {
                                                     ShoppingBagIcon { class: "w-10 h-10" }
                                                 }
                                             }
-                                            span { class: "absolute bottom-2.5 right-2.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-background/90 text-foreground backdrop-blur-sm border border-border/60",
+                                            span { class: "absolute bottom-2.5 right-2.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-background/90 text-foreground backdrop-blur-sm border border-border/60 tabular-nums",
                                                 "{col.products.len()} items"
                                             }
                                         }

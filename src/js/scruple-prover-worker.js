@@ -3,19 +3,35 @@
 
 let wasmModulePromise = null;
 
+async function resolveProverVersionSuffix() {
+  try {
+    const resp = await fetch('/scruple-prover/version.json', { cache: 'no-store' });
+    if (resp.ok) {
+      const meta = await resp.json();
+      if (meta && typeof meta.hash === 'string' && /^[a-f0-9]{8,64}$/i.test(meta.hash)) {
+        return `?v=${meta.hash}`;
+      }
+    }
+  } catch {
+    // Fall back cleanly to unversioned sidecar paths when version.json is absent.
+  }
+  return '';
+}
+
 async function ensureProverLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
+      const verSuffix = await resolveProverVersionSuffix();
       let mod;
       try {
-        mod = await import('/scruple-prover/nostrblue_scruple_prover_wasm.js');
+        mod = await import(`/scruple-prover/nostrblue_scruple_prover_wasm.js${verSuffix}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Scruple STARK prover WASM asset could not be loaded (run npm run scruple-prover:build): ${msg}`
         );
       }
-      await mod.default('/scruple-prover/nostrblue_scruple_prover_wasm_bg.wasm');
+      await mod.default(`/scruple-prover/nostrblue_scruple_prover_wasm_bg.wasm${verSuffix}`);
       return mod;
     })().catch((err) => {
       wasmModulePromise = null;

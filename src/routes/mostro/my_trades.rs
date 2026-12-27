@@ -2,22 +2,29 @@
 //!
 //! Smart trade buckets powered by `Trade::next_step`:
 //! `Action Needed` · `Active` · `Disputed` · `Completed` · `Closed` · `All`,
-//! plus `Active Daemon | All Daemons` toggle, live restore status banner,
-//! and RFC-4180 formula-safe CSV export.
+//! plus `Active Daemon | All Daemons` toggle, live Restore / Sync, inline
+//! search, Quick Relist, RFC-4180 formula-safe CSV export, and safe local
+//! terminal-history cleanup.
 
 use crate::components::icons::{
-    ArrowsExchangeIcon, CheckCircleIcon, DownloadArrowIcon, RefreshIcon,
+    ArrowsExchangeIcon, CheckCircleIcon, DownloadArrowIcon, RefreshIcon, SearchIcon, TrashIcon,
 };
 use crate::components::mostro::trade_card_compact::TradeCardCompact;
-use crate::components::ClientInitializing;
+use crate::components::mostro::use_mostro_back_dismiss;
+use crate::components::{ClientInitializing, ConfirmModal};
+use crate::hooks::{use_windowed_list_scoped, WindowConfig};
 use crate::routes::mostro::header::{MostroHeader, MostroHubTab};
 use crate::routes::Route;
 use crate::stores::mostro::{
     self,
-    trade_store::{self, Trade, TradeStatus},
+    trade_store::{self, Trade, TradeRole, TradeStatus},
     MOSTRO_NODE_CONFIG,
 };
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TradeBucket {
@@ -51,16 +58,48 @@ fn trade_matches_bucket(
     }
 }
 
+fn trade_matches_search(t: &Trade, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    t.order_id.to_ascii_lowercase().contains(query_lower)
+        || t.fiat_code.to_ascii_lowercase().contains(query_lower)
+        || t.fiat_amount.to_ascii_lowercase().contains(query_lower)
+        || t.status.label().to_ascii_lowercase().contains(query_lower)
+        || t.payment_methods
+            .iter()
+            .any(|pm| pm.to_ascii_lowercase().contains(query_lower))
+}
+
+/// Returns `true` iff `trade` can safely be deleted from local trade history
+/// without breaking live active trades, active range-order child chains, or an
+/// unexpired slashed-bond payout claim.
+pub fn is_safe_to_delete_locally(trade: &Trade, all_trades: &[Trade], now_secs: i64) -> bool {
+    trade.status.is_terminal()
+        && !trade.has_unpaid_bond_claim(now_secs)
+        && !trade_store::is_in_active_range_chain(trade, all_trades)
+}
+
 #[component]
 pub fn MostroMyTrades() -> Element {
+    let nav = navigator();
     let mut heal_done_for_daemon = use_signal(|| Option::<String>::None);
     let mut show_all_daemons = use_signal(|| false);
     let mut active_bucket = use_signal(|| TradeBucket::All);
+    let mut bucket_user_selected = use_signal(|| false);
+    let mut search_query = use_signal(String::new);
+    let mut syncing = use_signal(|| false);
+    let mut clean_confirm_open = use_signal(|| false);
 
-    let daemon_trades = use_memo(trade_store::all_trades_for_daemon);
+    use_mostro_back_dismiss(
+        *clean_confirm_open.read(),
+        EventHandler::new(move |_| clean_confirm_open.set(false)),
+    );
+
+    let daemon_trades = use_memo(move || Rc::new(trade_store::all_trades_for_daemon()));
     let all_trades_memo = use_memo(move || {
         let _v = *trade_store::TRADES_LIST_VERSION.read();
-        trade_store::TRADES.read().clone()
+        Rc::new(trade_store::TRADES.read().clone())
     });
 
     // Self-heal once per active daemon if My Trades is empty.
@@ -88,7 +127,6 @@ pub fn MostroMyTrades() -> Element {
             .clamp(1, 25) as usize;
         spawn(async move {
             log::info!("My Trades is empty — attempting self-heal for daemon {active_daemon_pk}");
-            let _ = trade_store::refresh_from_relays().await;
             let ledger = mostro::creation_ledger::CREATION_LEDGER.read().clone();
             let missing_uuids: Vec<uuid::Uuid> = ledger
                 .iter()
@@ -127,10 +165,11 @@ pub fn MostroMyTrades() -> Element {
         .unwrap_or(false);
     let now_secs = crate::platform::timestamp::now_secs() as i64;
     let viewing_all_daemons = *show_all_daemons.read();
+    let all_snapshot: Rc<Vec<Trade>> = all_trades_memo.read().clone();
     let base_list: Vec<Trade> = if viewing_all_daemons {
-        all_trades_memo.read().clone()
+        (*all_snapshot).clone()
     } else {
-        daemon_trades.read().clone()
+        (**daemon_trades.read()).clone()
     };
     let mut sorted = base_list;
     sorted.sort_by(|a, b| {
@@ -155,15 +194,59 @@ pub fn MostroMyTrades() -> Element {
     let closed_count = count_for(TradeBucket::Closed);
     let total_count = sorted.len();
 
-    let current_bucket = *active_bucket.read();
+    // Smart default bucket (`ActionNeeded` > `Active` > `All`) until the user
+    // explicitly picks a bucket chip.
+    let current_bucket = if *bucket_user_selected.read() {
+        *active_bucket.read()
+    } else if action_count > 0 {
+        TradeBucket::ActionNeeded
+    } else if active_count > 0 {
+        TradeBucket::Active
+    } else {
+        TradeBucket::All
+    };
+
+    let q_lower = search_query.read().trim().to_ascii_lowercase();
     let visible: Vec<Trade> = sorted
         .iter()
         .filter(|t| trade_matches_bucket(t, current_bucket, now_secs, requires_payer))
+        .filter(|t| trade_matches_search(t, &q_lower))
         .cloned()
         .collect();
 
+    let deletable_ids: Vec<String> = sorted
+        .iter()
+        .filter(|t| is_safe_to_delete_locally(t, &all_snapshot, now_secs))
+        .map(|t| t.order_id.clone())
+        .collect();
+    let deletable_count = deletable_ids.len();
+
+    let head_key = visible.first().map(|t| t.order_id.clone());
+    let window = use_windowed_list_scoped(
+        visible.len(),
+        head_key,
+        Some("mostro-my-trades-list".to_string()),
+        WindowConfig::COMPACT,
+    );
+
+    let on_delete_single = use_callback(move |oid: String| {
+        mostro::remove_trade(&oid);
+        spawn(async move {
+            let _ = trade_store::publish().await;
+            let toast = consume_toast();
+            toast.info(
+                "Removed from local history".to_string(),
+                ToastOptions::new().duration(Duration::from_secs(2)),
+            );
+        });
+    });
+
+    let on_open_trade = use_callback(move |order_id: String| {
+        let _ = nav.push(Route::MostroTradeDetail { order_id });
+    });
+
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "bg-background",
             MostroHeader { active_tab: MostroHubTab::MyTrades }
 
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
@@ -179,7 +262,7 @@ pub fn MostroMyTrades() -> Element {
                         }
                     }
 
-                    // Top controls: scope switch + Export CSV
+                    // Top controls: scope switch + Restore/Sync + Clean closed history + Export CSV
                     div { class: "flex items-center justify-between gap-2 flex-wrap",
                         div { class: "inline-flex p-0.5 rounded-full bg-muted/70 border border-border/60 text-xs",
                             button {
@@ -204,21 +287,76 @@ pub fn MostroMyTrades() -> Element {
                             }
                         }
 
-                        if has_trades {
+                        div { class: "flex items-center gap-1.5 flex-wrap",
                             button {
                                 r#type: "button",
-                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
-                                title: "Export visible daemon trades as CSV",
-                                onclick: move |_| export_trades_csv(viewing_all_daemons),
-                                DownloadArrowIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Export CSV"
+                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                                title: "Sync trade messages and restore open orders from the daemon",
+                                disabled: *syncing.read() || restore_busy,
+                                onclick: move |_| {
+                                    if *syncing.peek() {
+                                        return;
+                                    }
+                                    syncing.set(true);
+                                    spawn(async move {
+                                        mostro::backfill_active_trades().await;
+                                        if !mostro::is_restore_in_progress() {
+                                            let _ = mostro::request_restore().await;
+                                        }
+                                        let toast = consume_toast();
+                                        toast.info(
+                                            "Trades synced".to_string(),
+                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                        );
+                                        syncing.set(false);
+                                    });
+                                },
+                                RefreshIcon {
+                                    class: if *syncing.read() || restore_busy {
+                                        "w-3.5 h-3.5 animate-spin".to_string()
+                                    } else {
+                                        "w-3.5 h-3.5".to_string()
+                                    },
+                                }
+                                "Restore / Sync"
+                            }
+                            if deletable_count > 0 {
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-destructive/10 hover:text-destructive hover:border-destructive/30 text-xs font-medium text-muted-foreground transition cursor-pointer",
+                                    title: "Remove completed and canceled trades from local history",
+                                    onclick: move |_| clean_confirm_open.set(true),
+                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Clean closed ({deletable_count})"
+                                }
+                            }
+                            if has_trades {
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                    title: "Export visible trades as CSV",
+                                    onclick: move |_| export_trades_csv(viewing_all_daemons),
+                                    DownloadArrowIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Export CSV"
+                                }
                             }
                         }
                     }
 
-                    // Smart Trade Buckets
+                    // Inline search + Smart Trade Buckets
                     if has_trades {
-                        div { class: "flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5",
+                        div { class: "relative",
+                            SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                            input {
+                                r#type: "search",
+                                class: "w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-card text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/30",
+                                placeholder: "Search by currency, payment method, status, or order ID…",
+                                value: "{search_query}",
+                                oninput: move |e| search_query.set(e.value()),
+                            }
+                        }
+
+                        div { class: "flex items-center gap-1.5 overflow-x-auto scrollbar-hide pb-0.5",
                             for (bucket, label, cnt) in [
                                 (TradeBucket::All, "All", total_count),
                                 (TradeBucket::ActionNeeded, "Action Needed", action_count),
@@ -241,7 +379,10 @@ pub fn MostroMyTrades() -> Element {
                                             key: "{label}",
                                             r#type: "button",
                                             class: "{cls}",
-                                            onclick: move |_| active_bucket.set(bucket),
+                                            onclick: move |_| {
+                                                bucket_user_selected.set(true);
+                                                active_bucket.set(bucket);
+                                            },
                                             span { "{label}" }
                                             if cnt > 0 {
                                                 span { class: "text-[10px] font-bold opacity-80 tabular-nums", "{cnt}" }
@@ -254,8 +395,10 @@ pub fn MostroMyTrades() -> Element {
                     }
 
                     if !has_trades {
-                        div { class: "nb-orb-surface rounded-2xl border border-border p-10 text-center space-y-3",
-                            CheckCircleIcon { class: "w-10 h-10 text-primary mx-auto".to_string() }
+                        div { class: "rounded-2xl border border-border/60 bg-card p-10 text-center space-y-3",
+                            div { class: "w-14 h-14 rounded-full nb-orb-surface mx-auto flex items-center justify-center",
+                                CheckCircleIcon { class: "w-7 h-7 text-primary".to_string() }
+                            }
                             h3 { class: "text-base font-bold text-foreground", "No trades yet" }
                             p { class: "text-xs sm:text-sm text-muted-foreground max-w-sm mx-auto",
                                 "Take an open order or publish your own to start a peer-to-peer Bitcoin trade."
@@ -268,7 +411,7 @@ pub fn MostroMyTrades() -> Element {
                                     "Browse Order Book"
                                 }
                                 Link {
-                                    to: Route::MostroCreateOrder {},
+                                    to: Route::MostroCreateOrder { relist: None },
                                     class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold transition",
                                     "Create Order"
                                 }
@@ -276,27 +419,100 @@ pub fn MostroMyTrades() -> Element {
                         }
                     } else if visible.is_empty() {
                         div { class: "rounded-2xl border border-border bg-card p-8 text-center space-y-2",
-                            p { class: "text-sm font-medium text-foreground", "No trades in this bucket" }
-                            button {
-                                r#type: "button",
-                                class: "text-xs font-semibold text-primary hover:underline cursor-pointer",
-                                onclick: move |_| active_bucket.set(TradeBucket::All),
-                                "Show all {total_count} trade(s)"
+                            p { class: "text-sm font-medium text-foreground", "No matching trades" }
+                            div { class: "flex items-center justify-center gap-3",
+                                if !q_lower.is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs font-semibold text-primary hover:underline cursor-pointer",
+                                        onclick: move |_| search_query.set(String::new()),
+                                        "Clear search"
+                                    }
+                                }
+                                if current_bucket != TradeBucket::All {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs font-semibold text-primary hover:underline cursor-pointer",
+                                        onclick: move |_| {
+                                            bucket_user_selected.set(true);
+                                            active_bucket.set(TradeBucket::All);
+                                        },
+                                        "Show all {total_count} trade(s)"
+                                    }
+                                }
                             }
                         }
                     } else {
-                        div { class: "space-y-2.5",
-                            for trade in visible {
-                                TradeCardCompact {
-                                    key: "{trade.order_id}-{trade.role.as_str()}",
-                                    trade: trade.clone(),
-                                    requires_payer_declaration: requires_payer,
-                                    show_daemon_badge: viewing_all_daemons,
-                                    on_click: move |order_id: String| {
-                                        let _ = navigator().push(Route::MostroTradeDetail { order_id });
-                                    },
+                        div { id: "mostro-my-trades-list", class: "space-y-2.5",
+                            if window.top_spacer_px > 0.0 {
+                                div { style: "height: {window.top_spacer_px}px" }
+                            }
+                            for (offset, trade) in visible[window.start..window.end].iter().enumerate() {
+                                {
+                                    let idx = window.start + offset;
+                                    let can_delete = is_safe_to_delete_locally(trade, &all_snapshot, now_secs);
+                                    let can_relist = trade.status.is_terminal()
+                                        && trade.role == TradeRole::Maker
+                                        && !trade.is_placeholder();
+                                    rsx! {
+                                        div {
+                                            key: "{trade.order_id}-{trade.role.as_str()}",
+                                            class: "nb-virtual-item",
+                                            "data-virtual-index": "{idx}",
+                                            TradeCardCompact {
+                                                trade: trade.clone(),
+                                                requires_payer_declaration: requires_payer,
+                                                show_daemon_badge: viewing_all_daemons,
+                                                can_relist,
+                                                on_delete: can_delete.then_some(on_delete_single),
+                                                on_click: on_open_trade,
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            if window.bottom_spacer_px > 0.0 {
+                                div { style: "height: {window.bottom_spacer_px}px" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if *clean_confirm_open.read() {
+                {
+                    let ids_to_remove: HashSet<String> = deletable_ids.into_iter().collect();
+                    let count = ids_to_remove.len();
+                    rsx! {
+                        ConfirmModal {
+                            title: "Clean Closed Trade History?".to_string(),
+                            message: format!(
+                                "This removes {count} completed or canceled trade(s) from your local encrypted history and synced trade list. Active trades, active range chains, and unpaid bond claims are always preserved. Export a CSV first if you want a permanent archive."
+                            ),
+                            confirm_text: Some(format!("Remove {count} Closed Trade(s)")),
+                            cancel_text: Some("Keep History".to_string()),
+                            destructive: true,
+                            on_confirm: move |_| {
+                                clean_confirm_open.set(false);
+                                let kept: Vec<Trade> = trade_store::TRADES
+                                    .peek()
+                                    .iter()
+                                    .filter(|t| !ids_to_remove.contains(&t.order_id))
+                                    .cloned()
+                                    .collect();
+                                trade_store::replace_all_trades(kept);
+                                spawn(async move {
+                                    let _ = trade_store::publish().await;
+                                    let toast = consume_toast();
+                                    toast.info(
+                                        "Closed history cleaned".to_string(),
+                                        ToastOptions::new()
+                                            .description(format!("Removed {count} closed trade(s)."))
+                                            .duration(Duration::from_secs(3)),
+                                    );
+                                });
+                            },
+                            on_cancel: move |_| clean_confirm_open.set(false),
                         }
                     }
                 }
@@ -368,6 +584,25 @@ fn export_trades_csv(all_daemons: bool) {
 mod tests {
     use super::*;
 
+    fn sample_trade(order_id: &str, status: TradeStatus) -> Trade {
+        let mut t = Trade::new_pending(
+            order_id.to_string(),
+            order_id.to_string(),
+            "22".repeat(32),
+            TradeRole::Maker,
+            "sell".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            None,
+            0.0,
+            vec!["SEPA".to_string()],
+            None,
+        );
+        t.daemon_pubkey = "11".repeat(32);
+        t.status = status;
+        t
+    }
+
     #[test]
     fn csv_escape_handles_commas_quotes_newlines_and_formulas() {
         assert_eq!(csv_escape_cell("USD"), "USD");
@@ -381,5 +616,33 @@ mod tests {
         assert_eq!(csv_escape_cell("+cmd|' /C calc'!A0"), "\"'+cmd|' /C calc'!A0\"");
         assert_eq!(csv_escape_cell("@SUM(A1:A2)"), "\"'@SUM(A1:A2)\"");
         assert_eq!(csv_escape_cell("-2+3"), "\"'-2+3\"");
+    }
+
+    #[test]
+    fn local_cleanup_protects_active_range_chains_and_unpaid_bonds() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, || {
+            let now = 2_000_000_000i64;
+            let active = sample_trade("active-1", TradeStatus::Active);
+            assert!(!is_safe_to_delete_locally(&active, std::slice::from_ref(&active), now));
+
+            let completed = sample_trade("done-1", TradeStatus::Success);
+            assert!(is_safe_to_delete_locally(&completed, std::slice::from_ref(&completed), now));
+
+            let mut bond_claim = sample_trade("bond-1", TradeStatus::Canceled);
+            bond_claim.needs_bond_payout = true;
+            bond_claim.bond_payout_deadline = Some(now + 86_400);
+            assert!(!is_safe_to_delete_locally(&bond_claim, std::slice::from_ref(&bond_claim), now));
+
+            // Terminal parent with an active range child must NOT be deleted.
+            let mut parent = sample_trade("range-parent", TradeStatus::Success);
+            parent.child_order_id = Some("range-child".to_string());
+            let mut child = sample_trade("range-child", TradeStatus::Active);
+            child.parent_order_id = Some("range-parent".to_string());
+            let list = vec![parent.clone(), child];
+            assert!(!is_safe_to_delete_locally(&parent, &list, now));
+        });
     }
 }

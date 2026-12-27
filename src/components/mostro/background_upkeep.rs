@@ -19,18 +19,31 @@ pub fn MostroBackgroundUpkeep() -> Element {
         loop {
             crate::platform::timer::sleep(POLL_INTERVAL).await;
             tick = tick.wrapping_add(1);
-            if !mostro::trade_store::monitored_trades_for_daemon().is_empty() {
+            if !*crate::stores::nostr_client::CLIENT_INITIALIZED.peek()
+                || !*crate::stores::nostr_client::HAS_SIGNER.peek()
+                || !*crate::stores::ui::online_status::ONLINE_STATUS.peek()
+            {
+                continue;
+            }
+            let session = crate::stores::auth_store::session_generation();
+            if !mostro::trade_store::monitored_trades_all_daemons().is_empty() {
                 mostro::client::backfill_active_trades().await;
+            }
+            if !crate::stores::auth_store::session_current(session) {
+                continue;
             }
             // Every 5 minutes: targeted `#d` relay reconciliation for active
             // trades and open disputes so missed DMs self-heal cleanly.
             if tick.is_multiple_of(5) {
                 mostro::reconciliation::reconcile_active_trades_and_disputes_from_relays().await;
             }
+            if !crate::stores::auth_store::session_current(session) {
+                continue;
+            }
             if mostro::notification_store::is_dirty()
                 && let Err(e) = mostro::notification_store::publish().await
             {
-                log::debug!("Mostro notifications publish failed (non-fatal): {e}");
+                log::debug!("Mostro notifications blob sync failed (non-fatal): {e}");
             }
         }
     });

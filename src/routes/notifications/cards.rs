@@ -1553,24 +1553,26 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
     let sender_pk = event.pubkey.to_hex();
     let parsed_tip = nostrblue_protocol::scruple_tips::parse_tip_event(&event).ok();
     let raw_token_opt = parsed_tip.as_ref().map(|p| p.raw_token.clone());
-    // Fail closed: only render a verified Scruple grain amount when the recipient's
-    // `kind:10022` config is primed and the note commitment is federation-verified.
+    let already_redeemed = parsed_tip.as_ref().is_some_and(|p| {
+        !p.token.notes.is_empty()
+            && p.token.notes.iter().all(|n| {
+                n.commitment(&p.token.fed_id)
+                    .ok()
+                    .is_some_and(|cm| crate::stores::scruple::is_tip_commitment_claimed(&cm))
+            })
+    });
+    // Fail closed (`P0-8`): sum STRICTLY those note commitments that passed Mode-2 / local
+    // federation verification — never `.any()` + `tally.total_grains` (prevents multi-note
+    // amount spoofing by bundling 1 real note + 1 forged 1-XSL note).
     let grains: Option<u64> = crate::stores::auth_store::get_pubkey()
         .and_then(|pk| crate::stores::scruple::peek_tip_config(&pk))
         .and_then(|cfg| {
-            let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
-                std::slice::from_ref(&event),
-                &cfg,
-            );
-            let verified = tally
-                .unique_commitments
-                .iter()
-                .any(crate::stores::scruple::is_tip_commitment_verified);
-            if tally.tip_count > 0 && !verified {
+            let (verified_grains, has_unverified) =
+                super::loader::verified_scruple_tip_grains(&event, &cfg);
+            if has_unverified {
                 crate::stores::scruple::enqueue_mode2_tip_verification(&[(event.clone(), cfg)]);
             }
-            (tally.tip_count > 0 && verified && tally.total_grains > 0)
-                .then_some(tally.total_grains)
+            (verified_grains > 0).then_some(verified_grains)
         });
     let validated_eid = first_e_tag_validated(&event);
     let meta = profiles::get_profile_tracked(&sender_pk);
@@ -1649,7 +1651,11 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
                     let terms_ok = crate::stores::scruple::check_terms_accepted();
                     rsx! {
                         div { class: "pl-11 mt-2 flex flex-wrap items-center gap-2.5",
-                            if let Some(ref tok) = raw_token_opt && terms_ok && redeem_state.read().is_none() {
+                            if already_redeemed && redeem_state.read().is_none() {
+                                span { class: "text-[11px] font-medium text-emerald-600 dark:text-emerald-400",
+                                    "✓ Redeemed in wallet"
+                                }
+                            } else if let Some(ref tok) = raw_token_opt && terms_ok && redeem_state.read().is_none() {
                                 {
                                     let tok_clone = tok.clone();
                                     rsx! {

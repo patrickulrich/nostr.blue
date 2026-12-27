@@ -2,8 +2,11 @@
 use crate::{
     components::LightningInvoicePanel,
     hooks::{FilePicked, FileSpec, use_file_picker},
-    services::{btcmap_account as auth, places_directory},
-    stores::nwc_store::{self, NwcPayOutcome},
+    services::{
+        btcmap_account as auth,
+        payments::rails::lightning_dispatch::{self, InstantLightningOutcome},
+        places_directory,
+    },
     utils::bolt11::{InvoiceExpectation, validate_invoice},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -357,7 +360,8 @@ fn PayInvoice(bolt: String, sats: u64) -> Element {
     let mut busy = use_signal(|| false);
     let mut done = use_signal(|| false);
     let mut message = use_signal(String::new);
-    let nwc = bolt.clone();
+    let bolt_for_pay = bolt.clone();
+    let top_rail = lightning_dispatch::top_ready_instant_rail_label(sats, true);
     #[cfg(feature = "cashu")]
     let mut cashu = use_signal(|| false);
     rsx! {
@@ -367,36 +371,44 @@ fn PayInvoice(bolt: String, sats: u64) -> Element {
                 p { role: "status", "{message}" }
             }
             if !done() && !busy() {
-                if nwc_store::is_connected() {
+                if let Some(rail_label) = top_rail {
                     button {
                         class: ACTION,
                         onclick: move |_| {
-                            let invoice = nwc.clone();
+                            let invoice = bolt_for_pay.clone();
                             busy.set(true);
                             async move {
                                 if let Err(e) = checked(&invoice, sats) {
                                     message.set(e)
                                 } else {
-                                    match nwc_store::pay_invoice_verified(invoice).await {
-                                        NwcPayOutcome::Paid { .. } => {
+                                    match lightning_dispatch::pay_bolt11_by_priority(&invoice, sats, true).await {
+                                        InstantLightningOutcome::Paid { rail_label, .. } => {
                                             done.set(true);
-                                            message.set("Payment sent".into())
+                                            message.set(format!("Payment sent via {rail_label}"))
                                         }
-                                        NwcPayOutcome::Failed(e) => message.set(e),
-                                        NwcPayOutcome::Ambiguous(_) => {
+                                        InstantLightningOutcome::AllFailed(errs) => {
+                                            let detail = errs
+                                                .into_iter()
+                                                .map(|(r, e)| format!("{r}: {e}"))
+                                                .collect::<Vec<_>>()
+                                                .join("; ");
+                                            message.set(detail)
+                                        }
+                                        InstantLightningOutcome::NoReadyRail => {
+                                            message.set("No instant Lightning wallet ready".into())
+                                        }
+                                        InstantLightningOutcome::Ambiguous { reason, .. } => {
                                             done.set(true);
-                                            message
-                                                .set(
-                                                    "Payment status unknown. Check your wallet before paying again."
-                                                        .into(),
-                                                )
+                                            message.set(format!(
+                                                "Payment status unknown ({reason}). Check your wallet before paying again."
+                                            ))
                                         }
                                     }
                                 }
                                 busy.set(false)
                             }
                         },
-                        "Pay {sats} sats with NWC"
+                        "Pay {sats} sats with {rail_label}"
                     }
                 }
                 {

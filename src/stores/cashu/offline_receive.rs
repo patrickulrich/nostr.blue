@@ -78,21 +78,28 @@ pub async fn store_offline_token(
         value,
         stored_at: crate::platform::timestamp::now_millis(),
     };
-    let mut tokens = PENDING_OFFLINE_TOKENS.write();
-    tokens.push(pending);
-    persist_tokens(&tokens)?;
-    log::info!(
-        "Stored offline token, {} pending total",
-        tokens.len()
-    );
+    {
+        let mut tokens = PENDING_OFFLINE_TOKENS.write();
+        tokens.push(pending);
+        persist_tokens(&tokens)?;
+        log::info!("Stored offline token, {} pending total", tokens.len());
+    }
+    if let Err(e) = secure_storage::flush_web_vault().await {
+        log::warn!("Failed to flush web vault after storing offline token: {}", e);
+    }
     Ok(())
 }
 
 async fn remove_offline_token(id: &str) {
-    let mut tokens = PENDING_OFFLINE_TOKENS.write();
-    tokens.retain(|t| t.id != id);
-    if let Err(e) = persist_tokens(&tokens) {
-        log::warn!("Failed to persist offline token removal: {}", e);
+    {
+        let mut tokens = PENDING_OFFLINE_TOKENS.write();
+        tokens.retain(|t| t.id != id);
+        if let Err(e) = persist_tokens(&tokens) {
+            log::warn!("Failed to persist offline token removal: {}", e);
+        }
+    }
+    if let Err(e) = secure_storage::flush_web_vault().await {
+        log::warn!("Failed to flush web vault after removing offline token: {}", e);
     }
 }
 
@@ -125,12 +132,28 @@ pub async fn redeem_offline_tokens() {
                 }
             }
             Err(e) => {
-                log::warn!(
-                    "Failed to redeem offline token ({} sats from {}): {}",
-                    token.value,
-                    token.mint_url,
-                    e
-                );
+                // Prune strictly permanently spent tokens; NEVER prune transiently
+                // pending tokens (`TokenPending`) or transient network errors.
+                if super::errors::is_token_spent_error_string(&e)
+                    && !super::errors::is_token_pending_error_string(&e)
+                {
+                    log::info!(
+                        "Pruning permanently spent offline token ({} sats from {}): {}",
+                        token.value,
+                        token.mint_url,
+                        e
+                    );
+                    if crate::stores::auth_store::session_current(session_gen) {
+                        remove_offline_token(&token.id).await;
+                    }
+                } else {
+                    log::warn!(
+                        "Failed to redeem offline token ({} sats from {}), keeping for retry: {}",
+                        token.value,
+                        token.mint_url,
+                        e
+                    );
+                }
             }
         }
     }
@@ -155,6 +178,14 @@ pub fn start_offline_redemption_watcher() {
         async move {
             let _flight = flight;
             let mut was_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+            // Drain any queued offline tokens immediately on startup if already online.
+            if was_online
+                && crate::stores::auth_store::is_authenticated()
+                && !PENDING_OFFLINE_TOKENS.peek().is_empty()
+            {
+                log::info!("Already online at startup with queued offline tokens, redeeming...");
+                redeem_offline_tokens().await;
+            }
             loop {
                 crate::platform::timer::sleep_ms(5000).await;
                 let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();

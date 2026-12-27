@@ -30,9 +30,14 @@ pub fn get_cached_order(naddr: &str) -> Option<P2POrder> {
 /// newer terminal/in-progress order, and avoid inserting already-terminal
 /// orders that aren't currently cached (preventing terminal spam from evicting
 /// active Pending orders).
+fn is_newer_order(candidate: &P2POrder, existing: &P2POrder) -> bool {
+    candidate.created_at > existing.created_at
+        || (candidate.created_at == existing.created_at && candidate.event_id < existing.event_id)
+}
+
 fn should_accept_order(existing: Option<&P2POrder>, incoming: &P2POrder) -> bool {
     match existing {
-        Some(prev) => incoming.created_at >= prev.created_at,
+        Some(prev) => is_newer_order(incoming, prev) || incoming.event_id == prev.event_id,
         None => !incoming.status.is_terminal(),
     }
 }
@@ -96,8 +101,9 @@ pub fn cache_order_events(events: &[NostrEvent]) {
         return;
     }
     let store = P2P_ORDERS_CACHE.resolve();
-    // Deduplicate incoming batch by naddr keeping newest created_at first so
-    // an older Pending event never lands before a newer Canceled/Success one.
+    // Deduplicate incoming batch by naddr using NIP-01 tie-breaker
+    // `(created_at DESC, event_id ASC)` so an older Pending event never lands
+    // before a newer Canceled/Success one.
     let mut newest_by_naddr: std::collections::HashMap<String, P2POrder> =
         std::collections::HashMap::new();
     for event in events {
@@ -105,7 +111,7 @@ pub fn cache_order_events(events: &[NostrEvent]) {
             newest_by_naddr
                 .entry(order.naddr.clone())
                 .and_modify(|prev| {
-                    if order.created_at >= prev.created_at {
+                    if is_newer_order(&order, prev) {
                         *prev = order.clone();
                     }
                 })
@@ -164,6 +170,7 @@ pub struct P2PFilterState {
     pub max_amount: Option<f64>,
     pub geohash_prefix: Option<String>,
     pub min_rating: Option<f64>,
+    pub range_only: bool,
 }
 impl Default for P2PFilterState {
     fn default() -> Self {
@@ -179,6 +186,7 @@ impl Default for P2PFilterState {
             max_amount: None,
             geohash_prefix: None,
             min_rating: None,
+            range_only: false,
         }
     }
 }
@@ -199,6 +207,7 @@ impl P2PFilterState {
             && self.max_amount.is_none()
             && self.geohash_prefix.is_none()
             && self.min_rating.is_none()
+            && !self.range_only
     }
     /// Clear all filters
     pub fn clear(&mut self) {
@@ -273,7 +282,8 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                     _ => return false,
                 }
             }
-            true
+            !filters.range_only
+                || matches!(order.fiat_amount, crate::utils::nip69::FiatAmount::Range { .. })
         })
         .cloned()
         .collect()
@@ -342,16 +352,17 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
         }),
     }
 }
-/// Build filter for fetching open Pending P2P orders (mirroring `mostro-cli`
-/// spec 022: filter `#s = "pending"` + explicit limit so 30 days of canceled /
-/// completed order history never hits relay caps and truncates active orders).
+/// Build filter for fetching recent NIP-69 P2P orders.
+///
+/// Intentionally omits `#s = "pending"` on the relay filter so closed/canceled
+/// revisions are fetched too and supersede stale `pending` events client-side
+/// via NIP-01 `(created_at DESC, event.id ASC)` deduplication.
 pub fn orders_filter_all() -> Filter {
     let now_secs = crate::platform::timestamp::now_secs();
     let thirty_days_ago = now_secs.saturating_sub(30 * 24 * 60 * 60);
     Filter::new()
         .kind(Kind::PeerToPeerOrder)
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
-        .custom_tag(SingleLetterTag::from_char('s').unwrap(), "pending")
         .since(Timestamp::from(thirty_days_ago))
         .limit(500)
 }
@@ -368,7 +379,7 @@ fn deduplicate_order_events(events: &[NostrEvent]) -> Vec<P2POrder> {
         dedup
             .entry(order.naddr.clone())
             .and_modify(|existing| {
-                if order.created_at >= existing.created_at {
+                if is_newer_order(&order, existing) {
                     *existing = order.clone();
                 }
             })
@@ -377,15 +388,31 @@ fn deduplicate_order_events(events: &[NostrEvent]) -> Vec<P2POrder> {
     dedup.into_values().collect()
 }
 
-async fn fetch_p2p_events(
+async fn fetch_p2p_events_with_hints(
     client: &Client,
     filter: Filter,
+    hint_relays: &[String],
     profile: crate::stores::nostr_client::FetchProfile,
 ) -> std::result::Result<Vec<NostrEvent>, String> {
-    let connected = crate::stores::relay::specialty::ensure_p2p_relays_connected(client).await;
-    let targets: Vec<(RelayUrl, Vec<Filter>)> = connected
+    let mut target_urls: Vec<RelayUrl> = crate::stores::relay::specialty::ensure_p2p_relays_connected(client)
+        .await
         .iter()
         .filter_map(|u| RelayUrl::parse(u).ok())
+        .collect();
+    for hint in hint_relays {
+        if let Some(url) = crate::stores::relay::specialty::ensure_event_relay_connected_bounded(
+            client,
+            hint,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+            && !target_urls.contains(&url)
+        {
+            target_urls.push(url);
+        }
+    }
+    let targets: Vec<(RelayUrl, Vec<Filter>)> = target_urls
+        .into_iter()
         .map(|url| (url, vec![filter.clone()]))
         .collect();
     let target = if targets.is_empty() {
@@ -405,9 +432,10 @@ async fn fetch_p2p_events(
 pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     let filter = orders_filter_all();
     let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let events = fetch_p2p_events(
+    let events = fetch_p2p_events_with_hints(
         &client,
         filter,
+        &[],
         crate::stores::nostr_client::FetchProfile::Discovery,
     )
     .await?;
@@ -417,25 +445,29 @@ pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     Ok(orders)
 }
 
-/// Fetch a specific order by naddr, targeting P2P specialty relays (plus any relay
-/// hints encoded in the `naddr1…`).
+/// Fetch a specific order by naddr, targeting P2P specialty relays PLUS any
+/// relay hints encoded inside the `naddr1…`.
 pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2POrder>, String> {
     if let Some(cached) = get_cached_order(naddr) {
         return Ok(Some(cached));
     }
     let nip19 = Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
     let coordinate = nip19.coordinate;
+    let hint_relays: Vec<String> = nip19.relays.into_iter().map(|r| r.to_string()).collect();
     let pk = coordinate.public_key;
     let identifier = coordinate.identifier.clone();
     let filter = order_filter_by_coordinate(pk, &identifier);
     let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let events = fetch_p2p_events(
+    let events = fetch_p2p_events_with_hints(
         &client,
         filter,
+        &hint_relays,
         crate::stores::nostr_client::FetchProfile::Std,
     )
     .await?;
-    if let Some(event) = events.iter().max_by_key(|e| e.created_at)
+    if let Some(event) = events
+        .iter()
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| b.id.cmp(&a.id)))
         && let Ok(order) = parse_p2p_order(event)
     {
         cache_order(order.clone());

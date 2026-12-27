@@ -60,6 +60,18 @@ pub type BchPrefsField = crate::stores::bch::BchPrefsData;
 #[cfg(not(feature = "bch"))]
 pub type BchPrefsField = serde_json::Value;
 
+/// Wire-compatible Spark Lightning wallet preferences payload (preserved across builds without `spark`).
+#[cfg(feature = "spark")]
+pub type SparkPrefsField = crate::stores::spark::SparkPrefsData;
+#[cfg(not(feature = "spark"))]
+pub type SparkPrefsField = serde_json::Value;
+
+/// Wire-compatible encrypted shopper checkout presets payload (preserved across builds without `marketplace`).
+#[cfg(feature = "marketplace")]
+pub type ShopperPresetsField = crate::stores::shop_store::ShopperPresetsData;
+#[cfg(not(feature = "marketplace"))]
+pub type ShopperPresetsField = serde_json::Value;
+
 /// Carries forward preference fields belonging to verticals disabled at compile
 /// time (`ai_chat` / `mostro` / `weather`) so saving `UserPrefsBlob` from a lean
 /// build never erases data authored on a full build. Cleared on logout.
@@ -85,6 +97,14 @@ struct PreservedDisabledFields {
     bch_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "bch"))]
     bch_terms_accepted: Option<u32>,
+    /// Spark Lightning wallet preferences & terms preserved when `feature = "spark"` is disabled (e.g. Play Store).
+    #[cfg(not(feature = "spark"))]
+    spark_prefs: Option<serde_json::Value>,
+    #[cfg(not(feature = "spark"))]
+    spark_terms_accepted: Option<u32>,
+    /// Shopper checkout presets preserved when `feature = "marketplace"` is disabled.
+    #[cfg(not(feature = "marketplace"))]
+    shopper_presets: Option<serde_json::Value>,
     /// Sidebar items compiled out in lean / Play Store builds (e.g. `Wallet`
     /// without `cashu`, `Mostro` without `mostro`) retained so saving from a
     /// lean build never erases slots authored on a full build.
@@ -177,6 +197,10 @@ pub struct UserPrefsBlob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bch_terms_accepted: Option<u32>,
 
+    /// Spark Lightning wallet terms acceptance version (`Some(v)` if accepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_terms_accepted: Option<u32>,
+
     /// Unified 24-word (or legacy 12-word) BIP-39 Funds Recovery Phrase (deriving
     /// Cashu NUT-13 seed, Cashu P2PK key, Mostro trade keys, Scruple On-Chain L1,
     /// and Scruple eCash). Encrypted at the blob level via NIP-44 to self;
@@ -200,6 +224,16 @@ pub struct UserPrefsBlob {
     /// Bitcoin Cash BIP-44 funds can always be swept. Stripped from plaintext cache & zeroized.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legacy_bch_mnemonics: Vec<ZeroizeString>,
+
+    /// Optional user-imported standalone 12- or 24-word BIP-39 Spark mnemonic ("Import Your Own Key").
+    /// Encrypted at the blob level via NIP-44 to self; stripped from plaintext cache & zeroized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_spark_mnemonic: Option<ZeroizeString>,
+
+    /// Superseded BIP-39 Funding Key phrases archived before 12w -> 24w upgrades so
+    /// Spark balances can always be swept. Stripped from plaintext cache & zeroized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_spark_mnemonics: Vec<ZeroizeString>,
 
     /// Funds schema version (`1` = legacy, `2` = unified BIP-39 + seed-scoped DB).
     #[serde(default = "default_funds_schema_version")]
@@ -254,6 +288,17 @@ pub struct UserPrefsBlob {
     /// Preserved across builds without `bch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bch_prefs: Option<BchPrefsField>,
+
+    /// Spark Lightning wallet preferences (key source, custom LNURL domain, privacy mode, synced lud16).
+    /// Preserved across builds without `spark`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_prefs: Option<SparkPrefsField>,
+
+    /// Encrypted shopper checkout presets (saved addresses, contact info, preferred country).
+    /// Encrypted at the blob level via NIP-44 to self; ALWAYS stripped from plaintext local
+    /// cache and redacted in `Debug`. Preserved across builds without `marketplace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shopper_presets: Option<ShopperPresetsField>,
 }
 
 fn default_version() -> u32 {
@@ -280,6 +325,7 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("p2p_terms_accepted", &self.p2p_terms_accepted)
             .field("scruple_terms_accepted", &self.scruple_terms_accepted)
             .field("bch_terms_accepted", &self.bch_terms_accepted)
+            .field("spark_terms_accepted", &self.spark_terms_accepted)
             .field(
                 "funds_mnemonic",
                 &self.funds_mnemonic.as_ref().map(|_| "<redacted>"),
@@ -290,6 +336,14 @@ impl std::fmt::Debug for UserPrefsBlob {
             )
             .field("legacy_cashu_seeds_len", &self.legacy_cashu_seeds.len())
             .field("legacy_bch_mnemonics_len", &self.legacy_bch_mnemonics.len())
+            .field(
+                "standalone_spark_mnemonic",
+                &self.standalone_spark_mnemonic.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "legacy_spark_mnemonics_len",
+                &self.legacy_spark_mnemonics.len(),
+            )
             .field("funds_schema_version", &self.funds_schema_version)
             .field(
                 "mostro_mnemonic",
@@ -304,6 +358,11 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("dm_prefs_present", &self.dm_prefs.is_some())
             .field("scruple_prefs_present", &self.scruple_prefs.is_some())
             .field("bch_prefs_present", &self.bch_prefs.is_some())
+            .field("spark_prefs_present", &self.spark_prefs.is_some())
+            .field(
+                "shopper_presets",
+                &self.shopper_presets.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -324,10 +383,13 @@ impl Default for UserPrefsBlob {
             p2p_terms_accepted: None,
             scruple_terms_accepted: None,
             bch_terms_accepted: None,
+            spark_terms_accepted: None,
             funds_mnemonic: None,
             legacy_cashu_p2pk_privkeys: Vec::new(),
             legacy_cashu_seeds: Vec::new(),
             legacy_bch_mnemonics: Vec::new(),
+            standalone_spark_mnemonic: None,
+            legacy_spark_mnemonics: Vec::new(),
             funds_schema_version: default_funds_schema_version(),
             mostro_mnemonic: None,
             weather: None,
@@ -339,6 +401,8 @@ impl Default for UserPrefsBlob {
             dm_prefs: None,
             scruple_prefs: None,
             bch_prefs: None,
+            spark_prefs: None,
+            shopper_presets: None,
         }
     }
 }
@@ -352,6 +416,8 @@ impl UserPrefsBlob {
         legacy_cashu_p2pk_privkeys: Vec<ZeroizeString>,
         legacy_cashu_seeds: Vec<ZeroizeString>,
         legacy_bch_mnemonics: Vec<ZeroizeString>,
+        standalone_spark_mnemonic: Option<ZeroizeString>,
+        legacy_spark_mnemonics: Vec<ZeroizeString>,
     ) -> Self {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
@@ -413,10 +479,13 @@ impl UserPrefsBlob {
             p2p_terms_accepted: snapshot_p2p_terms(),
             scruple_terms_accepted: snapshot_scruple_terms(),
             bch_terms_accepted: snapshot_bch_terms(),
+            spark_terms_accepted: snapshot_spark_terms(),
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
             legacy_bch_mnemonics,
+            standalone_spark_mnemonic,
+            legacy_spark_mnemonics,
             funds_schema_version,
             mostro_mnemonic,
             weather: snapshot_weather_prefs(),
@@ -428,6 +497,8 @@ impl UserPrefsBlob {
             dm_prefs: crate::stores::dms::snapshot_dm_prefs(),
             scruple_prefs: snapshot_scruple_prefs(),
             bch_prefs: snapshot_bch_prefs(),
+            spark_prefs: snapshot_spark_prefs(),
+            shopper_presets: snapshot_shopper_presets(),
         }
     }
 }
@@ -442,6 +513,10 @@ impl PrefsBlob for UserPrefsBlob {
             crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys(),
             crate::stores::onboarding::load_legacy_cashu_seeds_hex(),
             crate::stores::onboarding::load_legacy_bch_mnemonics(),
+            crate::stores::onboarding::try_load_standalone_spark_mnemonic()
+                .ok()
+                .flatten(),
+            crate::stores::onboarding::load_legacy_spark_mnemonics(),
         )
     }
 
@@ -460,11 +535,17 @@ impl PrefsBlob for UserPrefsBlob {
             crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?;
         let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?;
         let legacy_bch_mnemonics = crate::stores::onboarding::try_load_legacy_bch_mnemonics()?;
+        let standalone_spark_mnemonic =
+            crate::stores::onboarding::try_load_standalone_spark_mnemonic()?;
+        let legacy_spark_mnemonics =
+            crate::stores::onboarding::try_load_legacy_spark_mnemonics()?;
         Ok(Self::snapshot_with_secrets(
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
             legacy_cashu_seeds,
             legacy_bch_mnemonics,
+            standalone_spark_mnemonic,
+            legacy_spark_mnemonics,
         ))
     }
 
@@ -595,6 +676,19 @@ impl PrefsBlob for UserPrefsBlob {
                     .bch_terms_accepted = Some(version);
             }
         }
+        if let Some(version) = self.spark_terms_accepted {
+            #[cfg(feature = "spark")]
+            {
+                crate::stores::spark::apply_spark_terms(version);
+            }
+            #[cfg(not(feature = "spark"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spark_terms_accepted = Some(version);
+            }
+        }
 
         // Unified BIP-39 Funds Key & archived legacy Cashu keys — restore from
         // authoritative encrypted relay/live blob only (never from plaintext cache).
@@ -632,6 +726,20 @@ impl PrefsBlob for UserPrefsBlob {
             }
             for legacy_bch in &self.legacy_bch_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_bch_mnemonic(legacy_bch);
+            }
+            if let Some(ref remote_spark) = self.standalone_spark_mnemonic {
+                let local_spark = crate::stores::onboarding::try_load_standalone_spark_mnemonic()
+                    .ok()
+                    .flatten();
+                if local_spark.as_deref() != Some(remote_spark.as_ref())
+                    && let Err(e) =
+                        crate::stores::onboarding::store_standalone_spark_mnemonic(remote_spark)
+                {
+                    log::warn!("apply (main): failed to restore standalone Spark mnemonic: {e}");
+                }
+            }
+            for legacy_spark in &self.legacy_spark_mnemonics {
+                let _ = crate::stores::onboarding::archive_legacy_spark_mnemonic(legacy_spark);
             }
             let current_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
             if self.funds_schema_version > current_schema {
@@ -780,6 +888,39 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
+        // Spark Lightning wallet preferences (preserved across builds without `spark`).
+        if let Some(ref remote_spark) = self.spark_prefs {
+            #[cfg(feature = "spark")]
+            {
+                crate::stores::spark::apply_spark_prefs(remote_spark.clone());
+            }
+            #[cfg(not(feature = "spark"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spark_prefs = Some(remote_spark.clone());
+            }
+        }
+
+        // Encrypted shopper presets — restore ONLY from authoritative encrypted relay/live blobs,
+        // never from plaintext localStorage cache.
+        if !matches!(source, BlobSource::Cache)
+            && let Some(ref remote_presets) = self.shopper_presets
+        {
+            #[cfg(feature = "marketplace")]
+            {
+                crate::stores::shop_store::apply_synced_shopper_presets(remote_presets.clone());
+            }
+            #[cfg(not(feature = "marketplace"))]
+            {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shopper_presets = Some(remote_presets.clone());
+            }
+        }
+
         log::debug!(
             "apply (main): applied from {:?} (settings.theme={}, {} reactions, checked_at={})",
             source,
@@ -808,7 +949,10 @@ impl PrefsBlob for UserPrefsBlob {
         copy.legacy_cashu_p2pk_privkeys.clear();
         copy.legacy_cashu_seeds.clear();
         copy.legacy_bch_mnemonics.clear();
+        copy.standalone_spark_mnemonic = None;
+        copy.legacy_spark_mnemonics.clear();
         copy.ai_credentials = AiCredentialsField::default();
+        copy.shopper_presets = None;
         copy
     }
 
@@ -1040,6 +1184,60 @@ fn snapshot_bch_prefs() -> Option<BchPrefsField> {
     }
 }
 
+fn snapshot_spark_terms() -> Option<u32> {
+    #[cfg(feature = "spark")]
+    {
+        if crate::stores::spark::check_terms_accepted() {
+            return Some(1);
+        }
+        None
+    }
+    #[cfg(not(feature = "spark"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spark_terms_accepted
+    }
+}
+
+fn snapshot_spark_prefs() -> Option<SparkPrefsField> {
+    #[cfg(feature = "spark")]
+    {
+        use crate::stores::spark::SparkWalletStoreStoreExt;
+        Some(
+            crate::stores::spark::SPARK_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .clone(),
+        )
+    }
+    #[cfg(not(feature = "spark"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spark_prefs
+            .clone()
+    }
+}
+
+fn snapshot_shopper_presets() -> Option<ShopperPresetsField> {
+    #[cfg(feature = "marketplace")]
+    {
+        crate::stores::shop_store::snapshot_shopper_presets_for_sync()
+    }
+    #[cfg(not(feature = "marketplace"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shopper_presets
+            .clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,6 +1271,13 @@ mod tests {
             legacy_cashu_p2pk_privkeys: vec![ZeroizeString("aa".repeat(32))],
             legacy_cashu_seeds: vec![ZeroizeString("bb".repeat(64))],
             legacy_bch_mnemonics: vec![ZeroizeString::from("secret legacy bch phrase")],
+            standalone_spark_mnemonic: Some(ZeroizeString::from("secret standalone spark words")),
+            legacy_spark_mnemonics: vec![ZeroizeString::from("secret legacy spark phrase")],
+            #[cfg(feature = "marketplace")]
+            shopper_presets: Some(crate::stores::shop_store::ShopperPresetsData {
+                default_email: Some("secret-shopper@example.com".to_string()),
+                ..Default::default()
+            }),
             app_terms_accepted: Some(1),
             funds_schema_version: 2,
             ..Default::default()
@@ -1083,11 +1288,17 @@ mod tests {
         assert!(sanitized.legacy_cashu_p2pk_privkeys.is_empty());
         assert!(sanitized.legacy_cashu_seeds.is_empty());
         assert!(sanitized.legacy_bch_mnemonics.is_empty());
+        assert!(sanitized.standalone_spark_mnemonic.is_none());
+        assert!(sanitized.legacy_spark_mnemonics.is_empty());
+        assert!(sanitized.shopper_presets.is_none());
         assert_eq!(sanitized.app_terms_accepted, Some(1));
         assert_eq!(sanitized.funds_schema_version, 2);
         let debug_str = format!("{blob:?}");
         assert!(!debug_str.contains("secret funds words"));
         assert!(!debug_str.contains("secret mostro words"));
         assert!(!debug_str.contains("secret legacy bch phrase"));
+        assert!(!debug_str.contains("secret standalone spark words"));
+        assert!(!debug_str.contains("secret legacy spark phrase"));
+        assert!(!debug_str.contains("secret-shopper@example.com"));
     }
 }

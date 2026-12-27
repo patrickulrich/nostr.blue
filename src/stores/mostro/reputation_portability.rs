@@ -49,8 +49,20 @@ impl SavedAttestation {
 
 pub static SAVED_ATTESTATIONS: GlobalSignal<Vec<SavedAttestation>> = Signal::global(Vec::new);
 
+fn scoped_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .or_else(|| {
+            auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        })
+        .map(|pk| format!("{CACHE_KEY_PREFIX}{pk}"))
+}
+
 fn scoped_cache_key() -> Option<String> {
-    auth_store::get_pubkey().map(|pk| format!("{CACHE_KEY_PREFIX}{pk}"))
+    scoped_cache_key_for(None)
 }
 
 fn read_cache() -> Vec<SavedAttestation> {
@@ -88,8 +100,8 @@ pub fn clear_memory() {
     }
 }
 
-pub fn reset() {
-    if let Some(key) = scoped_cache_key() {
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    if let Some(key) = scoped_cache_key_for(account_pubkey) {
         let _ = storage::delete(&key);
     }
     clear_memory();
@@ -167,6 +179,7 @@ pub async fn export_reputation_from_active_daemon(
     destination_input: &str,
     rebind_json: Option<String>,
 ) -> Result<SavedAttestation, String> {
+    let session = auth_store::session_generation();
     let mostro_keys = super::keys::try_get().ok_or("Mostro keys not initialized")?;
     if mostro_keys.privacy_mode {
         return Err(
@@ -189,13 +202,33 @@ pub async fn export_reputation_from_active_daemon(
             .map_err(|_| "Invalid destination pubkey (expected npub or 64-char hex)".to_string())?
     };
 
+    let expected_issuer_pk = node
+        .reputation_issuer
+        .as_deref()
+        .and_then(|s| PublicKey::parse(s.trim()).ok());
     let rebind_clean = rebind_json
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(ref raw) = rebind_clean {
         let now = Timestamp::from_secs(crate::platform::timestamp::now_secs());
-        ReputationRebind::parse_json(raw, now)
+        let rebind = ReputationRebind::parse_json(raw, now)
             .map_err(|e| format!("Invalid rebind authorization JSON: {e:?}"))?;
+        if let Some(expected_issuer) = expected_issuer_pk
+            && rebind.issuer != expected_issuer
+        {
+            return Err(format!(
+                "Rebind authorization issuer ({}) does not match this daemon's reputation issuer ({}).",
+                rebind.issuer.to_hex(),
+                expected_issuer.to_hex()
+            ));
+        }
+        if rebind.new_identity != destination_pk {
+            return Err(format!(
+                "Rebind authorization destination ({}) does not match requested destination ({}).",
+                rebind.new_identity.to_hex(),
+                destination_pk.to_hex()
+            ));
+        }
     }
 
     let client = nostr_client::get_client().ok_or("Nostr client not ready")?;
@@ -208,6 +241,21 @@ pub async fn export_reputation_from_active_daemon(
         return Err("No daemon relays configured".to_string());
     }
     super::client::ensure_node_relays_connected().await;
+    if !auth_store::session_current(session) {
+        return Err("Session changed while preparing reputation export.".to_string());
+    }
+
+    let message = super::flow::export_reputation(destination_pk.to_hex(), rebind_clean);
+    let sent_req_id = message.get_inner_message_kind().request_id;
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::ExportReputation,
+    )
+    .await;
+    if !auth_store::session_current(session) {
+        return Err("Session changed while preparing reputation export.".to_string());
+    }
 
     // Fresh ephemeral outer key so `event.identity != event.sender` (required by export.rs:77).
     let ephemeral_keys = Keys::generate();
@@ -229,13 +277,6 @@ pub async fn export_reputation_from_active_daemon(
     )
     .await?;
 
-    let message = super::flow::export_reputation(destination_pk.to_hex(), rebind_clean);
-    let pow = super::client::resolve_effective_pow_for_action(
-        &node,
-        daemon_pk,
-        &MostroAction::ExportReputation,
-    )
-    .await;
     if let Err(e) = super::client::send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
@@ -250,11 +291,6 @@ pub async fn export_reputation_from_active_daemon(
         return Err(e);
     }
 
-    let session = auth_store::session_generation();
-    let expected_issuer_pk = node
-        .reputation_issuer
-        .as_deref()
-        .and_then(|s| PublicKey::parse(s.trim()).ok());
     let watch_keys = ephemeral_keys.clone();
     let (reply, _) = reply_watch
         .wait(Duration::from_secs(20), move |event: nostr::event::Event| {
@@ -266,10 +302,18 @@ pub async fn export_reputation_from_active_daemon(
                 if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                     return None;
                 }
-                super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
-                    .await
-                    .ok()
-                    .flatten()
+                let unwrapped =
+                    super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
+                        .await
+                        .ok()??;
+                let inner = unwrapped.message.get_inner_message_kind();
+                if sent_req_id.is_some()
+                    && inner.request_id.is_some()
+                    && inner.request_id != sent_req_id
+                {
+                    return None;
+                }
+                Some(unwrapped)
             }
         })
         .await;
@@ -334,6 +378,7 @@ pub async fn export_reputation_from_active_daemon(
 
 /// Submit a verified kind-38388 portable reputation attestation to the active daemon.
 pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Result<(), String> {
+    let session = auth_store::session_generation();
     let mostro_keys = super::keys::try_get().ok_or("Mostro keys not initialized")?;
     if mostro_keys.privacy_mode {
         return Err(
@@ -389,6 +434,21 @@ pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Resul
         return Err("No daemon relays configured".to_string());
     }
     super::client::ensure_node_relays_connected().await;
+    if !auth_store::session_current(session) {
+        return Err("Session changed while preparing reputation import.".to_string());
+    }
+
+    let message = super::flow::import_reputation(attestation_json.trim().to_string());
+    let sent_req_id = message.get_inner_message_kind().request_id;
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::ImportReputation,
+    )
+    .await;
+    if !auth_store::session_current(session) {
+        return Err("Session changed while preparing reputation import.".to_string());
+    }
 
     let ephemeral_keys = Keys::generate();
     let ephemeral_pk = ephemeral_keys.public_key();
@@ -409,13 +469,6 @@ pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Resul
     )
     .await?;
 
-    let message = super::flow::import_reputation(attestation_json.trim().to_string());
-    let pow = super::client::resolve_effective_pow_for_action(
-        &node,
-        daemon_pk,
-        &MostroAction::ImportReputation,
-    )
-    .await;
     if let Err(e) = super::client::send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
@@ -430,7 +483,6 @@ pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Resul
         return Err(e);
     }
 
-    let session = auth_store::session_generation();
     let watch_keys = ephemeral_keys.clone();
     let (reply, _) = reply_watch
         .wait(Duration::from_secs(20), move |event: nostr::event::Event| {
@@ -442,10 +494,18 @@ pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Resul
                 if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                     return None;
                 }
-                super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
-                    .await
-                    .ok()
-                    .flatten()
+                let unwrapped =
+                    super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
+                        .await
+                        .ok()??;
+                let inner = unwrapped.message.get_inner_message_kind();
+                if sent_req_id.is_some()
+                    && inner.request_id.is_some()
+                    && inner.request_id != sent_req_id
+                {
+                    return None;
+                }
+                Some(unwrapped)
             }
         })
         .await;

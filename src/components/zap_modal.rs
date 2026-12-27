@@ -243,7 +243,18 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     #[cfg(feature = "scruple")]
     let mut scruple_sending = use_signal(|| false);
     #[cfg(feature = "scruple")]
+    let mut scruple_joining_mint = use_signal(|| false);
+    // `None` = auto (prefer eCash if configured, else L1); `Some(true)` = eCash Tip; `Some(false)` = L1 On-Chain.
+    #[cfg(feature = "scruple")]
+    let mut scruple_rail_choice = use_signal(|| None::<bool>);
+    #[cfg(feature = "scruple")]
     let mut scruple_error = use_signal(|| None::<String>);
+    #[cfg(feature = "scruple")]
+    use_effect(move || {
+        if *scruple_mode.read() {
+            scruple::prover::warmup();
+        }
+    });
     let mut bch_mode = use_signal(|| {
         !props.lightning_only && props.initial_asset == Some(PaymentAsset::BchSats)
     });
@@ -322,12 +333,19 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             }
             let pk = recipient_pubkey.clone();
             scruple_tip_config.set(scruple::peek_tip_config(&pk));
+            scruple_rail_choice.set(None);
             spawn(async move {
-                let res = scruple::fetch_tip_config(&pk, false).await;
+                // On-demand `kind:0 + kind:10022` refresh (`P1-7`) so stale caches upgrade
+                // automatically when opening ZapModal.
+                let (cfg_res, _) = futures::future::join(
+                    scruple::fetch_tip_config(&pk, true),
+                    crate::stores::profiles::fetch_profile_from_relays(&pk),
+                )
+                .await;
                 if scruple_config_guard.current() != ver {
                     return;
                 }
-                if let Ok(cfg) = res {
+                if let Ok(cfg) = cfg_res {
                     scruple_tip_config.set(cfg);
                 }
             });
@@ -557,32 +575,30 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     loading.set(false);
                     return;
                 }
-                let nwc_available = nwc_store::is_connected();
+                let has_instant = crate::services::payments::rails::lightning_dispatch::has_any_ready_instant_rail(true);
                 // Do not auto-pay a partial subset when one or more split
                 // recipients failed invoice generation — let the user inspect
                 // the error and confirm paying the surviving invoices manually.
-                if (nwc_available || webln_available) && failures.is_empty() {
+                if has_instant && failures.is_empty() {
+                    use crate::services::payments::rails::lightning_dispatch::{
+                        pay_bolt11_by_priority, InstantLightningOutcome,
+                    };
                     let mut paid = 0usize;
                     let mut unpaid_manual = Vec::new();
                     for (label, share_sats, pr) in ready {
-                        if nwc_available {
-                            match nwc_store::pay_invoice_verified(pr.clone()).await {
-                                nwc_store::NwcPayOutcome::Paid { .. } => {
-                                    paid += 1;
-                                }
-                                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
-                                    // Do NOT fall back to manual QR on ambiguous NWC status
-                                    // to avoid double-paying this split recipient.
-                                    failures.push(format!("{label}: {msg}"));
-                                }
-                                nwc_store::NwcPayOutcome::Failed(_) => {
-                                    unpaid_manual.push((label, share_sats, pr));
-                                }
+                        match pay_bolt11_by_priority(&pr, share_sats, true).await {
+                            InstantLightningOutcome::Paid { .. } => {
+                                paid += 1;
                             }
-                        } else if lightning::pay_webln(&pr).await.is_ok() {
-                            paid += 1;
-                        } else {
-                            unpaid_manual.push((label, share_sats, pr));
+                            InstantLightningOutcome::Ambiguous { reason, .. } => {
+                                // Do NOT fall back to manual QR on ambiguous status
+                                // to avoid double-paying this split recipient.
+                                failures.push(format!("{label}: {reason}"));
+                            }
+                            InstantLightningOutcome::NoReadyRail
+                            | InstantLightningOutcome::AllFailed(_) => {
+                                unpaid_manual.push((label, share_sats, pr));
+                            }
                         }
                     }
                     if unpaid_manual.is_empty() && failures.is_empty() {
@@ -725,173 +741,68 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             }
             let chosen_override = selected_wallet_override.read().clone();
             let settings_snap = settings_store::SETTINGS.read().clone();
-            #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
-            let ordered_rails = settings_snap
-                .payments
-                .effective_ordered_rails(&settings_snap);
-            let payment_preference = settings_snap.payment_method_preference.clone();
+            let ordered_btc_rails = settings_snap.payments.effective_ordered_rails_for_asset(
+                nostrblue_protocol::wallet_keys::PaymentAssetKind::BtcSats,
+                &settings_snap,
+            );
             let nwc_available = nwc_store::is_connected();
 
-            // Explicit per-zap wallet selection from inline multi-rail pills.
-            if let Some(ref forced_rail) = chosen_override {
-                use nostrblue_protocol::wallet_keys::rail_ids;
-                match forced_rail.as_str() {
-                    rail_ids::EXTERNAL_QR => {
-                        invoice.set(Some(inv_clone.clone()));
-                        loading.set(false);
-                        return;
-                    }
-                    rail_ids::NWC if nwc_available => {
-                        match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
-                            Ok(true) => {
-                                notify_success();
-                                return;
-                            }
-                            Ok(false) => {
-                                invoice.set(Some(inv));
-                                loading.set(false);
-                                return;
-                            }
-                            Err(e) => {
-                                error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                                loading.set(false);
-                                return;
-                            }
-                        }
-                    }
-                    rail_ids::WEBLN if webln_available => {
-                        match lightning::pay_webln(&inv_clone).await {
-                            Ok(()) => {
-                                loading.set(false);
-                                zap_sent(&toast_api, "WebLN");
-                                notify_success();
-                                return;
-                            }
-                            Err(e) => {
-                                error_msg.set(Some(format!("WebLN payment failed: {e}")));
-                                invoice.set(Some(inv));
-                                loading.set(false);
-                                return;
-                            }
-                        }
-                    }
-                    #[cfg(feature = "cashu")]
-                    rail_ids::CASHU_LIGHTNING => {
-                        let target = crate::services::payments::coordinator::PaymentTarget {
-                            amount_sats: amount,
-                            bolt11: Some(inv_clone.clone()),
-                            ..Default::default()
-                        };
-                        match crate::services::payments::coordinator::pay_via_rail(
-                            rail_ids::CASHU_LIGHTNING,
-                            &target,
-                            None,
-                        )
-                        .await
-                        {
-                            crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } => {
-                                loading.set(false);
-                                zap_sent(&toast_api, "Cashu Lightning");
-                                notify_success();
-                                return;
-                            }
-                            crate::services::payments::coordinator::CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                                error_msg.set(Some(reason));
-                                loading.set(false);
-                                return;
-                            }
-                            crate::services::payments::coordinator::CoordinatorPayOutcome::Failed { reason, .. } => {
-                                error_msg.set(Some(reason));
-                                invoice.set(Some(inv));
-                                loading.set(false);
-                                return;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            // If Cashu Lightning melt is top priority in user's multi-rail settings (and no direct nutzap ran)
-            #[cfg(feature = "cashu")]
-            if chosen_override.is_none()
-                && ordered_rails.first().map(String::as_str)
-                    == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING)
-                && crate::services::payments::coordinator::pick_cashu_mint(amount, &[])
-                    .is_some_and(|(_, bal)| bal >= amount)
-            {
-                let target = crate::services::payments::coordinator::PaymentTarget {
-                    amount_sats: amount,
-                    bolt11: Some(inv_clone.clone()),
-                    ..Default::default()
-                };
-                if let crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } =
-                    crate::services::payments::coordinator::pay_via_rail(
-                        nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING,
-                        &target,
-                        None,
-                    )
-                    .await
-                {
-                    loading.set(false);
-                    zap_sent(&toast_api, "Cashu Lightning");
-                    notify_success();
-                    return;
-                }
-            }
-
-            let effective_pref = if chosen_override.as_deref()
-                == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_DIRECT)
-            {
-                "cashu_first"
+            // Helper closure-style list of rails to attempt in priority order:
+            // explicit per-zap override executes ONLY that rail; Auto traverses
+            // the user's ranked Bitcoin rails in exact `spend_priority` order.
+            let candidate_rails: Vec<String> = if let Some(ref forced_rail) = chosen_override {
+                vec![forced_rail.clone()]
             } else {
-                payment_preference.as_str()
+                ordered_btc_rails
             };
-            match effective_pref {
-                #[cfg(feature = "cashu")]
-                "cashu_first" if !lightning_only => {
-                    // DIP-03 private/anonymous zaps can't ride nutzaps (kind 7374
-                    // exposes the sender) — go straight to Lightning.
-                    let is_public = visibility == ZapVisibility::Public;
-                    if is_public {
-                        use futures::future::{select, Either};
-                        let timeout = async {
-                            crate::platform::timer::sleep_ms(5000).await;
-                        };
-                        let check_done = async {
-                            while *checking_nutzap.peek() {
-                                crate::platform::timer::sleep_ms(100).await;
-                            }
-                        };
-                        match select(Box::pin(timeout), Box::pin(check_done)).await {
-                            Either::Left(_) => {
-                                log::warn!(
-                                    "Nutzap eligibility check timed out, proceeding with Lightning"
-                                );
-                            }
-                            Either::Right(_) => {}
+            let is_forced = chosen_override.is_some();
+
+            {
+                #[cfg(feature = "spark")]
+                use crate::services::payments::coordinator::{
+                    self, CoordinatorPayOutcome, PaymentTarget,
+                };
+                use nostrblue_protocol::wallet_keys::rail_ids;
+
+                for rail_id in candidate_rails {
+                    match rail_id.as_str() {
+                        rail_ids::EXTERNAL_QR => {
+                            invoice.set(Some(inv_clone.clone()));
+                            loading.set(false);
+                            return;
                         }
-                        let selected_nutzap_mint = nutzap_mint.read().clone();
-                        if let Some(mint) = selected_nutzap_mint.as_ref() {
-                            if mint.unit != "sat" {
-                                log::info!(
-                                    "Mint {} uses unit '{}', not sats - skipping nutzap",
-                                    mint.url,
-                                    mint.unit
+                        #[cfg(feature = "cashu")]
+                        rail_ids::CASHU_DIRECT
+                            if !lightning_only && visibility == ZapVisibility::Public =>
+                        {
+                            use futures::future::{select, Either};
+                            let timeout = async {
+                                crate::platform::timer::sleep_ms(5000).await;
+                            };
+                            let check_done = async {
+                                while *checking_nutzap.peek() {
+                                    crate::platform::timer::sleep_ms(100).await;
+                                }
+                            };
+                            if matches!(
+                                select(Box::pin(timeout), Box::pin(check_done)).await,
+                                Either::Left(_)
+                            ) {
+                                log::warn!(
+                                    "Nutzap eligibility check timed out, trying next Lightning rail"
                                 );
-                            } else {
+                            }
+                            let selected_nutzap_mint = nutzap_mint.read().clone();
+                            if let Some(mint) = selected_nutzap_mint.as_ref()
+                                && mint.unit == "sat"
+                            {
                                 let normalized_mint_url = cashu::normalize_mint_url(&mint.url);
                                 let balance = cashu::get_mint_unit_spendable_balance(
                                     &normalized_mint_url,
                                     &mint.unit,
                                 );
                                 if balance >= amount {
-                                    log::info!(
-                                        "Attempting payment with Cashu nutzap via {}",
-                                        mint.url
-                                    );
-                                    let nutzap_event_id =
-                                        event_id.as_ref().map(|e| e.to_hex());
+                                    let nutzap_event_id = event_id.as_ref().map(|e| e.to_hex());
                                     let nutzap_comment_opt = if message.is_empty() {
                                         None
                                     } else {
@@ -907,11 +818,6 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                     .await
                                     {
                                         Ok(result) => {
-                                            log::info!(
-                                                "Nutzap successful: {} sats (fee: {} sats)",
-                                                result.amount,
-                                                result.fee
-                                            );
                                             loading.set(false);
                                             toast_api.success(
                                                 "Nutzap sent!".to_string(),
@@ -927,104 +833,171 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                             return;
                                         }
                                         Err(e) => {
-                                            log::warn!(
-                                                "Nutzap failed, falling back to Lightning: {}",
-                                                e
-                                            );
+                                            log::warn!("Nutzap failed, trying next rail: {e}");
+                                            if is_forced {
+                                                error_msg.set(Some(format!("Nutzap failed: {e}")));
+                                                invoice.set(Some(inv));
+                                                loading.set(false);
+                                                return;
+                                            }
                                         }
                                     }
-                                } else {
-                                    log::info!(
-                                        "Insufficient Cashu balance ({} < {}), using Lightning",
-                                        balance,
-                                        amount
-                                    );
                                 }
                             }
-                        } else {
-                            log::info!("Recipient doesn't support nutzaps, using Lightning");
                         }
-                    } else {
-                        log::info!("Non-public zap; skipping nutzap in favor of Lightning");
-                    }
-                    if nwc_available {
-                        match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
-                        Ok(true) => {
-                            notify_success();
-                            return;
+                        #[cfg(feature = "spark")]
+                        rail_ids::SPARK => {
+                            use crate::stores::spark::{
+                                self, SparkWalletStoreStoreExt, SPARK_WALLET,
+                            };
+                            let bal = *SPARK_WALLET.resolve().balance_sats().peek();
+                            let spark_can_try = spark::has_effective_api_key()
+                                && spark::has_active_spark_key()
+                                && spark::check_terms_accepted()
+                                && (!spark::is_wallet_ready() || bal >= amount);
+                            if !spark_can_try && !is_forced {
+                                continue;
+                            }
+                            if let Err(e) =
+                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                            {
+                                error_msg.set(Some(format!("Refusing to pay: {e}")));
+                                loading.set(false);
+                                return;
+                            }
+                            let target = PaymentTarget {
+                                amount_sats: amount,
+                                bolt11: Some(inv_clone.clone()),
+                                ..Default::default()
+                            };
+                            match coordinator::pay_via_rail(rail_ids::SPARK, &target, None).await {
+                                CoordinatorPayOutcome::Paid { .. } => {
+                                    loading.set(false);
+                                    zap_sent(&toast_api, "Spark Lightning");
+                                    notify_success();
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                    // NEVER fall through on ambiguous Lightning settlement!
+                                    error_msg.set(Some(reason));
+                                    loading.set(false);
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Failed { reason, .. } => {
+                                    log::warn!("Spark zap failed (safe to fall back): {reason}");
+                                    if is_forced {
+                                        error_msg.set(Some(reason));
+                                        invoice.set(Some(inv));
+                                        loading.set(false);
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                        Ok(false) => {}
-                        Err(e) => {
-                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                            loading.set(false);
-                            return;
+                        #[cfg(feature = "cashu")]
+                        rail_ids::CASHU_LIGHTNING => {
+                            let cashu_can_try =
+                                coordinator::pick_cashu_mint(amount, &[])
+                                    .is_some_and(|(_, bal)| bal >= amount);
+                            if !cashu_can_try && !is_forced {
+                                continue;
+                            }
+                            if let Err(e) =
+                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                            {
+                                error_msg.set(Some(format!("Refusing to pay: {e}")));
+                                loading.set(false);
+                                return;
+                            }
+                            let target = PaymentTarget {
+                                amount_sats: amount,
+                                bolt11: Some(inv_clone.clone()),
+                                ..Default::default()
+                            };
+                            match coordinator::pay_via_rail(
+                                rail_ids::CASHU_LIGHTNING,
+                                &target,
+                                None,
+                            )
+                            .await
+                            {
+                                CoordinatorPayOutcome::Paid { .. } => {
+                                    loading.set(false);
+                                    zap_sent(&toast_api, "Cashu Lightning");
+                                    notify_success();
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                    error_msg.set(Some(reason));
+                                    loading.set(false);
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Failed { reason, .. } => {
+                                    log::warn!("Cashu Lightning zap failed: {reason}");
+                                    if is_forced {
+                                        error_msg.set(Some(reason));
+                                        invoice.set(Some(inv));
+                                        loading.set(false);
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                    }
-                    }
-                }
-                "nwc_first" if nwc_available => {
-                    log::info!("Attempting payment with NWC");
-                    match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
-                        Ok(true) => {
-                            notify_success();
-                            return;
+                        rail_ids::NWC if nwc_available => {
+                            match zap_with_nwc(
+                                &inv_clone,
+                                amount_msats,
+                                &zap_request_json,
+                                toast_api,
+                                loading,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    notify_success();
+                                    return;
+                                }
+                                Ok(false) => {
+                                    if is_forced {
+                                        invoice.set(Some(inv));
+                                        loading.set(false);
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    error_msg.set(Some(format!("Refusing to pay: {e}")));
+                                    loading.set(false);
+                                    return;
+                                }
+                            }
                         }
-                        Ok(false) => {}
-                        Err(e) => {
-                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                            loading.set(false);
-                            return;
+                        rail_ids::WEBLN if webln_available => {
+                            if let Err(e) =
+                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                            {
+                                error_msg.set(Some(format!("Refusing to pay: {e}")));
+                                loading.set(false);
+                                return;
+                            }
+                            match lightning::pay_webln(&inv_clone).await {
+                                Ok(()) => {
+                                    loading.set(false);
+                                    zap_sent(&toast_api, "WebLN");
+                                    notify_success();
+                                    return;
+                                }
+                                Err(e) => {
+                                    log::info!("WebLN payment failed: {e}");
+                                    if is_forced {
+                                        error_msg.set(Some(format!("WebLN payment failed: {e}")));
+                                        invoice.set(Some(inv));
+                                        loading.set(false);
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-                "webln_first" if webln_available => {}
-                "manual_only" => {
-                    invoice.set(Some(inv_clone.clone()));
-                    loading.set(false);
-                    return;
-                }
-                _ => {
-                    if nwc_available {
-                        match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
-                        Ok(true) => {
-                            notify_success();
-                            return;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                            loading.set(false);
-                            return;
-                        }
-                    }
-                    }
-                }
-            }
-            if webln_available {
-                match lightning::pay_webln(&inv_clone).await {
-                    Ok(()) => {
-                        loading.set(false);
-                        zap_sent(&toast_api, "WebLN");
-                        notify_success();
-                        return;
-                    }
-                    Err(e) => {
-                        log::info!("WebLN payment failed: {}", e);
-                    }
-                }
-                if payment_preference == "webln_first" && nwc_available {
-                    log::info!("WebLN failed, trying NWC as fallback");
-                    match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
-                        Ok(true) => {
-                            notify_success();
-                            return;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
-                            loading.set(false);
-                            return;
-                        }
+                        _ => {}
                     }
                 }
             }
@@ -1831,6 +1804,15 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                         kind0_scruple.as_ref().and_then(|k| k.l1_address.clone())
                                     });
                                 let min_l1_label = format_grains_exact(SCRUPLE_L1_DUST_GRAINS);
+                                let has_both_rails = cfg_snap.is_some() && l1_addr_for_send.is_some();
+                                let use_ecash_rail = match *scruple_rail_choice.read() {
+                                    Some(true) if cfg_snap.is_some() => true,
+                                    Some(false) if l1_addr_for_send.is_some() => false,
+                                    _ => cfg_snap.is_some(),
+                                };
+                                let first_recipient_mint = cfg_snap
+                                    .as_ref()
+                                    .and_then(|c| c.mints.first().cloned());
 
                                 rsx! {
                                     div { class: "space-y-4",
@@ -1849,7 +1831,37 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                 }
                                             }
                                         }
-                                        if let Some(ref cfg) = cfg_snap {
+                                        if has_both_rails {
+                                            div { class: "grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-muted border border-border text-xs",
+                                                button {
+                                                    r#type: "button",
+                                                    class: if use_ecash_rail {
+                                                        "py-1.5 px-2.5 rounded-lg bg-background text-foreground font-semibold shadow-xs cursor-pointer"
+                                                    } else {
+                                                        "py-1.5 px-2.5 rounded-lg text-muted-foreground hover:text-foreground font-medium cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        scruple_rail_choice.set(Some(true));
+                                                        scruple_error.set(None);
+                                                    },
+                                                    "Instant eCash Tip"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if !use_ecash_rail {
+                                                        "py-1.5 px-2.5 rounded-lg bg-background text-foreground font-semibold shadow-xs cursor-pointer"
+                                                    } else {
+                                                        "py-1.5 px-2.5 rounded-lg text-muted-foreground hover:text-foreground font-medium cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        scruple_rail_choice.set(Some(false));
+                                                        scruple_error.set(None);
+                                                    },
+                                                    "On-Chain L1"
+                                                }
+                                            }
+                                        }
+                                        if use_ecash_rail && let Some(ref cfg) = cfg_snap {
                                             div { class: "rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 text-xs text-teal-800 dark:text-teal-200 flex flex-wrap items-center justify-between gap-2",
                                                 span {
                                                     "✓ Recipient accepts instant private Scruple Tips (kind:9322) across {cfg.mints.len()} mint(s)."
@@ -1857,6 +1869,45 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                 if wallet_ready {
                                                     span { class: "font-mono font-semibold tabular-nums",
                                                         "Spending: {format_scruple_auto(ecash_bal)}"
+                                                    }
+                                                }
+                                            }
+                                            if wallet_ready && matched_swap_fee.is_none() {
+                                                div { class: "rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs",
+                                                    p { class: "text-amber-800 dark:text-amber-200 font-medium",
+                                                        "No shared Scruple mint joined with this recipient yet."
+                                                    }
+                                                    if let Some(ref mint) = first_recipient_mint {
+                                                        {
+                                                            let gw = mint.gateway_url.clone();
+                                                            let gw_label = gw.clone();
+                                                            rsx! {
+                                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                                    span { class: "font-mono text-[11px] text-muted-foreground break-all", "{gw_label}" }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *scruple_joining_mint.read(),
+                                                                        class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                                                                        onclick: move |_| {
+                                                                            let url = gw.clone();
+                                                                            scruple_joining_mint.set(true);
+                                                                            scruple_error.set(None);
+                                                                            spawn(async move {
+                                                                                if let Err(e) = scruple::join_federation(&url, None).await {
+                                                                                    scruple_error.set(Some(e));
+                                                                                }
+                                                                                scruple_joining_mint.set(false);
+                                                                            });
+                                                                        },
+                                                                        if *scruple_joining_mint.read() {
+                                                                            "Joining Mint…"
+                                                                        } else {
+                                                                            "Verify & Join Recipient's Mint"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1914,9 +1965,24 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                     oninput: move |e| {
                                                         let val = e.value();
                                                         scruple_custom_input.set(val.clone());
-                                                        if let Ok(g) = crate::components::scruple::parse_scruple_input_to_grains(&val, *scruple_in_xsl.peek()) {
-                                                            scruple_amount_grains.set(g);
+                                                        if val.trim().is_empty() {
+                                                            scruple_amount_grains.set(0);
                                                             scruple_error.set(None);
+                                                        } else {
+                                                            match crate::components::scruple::parse_scruple_input_to_grains(&val, *scruple_in_xsl.peek()) {
+                                                                Ok(g) if g > 0 => {
+                                                                    scruple_amount_grains.set(g);
+                                                                    scruple_error.set(None);
+                                                                }
+                                                                Ok(_) => {
+                                                                    scruple_amount_grains.set(0);
+                                                                    scruple_error.set(Some("Enter an amount greater than 0.".to_string()));
+                                                                }
+                                                                Err(err) => {
+                                                                    scruple_amount_grains.set(0);
+                                                                    scruple_error.set(Some(err));
+                                                                }
+                                                            }
                                                         }
                                                     },
                                                 }
@@ -1926,7 +1992,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                             }
                                         }
 
-                                        if cfg_snap.is_some() {
+                                        if use_ecash_rail {
                                             div { class: "space-y-2",
                                                 input {
                                                     class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
@@ -1952,18 +2018,24 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
 
                                         button {
                                             r#type: "button",
-                                            disabled: *scruple_sending.read() || !terms_accepted,
+                                            disabled: *scruple_sending.read() || !terms_accepted || *scruple_amount_grains.read() == 0,
                                             class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold disabled:opacity-50 transition cursor-pointer",
                                             onclick: move |_| {
                                                 let amt = *scruple_amount_grains.peek();
                                                 let comment = zap_message.peek().clone();
                                                 let anon = *scruple_anonymous.peek();
-                                                let has_cfg = scruple_tip_config.peek().is_some();
-                                                if has_cfg && let Some(fee) = matched_swap_fee && amt <= fee {
+                                                let send_via_ecash = use_ecash_rail;
+                                                if send_via_ecash && let Some(fee) = matched_swap_fee && amt <= fee {
                                                     scruple_error.set(Some(format!(
                                                         "Tip amount ({}) must exceed the federation swap fee ({}).",
                                                         format_grains_exact(amt),
                                                         format_grains_exact(fee)
+                                                    )));
+                                                    return;
+                                                }
+                                                if !send_via_ecash && amt < SCRUPLE_L1_DUST_GRAINS {
+                                                    scruple_error.set(Some(format!(
+                                                        "On-chain Scruple sends require at least {min_l1_label}."
                                                     )));
                                                     return;
                                                 }
@@ -1987,7 +2059,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                         scruple_sending.set(false);
                                                         return;
                                                     }
-                                                    let outcome = if has_cfg {
+                                                    let outcome = if send_via_ecash {
                                                         scruple::send_scruple_tip(scruple::SendScrupleTipRequest {
                                                             recipient_pubkey: rpk,
                                                             amount_grains: amt,
@@ -2027,8 +2099,12 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                 });
                                             },
                                             if *scruple_sending.read() {
-                                                "Proving STARK & Sending Scruple…"
-                                            } else if cfg_snap.is_some() {
+                                                if use_ecash_rail {
+                                                    "Proving STARK & Sending Scruple…"
+                                                } else {
+                                                    "Signing & Broadcasting L1…"
+                                                }
+                                            } else if use_ecash_rail {
                                                 "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} Tip"
                                             } else {
                                                 "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} On-Chain"

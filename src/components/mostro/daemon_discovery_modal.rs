@@ -2,15 +2,17 @@ use crate::components::icons::{
     AlertTriangleIcon, CheckCircleIcon, KeyIcon, RefreshIcon, SearchIcon, ShieldIcon, XIcon,
 };
 use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::mostro::daemon_health_badge::DaemonHealthBadge;
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::{Modal, UserAvatar, WotAuthorCue};
 use crate::stores::mostro::{
     self, discover_daemons, health_store, parse_node_pubkey, switch_active_daemon,
     switch_to_daemon_with_force, DiscoveredDaemon, MostroNodeConfig, MOSTRO_NODE_CONFIG,
 };
-use crate::utils::format::truncate_pubkey;
+use crate::utils::format::{format_npub_short, format_sats_with_separator};
 use dioxus::prelude::*;
-use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_mostro::health::HealthStatus;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,8 +40,19 @@ pub fn DaemonDiscoveryModal(
     let mut search_query = use_signal(String::new);
     let mut show_custom_connect = use_signal(|| false);
     let mut custom_pubkey = use_signal(String::new);
-    let mut custom_relays = use_signal(|| crate::relay::p2p_urls::MOSTRO_DEFAULT_RELAYS.join(", "));
+    let mut custom_relays =
+        use_signal(|| crate::relay::p2p_urls::MOSTRO_DEFAULT_RELAYS.join(", "));
     let stale = crate::hooks::use_stale_guard();
+
+    use_mostro_back_dismiss(
+        !*is_switching.read(),
+        EventHandler::new(move |_| {
+            if !*is_switching.read() {
+                let _ = stale.bump();
+                on_close.call(());
+            }
+        }),
+    );
 
     let mut run_discovery = move || {
         let stamp = stale.bump();
@@ -192,12 +205,13 @@ pub fn DaemonDiscoveryModal(
             let matches_filter = match filter_mode {
                 DaemonFilter::All => true,
                 DaemonFilter::Trusted => d.is_trusted,
-                DaemonFilter::Cashu => d
-                    .info
-                    .escrow_mode
-                    .as_deref()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("cashu"))
-                    || !d.info.cashu_mint_urls.is_empty(),
+                DaemonFilter::Cashu => {
+                    d.info
+                        .escrow_mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("cashu"))
+                        || !d.info.cashu_mint_urls.is_empty()
+                }
                 DaemonFilter::XslReady => {
                     d.info.fiat_currencies_accepted.is_empty()
                         || d.info
@@ -356,7 +370,7 @@ pub fn DaemonDiscoveryModal(
                     div { class: "flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 dark:text-amber-300",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
                         span {
-                            "You currently have {active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) on your current daemon. Switching pauses live monitoring for them until you switch back."
+                            "You have {active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) on your current daemon. Background monitoring continues for active trades across daemons, while the Order Book and new orders will target the newly selected daemon."
                         }
                     }
                 }
@@ -477,7 +491,10 @@ pub fn DaemonDiscoveryModal(
                         }
                     }
                 } else {
-                    div { class: "space-y-2.5",
+                    div {
+                        role: "radiogroup",
+                        aria_label: "Discovered Mostro daemons",
+                        class: "space-y-2.5",
                         for daemon in filtered_daemons.iter() {
                             {
                                 let pk = daemon.pubkey.clone();
@@ -492,10 +509,12 @@ pub fn DaemonDiscoveryModal(
                                     .or_else(|| daemon.community_label.map(|s| s.to_string()))
                                     .or_else(|| daemon.info.instance_name.clone())
                                     .or_else(|| daemon.info.lnd_node_alias.clone())
-                                    .unwrap_or_else(|| truncate_pubkey(&daemon.pubkey));
+                                    .unwrap_or_else(|| format_npub_short(&daemon.pubkey));
                                 let profile_picture = profile.and_then(|m| m.picture);
 
-                                let fee_str = daemon.info.fee
+                                let fee_str = daemon
+                                    .info
+                                    .fee
                                     .map(|f| format!("{:.2}% fee", f * 100.0))
                                     .unwrap_or_else(|| "Unknown fee".to_string());
                                 let currencies_str = if daemon.info.fiat_currencies_accepted.is_empty() {
@@ -503,19 +522,10 @@ pub fn DaemonDiscoveryModal(
                                 } else {
                                     daemon.info.fiat_currencies_accepted.join(", ")
                                 };
-                                let bond_str = if daemon.info.bond_enabled {
-                                    let mut parts = vec!["Bond".to_string()];
-                                    if let Some(pct) = daemon.info.bond_amount_pct {
-                                        parts.push(format!("{:.1}%", pct * 100.0));
-                                    }
-                                    if let Some(base) = daemon.info.bond_base_amount_sats {
-                                        parts.push(format!("(min {base} sats)"));
-                                    }
-                                    parts.join(" ")
-                                } else {
-                                    "No bond".to_string()
+                                let escrow_label = match daemon.info.escrow_mode.as_deref() {
+                                    Some(m) if m.eq_ignore_ascii_case("cashu") => "Cashu",
+                                    _ => "Lightning",
                                 };
-
                                 let is_legacy_v1 = daemon.has_info_event && daemon.info.is_legacy_v1();
                                 let xsl_ready = daemon.info.fiat_currencies_accepted.is_empty()
                                     || daemon
@@ -523,22 +533,33 @@ pub fn DaemonDiscoveryModal(
                                         .fiat_currencies_accepted
                                         .iter()
                                         .any(|c| nostrblue_mostro::scruple::is_scruple_currency(c));
+                                let non_mainnet: Vec<&str> = daemon
+                                    .info
+                                    .lnd_networks
+                                    .iter()
+                                    .filter(|n| !n.eq_ignore_ascii_case("mainnet"))
+                                    .map(|s| s.as_str())
+                                    .collect();
                                 let order_count = daemon.order_count;
                                 let order_suffix = if order_count == 1 { "" } else { "s" };
 
                                 let card_cls = if is_legacy_v1 {
-                                    "rounded-2xl border border-border bg-muted/30 p-4 opacity-60"
+                                    "w-full text-left rounded-2xl border border-border bg-muted/30 p-4 opacity-60 cursor-not-allowed"
                                 } else if is_active {
-                                    "rounded-2xl border-2 border-primary/50 bg-primary/5 p-4"
+                                    "w-full text-left rounded-2xl border-2 border-primary/50 bg-primary/5 p-4 cursor-default"
                                 } else if is_selected {
-                                    "rounded-2xl border-2 border-primary bg-primary/8 p-4 cursor-pointer transition"
+                                    "w-full text-left rounded-2xl border-2 border-primary bg-primary/8 p-4 cursor-pointer transition"
                                 } else {
-                                    "rounded-2xl border border-border bg-card hover:border-primary/45 hover:bg-accent/30 p-4 cursor-pointer transition"
+                                    "w-full text-left rounded-2xl border border-border bg-card hover:border-primary/45 hover:bg-accent/30 p-4 cursor-pointer transition"
                                 };
 
                                 rsx! {
-                                    div {
+                                    button {
                                         key: "{pk}",
+                                        r#type: "button",
+                                        role: "radio",
+                                        aria_checked: if is_selected || is_active { "true" } else { "false" },
+                                        disabled: is_legacy_v1,
                                         class: "{card_cls}",
                                         onclick: {
                                             let pk = pk.clone();
@@ -567,83 +588,78 @@ pub fn DaemonDiscoveryModal(
                                                     p {
                                                         class: "text-[11px] text-muted-foreground truncate font-mono",
                                                         title: "{daemon.pubkey}",
-                                                        "{truncate_pubkey(&daemon.pubkey)}"
+                                                        "{format_npub_short(&daemon.pubkey)}"
                                                     }
                                                 }
                                             }
+                                            // Capped to 3-4 primary status badges (no badge soup).
                                             div { class: "flex items-center gap-1.5 shrink-0 flex-wrap justify-end",
-                                                if is_active {
+                                                if is_legacy_v1 {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-destructive/15 text-destructive rounded-full font-semibold",
+                                                        "v1 (Unsupported)"
+                                                    }
+                                                } else if daemon.info.maintenance_mode {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full font-semibold",
+                                                        "Maintenance"
+                                                    }
+                                                } else if is_active {
                                                     span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary rounded-full",
                                                         CheckCircleIcon { class: "w-3 h-3".to_string() }
                                                         "Active"
                                                     }
-                                                }
-                                                if daemon.is_trusted {
+                                                } else if daemon.is_trusted {
                                                     span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 rounded-full",
                                                         ShieldIcon { class: "w-3 h-3".to_string() }
                                                         "Trusted"
                                                     }
                                                 }
-                                                if xsl_ready {
-                                                    span { class: "px-2 py-0.5 text-[11px] bg-teal-500/15 text-teal-700 dark:text-teal-300 rounded-full font-medium",
-                                                        "XSL Ready"
-                                                    }
-                                                }
-                                                crate::components::mostro::daemon_health_badge::DaemonHealthBadge {
+                                                DaemonHealthBadge {
                                                     daemon_pubkey: daemon.pubkey.clone(),
+                                                    expandable: false,
                                                 }
-                                                if let Some(ver) = &daemon.info.mostro_version {
-                                                    span { class: "px-2 py-0.5 text-[11px] font-mono bg-muted text-muted-foreground rounded-full",
-                                                        "v{ver}"
-                                                    }
-                                                }
-                                                if daemon.info.maintenance_mode {
-                                                    span { class: "px-2 py-0.5 text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full font-medium",
-                                                        "Maintenance"
-                                                    }
-                                                }
-                                                if let Some(ref escrow) = daemon.info.escrow_mode {
-                                                    span { class: "px-2 py-0.5 text-[11px] bg-muted text-foreground rounded-full capitalize",
-                                                        "{escrow}"
-                                                    }
-                                                }
-                                                for net in daemon.info.lnd_networks.iter().filter(|n| !n.eq_ignore_ascii_case("mainnet")) {
-                                                    span {
-                                                        key: "{net}",
-                                                        class: "px-2 py-0.5 text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full",
-                                                        "{net}"
-                                                    }
-                                                }
-                                                if is_legacy_v1 {
-                                                    span { class: "px-2 py-0.5 text-[11px] bg-destructive/15 text-destructive rounded-full font-medium",
-                                                        "v1 (Unsupported)"
-                                                    }
-                                                } else if daemon.has_info_event && daemon.info.protocol_version >= 2 {
-                                                    span { class: "px-2 py-0.5 text-[11px] bg-purple-500/15 text-purple-700 dark:text-purple-300 rounded-full",
-                                                        "v2 · NIP-44"
-                                                    }
+                                                span { class: "px-2 py-0.5 text-[11px] bg-muted text-foreground rounded-full font-medium",
+                                                    "{escrow_label}"
                                                 }
                                             }
                                         }
-                                        div { class: "flex flex-wrap gap-x-4 gap-y-1 mt-2.5 text-xs text-muted-foreground",
-                                            span { class: "font-mono tabular-nums", "{fee_str}" }
-                                            span { class: "truncate max-w-[260px]", "{currencies_str}" }
-                                            span { "{bond_str}" }
-                                        }
-                                        if let (Some(min), Some(max)) = (daemon.info.min_order_amount, daemon.info.max_order_amount) {
-                                            div { class: "text-[11px] text-muted-foreground mt-1 font-mono tabular-nums",
-                                                "Range: {crate::utils::format::format_sats_with_separator(min)} – {crate::utils::format::format_sats_with_separator(max)} sats"
+
+                                        // Secondary structured spec line
+                                        div { class: "flex flex-wrap items-center gap-x-3 gap-y-1 mt-2.5 text-xs text-muted-foreground",
+                                            span { class: "font-mono tabular-nums text-foreground/85", "{fee_str}" }
+                                            if let (Some(min), Some(max)) = (daemon.info.min_order_amount, daemon.info.max_order_amount) {
+                                                span { class: "font-mono tabular-nums",
+                                                    "{format_sats_with_separator(min)}–{format_sats_with_separator(max)} sats"
+                                                }
+                                            }
+                                            span { class: "truncate max-w-[220px]", "{currencies_str}" }
+                                            if xsl_ready {
+                                                span { class: "text-teal-700 dark:text-teal-300 font-medium", "XSL" }
+                                            }
+                                            if !non_mainnet.is_empty() {
+                                                span { class: "text-amber-700 dark:text-amber-300 font-medium",
+                                                    {non_mainnet.join(", ")}
+                                                }
                                             }
                                         }
-                                        div { class: "flex items-center justify-between mt-2.5 pt-2 border-t border-border/50 text-xs text-muted-foreground",
-                                            span { class: "tabular-nums font-medium text-foreground/80",
+
+                                        // Footer row
+                                        div { class: "flex items-center justify-between gap-2 mt-2.5 pt-2 border-t border-border/50 text-[11px] text-muted-foreground",
+                                            span { class: "tabular-nums font-medium text-foreground/85",
                                                 "{order_count} open order{order_suffix}"
                                             }
-                                            if let Some(alias) = &daemon.info.lnd_node_alias {
-                                                span {
-                                                    class: "text-[11px] truncate max-w-[200px]",
-                                                    title: "{alias}",
-                                                    "LND: {alias}"
+                                            div { class: "flex items-center gap-2.5 min-w-0",
+                                                if daemon.info.bond_enabled {
+                                                    span { "Bonds on" }
+                                                }
+                                                if let Some(ver) = &daemon.info.mostro_version {
+                                                    span { class: "font-mono", "v{ver}" }
+                                                }
+                                                if let Some(alias) = &daemon.info.lnd_node_alias {
+                                                    span {
+                                                        class: "truncate max-w-[160px]",
+                                                        title: "{alias}",
+                                                        "{alias}"
+                                                    }
                                                 }
                                             }
                                         }

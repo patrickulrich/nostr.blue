@@ -17,8 +17,11 @@ use nostr::prelude::*;
 use nostrblue_mostro::solver_dm::{parse_solver_dm, solver_dm_filter, SolverDm};
 use std::collections::HashMap;
 
-const SOLVER_DMS_CACHE_PREFIX: &str = "mostro_solver_dms_v1_";
-const SOLVER_INFO_CACHE_PREFIX: &str = "mostro_solver_dispute_info_v1_";
+const SOLVER_DMS_CACHE_PREFIX: &str = "mostro_solver_dms_v2_";
+const SOLVER_INFO_CACHE_PREFIX: &str = "mostro_solver_dispute_info_v2_";
+const LEGACY_SOLVER_DMS_CACHE_PREFIX: &str = "mostro_solver_dms_v1_";
+const LEGACY_SOLVER_INFO_CACHE_PREFIX: &str = "mostro_solver_dispute_info_v1_";
+const SOLVER_CACHE_INDEX_PREFIX: &str = "mostro_solver_cache_index_v1_";
 const MAX_SOLVER_DMS: usize = 200;
 const MAX_SOLVER_DISPUTE_INFOS: usize = 200;
 const HISTORY_WINDOW_SECS: u64 = 7 * 24 * 3600;
@@ -42,12 +45,65 @@ impl PartialEq for CachedSolverDisputeInfo {
 pub static SOLVER_DISPUTE_INFO_MAP: GlobalEntityStore<String, CachedSolverDisputeInfo> =
     Global::new(|| EntityMap::new(MAX_SOLVER_DISPUTE_INFOS));
 
+fn normalized_account_pk(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .or_else(|| {
+            auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        })
+}
+
+fn active_daemon_scope() -> String {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return "default".to_string();
+    }
+    super::node_config::try_get()
+        .map(|c| c.pubkey.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn cache_index_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    normalized_account_pk(account_pubkey).map(|pk| format!("{SOLVER_CACHE_INDEX_PREFIX}{pk}"))
+}
+
+fn record_solver_cache_key(key: &str) {
+    let Some(idx_key) = cache_index_key_for(None) else {
+        return;
+    };
+    let mut keys: Vec<String> = storage::get::<String>(&idx_key)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.to_string());
+        if let Ok(json) = serde_json::to_string(&keys) {
+            let _ = storage::set(&idx_key, &json);
+        }
+    }
+}
+
+fn dms_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    let acct = normalized_account_pk(account_pubkey)?;
+    let daemon = active_daemon_scope();
+    Some(format!("{SOLVER_DMS_CACHE_PREFIX}{acct}_{daemon}"))
+}
+
+fn info_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    let acct = normalized_account_pk(account_pubkey)?;
+    let daemon = active_daemon_scope();
+    Some(format!("{SOLVER_INFO_CACHE_PREFIX}{acct}_{daemon}"))
+}
+
 fn dms_cache_key() -> Option<String> {
-    auth_store::get_pubkey().map(|pk| format!("{SOLVER_DMS_CACHE_PREFIX}{pk}"))
+    dms_cache_key_for(None)
 }
 
 fn info_cache_key() -> Option<String> {
-    auth_store::get_pubkey().map(|pk| format!("{SOLVER_INFO_CACHE_PREFIX}{pk}"))
+    info_cache_key_for(None)
 }
 
 fn read_dms_cache() -> Vec<SolverDm> {
@@ -67,6 +123,7 @@ fn write_dms_cache(list: &[SolverDm]) {
     };
     if let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(list) {
         let _ = storage::set(&key, &ct);
+        record_solver_cache_key(&key);
     }
 }
 
@@ -89,6 +146,7 @@ fn write_info_cache(map: &HashMap<String, SolverDisputeInfo>) {
     };
     if let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(map) {
         let _ = storage::set(&key, &ct);
+        record_solver_cache_key(&key);
     }
 }
 
@@ -115,12 +173,26 @@ pub fn clear_memory() {
     }
 }
 
-pub fn reset() {
-    if let Some(key) = dms_cache_key() {
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    if let Some(idx_key) = cache_index_key_for(account_pubkey) {
+        if let Ok(json) = storage::get::<String>(&idx_key)
+            && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+        {
+            for key in keys {
+                let _ = storage::delete(&key);
+            }
+        }
+        let _ = storage::delete(&idx_key);
+    }
+    if let Some(key) = dms_cache_key_for(account_pubkey) {
         let _ = storage::delete(&key);
     }
-    if let Some(key) = info_cache_key() {
+    if let Some(key) = info_cache_key_for(account_pubkey) {
         let _ = storage::delete(&key);
+    }
+    if let Some(acct) = normalized_account_pk(account_pubkey) {
+        let _ = storage::delete(&format!("{LEGACY_SOLVER_DMS_CACHE_PREFIX}{acct}"));
+        let _ = storage::delete(&format!("{LEGACY_SOLVER_INFO_CACHE_PREFIX}{acct}"));
     }
     clear_memory();
 }
@@ -263,14 +335,7 @@ pub async fn backfill_solver_inbox(
     daemon_pk: PublicKey,
     relays: &[String],
 ) {
-    let Some(client) = nostr_client::get_client() else {
-        return;
-    };
     let session = auth_store::session_generation();
-    super::client::ensure_node_relays_connected().await;
-    if !auth_store::session_current(session) {
-        return;
-    }
     let now_secs = crate::platform::timestamp::now_secs();
     let since = Timestamp::from_secs(now_secs.saturating_sub(HISTORY_WINDOW_SECS));
 
@@ -289,20 +354,9 @@ pub async fn backfill_solver_inbox(
         );
     }
 
-    let targets: Vec<_> = relays
-        .iter()
-        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
-        .map(|u| (u, filters.clone()))
-        .collect();
-    let target = if targets.is_empty() {
-        nostr_client::FetchTarget::Auto(filters)
-    } else {
-        nostr_client::FetchTarget::Targeted(targets)
-    };
-
-    let Ok(events) = nostr_client::fetch_with_client(
-        &client,
-        target,
+    let Ok(events) = super::client::fetch_from_daemon_relays(
+        relays,
+        filters,
         nostr_client::FetchProfile::Slow,
     )
     .await
@@ -313,7 +367,7 @@ pub async fn backfill_solver_inbox(
         return;
     }
 
-    let mut ordered: Vec<nostr::event::Event> = events.into_iter().collect();
+    let mut ordered: Vec<nostr::event::Event> = events;
     ordered.sort_by_key(|e| (e.created_at, e.id));
 
     for event in ordered {
@@ -324,11 +378,40 @@ pub async fn backfill_solver_inbox(
             if let Ok(Some(unwrapped)) =
                 super::client::unwrap_mostro_response_from(&event, admin_keys, &daemon_pk).await
             {
+                // Skip our own signed outbound requests when admin == daemon.
+                if daemon_pk == admin_keys.public_key() && unwrapped.signature.is_some() {
+                    continue;
+                }
                 let inner = unwrapped.message.get_inner_message_kind();
-                if inner.action == MostroAction::AdminTookDispute
-                    && let Some(MostroPayload::Dispute(dispute_id, Some(info))) = &inner.payload
-                {
-                    save_solver_dispute_info(dispute_id.to_string(), info.clone());
+                match inner.action {
+                    MostroAction::AdminTookDispute => {
+                        if let Some(MostroPayload::Dispute(dispute_id, Some(info))) =
+                            &inner.payload
+                        {
+                            save_solver_dispute_info(dispute_id.to_string(), info.clone());
+                        }
+                    }
+                    MostroAction::Released => {
+                        if let Some(did) = resolve_dispute_id_from_dm(inner) {
+                            super::dispute_store::mark_auto_closed_by_release(&did);
+                        }
+                    }
+                    MostroAction::CooperativeCancelAccepted => {
+                        if let Some(did) = resolve_dispute_id_from_dm(inner) {
+                            super::dispute_store::mark_auto_closed_by_cancel(&did);
+                        }
+                    }
+                    MostroAction::AdminSettled => {
+                        if let Some(did) = resolve_dispute_id_from_dm(inner) {
+                            super::dispute_store::mark_admin_settled(&did);
+                        }
+                    }
+                    MostroAction::AdminCanceled => {
+                        if let Some(did) = resolve_dispute_id_from_dm(inner) {
+                            super::dispute_store::mark_admin_canceled(&did);
+                        }
+                    }
+                    _ => {}
                 }
             }
         } else if !trusted.is_empty()
@@ -337,4 +420,25 @@ pub async fn backfill_solver_inbox(
             upsert_solver_dm(dm, false);
         }
     }
+}
+
+/// Resolve a dispute ID from either `Payload::Dispute(did, _)` or `inner.id`
+/// (matching either a stored dispute ID directly or an order UUID in `SOLVER_DISPUTE_INFO_MAP`).
+fn resolve_dispute_id_from_dm(inner: &mostro_core::message::MessageKind) -> Option<String> {
+    if let Some(MostroPayload::Dispute(did, _)) = &inner.payload {
+        return Some(did.to_string());
+    }
+    let id = inner.id?;
+    let id_str = id.to_string();
+    if super::dispute_store::find_by_id(&id_str).is_some() {
+        return Some(id_str);
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        for (did, cached) in SOLVER_DISPUTE_INFO_MAP.resolve().snapshot_entries() {
+            if cached.0.id == id {
+                return Some(did);
+            }
+        }
+    }
+    None
 }

@@ -340,6 +340,7 @@ impl PaymentPreferences {
         use nostrblue_protocol::wallet_keys::rail_ids;
         match rail_id {
             rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
+            rail_ids::SPARK => cfg!(feature = "spark"),
             rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => cfg!(feature = "scruple"),
             rail_ids::BCH_ONCHAIN => cfg!(feature = "bch"),
             rail_ids::WEBLN => cfg!(feature = "web"),
@@ -359,6 +360,8 @@ impl PaymentPreferences {
         use nostrblue_protocol::wallet_keys::{rail_ids, PaymentAssetKind};
         match asset {
             PaymentAssetKind::BtcSats => vec![
+                #[cfg(feature = "spark")]
+                rail_ids::SPARK.to_string(),
                 #[cfg(feature = "cashu")]
                 rail_ids::CASHU_DIRECT.to_string(),
                 #[cfg(feature = "cashu")]
@@ -432,6 +435,9 @@ impl PaymentPreferences {
                             ordered.push(id.to_string());
                         }
                     }
+                }
+                "spark_first" if active.iter().any(|r| r == rail_ids::SPARK) => {
+                    ordered.push(rail_ids::SPARK.to_string());
                 }
                 "webln_first" if active.iter().any(|r| r == rail_ids::WEBLN) => {
                     ordered.push(rail_ids::WEBLN.to_string());
@@ -621,6 +627,7 @@ impl PaymentPreferences {
             })
             .map(String::as_str);
         match top_btc {
+            Some(rail_ids::SPARK) => "spark_first".to_string(),
             Some(rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING) => "cashu_first".to_string(),
             Some(rail_ids::WEBLN) => "webln_first".to_string(),
             Some(rail_ids::NWC) => "nwc_first".to_string(),
@@ -2131,6 +2138,10 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     #[cfg(all(feature = "cashu", not(target_arch = "wasm32")))]
     if let Err(e) = crate::stores::cashu_cdk_bridge::reapply_proxy().await {
         log::warn!("Failed to apply updated proxy to Cashu wallet repository: {e}");
+    }
+    #[cfg(all(feature = "spark", not(target_arch = "wasm32")))]
+    if let Err(e) = crate::stores::spark::reapply_proxy().await {
+        log::warn!("Failed to apply updated proxy to Spark wallet transport: {e}");
     }
     Ok(())
 }

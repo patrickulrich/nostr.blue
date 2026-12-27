@@ -24,13 +24,12 @@ pub fn WalletBalanceCard(
     on_nutzap_settings: EventHandler<()>,
     on_nutzap_inbox: EventHandler<()>,
 ) -> Element {
-    let balances = WALLET_BALANCES.read();
+    let balances = WALLET_BALANCES.read().clone();
     let proof_count = cashu::get_total_proof_count();
     let mint_count = cashu::get_mints().len();
     let mut show_health_modal = use_signal(|| false);
     let formatted_balance = format_sats_with_separator(balances.available);
     let has_pending = balances.pending > 0;
-    let formatted_pending = format_sats_with_separator(balances.pending);
     let display_currency = SETTINGS.resolve().payments().read().display_currency.clone();
     let fiat_equivalent =
         btc_price::format_secondary_price(balances.available as f64, "SATS", &display_currency);
@@ -54,12 +53,6 @@ pub fn WalletBalanceCard(
                 if let Some(ref fiat) = fiat_equivalent {
                     div { class: "text-sm text-white/85 font-medium mt-1 tabular-nums",
                         "{fiat}"
-                    }
-                }
-                if has_pending {
-                    div { class: "mt-2 text-xs text-white/85 flex items-center gap-2",
-                        span { class: "inline-block w-2 h-2 rounded-full bg-amber-300 animate-pulse" }
-                        span { "Pending: {formatted_pending} sats" }
                     }
                 }
                 WalletHealthIndicator { on_open_modal: move |_| show_health_modal.set(true) }

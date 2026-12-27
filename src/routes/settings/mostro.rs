@@ -1,27 +1,35 @@
-//! Settings page for Mostro P2P exchange integration
+//! Settings page for Mostro P2P exchange integration (`/settings/mostro`).
 //!
-//! Lets the user:
-//! - See Mostro key status (initialized, trade index, identity pubkey)
-//! - Toggle privacy mode (identity == trade key, no reputation)
-//! - Export/import the Mostro mnemonic
-//! - Configure the Mostro daemon node (pubkey + relays)
-//! - Restore session / request trade index from daemon
-//! - Reset all Mostro state
+//! Mounted inside the shared responsive [`SettingsShell`] under
+//! `SettingsCategory::Payments` with [`SettingsSectionCard`], [`SettingsNavRow`],
+//! [`SettingsToggleRow`], and [`SettingsSegmentedRow`].
+//!
+//! Detailed daemon capabilities, live kind-38389 telemetry, per-relay health,
+//! and portable reputation controls live canonically on `/mostro/node`
+//! (`Route::MostroNodeInfo`) to eliminate cross-route duplication.
 
+use super::catalog::SettingsCategory;
+use super::shell::SettingsShell;
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, ArrowsExchangeIcon, BellIcon, CheckCircleIcon,
-    ChevronDownIcon, ChevronUpIcon, KeyIcon, RefreshIcon, ShieldIcon, WalletIcon,
+    AlertTriangleIcon, ArrowsExchangeIcon, BellIcon, CheckCircleIcon, ChevronDownIcon,
+    ChevronUpIcon, GlobeIcon, KeyIcon, RefreshIcon, ScrupleIcon, ShieldIcon, WalletIcon,
 };
-use crate::components::{ClientInitializing, ConfirmModal, DaemonDiscoveryModal};
+use crate::components::mostro::use_mostro_back_dismiss;
+use crate::components::settings_ui::{
+    SegmentedChoice, SettingsNavRow, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
+    SettingsToggleRow, SettingsTone,
+};
+use crate::components::{ClientInitializing, ConfirmModal, CopyButton, DaemonDiscoveryModal};
 use crate::routes::Route;
 use crate::stores::mostro::{
     self, admin_keys, MostroKeyState, ADMIN_KEYS, MOSTRO_KEYS, MOSTRO_NODE_CONFIG,
     MOSTRO_PRIVACY_MODE, RESTORE_STATE,
 };
 use crate::stores::onboarding;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Clone, PartialEq)]
@@ -65,9 +73,11 @@ pub fn SettingsMostro() -> Element {
     let mut reset_confirm = use_signal(|| false);
     let mut reset_error = use_signal(|| Option::<String>::None);
     let mut prefs_dirty = use_signal(|| false);
-    let mut notif_granted = use_signal(crate::stores::mostro::notifications::has_notification_permission);
+    let mut notif_granted =
+        use_signal(crate::stores::mostro::notifications::has_notification_permission);
     let mut scruple_testing = use_signal(|| false);
     let mut scruple_test_result = use_signal(|| Option::<Result<String, String>>::None);
+    let mut manual_daemon_open = use_signal(|| node_cfg.is_none());
     let mut scruple_open = use_signal(|| {
         p2p_settings.scruple_electrum_url.is_some()
             || p2p_settings.scruple_explorer_url.is_some()
@@ -80,7 +90,10 @@ pub fn SettingsMostro() -> Element {
     let mut solver_open = use_signal(|| admin_npub_snapshot.is_some());
 
     let mut node_pubkey = use_signal(|| {
-        node_cfg.as_ref().map(|n| n.pubkey.clone()).unwrap_or_default()
+        node_cfg
+            .as_ref()
+            .map(|n| n.pubkey.clone())
+            .unwrap_or_default()
     });
     let mut node_relays = use_signal(|| {
         node_cfg
@@ -89,7 +102,10 @@ pub fn SettingsMostro() -> Element {
             .unwrap_or_default()
     });
     let mut node_label = use_signal(|| {
-        node_cfg.as_ref().and_then(|n| n.label.clone()).unwrap_or_default()
+        node_cfg
+            .as_ref()
+            .and_then(|n| n.label.clone())
+            .unwrap_or_default()
     });
     let mut node_saving = use_signal(|| false);
     let mut node_error = use_signal(|| Option::<String>::None);
@@ -104,12 +120,26 @@ pub fn SettingsMostro() -> Element {
 
     // Mnemonic reveal + 30s auto-remask guard.
     let mut mnemonic_revealed = use_signal(|| false);
-    let mut mnemonic_reveal_seq = use_signal(|| 0u64);
+    let mnemonic_stale = crate::hooks::use_stale_guard();
 
     // Solver / Admin key management.
     let mut admin_secret_input = use_signal(String::new);
     let mut admin_persist = use_signal(|| false);
     let mut admin_error = use_signal(|| Option::<String>::None);
+
+    // Register modal back/Escape dismissal.
+    use_mostro_back_dismiss(
+        *import_confirm_modal.read(),
+        EventHandler::new(move |_| import_confirm_modal.set(false)),
+    );
+    use_mostro_back_dismiss(
+        *clear_confirm.read(),
+        EventHandler::new(move |_| clear_confirm.set(false)),
+    );
+    use_mostro_back_dismiss(
+        *show_discover_modal.read(),
+        EventHandler::new(move |_| show_discover_modal.set(false)),
+    );
 
     use_effect(move || {
         admin_keys::init();
@@ -131,10 +161,9 @@ pub fn SettingsMostro() -> Element {
         }
     });
 
-    let on_privacy_toggle = move |_| {
+    let on_privacy_change = move |target: bool| {
         privacy_saving.set(true);
         privacy_error.set(None);
-        let target = !*MOSTRO_PRIVACY_MODE.peek();
         spawn(async move {
             if let Err(e) = mostro::set_privacy_mode(target) {
                 privacy_error.set(Some(e));
@@ -153,20 +182,17 @@ pub fn SettingsMostro() -> Element {
         import_error.set(None);
         import_confirm_modal.set(false);
         spawn(async move {
-            match mostro::import_mnemonic(&text) {
+            match mostro::keys::replace_identity_session(&text).await {
                 Ok(()) => {
                     import_text.set(String::new());
-                    // Reset daemon-scoped identity state and immediately hydrate
-                    // the newly imported identity from the active daemon.
-                    mostro::restore::clear_own_reputation();
-                    mostro::restore::reset();
-                    mostro::client::restart_monitors_for_daemon_switch().await;
-                    let _ = mostro::request_restore().await;
                     let toast = consume_toast();
                     toast.info(
-                        "Mnemonic imported".to_string(),
+                        "Recovery phrase imported".to_string(),
                         ToastOptions::new()
-                            .description("Syncing trade history and reputation from daemon…".to_string())
+                            .description(
+                                "Previous local session wiped. Syncing trade history and trade index from daemon…"
+                                    .to_string(),
+                            )
                             .duration(Duration::from_secs(4)),
                     );
                 }
@@ -231,7 +257,7 @@ pub fn SettingsMostro() -> Element {
                     {
                         daemon_switch_confirm.set(true);
                         node_error.set(Some(format!(
-                            "You have {active_count} active trade(s) and {unclaimed_bonds} unclaimed bond payout(s) on the current daemon. Confirm switch below to proceed."
+                            "You have {active_count} active trade(s) and {unclaimed_bonds} unclaimed bond payout(s) on your current daemon. Background monitoring continues across daemons; confirm switch below to change the active Order Book daemon."
                         )));
                         node_saving.set(false);
                         return;
@@ -311,6 +337,7 @@ pub fn SettingsMostro() -> Element {
                 node_pubkey.set(String::new());
                 node_relays.set(String::new());
                 node_label.set(String::new());
+                manual_daemon_open.set(true);
                 let toast = consume_toast();
                 toast.info(
                     "Daemon cleared".to_string(),
@@ -328,16 +355,57 @@ pub fn SettingsMostro() -> Element {
         .into_iter()
         .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
         .count();
-    let header_status_badge = if privacy {
-        "Privacy Mode".to_string()
-    } else if node_cfg.is_some() {
-        "Daemon Connected".to_string()
-    } else {
-        "No Daemon".to_string()
-    };
+
+    let daemon_summary = node_cfg.as_ref().map(|cfg| {
+        let profile = crate::stores::profiles::get_profile_tracked(&cfg.pubkey);
+        let community = mostro::find_by_pubkey(&cfg.pubkey);
+        let name = profile
+            .as_ref()
+            .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| community.map(|c| c.region.to_string()))
+            .or_else(|| cfg.label.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| format_npub_short(&cfg.pubkey));
+        let escrow = if cfg.is_cashu_escrow() {
+            "Cashu Escrow"
+        } else {
+            "Lightning Escrow"
+        };
+        let fee = cfg
+            .fee
+            .map(|f| format!("{:.2}% fee", f * 100.0))
+            .unwrap_or_else(|| "Fee n/a".to_string());
+        let subtitle = format!(
+            "{} · {} · {} · {} relay(s)",
+            format_npub_short(&cfg.pubkey),
+            escrow,
+            fee,
+            cfg.relays.len()
+        );
+        let (badge, badge_tone) = if cfg.is_legacy_v1() {
+            ("v1 Unsupported".to_string(), SettingsTone::Destructive)
+        } else if cfg.maintenance_mode {
+            ("Maintenance".to_string(), SettingsTone::Amber)
+        } else {
+            ("Node Info".to_string(), SettingsTone::Emerald)
+        };
+        (name, subtitle, badge, badge_tone, cfg.maintenance_mode, cfg.is_legacy_v1())
+    });
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        SettingsShell {
+            active_category: SettingsCategory::Payments,
+            page_title: "Mostro P2P Settings".to_string(),
+            page_subtitle: Some("Daemon connection, trading keys, privacy mode, and preferences".to_string()),
+            back_to: Some(Route::SettingsPayments {}),
+            header_right: Some(rsx! {
+                Link {
+                    to: Route::MostroHome {},
+                    class: "text-xs font-medium px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-foreground transition whitespace-nowrap",
+                    "Order Book"
+                }
+            }),
+
             if *import_confirm_modal.read() {
                 ConfirmModal {
                     title: "Replace Mostro Mnemonic?".to_string(),
@@ -359,7 +427,7 @@ pub fn SettingsMostro() -> Element {
                     title: "Clear Configured Daemon?".to_string(),
                     message: if active_trade_count > 0 || unclaimed_bond_count > 0 {
                         format!(
-                            "You still have {active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) on this daemon. Clearing it pauses monitoring until you select a daemon again. Continue?"
+                            "You still have {active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) on this daemon. Clearing the active daemon hides the Order Book until you select one again. Continue?"
                         )
                     } else {
                         "Clear the currently selected Mostro daemon configuration from this device and synced preferences?".to_string()
@@ -379,585 +447,424 @@ pub fn SettingsMostro() -> Element {
                             node_pubkey.set(n.pubkey.clone());
                             node_relays.set(n.relays.join("\n"));
                             node_label.set(n.label.unwrap_or_default());
+                            manual_daemon_open.set(false);
                         }
                     },
                 }
             }
 
-            // Sticky 52px frosted back-header (aligned with Settings → Payments & Wallets)
-            div { class: "sticky top-0 z-20 h-[52px] px-4 flex items-center justify-between gap-3 bg-background/85 backdrop-blur-md border-b border-border/60",
-                div { class: "flex items-center gap-2.5 min-w-0",
-                    Link {
-                        to: Route::Settings {},
-                        class: "p-1.5 -ml-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition",
-                        aria_label: "Back to Settings",
-                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
-                    }
-                    div { class: "flex items-center gap-2 min-w-0",
-                        ArrowsExchangeIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
-                        h1 { class: "text-base font-bold text-foreground truncate",
-                            "Mostro P2P Settings"
-                        }
-                    }
-                }
-                div { class: "flex items-center gap-2 shrink-0",
-                    span { class: "hidden sm:inline-flex text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-muted-foreground",
-                        "{header_status_badge}"
-                    }
-                    Link {
-                        to: Route::MostroHome {},
-                        class: "text-xs font-medium px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-foreground transition",
-                        "Order Book"
-                    }
-                }
-            }
-
-            div { class: "max-w-3xl mx-auto px-4 py-6",
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else {
-                div { class: "space-y-6",
-                    // Unified BIP-39 Funding Key & Wallets cross-link banner
-                    section { class: "rounded-2xl border border-primary/25 bg-primary/5 p-5 flex flex-wrap items-center justify-between gap-4",
-                        div { class: "flex items-start gap-3 min-w-0 flex-1",
-                            div { class: "w-9 h-9 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0 mt-0.5",
-                                WalletIcon { class: "w-4.5 h-4.5".to_string() }
+                div { class: "space-y-5",
+                    // 1. Unified BIP-39 Funding Key & Wallets cross-link card
+                    SettingsSectionCard {
+                        title: "Unified Funding Key & Payment Wallets".to_string(),
+                        description: Some(
+                            "One 24-word BIP-39 Funding Key powers Cashu, Mostro P2P trade keys, Bitcoin Cash, Scruple, and Lightning rails. Manage NWC, WebLN, mints, and seed backups in Payments & Wallets."
+                                .to_string(),
+                        ),
+                        icon: Some(rsx! { WalletIcon { class: "w-5 h-5".to_string() } }),
+                        tone: if has_funds_key { SettingsTone::Emerald } else { SettingsTone::Amber },
+                        header_action: Some(rsx! {
+                            SettingsStatusPill {
+                                label: if has_funds_key { "Unified Seed Active".to_string() } else { "Not Configured".to_string() },
+                                tone: if has_funds_key { SettingsTone::Emerald } else { SettingsTone::Amber },
                             }
-                            div { class: "space-y-0.5 min-w-0",
-                                div { class: "flex items-center gap-2 flex-wrap",
-                                    h2 { class: "text-sm font-semibold text-foreground",
-                                        "Unified Funding Key & Payment Wallets"
-                                    }
-                                    span {
-                                        class: if has_funds_key {
-                                            "text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                        } else {
-                                            "text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                        },
-                                        if has_funds_key { "Unified Seed Active" } else { "Not Configured" }
-                                    }
-                                }
-                                p { class: "text-xs text-muted-foreground leading-relaxed",
-                                    "One BIP-39 phrase powers Cashu, Mostro trade keys, and Lightning rails. Manage NWC, WebLN, Cashu mints, and seed backups in Payments & Wallets."
-                                }
-                            }
-                        }
-                        Link {
+                        }),
+
+                        SettingsNavRow {
                             to: Route::SettingsPayments {},
-                            class: "px-3.5 py-2 rounded-xl bg-card border border-border hover:bg-accent text-xs font-semibold text-foreground transition shrink-0",
-                            "Payments & Wallets"
+                            title: "Payments & Wallets".to_string(),
+                            subtitle: Some("Funding Key backup, NWC, Cashu mints, Bitcoin Cash & Scruple".to_string()),
+                            icon: Some(rsx! { WalletIcon { class: "w-4 h-4".to_string() } }),
+                            tone: SettingsTone::Primary,
                         }
                     }
 
-                    // Key status card
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-3",
-                        div { class: "flex items-center gap-2",
-                            KeyIcon { class: "w-4.5 h-4.5 text-primary shrink-0".to_string() }
-                            h2 { class: "text-base font-semibold", "Mostro Identity & Trade Keys" }
-                        }
-                        match &key_snapshot {
-                            SettingsKeySnapshot::NotInitialized => rsx! {
-                                div { class: "text-sm text-muted-foreground",
-                                    "Keys not yet initialized. They will be generated on first use."
-                                }
-                            },
-                            SettingsKeySnapshot::Loading => rsx! {
-                                div { class: "text-sm text-muted-foreground", "Loading..." }
-                            },
-                            SettingsKeySnapshot::Error(e) => rsx! {
-                                div { class: "text-sm text-red-500", "Error: {e}" }
-                            },
-                            SettingsKeySnapshot::Ready {
-                                identity_npub,
-                                trade_index,
-                            } => rsx! {
-                                div { class: "space-y-2 text-sm tabular-nums",
-                                    div { class: "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1",
-                                        span { class: "text-muted-foreground text-xs", "Identity pubkey" }
-                                        span { class: "font-mono text-xs break-all text-foreground",
-                                            "{identity_npub}"
-                                        }
-                                    }
-                                    div { class: "flex items-center justify-between gap-2 pt-2 border-t border-border/60",
-                                        span { class: "text-muted-foreground text-xs", "Next trade index" }
-                                        span { class: "font-semibold font-mono text-xs px-2 py-0.5 rounded-md bg-muted", "{trade_index}" }
-                                    }
-                                }
-                            },
-                        }
-                    }
-
-                    // Privacy mode toggle
-                    section { class: "p-5 bg-card border border-border rounded-2xl",
-                        div { class: "flex items-start justify-between gap-4",
-                            div { class: "flex items-start gap-2.5 flex-1",
-                                ShieldIcon { class: "w-4.5 h-4.5 text-primary shrink-0 mt-0.5".to_string() }
-                                div { class: "space-y-1",
-                                    h2 { class: "text-base font-semibold", "Privacy Mode" }
-                                    p { class: "text-xs text-muted-foreground leading-relaxed",
-                                        "When enabled, your identity and trade keys are the same. You won't build reputation on the order book, but your trades are unlinkable."
-                                    }
-                                }
-                            }
-                            label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
-                                input {
-                                    r#type: "checkbox",
-                                    class: "sr-only peer",
-                                    checked: privacy,
-                                    disabled: *privacy_saving.read(),
-                                    onchange: on_privacy_toggle,
-                                }
-                                div { class: "w-11 h-6 bg-muted peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary" }
-                            }
-                        }
-                        if let Some(err) = privacy_error.read().as_ref() {
-                            p { class: "mt-2 text-xs text-red-500", "{err}" }
-                        }
-                    }
-
-                    // Node configuration
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-4",
-                        div { class: "flex items-start justify-between gap-3 flex-wrap",
-                            div { class: "space-y-0.5",
-                                h2 { class: "text-base font-semibold", "Active Mostro Daemon" }
-                                p { class: "text-xs text-muted-foreground",
-                                    "The Mostro daemon you trade with. Discover daemons on the network or configure one manually."
-                                }
-                            }
-                            div { class: "flex gap-2 shrink-0",
+                    // 2. Active Mostro Daemon (deduplicated: capabilities & portable rep live on /mostro/node)
+                    SettingsSectionCard {
+                        title: "Active Mostro Daemon".to_string(),
+                        description: Some(
+                            "Select the Mostro escrow daemon for your Order Book and new orders. Live telemetry, limits, relay health, and portable reputation live on Node Info."
+                                .to_string(),
+                        ),
+                        protocol_tag: Some("NIP-69 · v2".to_string()),
+                        icon: Some(rsx! { GlobeIcon { class: "w-5 h-5".to_string() } }),
+                        tone: SettingsTone::Primary,
+                        header_action: Some(rsx! {
+                            div { class: "flex items-center gap-2",
                                 button {
                                     r#type: "button",
-                                    class: "px-3.5 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-xs font-semibold transition cursor-pointer",
+                                    class: "px-3 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl text-xs font-semibold transition cursor-pointer",
                                     onclick: move |_| show_discover_modal.set(true),
                                     "Discover Daemons"
                                 }
                                 if node_cfg.is_some() {
                                     button {
                                         r#type: "button",
-                                        class: "px-3 py-2 border border-border rounded-xl text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-50 cursor-pointer",
+                                        class: "px-2.5 py-1.5 border border-border rounded-xl text-xs text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-50 cursor-pointer",
                                         disabled: *clear_busy.read(),
                                         onclick: move |_| clear_confirm.set(true),
                                         if *clear_busy.read() { "Clearing…" } else { "Clear" }
                                     }
                                 }
                             }
+                        }),
+
+                        if let Some((name, subtitle, badge, badge_tone, maintenance, legacy_v1)) = daemon_summary {
+                            div { class: "space-y-2.5",
+                                if maintenance {
+                                    div { class: "p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs font-medium",
+                                        "Maintenance mode active — new orders and taking are temporarily paused by this daemon."
+                                    }
+                                }
+                                if legacy_v1 {
+                                    div { class: "p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive text-xs font-medium",
+                                        "Warning: this daemon advertises legacy protocol v1 (NIP-59), which is incompatible with protocol v2."
+                                    }
+                                }
+                                SettingsNavRow {
+                                    to: Route::MostroNodeInfo {},
+                                    title: name,
+                                    subtitle: Some(subtitle),
+                                    icon: Some(rsx! { ArrowsExchangeIcon { class: "w-4 h-4".to_string() } }),
+                                    tone: badge_tone,
+                                    badge: Some(badge),
+                                    badge_tone,
+                                }
+                            }
+                        } else {
+                            div { class: "p-3.5 rounded-xl border border-border/70 bg-muted/30 text-xs text-muted-foreground",
+                                "No Mostro daemon configured yet. Click Discover Daemons above or enter a custom daemon pubkey below."
+                            }
                         }
-                        div { class: "space-y-3",
-                            div {
-                                label { class: "text-xs font-medium text-muted-foreground", "Daemon pubkey (hex or npub)" }
-                                input {
-                                    class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                    r#type: "text",
-                                    placeholder: "npub1... or hex",
-                                    value: "{node_pubkey}",
-                                    oninput: move |e| node_pubkey.set(e.value()),
+
+                        // Collapsible Manual Configuration
+                        div { class: "pt-2 border-t border-border/60",
+                            button {
+                                r#type: "button",
+                                class: "w-full flex items-center justify-between gap-2 text-left text-xs font-semibold text-muted-foreground hover:text-foreground transition cursor-pointer py-1",
+                                onclick: move |_| {
+                                    let cur = *manual_daemon_open.read();
+                                    manual_daemon_open.set(!cur);
+                                },
+                                span { "Manual Daemon Configuration (Pubkey & Relays)" }
+                                if *manual_daemon_open.read() {
+                                    ChevronUpIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                } else {
+                                    ChevronDownIcon { class: "w-4 h-4 shrink-0".to_string() }
                                 }
                             }
-                            div {
-                                label { class: "text-xs font-medium text-muted-foreground", "Relay URLs (one per line)" }
-                                textarea {
-                                    class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm font-mono min-h-20 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                    placeholder: "wss://relay.damus.io\nwss://relay.primal.net",
-                                    value: "{node_relays}",
-                                    oninput: move |e| node_relays.set(e.value()),
+                            if *manual_daemon_open.read() {
+                                div { class: "space-y-3 pt-3",
+                                    div {
+                                        label { class: "text-xs font-medium text-muted-foreground", "Daemon pubkey (hex or npub)" }
+                                        input {
+                                            class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                            r#type: "text",
+                                            placeholder: "npub1... or hex",
+                                            value: "{node_pubkey}",
+                                            oninput: move |e| node_pubkey.set(e.value()),
+                                        }
+                                    }
+                                    div {
+                                        label { class: "text-xs font-medium text-muted-foreground", "Relay URLs (one per line)" }
+                                        textarea {
+                                            class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm font-mono min-h-20 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                            placeholder: "wss://relay.mostro.network\nwss://nos.lol",
+                                            value: "{node_relays}",
+                                            oninput: move |e| node_relays.set(e.value()),
+                                        }
+                                    }
+                                    div {
+                                        label { class: "text-xs font-medium text-muted-foreground", "Label (optional)" }
+                                        input {
+                                            class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                            r#type: "text",
+                                            placeholder: "Mostro Mainnet",
+                                            value: "{node_label}",
+                                            oninput: move |e| node_label.set(e.value()),
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-2 flex-wrap",
+                                        button {
+                                            r#type: "button",
+                                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl disabled:opacity-50 text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                            disabled: *node_saving.read(),
+                                            onclick: on_save_node,
+                                            if *node_saving.read() { "Saving…" } else { "Save Node Config" }
+                                        }
+                                        if *daemon_switch_confirm.read() {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                                                disabled: *node_saving.read(),
+                                                onclick: move |_| do_save_node(true),
+                                                "Switch Anyway"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-2 border border-border rounded-xl text-xs cursor-pointer hover:bg-accent transition",
+                                                onclick: move |_| {
+                                                    daemon_switch_confirm.set(false);
+                                                    node_error.set(None);
+                                                },
+                                                "Cancel"
+                                            }
+                                        }
+                                    }
+                                    if let Some(err) = node_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive font-medium", "{err}" }
+                                    }
                                 }
                             }
-                            div {
-                                label { class: "text-xs font-medium text-muted-foreground", "Label (optional)" }
-                                input {
-                                    class: "w-full mt-1 p-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                    r#type: "text",
-                                    placeholder: "Mostro Mainnet",
-                                    value: "{node_label}",
-                                    oninput: move |e| node_label.set(e.value()),
+                        }
+                    }
+
+                    // 3. Identity, Privacy Mode & Session Recovery
+                    SettingsSectionCard {
+                        title: "Mostro Identity, Privacy & Recovery".to_string(),
+                        description: Some(
+                            "Manage your derived Mostro trading identity, unlinkable Privacy Mode, session restore, and mnemonic backup."
+                                .to_string(),
+                        ),
+                        icon: Some(rsx! { KeyIcon { class: "w-5 h-5".to_string() } }),
+                        tone: SettingsTone::Violet,
+
+                        match &key_snapshot {
+                            SettingsKeySnapshot::NotInitialized => rsx! {
+                                div { class: "p-3.5 rounded-xl bg-muted/35 border border-border/60 text-xs text-muted-foreground",
+                                    "Keys not yet initialized. They will be derived automatically when you open or take your first order."
                                 }
+                            },
+                            SettingsKeySnapshot::Loading => rsx! {
+                                div { class: "p-3.5 rounded-xl bg-muted/35 border border-border/60 text-xs text-muted-foreground",
+                                    "Loading trading keys…"
+                                }
+                            },
+                            SettingsKeySnapshot::Error(e) => rsx! {
+                                div { class: "p-3.5 rounded-xl bg-destructive/10 border border-destructive/30 text-xs text-destructive font-medium",
+                                    "Error: {e}"
+                                }
+                            },
+                            SettingsKeySnapshot::Ready {
+                                identity_npub,
+                                trade_index,
+                            } => rsx! {
+                                div { class: "p-3.5 rounded-xl bg-muted/35 border border-border/60 space-y-2 text-xs tabular-nums",
+                                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                        span { class: "text-muted-foreground", "Identity pubkey" }
+                                        div { class: "flex items-center gap-1.5 min-w-0",
+                                            code {
+                                                class: "font-mono text-foreground",
+                                                title: "{identity_npub}",
+                                                "{format_npub_short(identity_npub)}"
+                                            }
+                                            CopyButton {
+                                                value: identity_npub.clone(),
+                                                class: "px-2 py-0.5 border border-border rounded-md text-[11px]".to_string(),
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex items-center justify-between gap-2 pt-2 border-t border-border/60",
+                                        span { class: "text-muted-foreground", "Next trade index" }
+                                        span { class: "font-semibold font-mono px-2 py-0.5 rounded-md bg-background border border-border", "{trade_index}" }
+                                    }
+                                }
+                            },
+                        }
+
+                        SettingsToggleRow {
+                            title: "Privacy Mode".to_string(),
+                            description: Some(
+                                "Uses an ephemeral trade key for every order so your trades are unlinkable. Reputation ratings are not accumulated while enabled."
+                                    .to_string(),
+                            ),
+                            checked: privacy,
+                            disabled: *privacy_saving.read(),
+                            badge: Some(if privacy { "Unlinkable".to_string() } else { "Reputation".to_string() }),
+                            on_change: on_privacy_change,
+                        }
+                        if let Some(err) = privacy_error.read().as_ref() {
+                            p { class: "text-xs text-destructive font-medium", "{err}" }
+                        }
+
+                        // Session restore & trade index sync
+                        div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                            div { class: "flex items-center gap-2",
+                                RefreshIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                                span { class: "text-xs font-semibold text-foreground", "Session & Trade Index Sync" }
+                            }
+                            p { class: "text-xs text-muted-foreground",
+                                "Restore active orders and disputes from the active daemon, or resync your last trade index."
                             }
                             div { class: "flex items-center gap-2 flex-wrap",
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl disabled:opacity-50 text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
-                                    disabled: *node_saving.read(),
-                                    onclick: on_save_node,
-                                    if *node_saving.read() { "Saving…" } else { "Save Node Config" }
-                                }
-                                if node_cfg.is_some() {
-                                    Link {
-                                        to: Route::MostroNodeInfo {},
-                                        class: "px-3.5 py-2 border border-border rounded-xl text-xs font-medium hover:bg-accent transition",
-                                        "View Full Node Info"
+                                    class: "px-3.5 py-2 bg-primary text-primary-foreground rounded-xl disabled:opacity-50 text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                    disabled: *restore_busy.read() || mostro::is_restore_in_progress(),
+                                    onclick: on_restore_session,
+                                    if *restore_busy.read() || mostro::is_restore_in_progress() {
+                                        "Restoring…"
+                                    } else {
+                                        "Restore Session"
                                     }
                                 }
-                                if *daemon_switch_confirm.read() {
-                                    button {
-                                        r#type: "button",
-                                        class: "px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-medium disabled:opacity-50 cursor-pointer",
-                                        disabled: *node_saving.read(),
-                                        onclick: move |_| do_save_node(true),
-                                        "Switch Anyway"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "px-3 py-2 border border-border rounded-xl text-sm cursor-pointer",
-                                        onclick: move |_| {
-                                            daemon_switch_confirm.set(false);
-                                            node_error.set(None);
+                                button {
+                                    r#type: "button",
+                                    class: "px-3.5 py-2 border border-border rounded-xl text-xs font-medium hover:bg-accent transition disabled:opacity-50 cursor-pointer",
+                                    disabled: *lti_busy.read(),
+                                    onclick: on_request_trade_index,
+                                    if *lti_busy.read() { "Syncing…" } else { "Request Trade Index" }
+                                }
+                                {
+                                    let rs = RESTORE_STATE.read().clone();
+                                    match rs.stage {
+                                        mostro::RestoreStage::Done => rsx! {
+                                            span { class: "inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400",
+                                                CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                                "Restored {rs.restored_count} trade(s)"
+                                            }
                                         },
-                                        "Cancel"
+                                        mostro::RestoreStage::Failed => rsx! {
+                                            span { class: "text-xs text-destructive font-medium",
+                                                {rs.last_error.unwrap_or_else(|| "Restore failed".to_string())}
+                                            }
+                                        },
+                                        _ => rsx! {},
                                     }
                                 }
                             }
-                            if let Some(err) = node_error.read().as_ref() {
-                                p { class: "text-xs text-red-500", "{err}" }
+                            if let Some(err) = restore_error.read().as_ref() {
+                                p { class: "text-xs text-destructive font-medium", "{err}" }
                             }
                         }
-                    }
 
-                    // Daemon Capabilities summary card
-                    if let Some(cfg) = node_cfg.as_ref() {
-                        section { class: "p-5 bg-card border border-border rounded-2xl",
-                            div { class: "flex items-center justify-between gap-2 mb-3 flex-wrap",
-                                h2 { class: "text-base font-semibold", "Daemon Capabilities" }
-                                crate::components::mostro::daemon_health_badge::DaemonHealthBadge {
-                                    daemon_pubkey: cfg.pubkey.clone(),
-                                }
-                            }
-                            if let Some(health) = crate::stores::mostro::health_store::get_health(&cfg.pubkey) {
-                                div { class: "p-3 mb-3 rounded-lg bg-muted/40 border border-border/70",
-                                    crate::components::mostro::daemon_health_badge::DaemonHealthDetails {
-                                        health,
-                                    }
-                                }
-                            }
-                            div { class: "space-y-2 text-sm",
-                                // Maintenance status banner (mostro 0.20.5).
-                                if cfg.maintenance_mode {
-                                    div { class: "p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-medium",
-                                        "Maintenance mode active — new orders and taking are temporarily paused by this daemon."
-                                    }
-                                }
-                                // Wire transport (protocol_version).
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Transport" }
-                                    span {
-                                        class: "font-medium",
-                                        match cfg.protocol_version {
-                                            2 => "NIP-44 direct (v2)",
-                                            _ => "Gift-wrap (v1)",
-                                        }
-                                    }
-                                }
-                                if let Some(escrow) = &cfg.escrow_mode {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Escrow mode" }
-                                        span { class: "font-medium capitalize", "{escrow}" }
-                                    }
-                                }
-                                if !cfg.lnd_networks.is_empty() {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Lightning network" }
-                                        span { class: "font-medium", {cfg.lnd_networks.join(", ")} }
-                                    }
-                                }
-                                if let Some(hours) = cfg.expiration_hours {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Order expiration" }
-                                        span { "{hours}h" }
-                                    }
-                                }
-                                if cfg.serbero.is_some() {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Serbero verification" }
-                                        span { class: "font-medium text-emerald-600 dark:text-emerald-400", "Enabled" }
-                                    }
-                                }
-                                // Bond policy section.
-                                if cfg.bond_enabled {
-                                    div { class: "pt-2 mt-2 border-t border-border/50",
-                                        p { class: "text-xs font-semibold text-muted-foreground uppercase mb-2",
-                                            "Anti-Abuse Bond"
-                                        }
-                                        div { class: "space-y-1.5",
-                                            if let Some(apply) = &cfg.bond_apply_to {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Applies to" }
-                                                    span { "{apply}" }
-                                                }
-                                            }
-                                            if let Some(pct) = cfg.bond_amount_pct {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Amount" }
-                                                    span { {format!("{:.2}% of order", pct * 100.0)} }
-                                                }
-                                            }
-                                            if let Some(base) = cfg.bond_base_amount_sats {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Minimum" }
-                                                    span { "{base} sats" }
-                                                }
-                                            }
-                                            if let Some(slash_timeout) = cfg.bond_slash_on_waiting_timeout {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Slash on timeout" }
-                                                    span {
-                                                        if slash_timeout { "Yes" } else { "No" }
-                                                    }
-                                                }
-                                            }
-                                            if let Some(share) = cfg.bond_slash_node_share_pct {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Node share" }
-                                                    span { {format!("{:.0}%", share * 100.0)} }
-                                                }
-                                            }
-                                            div { class: "flex justify-between",
-                                                span { class: "text-muted-foreground", "Claim window" }
-                                                span { {format!("{} days", cfg.bond_payout_claim_window_days)} }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    div { class: "flex justify-between text-muted-foreground",
-                                        span { "Anti-abuse bonds" }
-                                        span { "Disabled" }
-                                    }
-                                }
-                                // Trade limits.
-                                if let (Some(min), Some(max)) = (cfg.min_order_amount, cfg.max_order_amount) {
-                                    div { class: "flex justify-between pt-2 mt-2 border-t border-border/50",
-                                        span { class: "text-muted-foreground", "Order range" }
-                                        span { "{min}–{max} sats" }
-                                    }
-                                }
-                                if !cfg.fiat_currencies_accepted.is_empty() {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Currencies" }
-                                        span { {cfg.fiat_currencies_accepted.join(", ")} }
-                                    }
-                                }
-                                if let Some(fee) = cfg.fee {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Fee" }
-                                        span { {format!("{:.2}%", fee * 100.0)} }
-                                    }
-                                }
-                                if cfg.pow > 0 {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Required PoW" }
-                                        span { {format!("{} bits", cfg.pow)} }
-                                    }
-                                }
-                                if let Some(fc_pow) = cfg.pow_first_contact.filter(|&p| p > cfg.pow) {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "First-contact PoW" }
-                                        span { "{fc_pow} bits" }
-                                    }
-                                }
-                                if cfg.is_cashu_escrow() {
-                                    {
-                                        let mints = cfg.all_cashu_mint_urls();
-                                        let mint_text = if mints.is_empty() {
-                                            "Any Cashu mint".to_string()
-                                        } else {
-                                            mints.join(", ")
-                                        };
-                                        rsx! {
-                                            div { class: "flex justify-between gap-2",
-                                                span { class: "text-muted-foreground shrink-0", "Cashu Mints" }
-                                                span { class: "text-right font-mono text-xs break-all", "{mint_text}" }
-                                            }
-                                            if let Some(days) = cfg.cashu_escrow_locktime_days {
-                                                div { class: "flex justify-between",
-                                                    span { class: "text-muted-foreground", "Cashu Locktime" }
-                                                    span { "{days} day(s)" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if cfg.is_legacy_v1() {
-                                    p { class: "text-xs text-red-500 pt-1",
-                                        "Warning: this daemon advertises legacy protocol v1 (NIP-59), which is incompatible with protocol v2."
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Portable Reputation (mostro v0.20.5)
-                    crate::components::mostro::reputation_portability_card::ReputationPortabilityCard {}
-
-                    // Session management
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-3",
-                        div { class: "flex items-center gap-2",
-                            RefreshIcon { class: "w-4.5 h-4.5 text-primary shrink-0".to_string() }
-                            h2 { class: "text-base font-semibold", "Session & Recovery" }
-                        }
-                        p { class: "text-xs text-muted-foreground",
-                            "Restore active orders and disputes from the daemon, or sync your last trade index."
-                        }
-                        div { class: "flex items-center gap-2 flex-wrap",
-                            button {
-                                r#type: "button",
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl disabled:opacity-50 text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
-                                disabled: *restore_busy.read() || mostro::is_restore_in_progress(),
-                                onclick: on_restore_session,
-                                if *restore_busy.read() || mostro::is_restore_in_progress() {
-                                    "Restoring…"
-                                } else {
-                                    "Restore Session"
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "px-4 py-2 border border-border rounded-xl text-sm hover:bg-accent transition disabled:opacity-50 cursor-pointer",
-                                disabled: *lti_busy.read(),
-                                onclick: on_request_trade_index,
-                                if *lti_busy.read() { "Syncing…" } else { "Request Trade Index" }
-                            }
-                            {
-                                let rs = RESTORE_STATE.read().clone();
-                                match rs.stage {
-                                    mostro::RestoreStage::Done => rsx! {
-                                        span { class: "inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400",
-                                            CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
-                                            "Restored {rs.restored_count} trade(s)"
-                                        }
-                                    },
-                                    mostro::RestoreStage::Failed => rsx! {
-                                        span { class: "text-xs text-red-500",
-                                            {rs.last_error.unwrap_or_else(|| "Restore failed".to_string())}
-                                        }
-                                    },
-                                    _ => rsx! {},
-                                }
-                            }
-                        }
-                        if let Some(err) = restore_error.read().as_ref() {
-                            p { class: "text-xs text-red-500", "{err}" }
-                        }
-                    }
-
-                    // Mnemonic import
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-3",
-                        h2 { class: "text-base font-semibold", "Import Mostro Mnemonic" }
-                        p { class: "text-xs text-muted-foreground leading-relaxed",
-                            "Paste a 12 or 24-word BIP-39 mnemonic from another device to sync. This replaces your current Mostro trading identity and resets the local trade index."
-                        }
-                        textarea {
-                            class: "w-full p-2.5 border border-border rounded-xl bg-background text-foreground text-sm font-mono min-h-20 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                            placeholder: "word1 word2 word3 ...",
-                            value: "{import_text}",
-                            oninput: move |e| import_text.set(e.value()),
-                        }
-                        div { class: "flex items-center gap-3",
-                            button {
-                                r#type: "button",
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
-                                disabled: *importing.read(),
-                                onclick: on_import,
-                                if *importing.read() { "Importing…" } else { "Import" }
-                            }
-                            if let Some(err) = import_error.read().as_ref() {
-                                span { class: "text-xs text-red-500", "{err}" }
-                            }
-                        }
-                    }
-
-                    // Export (masked behind click-to-reveal + 30s auto-remask)
-                    if matches!(key_snapshot, SettingsKeySnapshot::Ready { .. }) {
-                        if let Some(mnemonic) = mostro::export_mnemonic() {
-                            section { class: "p-5 bg-card border border-border rounded-2xl space-y-3",
-                                div { class: "flex items-center justify-between gap-2 flex-wrap",
-                                    h2 { class: "text-base font-semibold", "Backup Recovery Phrase" }
-                                    div { class: "flex items-center gap-2",
-                                        button {
-                                            class: "px-3 py-1.5 border border-border rounded-xl text-xs font-medium hover:bg-accent transition cursor-pointer",
-                                            r#type: "button",
-                                            onclick: move |_| {
-                                                let next = !*mnemonic_revealed.read();
-                                                mnemonic_revealed.set(next);
-                                                if next {
-                                                    let seq = mnemonic_reveal_seq.peek().wrapping_add(1);
-                                                    mnemonic_reveal_seq.set(seq);
-                                                    spawn(async move {
-                                                        crate::platform::timer::sleep(Duration::from_secs(30)).await;
-                                                        if *mnemonic_reveal_seq.peek() == seq {
-                                                            mnemonic_revealed.set(false);
-                                                        }
-                                                    });
-                                                }
-                                            },
-                                            if *mnemonic_revealed.read() { "Hide" } else { "Reveal Phrase" }
-                                        }
-                                        if *mnemonic_revealed.read() {
+                        // Backup Recovery Phrase (masked behind click-to-reveal + 30s auto-remask)
+                        if matches!(key_snapshot, SettingsKeySnapshot::Ready { .. }) {
+                            if let Some(mnemonic) = mostro::export_mnemonic() {
+                                div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                        span { class: "text-xs font-semibold text-foreground", "Backup Recovery Phrase" }
+                                        div { class: "flex items-center gap-2",
                                             button {
-                                                class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-xl text-xs font-semibold cursor-pointer",
+                                                class: "px-3 py-1.5 border border-border rounded-xl text-xs font-medium hover:bg-accent transition cursor-pointer",
                                                 r#type: "button",
-                                                onclick: {
-                                                    let mnemonic = mnemonic.clone();
-                                                    move |_| {
-                                                        let mnemonic = mnemonic.clone();
-                                                        let toast = consume_toast();
+                                                onclick: move |_| {
+                                                    let next = !*mnemonic_revealed.read();
+                                                    mnemonic_revealed.set(next);
+                                                    let stamp = mnemonic_stale.bump();
+                                                    if next {
                                                         spawn(async move {
-                                                            if crate::platform::clipboard::copy_to_clipboard(&mnemonic).await.is_ok() {
-                                                                toast.info(
-                                                                    "Recovery phrase copied".to_string(),
-                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
-                                                                );
+                                                            crate::platform::timer::sleep(Duration::from_secs(30)).await;
+                                                            if !mnemonic_stale.is_stale(stamp) {
+                                                                mnemonic_revealed.set(false);
                                                             }
                                                         });
                                                     }
                                                 },
-                                                "Copy"
+                                                if *mnemonic_revealed.read() { "Hide" } else { "Reveal Phrase" }
                                             }
-                                        }
-                                    }
-                                }
-                                {
-                                    let word_count = mnemonic.split_whitespace().count().max(12);
-                                    let using_unified = crate::stores::onboarding::load_funds_mnemonic()
-                                        .is_some_and(|u| &*u == mnemonic.as_str());
-                                    let blur_mask = std::iter::repeat_n("••••", word_count)
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    rsx! {
-                                        div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                                            span {
-                                                "Back up your Mostro mnemonic. Anyone with this phrase can trade as you. Auto-hides after 30 seconds."
-                                            }
-                                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-foreground",
-                                                if using_unified {
-                                                    "Unified {word_count}-word Funding Key"
-                                                } else {
-                                                    "Dedicated {word_count}-word Mostro Phrase"
+                                            if *mnemonic_revealed.read() {
+                                                button {
+                                                    class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-xl text-xs font-semibold cursor-pointer",
+                                                    r#type: "button",
+                                                    onclick: {
+                                                        let mnemonic = mnemonic.clone();
+                                                        move |_| {
+                                                            let mnemonic = mnemonic.clone();
+                                                            let toast = consume_toast();
+                                                            spawn(async move {
+                                                                if crate::platform::clipboard::copy_to_clipboard(&mnemonic).await.is_ok() {
+                                                                    toast.info(
+                                                                        "Recovery phrase copied".to_string(),
+                                                                        ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                    "Copy"
                                                 }
                                             }
                                         }
-                                        if *mnemonic_revealed.read() {
-                                            div { class: "p-3 bg-muted rounded-xl font-mono text-xs break-all select-all",
-                                                "{mnemonic}"
+                                    }
+                                    {
+                                        let word_count = mnemonic.split_whitespace().count().max(12);
+                                        let using_unified = onboarding::load_funds_mnemonic()
+                                            .is_some_and(|u| &*u == mnemonic.as_str());
+                                        let blur_mask = std::iter::repeat_n("••••", word_count)
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        rsx! {
+                                            div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                                                span {
+                                                    "Back up your Mostro mnemonic. Anyone with this phrase can trade as you. Auto-hides after 30 seconds."
+                                                }
+                                                span { class: "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-foreground",
+                                                    if using_unified {
+                                                        "Unified {word_count}-word Funding Key"
+                                                    } else {
+                                                        "Dedicated {word_count}-word Mostro Phrase"
+                                                    }
+                                                }
                                             }
-                                        } else {
-                                            div { class: "p-3 bg-muted rounded-xl font-mono text-xs text-muted-foreground select-none blur-[3px] pointer-events-none",
-                                                "{blur_mask}"
+                                            if *mnemonic_revealed.read() {
+                                                div { class: "p-3 bg-muted rounded-xl font-mono text-xs break-all select-all",
+                                                    "{mnemonic}"
+                                                }
+                                            } else {
+                                                div { class: "p-3 bg-muted rounded-xl font-mono text-xs text-muted-foreground select-none blur-[3px] pointer-events-none",
+                                                    "{blur_mask}"
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+
+                        // Mnemonic import
+                        div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                            span { class: "text-xs font-semibold text-foreground block", "Import Mostro Mnemonic" }
+                            p { class: "text-xs text-muted-foreground leading-relaxed",
+                                "Paste a 12 or 24-word BIP-39 mnemonic from another device to sync. This replaces your current Mostro trading identity and resets the local trade index."
+                            }
+                            textarea {
+                                class: "w-full p-2.5 border border-border rounded-xl bg-background text-foreground text-sm font-mono min-h-20 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                placeholder: "word1 word2 word3 ...",
+                                value: "{import_text}",
+                                oninput: move |e| import_text.set(e.value()),
+                            }
+                            div { class: "flex items-center gap-3 flex-wrap",
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
+                                    disabled: *importing.read(),
+                                    onclick: on_import,
+                                    if *importing.read() { "Importing…" } else { "Import Phrase" }
+                                }
+                                if let Some(err) = import_error.read().as_ref() {
+                                    span { class: "text-xs text-destructive font-medium", "{err}" }
+                                }
+                            }
+                        }
                     }
 
-                    // Trading Preferences & Notifications card
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-5",
-                        div { class: "flex items-center gap-2",
-                            BellIcon { class: "w-4.5 h-4.5 text-primary shrink-0".to_string() }
-                            h2 { class: "text-base font-semibold", "Trading Preferences & Notifications" }
-                        }
+                    // 4. Trading Preferences & Notifications
+                    SettingsSectionCard {
+                        title: "Trading Preferences & Notifications".to_string(),
+                        description: Some(
+                            "Set default trading currency, Lightning payout address, history retention, Scruple verification, and trade alert preferences."
+                                .to_string(),
+                        ),
+                        protocol_tag: Some("Synced · NIP-78".to_string()),
+                        icon: Some(rsx! { BellIcon { class: "w-5 h-5".to_string() } }),
+                        tone: SettingsTone::Primary,
 
                         div { class: "space-y-4",
                             div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
-                                // Default fiat currency
                                 div {
                                     label { class: "text-xs font-medium text-muted-foreground", "Default Fiat Currency" }
                                     input {
@@ -966,55 +873,62 @@ pub fn SettingsMostro() -> Element {
                                         placeholder: "USD",
                                         value: "{p2p_settings.default_fiat_code.clone().unwrap_or_default()}",
                                         oninput: move |e| {
-                                            let val = if e.value().trim().is_empty() { None } else { Some(e.value().trim().to_uppercase()) };
+                                            let val = if e.value().trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(e.value().trim().to_uppercase())
+                                            };
                                             crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().default_fiat_code = val;
                                             prefs_dirty.set(true);
                                         },
                                     }
                                 }
-                                // Trade history expiration
                                 div {
-                                    label { class: "text-xs font-medium text-muted-foreground", "Trade History Retention" }
-                                    select {
-                                        class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                        onchange: move |e| {
-                                            let days = match e.value().as_str() {
-                                                "7" => 7,
-                                                "30" => 30,
-                                                "90" => 90,
-                                                "0" => 0,
-                                                _ => 30,
+                                    label { class: "text-xs font-medium text-muted-foreground", "Default Lightning Address" }
+                                    input {
+                                        class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                        r#type: "text",
+                                        placeholder: "you@walletofsatoshi.com",
+                                        value: "{p2p_settings.default_ln_address.clone().unwrap_or_default()}",
+                                        oninput: move |e| {
+                                            let val = if e.value().trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(e.value().trim().to_string())
                                             };
-                                            crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().trade_history_expiration_days = days;
+                                            crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().default_ln_address = val;
                                             prefs_dirty.set(true);
                                         },
-                                        option { value: "7", selected: p2p_settings.trade_history_expiration_days == 7, "7 days" }
-                                        option { value: "30", selected: p2p_settings.trade_history_expiration_days == 30, "30 days" }
-                                        option { value: "90", selected: p2p_settings.trade_history_expiration_days == 90, "90 days" }
-                                        option { value: "0", selected: p2p_settings.trade_history_expiration_days == 0, "Never expire" }
                                     }
                                 }
                             }
 
-                            // Default Lightning address
-                            div {
-                                label { class: "text-xs font-medium text-muted-foreground", "Default Lightning Address" }
-                                input {
-                                    class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                    r#type: "text",
-                                    placeholder: "you@walletofsatoshi.com",
-                                    value: "{p2p_settings.default_ln_address.clone().unwrap_or_default()}",
-                                    oninput: move |e| {
-                                        let val = if e.value().trim().is_empty() { None } else { Some(e.value().trim().to_string()) };
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().default_ln_address = val;
-                                        prefs_dirty.set(true);
-                                    },
-                                }
+                            SettingsSegmentedRow {
+                                title: "Local Trade History Retention".to_string(),
+                                description: Some("Controls how long terminal trades stay cached before local auto-pruning. Cloud NIP-78 sync keeps up to 50 prioritized trades.".to_string()),
+                                options: vec![
+                                    SegmentedChoice::new("7", "7 days"),
+                                    SegmentedChoice::new("30", "30 days"),
+                                    SegmentedChoice::new("90", "90 days"),
+                                    SegmentedChoice::new("0", "Never"),
+                                ],
+                                selected: p2p_settings.trade_history_expiration_days.to_string(),
+                                on_select: move |val: String| {
+                                    let days = match val.as_str() {
+                                        "7" => 7,
+                                        "30" => 30,
+                                        "90" => 90,
+                                        "0" => 0,
+                                        _ => 30,
+                                    };
+                                    crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().trade_history_expiration_days = days;
+                                    prefs_dirty.set(true);
+                                },
                             }
 
-                            // Opt-in Push Notification Server URL
+                            // Opt-in Outbound Peer-Wake Push Server URL (WebPush / UnifiedPush deferred)
                             div {
-                                label { class: "text-xs font-medium text-muted-foreground", "Push Wake Server URL (Optional)" }
+                                label { class: "text-xs font-medium text-muted-foreground", "Outbound Peer-Wake Push URL (Optional)" }
                                 input {
                                     class: "mt-1 w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                     r#type: "url",
@@ -1027,57 +941,68 @@ pub fn SettingsMostro() -> Element {
                                         prefs_dirty.set(true);
                                     },
                                 }
-                                p { class: "mt-1 text-[11px] text-muted-foreground",
-                                    "Only used to wake sleeping mobile peers when you send a chat message. Disabled by default and automatically bypassed when a proxy/Tor is active."
+                                p { class: "mt-1 text-[11px] text-muted-foreground leading-relaxed",
+                                    "Outbound-only peer wake: optionally notifies a sleeping mobile peer when you send a trade chat message. Inbound WebPush / UnifiedPush registration is not active yet; this device relies on local OS notifications while open (or Android background relay service). Disabled by default and automatically bypassed when Tor or a proxy is active."
                                 }
                             }
 
                             // Notification toggles + Privacy lock-screen redaction toggle
-                            div { class: "pt-3 border-t border-border/60 space-y-3",
+                            div { class: "pt-3 border-t border-border/60 space-y-2.5",
                                 p { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
-                                    "Notifications"
+                                    "Mostro Trade Alerts"
                                 }
-                                div { class: "space-y-2.5",
-                                    {render_toggle(
-                                        "Trade updates",
-                                        None,
-                                        p2p_settings.notify_trade_updates,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_trade_updates = v; prefs_dirty.set(true); },
-                                    )}
-                                    {render_toggle(
-                                        "Chat messages",
-                                        None,
-                                        p2p_settings.notify_chat_messages,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_chat_messages = v; prefs_dirty.set(true); },
-                                    )}
-                                    {render_toggle(
-                                        "Dispute updates",
-                                        None,
-                                        p2p_settings.notify_dispute_updates,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_dispute_updates = v; prefs_dirty.set(true); },
-                                    )}
-                                    {render_toggle(
-                                        "Hide sensitive details in OS notification previews",
-                                        Some("Masks fiat amounts, payment methods, and order IDs on OS lock screens while keeping full detail inside the in-app Activity tab."),
-                                        p2p_settings.hide_notification_previews,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().hide_notification_previews = v; prefs_dirty.set(true); },
-                                    )}
-                                    {render_toggle(
-                                        "Sound",
-                                        None,
-                                        p2p_settings.notify_sound,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_sound = v; prefs_dirty.set(true); },
-                                    )}
-                                    {render_toggle(
-                                        "Vibration",
-                                        None,
-                                        p2p_settings.notify_vibration,
-                                        move |v| { crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_vibration = v; prefs_dirty.set(true); },
-                                    )}
+                                SettingsToggleRow {
+                                    title: "Trade updates".to_string(),
+                                    checked: p2p_settings.notify_trade_updates,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_trade_updates = v;
+                                        prefs_dirty.set(true);
+                                    },
+                                }
+                                SettingsToggleRow {
+                                    title: "Chat messages".to_string(),
+                                    checked: p2p_settings.notify_chat_messages,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_chat_messages = v;
+                                        prefs_dirty.set(true);
+                                    },
+                                }
+                                SettingsToggleRow {
+                                    title: "Dispute updates".to_string(),
+                                    checked: p2p_settings.notify_dispute_updates,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_dispute_updates = v;
+                                        prefs_dirty.set(true);
+                                    },
+                                }
+                                SettingsToggleRow {
+                                    title: "Hide sensitive details in OS notification previews".to_string(),
+                                    description: Some("Masks fiat amounts, payment methods, and order IDs on OS lock screens while keeping full detail inside the in-app Activity tab.".to_string()),
+                                    checked: p2p_settings.hide_notification_previews,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().hide_notification_previews = v;
+                                        prefs_dirty.set(true);
+                                    },
+                                }
+                                SettingsToggleRow {
+                                    title: "Sound".to_string(),
+                                    checked: p2p_settings.notify_sound,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_sound = v;
+                                        prefs_dirty.set(true);
+                                    },
+                                }
+                                SettingsToggleRow {
+                                    title: "Vibration".to_string(),
+                                    checked: p2p_settings.notify_vibration,
+                                    on_change: move |v| {
+                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_vibration = v;
+                                        prefs_dirty.set(true);
+                                    },
                                 }
                             }
 
-                            // Collapsible Scruple (XSL / ℈) On-Chain Verification settings
+                            // Collapsible Scruple (XSL) On-Chain Verification settings
                             div { class: "pt-3 border-t border-border/60 space-y-3",
                                 button {
                                     r#type: "button",
@@ -1086,12 +1011,15 @@ pub fn SettingsMostro() -> Element {
                                         let cur = *scruple_open.read();
                                         scruple_open.set(!cur);
                                     },
-                                    div {
-                                        h3 { class: "text-sm font-semibold text-teal-700 dark:text-teal-300",
-                                            "℈ Scruple (XSL) On-Chain Verification"
-                                        }
-                                        p { class: "text-xs text-muted-foreground mt-0.5",
-                                            "Configure scruple-electrum JSON-RPC, block explorer, and confirmation target for XSL ↔ BTC trades."
+                                    div { class: "flex items-start gap-2 min-w-0",
+                                        ScrupleIcon { class: "w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5".to_string() }
+                                        div {
+                                            h3 { class: "text-sm font-semibold text-teal-700 dark:text-teal-300",
+                                                "Scruple (XSL) On-Chain Verification"
+                                            }
+                                            p { class: "text-xs text-muted-foreground mt-0.5",
+                                                "Configure scruple-electrum JSON-RPC, block explorer, and confirmation target for XSL ↔ BTC trades."
+                                            }
                                         }
                                     }
                                     if *scruple_open.read() {
@@ -1103,7 +1031,7 @@ pub fn SettingsMostro() -> Element {
                                 if *scruple_open.read() {
                                     div { class: "space-y-3 pt-1",
                                         div {
-                                            label { class: "text-xs font-medium", "Scruple Electrum JSON-RPC URL" }
+                                            label { class: "text-xs font-medium text-foreground", "Scruple Electrum JSON-RPC URL" }
                                             div { class: "mt-1 flex gap-2",
                                                 input {
                                                     class: "flex-1 p-2 border border-border rounded-xl bg-background text-xs font-mono",
@@ -1148,50 +1076,50 @@ pub fn SettingsMostro() -> Element {
                                                             "{msg}"
                                                         }
                                                     },
-                                                    Err(err) => rsx! { p { class: "mt-1 text-xs text-red-500", "{err}" } },
+                                                    Err(err) => rsx! {
+                                                        p { class: "mt-1 text-xs text-destructive font-medium", "{err}" }
+                                                    },
                                                 }
                                             }
                                             p { class: "mt-1 text-[11px] text-muted-foreground",
                                                 "Privacy note: for maximum address privacy, point this to your own self-hosted scruple-electrum instance."
                                             }
                                         }
-                                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
-                                            div {
-                                                label { class: "text-xs font-medium", "Scruple Block Explorer URL" }
-                                                input {
-                                                    class: "mt-1 w-full p-2 border border-border rounded-xl bg-background text-xs font-mono",
-                                                    r#type: "url",
-                                                    placeholder: "{nostrblue_mostro::scruple::DEFAULT_SCRUPLE_EXPLORER_URL}",
-                                                    value: "{p2p_settings.scruple_explorer_url.clone().unwrap_or_default()}",
-                                                    oninput: move |e| {
-                                                        let trimmed = e.value().trim().to_string();
-                                                        let val = if trimmed.is_empty() { None } else { Some(trimmed) };
-                                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_explorer_url = val;
-                                                        prefs_dirty.set(true);
-                                                    },
-                                                }
-                                            }
-                                            div {
-                                                label { class: "text-xs font-medium", "Recommended Confirmations" }
-                                                select {
-                                                    class: "mt-1 w-full p-2 border border-border rounded-xl bg-background text-xs",
-                                                    onchange: move |e| {
-                                                        let confs = match e.value().as_str() {
-                                                            "1" => 1,
-                                                            "6" => 6,
-                                                            _ => 2,
-                                                        };
-                                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_required_confs = confs;
-                                                        prefs_dirty.set(true);
-                                                    },
-                                                    option { value: "1", selected: p2p_settings.scruple_required_confs == 1, "1 block (~5 min)" }
-                                                    option { value: "2", selected: p2p_settings.scruple_required_confs == 2, "2 blocks (~10 min · Recommended)" }
-                                                    option { value: "6", selected: p2p_settings.scruple_required_confs == 6, "6 blocks (~30 min · High Value)" }
-                                                }
+                                        div {
+                                            label { class: "text-xs font-medium text-foreground", "Scruple Block Explorer URL" }
+                                            input {
+                                                class: "mt-1 w-full p-2 border border-border rounded-xl bg-background text-xs font-mono",
+                                                r#type: "url",
+                                                placeholder: "{nostrblue_mostro::scruple::DEFAULT_SCRUPLE_EXPLORER_URL}",
+                                                value: "{p2p_settings.scruple_explorer_url.clone().unwrap_or_default()}",
+                                                oninput: move |e| {
+                                                    let trimmed = e.value().trim().to_string();
+                                                    let val = if trimmed.is_empty() { None } else { Some(trimmed) };
+                                                    crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_explorer_url = val;
+                                                    prefs_dirty.set(true);
+                                                },
                                             }
                                         }
+                                        SettingsSegmentedRow {
+                                            title: "Recommended Confirmations".to_string(),
+                                            options: vec![
+                                                SegmentedChoice::new("1", "1 block (~5m)"),
+                                                SegmentedChoice::new("2", "2 blocks (~10m · Rec)"),
+                                                SegmentedChoice::new("6", "6 blocks (~30m)"),
+                                            ],
+                                            selected: p2p_settings.scruple_required_confs.to_string(),
+                                            on_select: move |val: String| {
+                                                let confs = match val.as_str() {
+                                                    "1" => 1,
+                                                    "6" => 6,
+                                                    _ => 2,
+                                                };
+                                                crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_required_confs = confs;
+                                                prefs_dirty.set(true);
+                                            },
+                                        }
                                         div {
-                                            label { class: "text-xs font-medium", "Default Scruple Receive Address (Optional)" }
+                                            label { class: "text-xs font-medium text-foreground", "Default Scruple Receive Address (Optional)" }
                                             {
                                                 let cur_addr = p2p_settings
                                                     .scruple_default_address
@@ -1224,7 +1152,7 @@ pub fn SettingsMostro() -> Element {
                                                                 }
                                                             },
                                                             Err(err) => rsx! {
-                                                                p { class: "mt-1 text-[11px] text-red-500", "{err}" }
+                                                                p { class: "mt-1 text-[11px] text-destructive font-medium", "{err}" }
                                                             },
                                                         }
                                                     }
@@ -1239,7 +1167,7 @@ pub fn SettingsMostro() -> Element {
                             div { class: "flex items-center gap-3 flex-wrap pt-2",
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
                                     onclick: move |_| {
                                         let toast = consume_toast();
                                         spawn(async move {
@@ -1273,156 +1201,172 @@ pub fn SettingsMostro() -> Element {
                                 }
                             }
 
-                            // Reactive browser/OS notification permission request.
-                            div { class: "pt-3 border-t border-border/60",
-                                if *notif_granted.read() {
-                                    p { class: "inline-flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400 font-medium",
-                                        CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
-                                        "Browser & OS notifications are enabled"
-                                    }
-                                } else {
-                                    button {
-                                        r#type: "button",
-                                        class: "px-4 py-2 border border-border rounded-xl text-sm hover:bg-accent transition cursor-pointer",
-                                        onclick: move |_| {
-                                            crate::stores::mostro::notifications::request_permission();
-                                            notif_granted.set(crate::stores::mostro::notifications::has_notification_permission());
-                                            spawn(async move {
-                                                for _ in 0..8 {
-                                                    crate::platform::timer::sleep(Duration::from_millis(500)).await;
-                                                    if crate::stores::mostro::notifications::has_notification_permission() {
-                                                        notif_granted.set(true);
-                                                        break;
-                                                    }
-                                                }
-                                            });
-                                        },
-                                        "Enable Notifications"
-                                    }
-                                    p { class: "mt-1 text-xs text-muted-foreground",
-                                        "Allow browser notifications to get trade updates even when this tab is in the background."
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Collapsible Solver / Admin Key card
-                    section { class: "p-5 bg-card border border-border rounded-2xl space-y-3",
-                        button {
-                            r#type: "button",
-                            class: "w-full flex items-center justify-between gap-2 text-left cursor-pointer",
-                            onclick: move |_| {
-                                let cur = *solver_open.read();
-                                solver_open.set(!cur);
-                            },
-                            div { class: "flex items-center gap-2 flex-wrap",
-                                h2 { class: "text-base font-semibold", "Dispute Solver / Admin Key" }
-                                if admin_npub_snapshot.is_some() {
-                                    span { class: "text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-                                        "Active"
-                                    }
-                                }
-                            }
-                            if *solver_open.read() {
-                                ChevronUpIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
-                            } else {
-                                ChevronDownIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
-                            }
-                        }
-                        if *solver_open.read() {
-                            p { class: "text-xs text-muted-foreground",
-                                "Load a Mostro solver or admin Nostr secret key (nsec or hex) to mediate disputes on the configured daemon."
-                            }
-                            if let Some(ref admin_npub) = admin_npub_snapshot {
-                                div { class: "p-3 rounded-xl bg-muted/60 border border-border/60 space-y-2 text-xs",
-                                    div { class: "flex items-center justify-between gap-2 flex-wrap",
-                                        span { class: "text-muted-foreground", "Solver pubkey:" }
-                                        span { class: "font-mono break-all",
-                                            "{admin_npub}"
-                                        }
-                                    }
-                                    div { class: "flex items-center gap-2 pt-1",
-                                        Link {
-                                            to: Route::MostroAdminDisputes {},
-                                            class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-xl text-xs font-semibold",
-                                            "Open Disputes Console"
+                            // Browser/OS notification permission + cross-link to global Notifications settings
+                            div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                                if !*notif_granted.read() {
+                                    div { class: "flex items-center justify-between gap-3 flex-wrap p-3 rounded-xl bg-muted/35 border border-border/60",
+                                        p { class: "text-xs text-muted-foreground",
+                                            "Allow OS notifications so trade updates surface even when this tab is in the background."
                                         }
                                         button {
-                                            class: "px-3 py-1.5 border border-destructive/30 text-destructive rounded-xl text-xs hover:bg-destructive/10 cursor-pointer",
                                             r#type: "button",
+                                            class: "px-3 py-1.5 border border-border bg-background rounded-xl text-xs font-semibold hover:bg-accent transition cursor-pointer shrink-0",
                                             onclick: move |_| {
-                                                admin_keys::clear();
-                                                admin_error.set(None);
+                                                crate::stores::mostro::notifications::request_permission();
+                                                notif_granted.set(crate::stores::mostro::notifications::has_notification_permission());
+                                                spawn(async move {
+                                                    for _ in 0..8 {
+                                                        crate::platform::timer::sleep(Duration::from_millis(500)).await;
+                                                        if crate::stores::mostro::notifications::has_notification_permission() {
+                                                            notif_granted.set(true);
+                                                            break;
+                                                        }
+                                                    }
+                                                });
                                             },
-                                            "Clear Solver Key"
+                                            "Enable OS Alerts"
                                         }
                                     }
                                 }
-                            }
-                            div { class: "space-y-3",
-                                input {
-                                    class: "w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono",
-                                    r#type: "password",
-                                    autocomplete: "off",
-                                    placeholder: "nsec1... or 64-char hex secret key",
-                                    value: "{admin_secret_input}",
-                                    oninput: move |e| admin_secret_input.set(e.value()),
-                                }
-                                label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "w-4 h-4",
-                                        checked: *admin_persist.read(),
-                                        onchange: move |e| admin_persist.set(e.value() == "true"),
-                                    }
-                                    "Remember on this device (encrypted/secure storage)"
-                                }
-                                div { class: "flex items-center gap-2",
-                                    button {
-                                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold disabled:opacity-50 cursor-pointer",
-                                        r#type: "button",
-                                        disabled: admin_secret_input.read().trim().is_empty(),
-                                        onclick: move |_| {
-                                            let raw = admin_secret_input.read().clone();
-                                            let persist = *admin_persist.read();
-                                            match admin_keys::set_from_secret(&raw, persist) {
-                                                Ok(_) => {
-                                                    admin_secret_input.set(String::new());
-                                                    admin_error.set(None);
-                                                    let toast = consume_toast();
-                                                    toast.info(
-                                                        "Solver key loaded".to_string(),
-                                                        ToastOptions::new().duration(Duration::from_secs(2)),
-                                                    );
-                                                }
-                                                Err(e) => admin_error.set(Some(e)),
-                                            }
-                                        },
-                                        "Load Solver Key"
-                                    }
-                                }
-                                if let Some(err) = admin_error.read().as_ref() {
-                                    p { class: "text-xs text-red-500", "{err}" }
+                                SettingsNavRow {
+                                    to: Route::SettingsNotifications {},
+                                    title: "Device OS Alerts & Quiet Hours".to_string(),
+                                    subtitle: Some("Manage global OS alert permissions, quiet hours, and feed rules".to_string()),
+                                    icon: Some(rsx! { BellIcon { class: "w-4 h-4".to_string() } }),
+                                    tone: if *notif_granted.read() { SettingsTone::Emerald } else { SettingsTone::Amber },
+                                    badge: Some(if *notif_granted.read() { "Enabled".to_string() } else { "Not Enabled".to_string() }),
+                                    badge_tone: if *notif_granted.read() { SettingsTone::Emerald } else { SettingsTone::Amber },
                                 }
                             }
                         }
                     }
 
-                    // Danger Zone: Reset
-                    section { class: "p-5 bg-card border border-destructive/30 rounded-2xl space-y-3",
-                        div { class: "flex items-center gap-2 text-destructive",
-                            AlertTriangleIcon { class: "w-4.5 h-4.5 shrink-0".to_string() }
-                            h2 { class: "text-base font-semibold", "Reset Mostro" }
+                    // 5. Collapsible Dispute Solver / Admin Key card
+                    SettingsSectionCard {
+                        title: "Dispute Solver / Admin Key".to_string(),
+                        description: Some(
+                            "Load a Mostro solver or admin Nostr secret key (nsec or hex) to mediate disputes on the configured daemon."
+                                .to_string(),
+                        ),
+                        icon: Some(rsx! { ShieldIcon { class: "w-5 h-5".to_string() } }),
+                        tone: if admin_npub_snapshot.is_some() { SettingsTone::Emerald } else { SettingsTone::Neutral },
+                        header_action: Some(rsx! {
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-border text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    let cur = *solver_open.read();
+                                    solver_open.set(!cur);
+                                },
+                                if admin_npub_snapshot.is_some() {
+                                    SettingsStatusPill { label: "Active".to_string(), tone: SettingsTone::Emerald }
+                                }
+                                if *solver_open.read() {
+                                    ChevronUpIcon { class: "w-4 h-4".to_string() }
+                                } else {
+                                    ChevronDownIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                        }),
+
+                        if *solver_open.read() {
+                            div { class: "space-y-3",
+                                if let Some(ref admin_npub) = admin_npub_snapshot {
+                                    div { class: "p-3.5 rounded-xl bg-muted/40 border border-border/60 space-y-2.5 text-xs",
+                                        div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                            span { class: "text-muted-foreground", "Loaded solver pubkey" }
+                                            div { class: "flex items-center gap-1.5",
+                                                code {
+                                                    class: "font-mono text-foreground",
+                                                    title: "{admin_npub}",
+                                                    "{format_npub_short(admin_npub)}"
+                                                }
+                                                CopyButton {
+                                                    value: admin_npub.clone(),
+                                                    class: "px-2 py-0.5 border border-border rounded-md text-[11px]".to_string(),
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex items-center gap-2 flex-wrap pt-1",
+                                            Link {
+                                                to: Route::MostroAdminDisputes {},
+                                                class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-xl text-xs font-semibold hover:bg-primary/90 transition",
+                                                "Open Disputes Console"
+                                            }
+                                            button {
+                                                class: "px-3 py-1.5 border border-destructive/30 text-destructive rounded-xl text-xs font-medium hover:bg-destructive/10 transition cursor-pointer",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    admin_keys::clear();
+                                                    admin_error.set(None);
+                                                },
+                                                "Clear Solver Key"
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "space-y-3",
+                                    input {
+                                        class: "w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                        r#type: "password",
+                                        autocomplete: "off",
+                                        placeholder: "nsec1... or 64-char hex secret key",
+                                        value: "{admin_secret_input}",
+                                        oninput: move |e| admin_secret_input.set(e.value()),
+                                    }
+                                    SettingsToggleRow {
+                                        title: "Remember solver key on this device".to_string(),
+                                        description: Some("Stores the solver secret in encrypted/secure device storage instead of memory only.".to_string()),
+                                        checked: *admin_persist.read(),
+                                        on_change: move |v| admin_persist.set(v),
+                                    }
+                                    div { class: "flex items-center gap-2",
+                                        button {
+                                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold disabled:opacity-50 hover:bg-primary/90 transition cursor-pointer",
+                                            r#type: "button",
+                                            disabled: admin_secret_input.read().trim().is_empty(),
+                                            onclick: move |_| {
+                                                let raw = admin_secret_input.read().clone();
+                                                let persist = *admin_persist.read();
+                                                match admin_keys::set_from_secret(&raw, persist) {
+                                                    Ok(_) => {
+                                                        admin_secret_input.set(String::new());
+                                                        admin_error.set(None);
+                                                        let toast = consume_toast();
+                                                        toast.info(
+                                                            "Solver key loaded".to_string(),
+                                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                                        );
+                                                    }
+                                                    Err(e) => admin_error.set(Some(e)),
+                                                }
+                                            },
+                                            "Load Solver Key"
+                                        }
+                                    }
+                                    if let Some(err) = admin_error.read().as_ref() {
+                                        p { class: "text-xs text-destructive font-medium", "{err}" }
+                                    }
+                                }
+                            }
                         }
-                        p { class: "text-xs text-muted-foreground leading-relaxed",
+                    }
+
+                    // 6. Danger Zone: Reset
+                    SettingsSectionCard {
+                        title: "Reset Mostro".to_string(),
+                        description: Some(
                             "Delete all Mostro keys, trade index, and terms agreement on this device. Your published orders and ratings on Nostr remain visible."
-                        }
+                                .to_string(),
+                        ),
+                        icon: Some(rsx! { AlertTriangleIcon { class: "w-5 h-5".to_string() } }),
+                        danger: true,
+
                         if *reset_confirm.read() {
-                            div { class: "flex items-center gap-2.5",
+                            div { class: "flex items-center gap-2.5 flex-wrap",
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 bg-destructive text-destructive-foreground rounded-xl text-sm font-semibold cursor-pointer",
+                                    class: "px-4 py-2 bg-destructive text-destructive-foreground rounded-xl text-xs font-semibold cursor-pointer",
                                     onclick: move |_| {
                                         on_reset();
                                         reset_confirm.set(false);
@@ -1431,7 +1375,7 @@ pub fn SettingsMostro() -> Element {
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 border border-border rounded-xl text-sm cursor-pointer",
+                                    class: "px-4 py-2 border border-border rounded-xl text-xs font-medium hover:bg-accent transition cursor-pointer",
                                     onclick: move |_| reset_confirm.set(false),
                                     "Cancel"
                                 }
@@ -1439,45 +1383,16 @@ pub fn SettingsMostro() -> Element {
                         } else {
                             button {
                                 r#type: "button",
-                                class: "px-4 py-2 border border-destructive/30 text-destructive rounded-xl text-sm font-medium hover:bg-destructive/10 transition cursor-pointer",
+                                class: "px-4 py-2 border border-destructive/30 text-destructive rounded-xl text-xs font-semibold hover:bg-destructive/10 transition cursor-pointer",
                                 onclick: move |_| reset_confirm.set(true),
                                 "Reset Mostro"
                             }
                         }
                         if let Some(err) = reset_error.read().as_ref() {
-                            p { class: "text-xs text-red-500", "{err}" }
+                            p { class: "text-xs text-destructive font-medium", "{err}" }
                         }
                     }
                 }
-            }
-            }
-        }
-    }
-}
-
-/// Sliding switch toggle matching `SettingsPayments` visual style.
-fn render_toggle(
-    label: &str,
-    description: Option<&str>,
-    is_checked: bool,
-    mut write: impl FnMut(bool) + 'static,
-) -> Element {
-    rsx! {
-        div { class: "flex items-start justify-between gap-4 py-1",
-            div { class: "min-w-0",
-                span { class: "text-sm font-medium text-foreground block", "{label}" }
-                if let Some(desc) = description {
-                    span { class: "text-xs text-muted-foreground leading-snug block mt-0.5", "{desc}" }
-                }
-            }
-            label { class: "relative inline-flex items-center cursor-pointer shrink-0 mt-0.5",
-                input {
-                    r#type: "checkbox",
-                    class: "sr-only peer",
-                    checked: is_checked,
-                    onchange: move |e| write(e.checked()),
-                }
-                div { class: "w-10 h-5.5 bg-muted peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-[18px] after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-background after:border after:border-border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-primary" }
             }
         }
     }

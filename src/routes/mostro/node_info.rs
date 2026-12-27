@@ -1,30 +1,78 @@
 //! Dedicated Mostro Node Info & Capabilities page (`/mostro/node`).
 //!
 //! Surfaces the full kind-38385 daemon capability manifest, live kind-38389
-//! subsystem health telemetry, NIP-65 daemon relays, daemon Kind-0 profile
+//! subsystem health telemetry, live per-relay connectivity via `nostr-sdk`
+//! `Monitor`, `mostro-rates` spot quote freshness, daemon Kind-0 profile
 //! with Web-of-Trust transparency (`ProfileTrustBadge` / `ProfileTrustSheet`),
-//! user's own reputation snapshot, and portable reputation controls.
+//! payer anti-triangulation thresholds, trust issuers, user's own reputation
+//! snapshot, and portable reputation controls.
 
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowsExchangeIcon, AwardIcon, BoltIcon, CheckCircleIcon, ExternalLinkIcon,
-    GlobeIcon, LockIcon, RefreshIcon, ShieldIcon, StarFilledIcon, WalletIcon,
+    AlertTriangleIcon, ArrowsExchangeIcon, AwardIcon, BoltIcon, CheckCircleIcon,
+    ChevronRightAltIcon, ExternalLinkIcon, GlobeIcon, LockIcon, RefreshIcon, ShieldIcon,
+    StarFilledIcon, WalletIcon,
 };
 use crate::components::mostro::daemon_health_badge::{DaemonHealthBadge, DaemonHealthDetails};
 use crate::components::mostro::reputation_portability_card::ReputationPortabilityCard;
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::{
     ClientInitializing, CopyButton, DaemonDiscoveryModal, ProfileTrustBadge, ProfileTrustSheet,
     UserAvatar,
 };
 use crate::routes::mostro::header::{MostroHeader, MostroHubTab};
 use crate::routes::Route;
+use crate::services::payments::btc_price::{
+    mostro_rates_are_fresh, RateTableStoreExt, MOSTRO_RATES, MOSTRO_RATES_EVENT_CREATED_AT,
+    MOSTRO_RATES_FETCHED_AT,
+};
 use crate::stores::mostro::{
     self, health_store, MOSTRO_NODE_CONFIG, MOSTRO_NODE_INFO, MOSTRO_PRIVACY_MODE, OWN_REPUTATION,
 };
+use crate::stores::nostr_client;
 use crate::stores::profiles;
-use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
+use crate::utils::format::{
+    format_npub_short, format_relative_time_or, format_sats_with_separator,
+};
 use dioxus::prelude::*;
+use nostr::types::url::RelayUrl;
+use nostr_sdk::monitor::MonitorNotification;
+use nostr_sdk::relay::{Relay, RelayStatus};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+fn canonical_relay_url(raw: &str) -> String {
+    RelayUrl::parse(raw.trim())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+fn relay_status_visual(status: Option<RelayStatus>) -> (&'static str, &'static str, &'static str) {
+    match status {
+        Some(RelayStatus::Connected) => (
+            "bg-emerald-500",
+            "Connected",
+            "text-emerald-700 dark:text-emerald-300",
+        ),
+        Some(RelayStatus::Connecting | RelayStatus::Pending) => (
+            "bg-amber-500 animate-pulse",
+            "Connecting",
+            "text-amber-700 dark:text-amber-300",
+        ),
+        Some(RelayStatus::Sleeping | RelayStatus::Initialized) => (
+            "bg-muted-foreground/60",
+            "Idle",
+            "text-muted-foreground",
+        ),
+        Some(
+            RelayStatus::Disconnected
+            | RelayStatus::Terminated
+            | RelayStatus::Banned
+            | RelayStatus::Shutdown,
+        )
+        | None => ("bg-destructive", "Offline", "text-destructive"),
+    }
+}
 
 #[component]
 pub fn MostroNodeInfo() -> Element {
@@ -32,9 +80,22 @@ pub fn MostroNodeInfo() -> Element {
     let mut trust_sheet_open = use_signal(|| false);
     let ore_stats = use_signal(|| Option::<crate::services::brainstorm::PubkeyStatsResponse>::None);
     let mut refreshing = use_signal(|| false);
+    let mut reconnecting_relay = use_signal(|| Option::<String>::None);
+    let mut relay_statuses = use_signal(HashMap::<String, RelayStatus>::new);
     let stale = crate::hooks::use_stale_guard();
+    let relay_stale = crate::hooks::use_stale_guard();
 
-    let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    use_mostro_back_dismiss(
+        *show_discovery.read(),
+        EventHandler::new(move |_| show_discovery.set(false)),
+    );
+    use_mostro_back_dismiss(
+        *trust_sheet_open.read(),
+        EventHandler::new(move |_| trust_sheet_open.set(false)),
+    );
+
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    let client_gen = nostr_client::client_generation();
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
     let live_info = MOSTRO_NODE_INFO.read().clone();
     let own_rep = OWN_REPUTATION.read().clone();
@@ -43,6 +104,10 @@ pub fn MostroNodeInfo() -> Element {
     let daemon_pk_str = node_cfg
         .as_ref()
         .map(|c| c.pubkey.clone())
+        .unwrap_or_default();
+    let relays_key = node_cfg
+        .as_ref()
+        .map(|c| c.relays.join("|"))
         .unwrap_or_default();
 
     // Queue daemon Kind-0 profile + refresh kind-38385 / kind-38389 when mounted or daemon changes.
@@ -63,6 +128,74 @@ pub fn MostroNodeInfo() -> Element {
                     return;
                 }
                 health_store::fetch_health_for_daemons(&[pk], &cfg.relays).await;
+            }
+        });
+    }));
+
+    // Live per-relay connectivity driven by nostr-sdk Monitor + all-relays pool snapshot.
+    use_effect(use_reactive!(|(client_initialized, client_gen, relays_key)| {
+        if !client_initialized || relays_key.is_empty() {
+            relay_statuses.set(HashMap::new());
+            return;
+        }
+        let target_relays: HashSet<String> = relays_key
+            .split('|')
+            .filter(|s| !s.trim().is_empty())
+            .map(canonical_relay_url)
+            .collect();
+        let stamp = relay_stale.bump();
+        let _ = client_gen;
+        spawn(async move {
+            let Some(client) = nostr_client::get_client() else {
+                return;
+            };
+            // Subscribe BEFORE taking the initial snapshot so no transition is missed.
+            let mut monitor_rx = nostr_client::subscribe_monitor();
+
+            let snapshot_statuses = |all: HashMap<RelayUrl, Relay>| {
+                let mut map = HashMap::new();
+                for (url, relay) in all {
+                    let key = url.to_string();
+                    if target_relays.contains(&key) {
+                        map.insert(key, relay.status());
+                    }
+                }
+                map
+            };
+
+            let initial = snapshot_statuses(client.relays().all().await);
+            if relay_stale.is_stale(stamp) {
+                return;
+            }
+            relay_statuses.set(initial);
+
+            let Some(ref mut rx) = monitor_rx else {
+                return;
+            };
+            loop {
+                match rx.recv().await {
+                    Ok(MonitorNotification::StatusChanged { relay_url, status }) => {
+                        if relay_stale.is_stale(stamp) {
+                            break;
+                        }
+                        let key = relay_url.to_string();
+                        if target_relays.contains(&key) {
+                            relay_statuses.write().insert(key, status);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if relay_stale.is_stale(stamp) {
+                            break;
+                        }
+                        if let Some(c) = nostr_client::get_client() {
+                            let refreshed = snapshot_statuses(c.relays().all().await);
+                            if !relay_stale.is_stale(stamp) {
+                                relay_statuses.set(refreshed);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
     }));
@@ -93,7 +226,10 @@ pub fn MostroNodeInfo() -> Element {
                     None => toast.warning(
                         "No info event found".to_string(),
                         ToastOptions::new()
-                            .description("Could not fetch kind 38385 capabilities from daemon relays.".to_string())
+                            .description(
+                                "Could not fetch kind 38385 capabilities from daemon relays."
+                                    .to_string(),
+                            )
                             .duration(Duration::from_secs(4)),
                     ),
                 }
@@ -101,8 +237,23 @@ pub fn MostroNodeInfo() -> Element {
         });
     };
 
+    // Live `mostro-rates` snapshot for the exchange rate freshness card.
+    let rates_fetched_at = *MOSTRO_RATES_FETCHED_AT.read();
+    let rates_event_created_at = *MOSTRO_RATES_EVENT_CREATED_AT.read();
+    let rates_fresh = mostro_rates_are_fresh();
+    let (rates_count, btc_usd, btc_eur) = {
+        let rates_store = MOSTRO_RATES.resolve().data();
+        let map = rates_store.read();
+        (map.len(), map.get("USD").copied(), map.get("EUR").copied())
+    };
+    let rates_ts = if rates_event_created_at > 0 {
+        rates_event_created_at
+    } else {
+        rates_fetched_at
+    };
+
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "w-full pb-8",
             MostroHeader {
                 active_tab: MostroHubTab::NodeInfo,
                 on_open_discovery: move |_| show_discovery.set(true),
@@ -123,18 +274,31 @@ pub fn MostroNodeInfo() -> Element {
                         .or_else(|| community.map(|c| c.region.to_string()))
                         .or_else(|| cfg.label.clone().filter(|s| !s.trim().is_empty()))
                         .or_else(|| live_info.as_ref().and_then(|i| i.instance_name.clone()))
-                        .unwrap_or_else(|| truncate_pubkey(&cfg.pubkey));
+                        .unwrap_or_else(|| format_npub_short(&cfg.pubkey));
                     let avatar_pic = profile.as_ref().and_then(|p| p.picture.clone());
-                    let about = profile.as_ref().and_then(|p| p.about.clone()).filter(|s| !s.trim().is_empty());
+                    let about = profile
+                        .as_ref()
+                        .and_then(|p| p.about.clone())
+                        .filter(|s| !s.trim().is_empty());
                     let health = health_store::get_health(&cfg.pubkey);
-                    let maintenance = live_info.as_ref().is_some_and(|i| i.maintenance_mode) || cfg.maintenance_mode;
+                    let maintenance =
+                        live_info.as_ref().is_some_and(|i| i.maintenance_mode) || cfg.maintenance_mode;
                     let version_str = live_info
                         .as_ref()
                         .and_then(|i| i.mostro_version.clone())
                         .or_else(|| health.as_ref().and_then(|h| h.mostro_version.clone()));
-                    let fee_pct = cfg.fee.map(|f| format!("{:.2}%", f * 100.0)).unwrap_or_else(|| "Unknown".to_string());
-                    let min_sats = cfg.min_order_amount.map(format_sats_with_separator).unwrap_or_else(|| "—".to_string());
-                    let max_sats = cfg.max_order_amount.map(format_sats_with_separator).unwrap_or_else(|| "—".to_string());
+                    let fee_pct = cfg
+                        .fee
+                        .map(|f| format!("{:.2}%", f * 100.0))
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    let min_sats = cfg
+                        .min_order_amount
+                        .map(format_sats_with_separator)
+                        .unwrap_or_else(|| "—".to_string());
+                    let max_sats = cfg
+                        .max_order_amount
+                        .map(format_sats_with_separator)
+                        .unwrap_or_else(|| "—".to_string());
                     let escrow_mode = cfg
                         .escrow_mode
                         .as_deref()
@@ -144,7 +308,10 @@ pub fn MostroNodeInfo() -> Element {
                     let lnd_networks: Vec<String> = if !cfg.lnd_networks.is_empty() {
                         cfg.lnd_networks.clone()
                     } else {
-                        live_info.as_ref().map(|i| i.lnd_networks.clone()).unwrap_or_default()
+                        live_info
+                            .as_ref()
+                            .map(|i| i.lnd_networks.clone())
+                            .unwrap_or_default()
                     };
                     let lnd_version = live_info.as_ref().and_then(|i| i.lnd_version.clone());
                     let lnd_alias = live_info.as_ref().and_then(|i| i.lnd_node_alias.clone());
@@ -152,6 +319,16 @@ pub fn MostroNodeInfo() -> Element {
                     let profile_route = Route::Profile {
                         pubkey: crate::utils::nips::nip19_urls::profile_route_id(&cfg.pubkey),
                     };
+                    let statuses_snap = relay_statuses.read().clone();
+                    let connected_relay_count = cfg
+                        .relays
+                        .iter()
+                        .filter(|r| {
+                            statuses_snap.get(&canonical_relay_url(r))
+                                == Some(&RelayStatus::Connected)
+                        })
+                        .count();
+                    let all_relays_vec = cfg.relays.clone();
 
                     rsx! {
                         div { class: "max-w-4xl mx-auto px-4 py-5 space-y-5",
@@ -200,8 +377,10 @@ pub fn MostroNodeInfo() -> Element {
                                                 }
                                             }
                                             div { class: "flex items-center gap-2 flex-wrap",
-                                                code { class: "text-xs font-mono text-muted-foreground",
-                                                    "{truncate_pubkey(&cfg.pubkey)}"
+                                                code {
+                                                    class: "text-xs font-mono text-muted-foreground",
+                                                    title: "{cfg.pubkey}",
+                                                    "{format_npub_short(&cfg.pubkey)}"
                                                 }
                                                 CopyButton {
                                                     value: cfg.pubkey.clone(),
@@ -379,10 +558,26 @@ pub fn MostroNodeInfo() -> Element {
                                                 _ => "Not advertised".to_string(),
                                             },
                                         }
+                                        if cfg.payer_history_experienced_min_trades.is_some()
+                                            || cfg.payer_history_experienced_min_days.is_some()
+                                        {
+                                            InfoRow {
+                                                label: "Experienced Payer Threshold",
+                                                value: format!(
+                                                    "{} trades · {} days",
+                                                    cfg.payer_history_experienced_min_trades
+                                                        .map(|n| format!("≥ {n}"))
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                    cfg.payer_history_experienced_min_days
+                                                        .map(|d| format!("≥ {d}"))
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                ),
+                                            }
+                                        }
                                         if let Some(ref serbero) = cfg.serbero {
                                             InfoRow {
                                                 label: "Serbero Assistant",
-                                                value: truncate_pubkey(serbero),
+                                                value: format_npub_short(serbero),
                                             }
                                         }
                                     }
@@ -403,6 +598,47 @@ pub fn MostroNodeInfo() -> Element {
                                         }
                                     }
 
+                                    if cfg.reputation_issuer.is_some() || !cfg.reputation_import_issuers.is_empty() {
+                                        div { class: "pt-3 border-t border-border/60 space-y-2",
+                                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground block",
+                                                "Portable Reputation Trust Issuers"
+                                            }
+                                            if let Some(ref issuer) = cfg.reputation_issuer {
+                                                div { class: "flex items-center justify-between gap-2 text-xs",
+                                                    span { class: "text-muted-foreground", "Export Issuer" }
+                                                    div { class: "flex items-center gap-1.5 min-w-0",
+                                                        code {
+                                                            class: "font-mono text-foreground truncate",
+                                                            title: "{issuer}",
+                                                            "{format_npub_short(issuer)}"
+                                                        }
+                                                        CopyButton {
+                                                            value: issuer.clone(),
+                                                            class: "px-1.5 py-0.5 border border-border rounded text-[10px]".to_string(),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !cfg.reputation_import_issuers.is_empty() {
+                                                div { class: "space-y-1",
+                                                    span { class: "text-[11px] text-muted-foreground block",
+                                                        "Accepted Import Issuers ({cfg.reputation_import_issuers.len()})"
+                                                    }
+                                                    div { class: "flex flex-wrap gap-1.5",
+                                                        for iss in cfg.reputation_import_issuers.iter() {
+                                                            span {
+                                                                key: "{iss}",
+                                                                class: "px-2 py-0.5 rounded-full border border-border bg-muted/40 text-[11px] font-mono text-foreground",
+                                                                title: "{iss}",
+                                                                "{format_npub_short(iss)}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if let Some(ref uris) = lnd_uris {
                                         div { class: "pt-3 border-t border-border/60 space-y-1",
                                             span { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground block",
@@ -416,28 +652,166 @@ pub fn MostroNodeInfo() -> Element {
                                 }
                             }
 
-                            // 4. Daemon Relays Card
-                            section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
-                                div { class: "flex items-center justify-between gap-2",
-                                    div { class: "flex items-center gap-2",
-                                        GlobeIcon { class: "w-4 h-4 text-primary".to_string() }
-                                        h3 { class: "text-sm font-semibold text-foreground",
-                                            "Daemon Relays ({cfg.relays.len()})"
+                            // 4. Live Exchange Rates Freshness & Daemon Relays Grid
+                            div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
+                                // Daemon Quote Feed (`mostro-rates` kind 30078)
+                                section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        div { class: "flex items-center gap-2",
+                                            ArrowsExchangeIcon { class: "w-4 h-4 text-primary".to_string() }
+                                            h3 { class: "text-sm font-semibold text-foreground",
+                                                "Daemon Exchange Rates"
+                                            }
+                                        }
+                                        span {
+                                            class: if rates_fresh {
+                                                "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                            } else if rates_ts > 0 {
+                                                "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                            } else {
+                                                "px-2 py-0.5 rounded-full text-[11px] font-medium bg-muted text-muted-foreground"
+                                            },
+                                            if rates_fresh {
+                                                "Live (kind 30078)"
+                                            } else if rates_ts > 0 {
+                                                "Stale"
+                                            } else {
+                                                "Fallback Feed"
+                                            }
                                         }
                                     }
-                                    Link {
-                                        to: Route::SettingsMostro {},
-                                        class: "text-xs font-medium text-primary hover:underline",
-                                        "Edit in Settings →"
+                                    div { class: "space-y-2 text-xs",
+                                        InfoRow {
+                                            label: "Quoted Currencies",
+                                            value: if rates_count > 0 {
+                                                format!("{rates_count} fiat pairs")
+                                            } else {
+                                                "Awaiting daemon quote".to_string()
+                                            },
+                                        }
+                                        if let Some(usd) = btc_usd {
+                                            InfoRow {
+                                                label: "BTC / USD Quote",
+                                                value: format!("${usd:.2}"),
+                                            }
+                                        }
+                                        if let Some(eur) = btc_eur {
+                                            InfoRow {
+                                                label: "BTC / EUR Quote",
+                                                value: format!("€{eur:.2}"),
+                                            }
+                                        }
+                                        InfoRow {
+                                            label: "Last Authenticated Update",
+                                            value: if rates_ts > 0 {
+                                                format_relative_time_or(rates_ts, "just now")
+                                            } else {
+                                                "Not yet received".to_string()
+                                            },
+                                        }
+                                    }
+                                    p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                        "Signed kind-30078 quotes from this daemon take precedence for 15 minutes before falling back to Yadio and CoinGecko."
                                     }
                                 }
-                                div { class: "flex flex-wrap gap-2",
-                                    for relay in cfg.relays.iter() {
-                                        div {
-                                            key: "{relay}",
-                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-muted/40 text-xs font-mono text-foreground",
-                                            span { class: "w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" }
-                                            span { class: "truncate max-w-[260px]", "{relay}" }
+
+                                // Live Daemon Relays Card
+                                section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
+                                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                        div { class: "flex items-center gap-2",
+                                            GlobeIcon { class: "w-4 h-4 text-primary".to_string() }
+                                            h3 { class: "text-sm font-semibold text-foreground",
+                                                "Daemon Relays ({connected_relay_count}/{cfg.relays.len()})"
+                                            }
+                                        }
+                                        div { class: "flex items-center gap-2",
+                                            if connected_relay_count < cfg.relays.len() && !cfg.relays.is_empty() {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border text-[11px] font-medium hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                                                    disabled: reconnecting_relay.read().is_some(),
+                                                    onclick: {
+                                                        let urls = all_relays_vec.clone();
+                                                        move |_| {
+                                                            let urls = urls.clone();
+                                                            reconnecting_relay.set(Some("__all__".to_string()));
+                                                            spawn(async move {
+                                                                if let Some(c) = nostr_client::get_client() {
+                                                                    crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+                                                                        &c, &urls,
+                                                                    )
+                                                                    .await;
+                                                                }
+                                                                reconnecting_relay.set(None);
+                                                            });
+                                                        }
+                                                    },
+                                                    RefreshIcon { class: "w-3 h-3".to_string() }
+                                                    "Reconnect"
+                                                }
+                                            }
+                                            Link {
+                                                to: Route::SettingsMostro {},
+                                                class: "inline-flex items-center gap-0.5 text-xs font-medium text-primary hover:underline",
+                                                "Edit in Settings"
+                                                ChevronRightAltIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                        }
+                                    }
+                                    div { class: "space-y-1.5",
+                                        for relay in cfg.relays.iter() {
+                                            {
+                                                let canon = canonical_relay_url(relay);
+                                                let status = statuses_snap.get(&canon).copied();
+                                                let (dot_cls, status_label, label_cls) = relay_status_visual(status);
+                                                let is_connected = status == Some(RelayStatus::Connected);
+                                                let is_busy = reconnecting_relay.read().as_deref() == Some(canon.as_str())
+                                                    || reconnecting_relay.read().as_deref() == Some("__all__");
+                                                let relay_for_btn = relay.clone();
+                                                let canon_for_btn = canon.clone();
+                                                rsx! {
+                                                    div {
+                                                        key: "{canon}",
+                                                        class: "flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-border bg-muted/30 text-xs",
+                                                        div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                            span { class: "w-2 h-2 rounded-full shrink-0 {dot_cls}" }
+                                                            span {
+                                                                class: "font-mono text-foreground truncate",
+                                                                title: "{relay}",
+                                                                "{relay}"
+                                                            }
+                                                        }
+                                                        div { class: "flex items-center gap-2 shrink-0",
+                                                            span { class: "text-[11px] font-medium {label_cls}",
+                                                                "{status_label}"
+                                                            }
+                                                            if !is_connected {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "px-2 py-0.5 rounded-md border border-border bg-background hover:bg-accent text-[11px] font-medium transition cursor-pointer disabled:opacity-50",
+                                                                    disabled: is_busy,
+                                                                    onclick: move |_| {
+                                                                        let url = relay_for_btn.clone();
+                                                                        let key = canon_for_btn.clone();
+                                                                        reconnecting_relay.set(Some(key));
+                                                                        spawn(async move {
+                                                                            if let Some(c) = nostr_client::get_client() {
+                                                                                crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+                                                                                    &c,
+                                                                                    &[url],
+                                                                                )
+                                                                                .await;
+                                                                            }
+                                                                            reconnecting_relay.set(None);
+                                                                        });
+                                                                    },
+                                                                    if is_busy { "…" } else { "Retry" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -501,8 +875,10 @@ pub fn MostroNodeInfo() -> Element {
                 }
             } else {
                 div { class: "max-w-xl mx-auto px-4 py-14",
-                    div { class: "nb-orb-surface rounded-2xl border border-border p-8 text-center space-y-3",
-                        ShieldIcon { class: "w-10 h-10 text-primary mx-auto".to_string() }
+                    div { class: "rounded-2xl border border-border bg-card p-8 text-center space-y-3",
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface mx-auto flex items-center justify-center",
+                            ShieldIcon { class: "w-7 h-7 text-primary".to_string() }
+                        }
                         h2 { class: "text-lg font-bold text-foreground", "No Mostro Daemon Selected" }
                         p { class: "text-sm text-muted-foreground",
                             "Choose a Mostro escrow daemon to inspect its limits, fees, relays, and live subsystem health."

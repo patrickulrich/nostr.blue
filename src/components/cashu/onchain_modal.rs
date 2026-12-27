@@ -7,8 +7,11 @@
 //! standard melt flow.
 
 use crate::hooks::use_selected_mint;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::{self, onchain};
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -28,6 +31,7 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     let mut selected_mint = use_selected_mint();
     let mut busy = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
+    let toast = consume_toast();
 
     // Deposit state
     let mut deposit_amount = use_signal(String::new);
@@ -39,7 +43,7 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     let mut withdraw_amount = use_signal(String::new);
     let mut fee_options = use_signal(Vec::<onchain::OnchainFeeOption>::new);
     let mut selected_fee = use_signal(|| Option::<usize>::None);
-    let mut withdraw_result = use_signal(|| Option::<(bool, Option<String>, u64)>::None);
+    let mut withdraw_result = use_signal(|| Option::<onchain::OnchainWithdrawResult>::None);
 
     let create_deposit = move |_| {
         let mint = selected_mint.read().clone();
@@ -81,18 +85,46 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
         };
         busy.set(true);
         error_message.set(None);
-        spawn(async move {
-            match onchain::mint_onchain_deposit(&q.mint_url, &q.quote_id, None).await {
-                Ok(sats) => {
-                    deposit_status.set(None);
-                    deposit_quote.set(None);
-                    deposit_amount.set(String::new());
-                    error_message.set(None);
-                    log::info!("Minted {sats} sats from on-chain deposit");
-                }
-                Err(e) => error_message.set(Some(e)),
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_mint_onchain_deposit", async move {
+            let outcome = onchain::mint_onchain_deposit(&q.mint_url, &q.quote_id, None).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
             }
-            busy.set(false);
+            match outcome {
+                Ok(sats) => {
+                    let mounted = deposit_status.try_write().map(|mut w| *w = None).is_ok();
+                    if let Ok(mut w) = deposit_quote.try_write() {
+                        *w = None;
+                    }
+                    if let Ok(mut w) = deposit_amount.try_write() {
+                        *w = String::new();
+                    }
+                    if let Ok(mut w) = error_message.try_write() {
+                        *w = None;
+                    }
+                    log::info!("Minted {sats} sats from on-chain deposit");
+                    if !mounted {
+                        toast_api.success(
+                            format!("Minted {sats} sats from on-chain deposit"),
+                            ToastOptions::new().duration(Duration::from_secs(4)),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                    if !mounted {
+                        toast_api.error(
+                            format!("On-chain mint failed: {e}"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
+                }
+            }
+            if let Ok(mut w) = busy.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -136,16 +168,54 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
         };
         busy.set(true);
         error_message.set(None);
-        spawn(async move {
-            match onchain::withdraw_onchain(&mint, &address, amount, &option).await {
-                Ok(result) => {
-                    withdraw_result.set(Some(result));
-                    fee_options.set(Vec::new());
-                    selected_fee.set(None);
-                }
-                Err(e) => error_message.set(Some(e)),
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_withdraw_onchain", async move {
+            let outcome = onchain::withdraw_onchain(&mint, &address, amount, &option).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
             }
-            busy.set(false);
+            match outcome {
+                Ok(result) => {
+                    let paid = result.paid;
+                    let sent = result.amount_sats;
+                    let mounted = withdraw_result
+                        .try_write()
+                        .map(|mut w| *w = Some(result))
+                        .is_ok();
+                    if let Ok(mut w) = fee_options.try_write() {
+                        *w = Vec::new();
+                    }
+                    if let Ok(mut w) = selected_fee.try_write() {
+                        *w = None;
+                    }
+                    if !mounted {
+                        if paid {
+                            toast_api.success(
+                                format!("Sent {sent} sats on-chain"),
+                                ToastOptions::new().duration(Duration::from_secs(4)),
+                            );
+                        } else {
+                            toast_api.info(
+                                format!("On-chain withdrawal pending ({sent} sats)"),
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                    if !mounted {
+                        toast_api.error(
+                            format!("On-chain withdrawal failed: {e}"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
+                }
+            }
+            if let Ok(mut w) = busy.try_write() {
+                *w = false;
+            }
         });
     };
 
@@ -323,16 +393,28 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
                                     }
                                 }
                             }
-                            if let Some((paid, proof, amount)) = withdraw_result.read().as_ref() {
+                            if let Some(res) = withdraw_result.read().as_ref() {
                                 div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4 text-sm space-y-1",
-                                    if *paid {
+                                    if res.paid {
                                         p { class: "font-semibold text-emerald-700 dark:text-emerald-300",
-                                            "Sent {amount} sats on-chain"
+                                            "Sent {res.amount_sats} sats on-chain"
+                                        }
+                                        if res.fee_paid_sats > 0 {
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Fee paid: {res.fee_paid_sats} sats"
+                                            }
                                         }
                                     } else {
-                                        p { class: "font-semibold text-amber-600 dark:text-amber-400", "Payment pending" }
+                                        p { class: "font-semibold text-amber-600 dark:text-amber-400",
+                                            "Payment pending ({res.amount_sats} sats)"
+                                        }
+                                        if res.fee_paid_sats > 0 {
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Max fee reserve: {res.fee_paid_sats} sats"
+                                            }
+                                        }
                                     }
-                                    if let Some(outpoint) = proof {
+                                    if let Some(outpoint) = &res.outpoint {
                                         p { class: "text-xs text-muted-foreground break-all font-mono", "outpoint: {outpoint}" }
                                     }
                                 }

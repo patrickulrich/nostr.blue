@@ -33,18 +33,31 @@ pub async fn send_mostro_message(
     node_relays: &[String],
     pow: u8,
 ) -> Result<(), String> {
-    let (transport, effective_pow) = match super::super::node_config::try_get() {
-        Some(cfg) if matches_pubkey(&cfg.pubkey, &node_pubkey) => {
+    let action = &message.get_inner_message_kind().action;
+    let target_cfg = super::super::node_config::try_get()
+        .filter(|cfg| matches_pubkey(&cfg.pubkey, &node_pubkey))
+        .or_else(|| {
+            if dioxus::core::Runtime::try_current().is_some() {
+                use crate::stores::entity_store::EntityStoreExt;
+                let key = node_pubkey.to_hex().to_ascii_lowercase();
+                super::super::node_config::KNOWN_DAEMONS
+                    .resolve()
+                    .peek_entry(&key)
+            } else {
+                None
+            }
+        });
+    let (transport, effective_pow) = match target_cfg {
+        Some(cfg) => {
             if cfg.is_legacy_v1() {
                 return Err(
                     "This daemon advertises legacy protocol v1 (NIP-59), which was removed in protocol v2. Switch to a protocol v2 daemon."
                         .to_string(),
                 );
             }
-            let action = &message.get_inner_message_kind().action;
             (cfg.transport(), cfg.effective_pow_for_action(action))
         }
-        _ => (Transport::Nip44Direct, pow),
+        None => (Transport::Nip44Direct, pow),
     };
     let pow = effective_pow.max(pow);
     validate_pow_ceiling(pow)?;
@@ -133,6 +146,11 @@ async fn wrap_mostro_message_async(
     node_pubkey: PublicKey,
     opts: WrapOptions,
 ) -> Result<Event, String> {
+    // Yield one animation frame before synchronous WASM PoW grinding so the
+    // UI paints the active spinner / "Mining PoW…" stage cleanly.
+    if opts.pow > 0 {
+        crate::platform::timer::sleep_ms(16).await;
+    }
     mostro_core::transport::wrap_message_with(
         transport,
         &message,

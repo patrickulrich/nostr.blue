@@ -151,3 +151,192 @@ async fn indexeddb_conformance_sagas() {
     conformance!("saga_delete", test::delete_saga);
     conformance!("sagas_incomplete", test::get_incomplete_sagas);
 }
+
+#[wasm_bindgen_test]
+async fn indexeddb_parity_regressions() {
+    use bitcoin::bip32::DerivationPath;
+    use cdk_common::common::ProofInfo;
+    use cdk_common::database::WalletDatabase;
+    use cdk_common::mint_url::MintUrl;
+    use cdk_common::nut00::KnownMethod;
+    use cdk_common::nuts::{
+        CurrencyUnit, Id, KeySet, Keys, MeltQuoteState, PaymentMethod, Proof, SecretKey,
+        SpendingConditions, State,
+    };
+    use cdk_common::secret::Secret;
+    use cdk_common::wallet::{
+        MeltQuote, MintQuote, OperationData, SendOperationData, SendSagaState, WalletSaga,
+        WalletSagaState,
+    };
+    use cdk_common::Amount;
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    let (db, name) = fresh_db("parity_regressions").await;
+    let mint: MintUrl = "https://mint.example".parse().unwrap();
+    let ks_id = Id::from_str("009a1f293253e41e").unwrap();
+
+    // 1. `get_proofs(..., Some(vec![]))` must return bearer-only proofs (parity with cdk-redb)
+    let bearer_proof = Proof::new(
+        Amount::from(64),
+        ks_id,
+        Secret::generate(),
+        SecretKey::generate().public_key(),
+    );
+    let p2pk_pk = SecretKey::generate().public_key();
+    let p2pk_cond = SpendingConditions::new_p2pk(p2pk_pk, None);
+    let p2pk_proof = Proof::new(
+        Amount::from(32),
+        ks_id,
+        Secret::try_from(p2pk_cond.clone()).unwrap(),
+        SecretKey::generate().public_key(),
+    );
+    let bearer_info =
+        ProofInfo::new(bearer_proof, mint.clone(), State::Unspent, CurrencyUnit::Sat).unwrap();
+    let p2pk_info =
+        ProofInfo::new(p2pk_proof, mint.clone(), State::Unspent, CurrencyUnit::Sat).unwrap();
+    db.update_proofs(vec![bearer_info.clone(), p2pk_info.clone()], vec![])
+        .await
+        .expect("insert proofs");
+
+    let bearer_only = db
+        .get_proofs(
+            Some(mint.clone()),
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent]),
+            Some(vec![]),
+        )
+        .await
+        .expect("get bearer proofs");
+    assert_eq!(bearer_only.len(), 1);
+    assert_eq!(bearer_only[0].y, bearer_info.y);
+
+    let p2pk_only = db
+        .get_proofs(
+            Some(mint.clone()),
+            Some(CurrencyUnit::Sat),
+            Some(vec![State::Unspent]),
+            Some(vec![p2pk_cond]),
+        )
+        .await
+        .expect("get p2pk proofs");
+    assert_eq!(p2pk_only.len(), 1);
+    assert_eq!(p2pk_only[0].y, p2pk_info.y);
+
+    // 2. `latest_p2pk` tie-breaks by `derivation_index` even within the same second
+    let pk0 = SecretKey::generate().public_key();
+    let pk1 = SecretKey::generate().public_key();
+    db.add_p2pk_key(&pk0, DerivationPath::from_str("m/129372'/0'/0'/0").unwrap(), 0)
+        .await
+        .unwrap();
+    db.add_p2pk_key(&pk1, DerivationPath::from_str("m/129372'/0'/0'/1").unwrap(), 1)
+        .await
+        .unwrap();
+    let latest = db.latest_p2pk().await.unwrap().expect("latest p2pk");
+    assert_eq!(latest.derivation_index, 1);
+    assert_eq!(latest.pubkey, pk1);
+
+    // 3. Corrupt counters must error instead of silently resetting to 0
+    db.put_corrupt_counter_for_test(false, &ks_id.to_string())
+        .await
+        .unwrap();
+    assert!(db.increment_keyset_counter(&ks_id, 1).await.is_err());
+    db.put_corrupt_counter_for_test(true, "p2pk").await.unwrap();
+    assert!(db.increment_derivation_counter("p2pk", 1).await.is_err());
+
+    // 4. `add_keys` must reject a keyset whose ID does not verify against its keys
+    let mut key_map = BTreeMap::new();
+    key_map.insert(Amount::from(1), SecretKey::generate().public_key());
+    let bad_keyset = KeySet {
+        id: ks_id,
+        unit: CurrencyUnit::Sat,
+        active: Some(true),
+        keys: Keys::new(key_map),
+        input_fee_ppk: 0,
+        final_expiry: None,
+    };
+    assert!(db.add_keys(bad_keyset).await.is_err());
+
+    // 5. `get_unissued_mint_quotes` retains NUT-30 on-chain and partially-issued BOLT11 quotes
+    let mut onchain_quote = MintQuote::new(
+        "onchain-q".to_string(),
+        mint.clone(),
+        PaymentMethod::Known(KnownMethod::Onchain),
+        Some(Amount::from(1000)),
+        CurrencyUnit::Sat,
+        "bc1qexample".to_string(),
+        0,
+        None,
+    );
+    onchain_quote.amount_paid = Amount::from(1000);
+    onchain_quote.amount_issued = Amount::from(1000);
+    db.add_mint_quote(onchain_quote).await.unwrap();
+
+    let mut partial_bolt11 = MintQuote::new(
+        "partial-b11".to_string(),
+        mint.clone(),
+        PaymentMethod::BOLT11,
+        Some(Amount::from(1000)),
+        CurrencyUnit::Sat,
+        "lnbc1000".to_string(),
+        0,
+        None,
+    );
+    partial_bolt11.amount_paid = Amount::from(1000);
+    partial_bolt11.amount_issued = Amount::from(400);
+    db.add_mint_quote(partial_bolt11).await.unwrap();
+
+    let unissued = db.get_unissued_mint_quotes().await.unwrap();
+    assert!(unissued.iter().any(|q| q.id == "onchain-q"));
+    assert!(unissued.iter().any(|q| q.id == "partial-b11"));
+
+    // 6. `add_melt_quote` preserves `payment_proof` when an update omits it (CDK PR #2831)
+    let mut melt_q = MeltQuote {
+        id: "melt-q".to_string(),
+        mint_url: Some(mint.clone()),
+        unit: CurrencyUnit::Sat,
+        amount: Amount::from(100),
+        request: "lnbc100".to_string(),
+        fee_reserve: Amount::from(5),
+        state: MeltQuoteState::Paid,
+        expiry: 0,
+        payment_proof: Some("deadbeef".to_string()),
+        payment_method: PaymentMethod::BOLT11,
+        used_by_operation: None,
+        version: 0,
+        fee_index: None,
+        estimated_blocks: None,
+    };
+    db.add_melt_quote(melt_q.clone()).await.unwrap();
+    melt_q.payment_proof = None;
+    db.add_melt_quote(melt_q).await.unwrap();
+    let stored_melt = db.get_melt_quote("melt-q").await.unwrap().unwrap();
+    assert_eq!(stored_melt.payment_proof.as_deref(), Some("deadbeef"));
+
+    // 7. `update_mint_url` migrates `STORE_SAGAS`
+    let saga_id = uuid::Uuid::new_v4();
+    let saga = WalletSaga::new(
+        saga_id,
+        WalletSagaState::Send(SendSagaState::ProofsReserved),
+        Amount::from(64),
+        mint.clone(),
+        CurrencyUnit::Sat,
+        OperationData::Send(SendOperationData {
+            amount: Amount::from(64),
+            memo: None,
+            counter_start: None,
+            counter_end: None,
+            token: None,
+            proofs: None,
+        }),
+    );
+    db.add_saga(saga).await.unwrap();
+    let renamed_mint: MintUrl = "https://mint-renamed.example".parse().unwrap();
+    db.update_mint_url(mint.clone(), renamed_mint.clone())
+        .await
+        .unwrap();
+    let migrated_saga = db.get_saga(&saga_id).await.unwrap().unwrap();
+    assert_eq!(migrated_saga.mint_url, renamed_mint);
+
+    cleanup(db, &name).await;
+}

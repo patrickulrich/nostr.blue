@@ -2,6 +2,7 @@ use crate::stores::cashu;
 use crate::stores::cashu::{PaymentRequestProgress, PAYMENT_CANCELLED_MSG};
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use dioxus::prelude::*;
+use dioxus_core::use_drop;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
@@ -21,6 +22,17 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
     let mut copy_error = use_signal(|| Option::<String>::None);
     let copy_token = use_stale_guard();
 
+    // Clear stale global payment request progress on modal mount.
+    use_hook(|| {
+        *cashu::PAYMENT_REQUEST_PROGRESS.write() = None;
+    });
+    // Cancel any active Nostr payment listener when the modal unmounts.
+    use_drop(move || {
+        if let Some(req_id) = current_request_id.peek().as_ref() {
+            cashu::cancel_payment_request(req_id);
+        }
+    });
+
     // Memoize payment_received for reactivity
     let payment_received = use_memo(move || {
         matches!(
@@ -39,8 +51,8 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
         }
     });
 
-    // Read progress for status display
-    let progress = cashu::PAYMENT_REQUEST_PROGRESS.read();
+    // Clone progress so no global signal borrow spans `rsx!`.
+    let progress = cashu::PAYMENT_REQUEST_PROGRESS.read().clone();
 
     let handle_create = move |_| {
         if *is_creating.read() {
@@ -192,7 +204,7 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                     }
                     if *use_nostr_transport.read() {
                         div { class: "text-center text-sm text-muted-foreground",
-                            match &*progress {
+                            match &progress {
                                 Some(PaymentRequestProgress::WaitingForPayment) => rsx! {
                                     div { class: "flex items-center justify-center gap-2",
                                         div { class: "w-2 h-2 bg-yellow-500 rounded-full animate-pulse" }

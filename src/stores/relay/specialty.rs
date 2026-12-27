@@ -1150,54 +1150,74 @@ pub async fn ensure_attestation_relay_connected(client: &Client) -> Option<Strin
     Some(urls::ATTESTATION.to_string())
 }
 
+/// Add and connect an explicit set of P2P daemon relays (`RelayCapabilities::GOSSIP`,
+/// `SleepWhenIdle::Disabled`), honoring active E2E override and the user's NIP-51
+/// `BLOCKED_RELAYS` list. Returns canonical URL strings confirmed to be in the pool.
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
-pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
+pub async fn ensure_p2p_relays_connected_for(
+    client: &Client,
+    relay_urls: &[String],
+) -> Vec<String> {
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         log::debug!("E2E mode: routing P2P relay traffic to {}", e2e_url);
         return vec![e2e_url];
     }
-    let relay_urls = resolve_p2p_relay_urls();
     if relay_urls.is_empty() {
-        log::warn!("No P2P relay URLs resolved");
+        log::warn!("No P2P relay URLs provided");
         return Vec::new();
     }
+    let existing_relays = client.relays().all().await;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut all_urls = Vec::with_capacity(relay_urls.len());
-    for relay_url in &relay_urls {
-        let Ok(url) = RelayUrl::parse(relay_url) else {
-            log::warn!("Invalid P2P relay URL: {}", relay_url);
+    for relay_url in relay_urls {
+        let trimmed = relay_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if super::is_relay_blocked(trimmed) {
+            log::debug!("Skipping user-blocked P2P relay {}", trimmed);
+            continue;
+        }
+        let Ok(url) = RelayUrl::parse(trimmed) else {
+            log::warn!("Invalid P2P relay URL: {}", trimmed);
             continue;
         };
+        let canonical = url.to_string();
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
         crate::services::admission_policy::record_relay_purpose(
-            relay_url,
+            &canonical,
             crate::services::admission_policy::AuthRelayPurpose::P2p,
         );
-        let relays = client.relays().all().await;
-        let already_in_pool = relays.contains_key(&url);
-        if already_in_pool {
-            log::debug!("P2P relay already in pool: {}", relay_url);
+        if existing_relays.contains_key(&url) {
+            log::debug!("P2P relay already in pool: {}", canonical);
         } else {
             match add_p2p_relay(client, url.clone()).await {
                 Ok(true) => {
-                    log::info!("Added P2P relay to pool: {}", relay_url);
+                    log::info!("Added P2P relay to pool: {}", canonical);
                 }
                 Ok(false) => {
-                    log::debug!("P2P relay already existed: {}", relay_url);
+                    log::debug!("P2P relay already existed: {}", canonical);
                 }
                 Err(e) => {
-                    log::warn!("Failed to add P2P relay {}: {}", relay_url, e);
+                    log::warn!("Failed to add P2P relay {}: {}", canonical, e);
                     continue;
                 }
             }
         }
         if let Err(e) = client.connect_relay(url.clone()).await {
-            log::debug!("P2P relay connect initiated (may already be connecting): {}", e);
+            log::debug!(
+                "P2P relay connect initiated (may already be connecting): {}",
+                e
+            );
         }
-        all_urls.push(relay_url.clone());
+        all_urls.push(canonical);
     }
     if all_urls.is_empty() {
         log::warn!("No P2P relays could be added from: {:?}", relay_urls);
     } else {
-        log::info!(
+        log::debug!(
             "P2P relays added/connecting: {}/{} - {:?}",
             all_urls.len(),
             relay_urls.len(),
@@ -1205,6 +1225,12 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
         );
     }
     all_urls
+}
+
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
+    let relay_urls = resolve_p2p_relay_urls();
+    ensure_p2p_relays_connected_for(client, &relay_urls).await
 }
 
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]

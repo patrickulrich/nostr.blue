@@ -250,6 +250,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.cashu", Locale::En), "Cashu");
     m.insert(("nav.scruple_wallet", Locale::En), "Scruple Wallet");
     m.insert(("nav.bch_wallet", Locale::En), "Bitcoin Cash");
+    m.insert(("nav.spark_wallet", Locale::En), "Spark Wallet");
     m.insert(("nav.mostro", Locale::En), "Mostro");
     m.insert(("nav.communities", Locale::En), "Communities");
     m.insert(("nav.topics", Locale::En), "Topics");
@@ -463,6 +464,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.cashu", Locale::Es), "Cashu");
     m.insert(("nav.scruple_wallet", Locale::Es), "Billetera Scruple");
     m.insert(("nav.bch_wallet", Locale::Es), "Bitcoin Cash");
+    m.insert(("nav.spark_wallet", Locale::Es), "Spark Wallet");
     m.insert(("nav.mostro", Locale::Es), "Mostro");
     m.insert(("nav.communities", Locale::Es), "Comunidades");
     m.insert(("nav.topics", Locale::Es), "Temas");
@@ -670,6 +672,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.cashu", Locale::It), "Cashu");
     m.insert(("nav.scruple_wallet", Locale::It), "Portafoglio Scruple");
     m.insert(("nav.bch_wallet", Locale::It), "Bitcoin Cash");
+    m.insert(("nav.spark_wallet", Locale::It), "Spark Wallet");
     m.insert(("nav.mostro", Locale::It), "Mostro");
     m.insert(("nav.communities", Locale::It), "Comunità");
     m.insert(("nav.topics", Locale::It), "Argomenti");
@@ -877,6 +880,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.cashu", Locale::De), "Cashu");
     m.insert(("nav.scruple_wallet", Locale::De), "Scruple-Wallet");
     m.insert(("nav.bch_wallet", Locale::De), "Bitcoin Cash");
+    m.insert(("nav.spark_wallet", Locale::De), "Spark Wallet");
     m.insert(("nav.mostro", Locale::De), "Mostro");
     m.insert(("nav.communities", Locale::De), "Communities");
     m.insert(("nav.topics", Locale::De), "Themen");
@@ -1084,6 +1088,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.cashu", Locale::Fr), "Cashu");
     m.insert(("nav.scruple_wallet", Locale::Fr), "Portefeuille Scruple");
     m.insert(("nav.bch_wallet", Locale::Fr), "Bitcoin Cash");
+    m.insert(("nav.spark_wallet", Locale::Fr), "Spark Wallet");
     m.insert(("nav.mostro", Locale::Fr), "Mostro");
     m.insert(("nav.communities", Locale::Fr), "Communautés");
     m.insert(("nav.topics", Locale::Fr), "Sujets");

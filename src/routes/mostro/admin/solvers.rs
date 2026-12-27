@@ -6,8 +6,8 @@
 //! Sends `Action::AdminAddSolver` with `Payload::TextMessage("npub[:permission]")`
 //! per `mostro/src/app/admin_add_solver.rs:12-44`.
 
-use crate::components::icons::LockIcon;
-use crate::components::ClientInitializing;
+use crate::components::icons::{LockIcon, ShieldIcon};
+use crate::components::{ClientInitializing, CopyButton};
 use crate::routes::mostro::header::MostroHeader;
 use crate::routes::Route;
 use crate::stores::mostro::{
@@ -16,6 +16,7 @@ use crate::stores::mostro::{
     unwrap_mostro_response, SolverPermission,
 };
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use mostro_core::prelude::{Action as MostroAction, Payload as MostroPayload};
 use nostr::nips::nip19::ToBech32;
@@ -31,21 +32,24 @@ pub fn MostroAdminSolvers() -> Element {
     let mut sending = use_signal(|| false);
     let mut error_msg = use_signal::<Option<String>>(|| None);
     let mut success_msg = use_signal::<Option<String>>(|| None);
+    let mut added_solvers = use_signal(Vec::<(String, &'static str)>::new);
 
     use_effect(move || {
         admin_keys::init();
     });
 
-    let admin_keys_loaded = admin_keys::try_get().is_some();
+    let admin_keys_opt = admin_keys::try_get();
+    let admin_keys_loaded = admin_keys_opt.is_some();
+    let active_node = try_get_node_config();
 
     if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
         return rsx! {
-            div { class: "min-h-screen bg-background pb-24",
+            div { class: "bg-background",
                 MostroHeader {
                     back_to: Some(Route::MostroAdminDisputes {}),
                     title: Some("Add Dispute Solver".to_string()),
                 }
-                div { class: "max-w-3xl mx-auto px-4 py-6",
+                div { class: "max-w-3xl mx-auto px-4 py-6 pt-[var(--shell-warning-dock-height,0px)] lg:pt-6",
                     ClientInitializing {}
                 }
             }
@@ -54,12 +58,12 @@ pub fn MostroAdminSolvers() -> Element {
 
     if !admin_keys_loaded {
         return rsx! {
-            div { class: "min-h-screen bg-background pb-24",
+            div { class: "bg-background",
                 MostroHeader {
                     back_to: Some(Route::MostroAdminDisputes {}),
                     title: Some("Add Dispute Solver".to_string()),
                 }
-                div { class: "max-w-3xl mx-auto px-4 py-12",
+                div { class: "max-w-3xl mx-auto px-4 py-12 pt-[var(--shell-warning-dock-height,0px)] lg:pt-12",
                     div { class: "p-8 rounded-2xl border border-border bg-card text-center space-y-4",
                         div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
                             LockIcon { class: "w-6 h-6".to_string() }
@@ -147,6 +151,19 @@ pub fn MostroAdminSolvers() -> Element {
                 sending.set(false);
                 return;
             };
+            let message = admin_add_solver(npub.clone(), permission);
+            let perm_label = match permission {
+                SolverPermission::ReadOnly => "Read-Only",
+                SolverPermission::ReadWrite => "Read-Write",
+            };
+            let sent_req_id = message.get_inner_message_kind().request_id;
+            let pow = resolve_effective_pow_for_action(
+                &node,
+                node_pk,
+                &MostroAction::AdminAddSolver,
+            )
+            .await;
+
             let reply_filter = Filter::new()
                 .kind(Kind::PrivateDirectMessage)
                 .author(node_pk)
@@ -179,10 +196,6 @@ pub fn MostroAdminSolvers() -> Element {
                 }
             };
 
-            let message = admin_add_solver(npub, permission);
-            let sent_req_id = message.get_inner_message_kind().request_id;
-            let pow = resolve_effective_pow_for_action(&node, node_pk, &MostroAction::AdminAddSolver).await;
-
             if let Err(e) = send_mostro_message(
                 &message, &keys, &keys, node_pk, &node.relays, pow,
             )
@@ -200,6 +213,12 @@ pub fn MostroAdminSolvers() -> Element {
                     let watch_keys = watch_keys.clone();
                     async move {
                         let unwrapped = unwrap_mostro_response(&event, &watch_keys).await.ok()??;
+                        // When admin key == daemon key (daemon owner), our own
+                        // outbound request is signed (`signature.is_some()`), while
+                        // the daemon's real reply is unsigned (`signature.is_none()`).
+                        if node_pk == watch_keys.public_key() && unwrapped.signature.is_some() {
+                            return None;
+                        }
                         let inner = unwrapped.message.get_inner_message_kind();
                         if sent_req_id.is_some()
                             && inner.request_id.is_some()
@@ -222,6 +241,7 @@ pub fn MostroAdminSolvers() -> Element {
                     let inner = u.message.get_inner_message_kind();
                     match inner.action {
                         MostroAction::AdminAddSolver => {
+                            added_solvers.write().push((npub.clone(), perm_label));
                             success_msg.set(Some(
                                 "Solver confirmed and registered by daemon.".to_string(),
                             ));
@@ -249,13 +269,13 @@ pub fn MostroAdminSolvers() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "bg-background",
             MostroHeader {
                 back_to: Some(Route::MostroAdminDisputes {}),
                 title: Some("Add Dispute Solver".to_string()),
             }
 
-            div { class: "max-w-3xl mx-auto px-3 sm:px-4 py-5 space-y-4",
+            div { class: "max-w-3xl mx-auto px-3 sm:px-4 py-5 pt-[var(--shell-warning-dock-height,0px)] lg:pt-5 space-y-4",
             p { class: "text-sm text-muted-foreground",
                 "Register a new dispute solver. The solver will be able to take and resolve \
                  disputes on this Mostro daemon."
@@ -270,7 +290,7 @@ pub fn MostroAdminSolvers() -> Element {
 
             // Error message
             if let Some(msg) = error_msg.read().as_ref() {
-                div { class: "p-3.5 bg-red-500/10 border border-red-500/30 rounded-2xl text-sm text-red-500",
+                div { class: "p-3.5 bg-destructive/10 border border-destructive/30 rounded-2xl text-sm text-destructive",
                     "{msg}"
                 }
             }
@@ -280,8 +300,8 @@ pub fn MostroAdminSolvers() -> Element {
                 div { class: "space-y-1",
                     label { class: "text-sm font-medium", "Solver npub" }
                     input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg \
-                               text-sm focus:outline-none focus:ring-1 focus:ring-primary",
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl \
+                               text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                         r#type: "text",
                         placeholder: "npub1...",
                         value: "{npub_input}",
@@ -294,20 +314,22 @@ pub fn MostroAdminSolvers() -> Element {
                     label { class: "text-sm font-medium", "Permission level" }
                     div { class: "flex gap-2",
                         button {
+                            r#type: "button",
                             class: if !*read_only.read() {
-                                "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium"
+                                "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-medium cursor-pointer"
                             } else {
-                                "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground"
+                                "flex-1 px-3 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:text-foreground cursor-pointer"
                             },
                             onclick: move |_| read_only.set(false),
                             disabled: *sending.read(),
                             "Read-Write"
                         }
                         button {
+                            r#type: "button",
                             class: if *read_only.read() {
-                                "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium"
+                                "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-medium cursor-pointer"
                             } else {
-                                "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground"
+                                "flex-1 px-3 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:text-foreground cursor-pointer"
                             },
                             onclick: move |_| read_only.set(true),
                             disabled: *sending.read(),
@@ -324,11 +346,75 @@ pub fn MostroAdminSolvers() -> Element {
                 }
 
                 button {
+                    r#type: "button",
                     class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-xl text-sm \
                            font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
                     onclick: on_submit,
                     disabled: *sending.read() || npub_input.read().trim().is_empty(),
                     if *sending.read() { "Adding..." } else { "Add Solver" }
+                }
+            }
+
+            // Known Solvers & Assistants Roster on Active Daemon
+            div { class: "bg-card border border-border rounded-2xl p-5 space-y-3",
+                div { class: "flex items-center gap-2",
+                    ShieldIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                    h2 { class: "text-sm font-semibold text-foreground", "Known Solvers & Assistants" }
+                }
+                div { class: "space-y-2 text-xs",
+                    if let Some(ref ak) = admin_keys_opt {
+                        {
+                            let pk_hex = ak.keys.public_key().to_hex();
+                            let pk_npub = ak.keys.public_key().to_bech32().unwrap_or_else(|_| pk_hex.clone());
+                            let is_owner = active_node
+                                .as_ref()
+                                .is_some_and(|n| n.pubkey.eq_ignore_ascii_case(&pk_hex));
+                            rsx! {
+                                div { class: "p-2.5 rounded-xl bg-muted/40 border border-border/70 flex items-center justify-between gap-2 flex-wrap",
+                                    div { class: "flex items-center gap-2 min-w-0",
+                                        span { class: "px-2 py-0.5 rounded-full bg-primary/12 text-primary font-semibold text-[10px]",
+                                            if is_owner { "Loaded Admin (Daemon Owner)" } else { "Loaded Solver" }
+                                        }
+                                        code { class: "font-mono text-foreground", "{format_npub_short(&pk_npub)}" }
+                                    }
+                                    CopyButton {
+                                        value: pk_npub,
+                                        class: "px-2 py-0.5 border border-border rounded text-[11px]".to_string(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(serb) = active_node.as_ref().and_then(|n| n.serbero.as_ref()) {
+                        div { class: "p-2.5 rounded-xl bg-muted/40 border border-border/70 flex items-center justify-between gap-2 flex-wrap",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                span { class: "px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 font-semibold text-[10px]",
+                                    "Serbero Assistant"
+                                }
+                                code { class: "font-mono text-foreground", "{format_npub_short(serb)}" }
+                            }
+                            CopyButton {
+                                value: serb.clone(),
+                                class: "px-2 py-0.5 border border-border rounded text-[11px]".to_string(),
+                            }
+                        }
+                    }
+                    for (added_npub, perm) in added_solvers.read().iter() {
+                        div {
+                            key: "{added_npub}",
+                            class: "p-2.5 rounded-xl bg-emerald-500/8 border border-emerald-500/25 flex items-center justify-between gap-2 flex-wrap",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                span { class: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]",
+                                    "Added · {perm}"
+                                }
+                                code { class: "font-mono text-foreground", "{format_npub_short(added_npub)}" }
+                            }
+                            CopyButton {
+                                value: added_npub.clone(),
+                                class: "px-2 py-0.5 border border-border rounded text-[11px]".to_string(),
+                            }
+                        }
+                    }
                 }
             }
             }

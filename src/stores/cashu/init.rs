@@ -42,8 +42,12 @@ impl WalletEvent {
     }
 }
 
-async fn initialize_wallet_source(event: &Event, source: &str) -> Result<(), String> {
-    initialize_wallet_from_event(event)
+async fn initialize_wallet_source(
+    event: &Event,
+    source: &str,
+    session_gen: u64,
+) -> Result<(), String> {
+    initialize_wallet_from_event(event, session_gen)
         .await
         .map_err(|error| format!("Failed to initialize {source} wallet snapshot: {error}"))
 }
@@ -69,8 +73,14 @@ fn latest_pending_wallet_snapshot_event() -> Option<Event> {
         .max_by(|left, right| left.created_at.cmp(&right.created_at))
 }
 
-async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String> {
+async fn initialize_wallet_from_event(
+    wallet_event: &Event,
+    session_gen: u64,
+) -> Result<(), String> {
     let wallet_data = decrypt_wallet_event(wallet_event).await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while decrypting wallet event".to_string());
+    }
     log::info!("Wallet loaded with {} mints", wallet_data.mints.len());
     // Re-hydrate the seed from the event before the local database is
     // opened, so it is encrypted with the persisted seed rather than a
@@ -81,6 +91,7 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
             Err(e) => log::warn!("Wallet event carries an unusable seed ({e}); deriving one instead"),
         }
     }
+    super::nutzap_signals::reload_nutzap_auto_redeem();
     *WALLET_STATE.write() = Some(WalletState {
         privkey: Some(wallet_data.privkey.clone()),
         mints: wallet_data
@@ -90,39 +101,64 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
             .collect(),
         initialized: true,
     });
-    if let Err(e) = init_multi_mint_wallet(&wallet_data.mints).await {
-        log::error!("Failed to initialize WalletRepository: {}", e);
+    init_multi_mint_wallet(&wallet_data.mints).await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while initializing WalletRepository".to_string());
     }
     if let Err(e) = load_pending_events().await {
         log::warn!("Failed to load pending events after localstore init: {}", e);
     }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while loading pending events".to_string());
+    }
     if let Err(e) = fetch_tokens().await {
         log::error!("Failed to fetch tokens: {}", e);
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while fetching wallet tokens".to_string());
     }
     if let Err(e) = inject_nip60_proofs_to_cdk().await {
         log::warn!("Failed to inject NIP-60 proofs to CDK: {}", e);
     }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while injecting NIP-60 proofs".to_string());
+    }
     if let Err(e) = fetch_history().await {
         log::error!("Failed to fetch history: {}", e);
+    }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while fetching wallet history".to_string());
     }
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync WalletRepository state: {}", e);
     }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while syncing wallet state".to_string());
+    }
     super::signals::load_pending_secrets().await;
     super::signals::load_in_flight_melt_requests().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while loading recovery metadata".to_string());
+    }
     super::offline_receive::load_pending_offline_tokens();
     super::offline_receive::start_offline_redemption_watcher();
     publish_queue::start_processor();
     *WALLET_STATUS.write() = WalletStatus::Recovering;
-    let recovery_session_gen = auth_store::session_generation();
+    let recovery_session_gen = session_gen;
     crate::platform::spawn::spawn_forever_catch_unwind("cashu_wallet_recovery", async move {
         crate::platform::timer::sleep_ms(500).await;
         if !auth_store::session_current(recovery_session_gen) {
             return;
         }
         super::signals::cleanup_expired_pending_secrets().await;
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         log::info!("Starting CDK saga recovery...");
         let saga_result = recover_cdk_sagas().await;
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         if saga_result.recovered > 0 || saga_result.compensated > 0 || saga_result.failed > 0 {
             log::info!(
                 "CDK saga recovery: {} recovered, {} compensated, {} skipped, {} failed across {} wallet(s)",
@@ -134,6 +170,9 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
             );
         }
         let (_orphan_wallets, orphan_pending_sats) = check_cdk_orphan_proofs().await;
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         if orphan_pending_sats > 0 {
             log::info!(
                 "Orphan proof cleanup: {} sats still pending after saga recovery",
@@ -144,8 +183,14 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
         if let Err(e) = sync_state_with_all_mints().await {
             log::warn!("Mint sync during recovery failed: {}", e);
         }
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         if let Err(e) = recover_pending_operations().await {
             log::warn!("Pending operation recovery failed: {}", e);
+        }
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
         }
         match super::recovery::recover_all_pending_melt_quotes().await {
             Ok(result) => {
@@ -166,7 +211,13 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
                 log::warn!("In-flight melt quote recovery failed: {}", e);
             }
         }
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         let result = super::proof_recovery::run_full_recovery().await;
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         if result.recovered_count > 0 || result.spent_count > 0 {
             log::info!(
                 "Proof recovery: {} recovered ({} sats), {} spent ({} sats)",
@@ -182,6 +233,9 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
             }
         }
         let (mint_wallets, minted_sats) = mint_all_pending_quotes().await;
+        if !auth_store::session_current(recovery_session_gen) {
+            return;
+        }
         if minted_sats > 0 {
             log::info!(
                 "Minted {} sats from pending quotes across {} wallet(s)",
@@ -229,10 +283,13 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
     // returns early (funds sit unclaimed). Fire-and-forget so wallet load
     // isn't delayed by the 10019 fetch; idempotent (no-ops when already
     // restored, e.g. the user published this session).
-    crate::platform::spawn::spawn_forever_catch_unwind(
-        "restore_nutzap_state",
-        super::nutzap::restore_nutzap_state(),
-    );
+    let nutzap_session_gen = session_gen;
+    crate::platform::spawn::spawn_forever_catch_unwind("restore_nutzap_state", async move {
+        if !auth_store::session_current(nutzap_session_gen) {
+            return;
+        }
+        super::nutzap::restore_nutzap_state().await;
+    });
     Ok(())
 }
 /// Check whether the user has accepted the Cashu wallet terms.
@@ -338,8 +395,39 @@ pub async fn accept_terms() -> Result<(), String> {
     }
     Ok(())
 }
+/// RAII guard ensuring `WALLET_STATUS` never remains stuck at `WalletStatus::Loading`
+/// if `init_wallet` returns early with an error or its future is cancelled/dropped.
+struct WalletLoadingGuard {
+    session_gen: u64,
+    disarmed: bool,
+}
+impl WalletLoadingGuard {
+    fn new(session_gen: u64) -> Self {
+        Self {
+            session_gen,
+            disarmed: false,
+        }
+    }
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+impl Drop for WalletLoadingGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if auth_store::session_current(self.session_gen)
+            && matches!(*WALLET_STATUS.peek(), WalletStatus::Loading)
+        {
+            *WALLET_STATUS.write() = WalletStatus::Uninitialized;
+        }
+    }
+}
+
 /// Initialize wallet by fetching from relays
 pub async fn init_wallet() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     {
         let mut status = WALLET_STATUS.write();
         if matches!(
@@ -351,6 +439,19 @@ pub async fn init_wallet() -> Result<(), String> {
         }
         *status = WalletStatus::Loading;
     }
+    let mut loading_guard = WalletLoadingGuard::new(session_gen);
+    let result = init_wallet_inner(session_gen).await;
+    loading_guard.disarm();
+    if let Err(ref err) = result
+        && auth_store::session_current(session_gen)
+        && matches!(*WALLET_STATUS.peek(), WalletStatus::Loading)
+    {
+        *WALLET_STATUS.write() = WalletStatus::Error(err.clone());
+    }
+    result
+}
+
+async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let client = nostr_client::NOSTR_CLIENT
         .read()
@@ -368,6 +469,9 @@ pub async fn init_wallet() -> Result<(), String> {
     {
         log::warn!("Failed to load pending events: {}", e);
     }
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed during wallet initialization".to_string());
+    }
     let pending_wallet_event = latest_pending_wallet_snapshot_event();
     // Gate: ensure the user's NIP-65 outbox relays are in the pool before
     // fetching, so we query the right relays (not the bootstrap set) — the
@@ -377,7 +481,13 @@ pub async fn init_wallet() -> Result<(), String> {
         "cashu::init_wallet",
     )
     .await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while waiting for user relays".to_string());
+    }
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Session changed while preparing relays".to_string());
+    }
     match crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
@@ -386,6 +496,9 @@ pub async fn init_wallet() -> Result<(), String> {
     .await
     {
         Ok(events) => {
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed while fetching wallet event".to_string());
+            }
             // More than one wallet snapshot may exist (kind 17375 is a
             // regular event): the newest is the one to load, whatever order
             // the relays answered in.
@@ -398,16 +511,22 @@ pub async fn init_wallet() -> Result<(), String> {
                         } else {
                             (relay, "relay", pending, "queued")
                         };
-                    match initialize_wallet_source(primary, primary_label).await {
+                    match initialize_wallet_source(primary, primary_label, session_gen).await {
                         Ok(()) => Ok(()),
                         Err(primary_error) => {
+                            if !auth_store::session_current(session_gen) {
+                                return Err(primary_error);
+                            }
                             log::warn!("{}", primary_error);
                             if let Err(fallback_error) =
-                                initialize_wallet_source(fallback, fallback_label).await
+                                initialize_wallet_source(fallback, fallback_label, session_gen)
+                                    .await
                             {
                                 log::error!("{}", fallback_error);
-                                *WALLET_STATUS.write() =
-                                    WalletStatus::Error(fallback_error.clone());
+                                if auth_store::session_current(session_gen) {
+                                    *WALLET_STATUS.write() =
+                                        WalletStatus::Error(fallback_error.clone());
+                                }
                                 Err(fallback_error)
                             } else {
                                 Ok(())
@@ -416,18 +535,26 @@ pub async fn init_wallet() -> Result<(), String> {
                     }
                 }
                 (Some(pending), None) => {
-                    if let Err(error) = initialize_wallet_source(pending, "queued").await {
+                    if let Err(error) =
+                        initialize_wallet_source(pending, "queued", session_gen).await
+                    {
                         log::error!("{}", error);
-                        *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                        if auth_store::session_current(session_gen) {
+                            *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                        }
                         Err(error)
                     } else {
                         Ok(())
                     }
                 }
                 (None, Some(relay)) => {
-                    if let Err(error) = initialize_wallet_source(relay, "relay").await {
+                    if let Err(error) =
+                        initialize_wallet_source(relay, "relay", session_gen).await
+                    {
                         log::error!("{}", error);
-                        *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                        if auth_store::session_current(session_gen) {
+                            *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                        }
                         Err(error)
                     } else {
                         Ok(())
@@ -446,14 +573,21 @@ pub async fn init_wallet() -> Result<(), String> {
             }
         }
         Err(e) => {
+            if !auth_store::session_current(session_gen) {
+                return Err("Session changed while fetching wallet event".to_string());
+            }
             if let Some(wallet_event) = pending_wallet_event {
                 log::warn!(
                     "Failed to fetch wallet from relays, using queued wallet snapshot: {}",
                     e
                 );
-                if let Err(error) = initialize_wallet_source(&wallet_event, "queued").await {
+                if let Err(error) =
+                    initialize_wallet_source(&wallet_event, "queued", session_gen).await
+                {
                     log::error!("{}", error);
-                    *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                    if auth_store::session_current(session_gen) {
+                        *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                    }
                     Err(error)
                 } else {
                     Ok(())
@@ -461,7 +595,9 @@ pub async fn init_wallet() -> Result<(), String> {
             } else {
                 let error = format!("Failed to fetch wallet: {}", e);
                 log::error!("{}", error);
-                *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                if auth_store::session_current(session_gen) {
+                    *WALLET_STATUS.write() = WalletStatus::Error(error.clone());
+                }
                 Err(error)
             }
         }

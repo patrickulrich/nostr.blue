@@ -45,29 +45,127 @@ impl PlatformScrupleTransport {
         TransportError::Network(format!("{url}: {msg}"))
     }
 
-    async fn send_get(&self, url: &str, privacy_unpooled: bool) -> Result<HttpResponse, TransportError> {
-        const MAX_SCRUPLE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-        let client = if privacy_unpooled {
-            crate::platform::http::privacy_http_client()
-        } else {
-            crate::platform::http::http_client()
-        }
-        .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")))?;
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut req = client.get(url);
-        #[cfg(not(target_arch = "wasm32"))]
-        if privacy_unpooled {
-            req = req.header(reqwest::header::CONNECTION, "close");
+    fn parse_retry_after_ms(header_val: Option<&str>) -> u64 {
+        const MAX_RETRY_AFTER_MS: u64 = 10_000;
+        const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
+        let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
+            return DEFAULT_RETRY_AFTER_MS;
+        };
+        raw.parse::<u64>()
+            .ok()
+            .map(|secs| secs.saturating_mul(1_000).clamp(250, MAX_RETRY_AFTER_MS))
+            .unwrap_or(DEFAULT_RETRY_AFTER_MS)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn resolve_native_client(
+        url: &str,
+        privacy_unpooled: bool,
+    ) -> Result<reqwest::Client, TransportError> {
+        use crate::platform::http::{
+            http_client, is_proxy_active, pinned_http_client, privacy_http_client,
+            resolve_and_validate_public_host, SCRUPLE_REQUEST_TIMEOUT,
+        };
+        if is_proxy_active() {
+            return if privacy_unpooled {
+                privacy_http_client()
+            } else {
+                http_client()
+            }
+            .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")));
         }
 
-        let resp = crate::platform::http::send_with_timeout(req, "Scruple HTTP GET")
-            .await
-            .map_err(|e| Self::map_transport_error(url, e))?;
-        let status = resp.status().as_u16();
-        let body = crate::platform::http::read_response_bytes_bounded(resp, MAX_SCRUPLE_HTTP_BODY_BYTES)
-            .await
-            .map_err(|e| Self::map_transport_error(url, e))?;
-        Ok(HttpResponse { status, body })
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| TransportError::Network(format!("Invalid request URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| TransportError::Network("Request URL missing host".into()))?;
+        let port = parsed.port_or_known_default().unwrap_or(443);
+
+        // Permit explicit local dev/test loopback URLs (already gated by URL policy upstream);
+        // pin all non-loopback hosts to validated public IPs to eliminate DNS-rebinding TOCTOU.
+        let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]";
+        if is_loopback_host {
+            return pinned_http_client(host, &[], privacy_unpooled, SCRUPLE_REQUEST_TIMEOUT)
+                .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")));
+        }
+        let addrs = resolve_and_validate_public_host(
+            host,
+            port,
+            nostrblue_scruple::ecash::is_non_public_ip,
+        )
+        .await
+        .map_err(TransportError::Network)?;
+        pinned_http_client(host, &addrs, privacy_unpooled, SCRUPLE_REQUEST_TIMEOUT)
+            .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")))
+    }
+
+    async fn send_get(&self, url: &str, privacy_unpooled: bool) -> Result<HttpResponse, TransportError> {
+        const MAX_SCRUPLE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+        for attempt in 0..2u8 {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = privacy_unpooled;
+                let (status, retry_after, body) = crate::platform::http::send_no_redirect_wasm(
+                    "GET",
+                    url,
+                    None,
+                    crate::platform::http::SCRUPLE_REQUEST_TIMEOUT,
+                    MAX_SCRUPLE_HTTP_BODY_BYTES,
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                if status == 429 && attempt == 0 {
+                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
+                        retry_after.as_deref(),
+                    ) as u32)
+                    .await;
+                    continue;
+                }
+                return Ok(HttpResponse { status, body });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let client = Self::resolve_native_client(url, privacy_unpooled).await?;
+                let mut req = client.get(url);
+                if privacy_unpooled {
+                    req = req.header(reqwest::header::CONNECTION, "close");
+                }
+                let resp = crate::platform::http::send_with_custom_timeout(
+                    req,
+                    crate::platform::http::SCRUPLE_REQUEST_TIMEOUT,
+                    "Scruple HTTP GET",
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                let status = resp.status().as_u16();
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                if status == 429 && attempt == 0 {
+                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
+                        retry_after.as_deref(),
+                    ) as u32)
+                    .await;
+                    continue;
+                }
+                let body = crate::platform::http::read_response_bytes_bounded(
+                    resp,
+                    MAX_SCRUPLE_HTTP_BODY_BYTES,
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                return Ok(HttpResponse { status, body });
+            }
+        }
+        Err(TransportError::Network(format!(
+            "{url}: rate limited (HTTP 429)"
+        )))
     }
 
     async fn send_post_json(
@@ -77,37 +175,77 @@ impl PlatformScrupleTransport {
         privacy_unpooled: bool,
     ) -> Result<HttpResponse, TransportError> {
         const MAX_SCRUPLE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-        let client = if privacy_unpooled {
-            crate::platform::http::privacy_http_client()
-        } else {
-            crate::platform::http::http_client()
+        for attempt in 0..2u8 {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = privacy_unpooled;
+                let (status, retry_after, body) = crate::platform::http::send_no_redirect_wasm(
+                    "POST",
+                    url,
+                    Some(body_json),
+                    crate::platform::http::SCRUPLE_REQUEST_TIMEOUT,
+                    MAX_SCRUPLE_HTTP_BODY_BYTES,
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                if status == 429 && attempt == 0 {
+                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
+                        retry_after.as_deref(),
+                    ) as u32)
+                    .await;
+                    continue;
+                }
+                return Ok(HttpResponse { status, body });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let client = Self::resolve_native_client(url, privacy_unpooled).await?;
+                let mut req = client
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body_json.to_string());
+                if privacy_unpooled {
+                    req = req.header(reqwest::header::CONNECTION, "close");
+                }
+                let resp = crate::platform::http::send_with_custom_timeout(
+                    req,
+                    crate::platform::http::SCRUPLE_REQUEST_TIMEOUT,
+                    "Scruple HTTP POST",
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                let status = resp.status().as_u16();
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                if status == 429 && attempt == 0 {
+                    crate::platform::timer::sleep_ms(Self::parse_retry_after_ms(
+                        retry_after.as_deref(),
+                    ) as u32)
+                    .await;
+                    continue;
+                }
+                let body = crate::platform::http::read_response_bytes_bounded(
+                    resp,
+                    MAX_SCRUPLE_HTTP_BODY_BYTES,
+                )
+                .await
+                .map_err(|e| Self::map_transport_error(url, e))?;
+                return Ok(HttpResponse { status, body });
+            }
         }
-        .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")))?;
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut req = client
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_json.to_string());
-        #[cfg(not(target_arch = "wasm32"))]
-        if privacy_unpooled {
-            req = req.header(reqwest::header::CONNECTION, "close");
-        }
-
-        let resp = crate::platform::http::send_with_timeout(req, "Scruple HTTP POST")
-            .await
-            .map_err(|e| Self::map_transport_error(url, e))?;
-        let status = resp.status().as_u16();
-        let body = crate::platform::http::read_response_bytes_bounded(resp, MAX_SCRUPLE_HTTP_BODY_BYTES)
-            .await
-            .map_err(|e| Self::map_transport_error(url, e))?;
-        Ok(HttpResponse { status, body })
+        Err(TransportError::Network(format!(
+            "{url}: rate limited (HTTP 429)"
+        )))
     }
 }
 
-/// On native builds without a SOCKS5/Tor proxy, resolve DNS before joining an untrusted
-/// gateway URL and reject any hostname that resolves to a private/loopback/link-local IP.
-/// When a Tor/SOCKS5 proxy is active, DNS resolution happens remotely on the proxy so we
-/// skip local clearnet DNS lookup to avoid DNS leaks.
+/// On native builds without a SOCKS5/Tor proxy, resolve DNS under strict concurrency/timeout
+/// guards before joining an untrusted gateway URL and reject any hostname that resolves to a
+/// private/loopback/link-local/NAT64/6to4/Teredo IP. When a Tor/SOCKS5 proxy is active, DNS
+/// resolution happens remotely on the proxy so we skip local clearnet DNS lookup.
 pub async fn verify_untrusted_gateway_dns(url: &str) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -124,22 +262,12 @@ pub async fn verify_untrusted_gateway_dns(url: &str) -> Result<(), String> {
             .host_str()
             .ok_or_else(|| "Gateway URL missing host".to_string())?;
         let port = parsed.port_or_known_default().unwrap_or(443);
-        let addrs = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| format!("Failed to resolve gateway host '{host}': {e}"))?;
-        let mut saw_any = false;
-        for sock in addrs {
-            saw_any = true;
-            if nostrblue_scruple::ecash::is_non_public_ip(sock.ip()) {
-                return Err(format!(
-                    "Gateway host '{host}' resolved to non-public IP {} (blocked by SSRF protection)",
-                    sock.ip()
-                ));
-            }
-        }
-        if !saw_any {
-            return Err(format!("Gateway host '{host}' resolved to no addresses"));
-        }
+        let _ = crate::platform::http::resolve_and_validate_public_host(
+            host,
+            port,
+            nostrblue_scruple::ecash::is_non_public_ip,
+        )
+        .await?;
         Ok(())
     }
 }

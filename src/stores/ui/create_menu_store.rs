@@ -491,7 +491,7 @@ impl CreateAction {
             #[cfg(not(feature = "code_hosting"))]
             Self::CodeSnippet => None,
             #[cfg(feature = "mostro")]
-            Self::P2pOrder => Some(Route::MostroCreateOrder {}),
+            Self::P2pOrder => Some(Route::MostroCreateOrder { relist: None }),
             #[cfg(not(feature = "mostro"))]
             Self::P2pOrder => None,
             Self::GameListing => Some(Route::GameSubmit {}),
@@ -798,6 +798,7 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
             | Section::Wallet
             | Section::ScrupleWallet
             | Section::BchWallet
+            | Section::SparkWallet
             | Section::Blossom
             | Section::Faith
             | Section::Settings

@@ -133,6 +133,8 @@ fn curated_defaults() -> Vec<&'static str> {
     urls.extend(super::nip65::DEFAULT_SEARCH_RELAYS.iter().copied());
     urls.extend(super::nip65::DEFAULT_INDEXER_RELAYS.iter().copied());
     urls.extend(super::nip65::DEFAULT_FAVORITE_RELAYS.iter().copied());
+    // Official Scruple community Nostr relay (`P2-5`).
+    urls.push("wss://talk.scruple.money");
     urls
 }
 
@@ -267,5 +269,14 @@ mod tests {
 
         // Exact existing relay is excluded even with slash-normalization
         assert!(filter_suggestions(&pool, "damus", &["wss://relay.damus.io".to_string()], 8).is_empty());
+    }
+
+    #[test]
+    fn curated_defaults_includes_scruple_community_relay() {
+        let defaults = curated_defaults();
+        assert!(
+            defaults.contains(&"wss://talk.scruple.money"),
+            "curated relay defaults must feature wss://talk.scruple.money"
+        );
     }
 }

@@ -23,18 +23,21 @@ use nostrblue_protocol::scruple_tips::{
     ScrupleMintEntry, ScrupleTipConfig, ScrupleTipTagParams, KIND_SCRUPLE_TIP,
     KIND_SCRUPLE_TIP_CONFIG,
 };
-use nostrblue_scruple::ecash::{EcashTxKind, EcashTxRecord};
+use nostrblue_scruple::ecash::{
+    EcashTxKind, EcashTxRecord, StoredUnsentTipRecord, TipActivityContext,
+};
 use nostrblue_scruple::{MAX_SWAP_INPUTS, PK_LEN};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 
 use super::init::{
-    record_scruple_error, sync_signals_from_engines, update_scruple_prefs, SCRUPLE_ENGINES,
+    ensure_engines_fresh_before_mutation, record_scruple_error, run_detached_wallet_op,
+    sync_signals_from_engines, update_scruple_prefs, SCRUPLE_ENGINES,
 };
 use super::operation_gate::acquire_operation;
 use super::signals::{
-    cache_tip_config, peek_tip_config, PendingScrupleTip, PendingTipStatus,
-    ScrupleWalletStoreStoreExt, UnsentScrupleTip, SCRUPLE_WALLET,
+    cache_tip_config, is_tip_commitment_claimed, peek_tip_config, record_claimed_tip_commitments,
+    PendingScrupleTip, PendingTipStatus, ScrupleWalletStoreStoreExt, UnsentScrupleTip,
+    SCRUPLE_WALLET,
 };
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publish_queue::{self, types::QueueEventType};
@@ -45,51 +48,20 @@ const TIP_CONFIG_NEGATIVE_COOLDOWN_SECS: u64 = 120;
 const TIP_CONFIG_BATCH_DEBOUNCE_MS: u32 = 200;
 const TIP_CURSOR_OVERLAP_SECS: u64 = 300;
 
-/// Persisted full B12 recovery snapshot for a minted P2PK tip whose `kind:9322` event
-/// failed to sign or publish. Raw `token` stays in storage and is not projected into `GlobalStore`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredUnsentTip {
-    pub id: String,
-    pub recipient_pubkey: String,
-    pub fed_id: String,
-    pub amount_grains: u64,
-    #[serde(default)]
-    pub comment: String,
-    pub token: String,
-    #[serde(default)]
-    pub salt_hex: Option<String>,
-    #[serde(default)]
-    pub gateway_url: Option<String>,
-    #[serde(default)]
-    pub locktime: u64,
-    #[serde(default)]
-    pub anonymous: bool,
-    pub created_at: u64,
-    #[serde(default)]
-    pub last_error: String,
-    #[serde(default)]
-    pub target_event_id: Option<String>,
-    #[serde(default)]
-    pub target_coordinate: Option<String>,
-    #[serde(default)]
-    pub target_kind: Option<u16>,
-}
-
-impl StoredUnsentTip {
-    fn to_summary(&self) -> UnsentScrupleTip {
-        UnsentScrupleTip {
-            id: self.id.clone(),
-            recipient_pubkey: self.recipient_pubkey.clone(),
-            fed_id: self.fed_id.clone(),
-            amount_grains: self.amount_grains,
-            comment: self.comment.clone(),
-            locktime: self.locktime,
-            created_at: self.created_at,
-            last_error: self.last_error.clone(),
-            target_event_id: self.target_event_id.clone(),
-            target_coordinate: self.target_coordinate.clone(),
-            target_kind: self.target_kind,
-        }
+/// Project an encrypted vault `StoredUnsentTipRecord` into a secret-free UI summary.
+pub(crate) fn unsent_tip_to_summary(t: &StoredUnsentTipRecord) -> UnsentScrupleTip {
+    UnsentScrupleTip {
+        id: t.id.clone(),
+        recipient_pubkey: t.recipient_pubkey.clone(),
+        fed_id: t.fed_id.clone(),
+        amount_grains: t.amount_grains,
+        comment: t.comment.clone(),
+        locktime: t.locktime,
+        created_at: t.created_at,
+        last_error: t.last_error.clone(),
+        target_event_id: t.target_event_id.clone(),
+        target_coordinate: t.target_coordinate.clone(),
+        target_kind: t.target_kind,
     }
 }
 
@@ -120,10 +92,11 @@ static TIP_CONFIG_BATCH_QUEUE: LazyLock<Mutex<TipConfigBatchQueue>> =
 static IN_FLIGHT_TIP_TARGETS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Live `kind:9322` incoming tip subscription handle + generation counter.
+/// Live `kind:9322` incoming tip subscription handles (Auto READ relays + custom `kind:10022`
+/// Targeted relays) + generation counter.
 static LIVE_TIP_SUB_GEN: AtomicU64 = AtomicU64::new(0);
-static LIVE_TIP_SUBSCRIPTION: LazyLock<Mutex<Option<SpawnedSubscription>>> =
-    LazyLock::new(|| Mutex::new(None));
+static LIVE_TIP_SUBSCRIPTIONS: LazyLock<Mutex<Vec<SpawnedSubscription>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 struct InFlightTargetGuard {
     key: String,
@@ -157,7 +130,7 @@ impl Drop for InFlightTargetGuard {
     }
 }
 
-fn unsent_tips_storage_key(pubkey: &str) -> String {
+fn legacy_unsent_tips_storage_key(pubkey: &str) -> String {
     format!(
         "nostr_blue_unsent_scruple_tips_{}",
         pubkey.trim().to_ascii_lowercase()
@@ -171,12 +144,13 @@ fn tip_cursor_storage_key(pubkey: &str) -> String {
     )
 }
 
-fn load_stored_unsent_tips(pubkey: &str) -> Vec<StoredUnsentTip> {
-    let key = unsent_tips_storage_key(pubkey);
-    if let Ok(typed) = crate::platform::storage::get::<Vec<StoredUnsentTip>>(&key) {
+/// Read any pre-PR-1C plaintext B12 unsent tips from `platform::storage` for one-time
+/// migration into the encrypted eCash vault (`P1-7`).
+pub(crate) fn peek_legacy_plaintext_unsent_tips(pubkey: &str) -> Vec<StoredUnsentTipRecord> {
+    let key = legacy_unsent_tips_storage_key(pubkey);
+    if let Ok(typed) = crate::platform::storage::get::<Vec<StoredUnsentTipRecord>>(&key) {
         return typed;
     }
-    // Backward-compatible migration from pre-Phase-3 untyped JSON array entries.
     let raw: Vec<serde_json::Value> = crate::platform::storage::get(&key).unwrap_or_default();
     raw.into_iter()
         .filter_map(|v| {
@@ -190,7 +164,7 @@ fn load_stored_unsent_tips(pubkey: &str) -> Vec<StoredUnsentTip> {
             let amount_grains = v.get("amount_grains")?.as_u64()?;
             let token = v.get("token")?.as_str()?.to_string();
             let created_at = v.get("created_at").and_then(|x| x.as_u64()).unwrap_or(0);
-            Some(StoredUnsentTip {
+            Some(StoredUnsentTipRecord {
                 id,
                 recipient_pubkey,
                 fed_id,
@@ -237,31 +211,19 @@ fn load_stored_unsent_tips(pubkey: &str) -> Vec<StoredUnsentTip> {
         .collect()
 }
 
-fn save_stored_unsent_tips(pubkey: &str, items: &[StoredUnsentTip]) {
-    let key = unsent_tips_storage_key(pubkey);
-    if items.is_empty() {
-        let _ = crate::platform::storage::delete(&key);
-    } else {
-        let _ = crate::platform::storage::set(&key, items);
-    }
-    let summaries: Vec<UnsentScrupleTip> = items.iter().map(StoredUnsentTip::to_summary).collect();
-    SCRUPLE_WALLET.resolve().unsent_tips().set(summaries);
+/// Remove the legacy plaintext unsent-tips storage key ONLY after migration into the
+/// encrypted eCash vault succeeds.
+pub(crate) fn delete_legacy_plaintext_unsent_tips(pubkey: &str) {
+    let _ = crate::platform::storage::delete(&legacy_unsent_tips_storage_key(pubkey));
 }
 
-/// Load persisted B12 stranded unsent tips for `pubkey` into `SCRUPLE_WALLET.unsent_tips`.
-pub(crate) fn load_unsent_tips_into_store(pubkey: &str) {
-    let items = load_stored_unsent_tips(pubkey);
-    let summaries: Vec<UnsentScrupleTip> = items.iter().map(StoredUnsentTip::to_summary).collect();
-    SCRUPLE_WALLET.resolve().unsent_tips().set(summaries);
-}
-
-/// Clear in-memory tip tracking caches and tear down live `kind:9322` subscription (called at logout).
+/// Clear in-memory tip tracking caches and tear down live `kind:9322` subscriptions (called at logout).
 pub fn clear_tip_session_caches() {
     LIVE_TIP_SUB_GEN.fetch_add(1, Ordering::SeqCst);
-    let _ = LIVE_TIP_SUBSCRIPTION
+    LIVE_TIP_SUBSCRIPTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take();
+        .clear();
     CLAIMED_KEYS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -349,23 +311,59 @@ async fn start_live_tip_subscription(my_pk_hex: String, session_gen: u64) {
         }
     });
 
+    let mut spawned: Vec<SpawnedSubscription> = Vec::new();
     match subscription_manager::spawn_subscription_forever(
-        client,
-        SubTarget::Auto(filter),
+        client.clone(),
+        SubTarget::Auto(filter.clone()),
         None,
-        is_stale,
-        on_event,
+        is_stale.clone(),
+        on_event.clone(),
     )
     .await
     {
-        Ok(sub) => {
-            *LIVE_TIP_SUBSCRIPTION
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(sub);
-        }
+        Ok(sub) => spawned.push(sub),
         Err(e) => {
-            log::debug!("Scruple live kind:9322 subscription deferred: {e}");
+            log::debug!("Scruple live kind:9322 Auto subscription deferred: {e}");
         }
+    }
+
+    // Honor custom `kind:10022` `relay` tags on live subscriptions (`P1-7`) in addition to
+    // NIP-65 READ relays so tips published solely to custom tip relays arrive immediately.
+    let custom_relays: Vec<RelayUrl> = SCRUPLE_WALLET
+        .resolve()
+        .my_tip_config()
+        .peek()
+        .as_ref()
+        .map(|cfg| cfg.relays.clone())
+        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone())
+        .into_iter()
+        .filter_map(|r| RelayUrl::parse(&r).ok())
+        .collect();
+    if !custom_relays.is_empty() {
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
+            .into_iter()
+            .map(|url| (url, vec![filter.clone()]))
+            .collect();
+        match subscription_manager::spawn_subscription_forever(
+            client,
+            SubTarget::Targeted(targets),
+            None,
+            is_stale,
+            on_event,
+        )
+        .await
+        {
+            Ok(sub) => spawned.push(sub),
+            Err(e) => {
+                log::debug!("Scruple live kind:9322 custom-relay subscription deferred: {e}");
+            }
+        }
+    }
+
+    if !spawned.is_empty() {
+        *LIVE_TIP_SUBSCRIPTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = spawned;
     }
 }
 
@@ -689,15 +687,53 @@ pub async fn publish_my_tip_config(
 
     let tags = build_tip_config_tags(&active_pk, &merged_prev_pks, &mints, &relays)?;
     let builder = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG), "").tags(tags);
-    let event =
-        publish_queue::enqueue_builder(builder, QueueEventType::Other("scruple".to_string()))
-            .await
-            .map_err(|e| format!("Failed to publish kind:10022 tip config: {e}"))?;
+    let event = publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign kind:10022 tip config: {e}"))?;
 
-    // Advertise to DISCOVERY indexers so senders on any relay set can discover our tip config.
+    // Confirm NIP-20 `OK` on at least one relay via `enqueue_and_await` with bounded retry
+    // backoff (`P1-7`), and advertise to DISCOVERY indexers so senders on any relay set find it.
+    let mut last_pub_err = None;
+    for (attempt, delay_ms) in [0u32, 500, 1500].into_iter().enumerate() {
+        if delay_ms > 0 {
+            crate::platform::timer::sleep_ms(delay_ms).await;
+        }
+        match publish_queue::enqueue_and_await(
+            event.clone(),
+            QueueEventType::Other("scruple".to_string()),
+            None,
+            HashMap::new(),
+        )
+        .await
+        {
+            Ok(_) => {
+                last_pub_err = None;
+                break;
+            }
+            Err(e) => {
+                log::warn!(
+                    "kind:10022 publish attempt {} failed: {e}",
+                    attempt.saturating_add(1)
+                );
+                last_pub_err = Some(e);
+            }
+        }
+    }
     let indexer_client = nostr_client::NOSTR_CLIENT.peek().clone();
-    if let Some(client) = indexer_client {
-        let _ = relay::nip65::publish_event_to_indexers(&client, &event).await;
+    let mut indexer_ok = false;
+    if let Some(client) = indexer_client
+        && relay::nip65::publish_event_to_indexers(&client, &event)
+            .await
+            .is_ok()
+    {
+        indexer_ok = true;
+    }
+    if let Some(err) = last_pub_err
+        && !indexer_ok
+    {
+        return Err(format!(
+            "Failed to confirm kind:10022 tip config publish on relays: {err}"
+        ));
     }
 
     let cfg = parse_tip_config(&event)?;
@@ -712,6 +748,10 @@ pub async fn publish_my_tip_config(
         .resolve()
         .my_tip_config()
         .set(Some(cfg.clone()));
+
+    // Refresh live `kind:9322` subscription so newly added custom `kind:10022` relays attach immediately.
+    let session_gen = auth_store::session_generation();
+    start_live_tip_subscription(my_pk, session_gen).await;
     Ok(cfg)
 }
 
@@ -770,259 +810,276 @@ async fn resolve_recipient_tip_relays(config: &ScrupleTipConfig) -> Vec<String> 
 }
 
 /// Create a context-bound P2PK-locked SIP-0002 note and publish a `kind:9322` Scruple Tip.
+///
+/// Runs inside a detached root task (`P0-24`) so closing `ZapModal` mid-STARK-prove or
+/// mid-publish NEVER cancels the swap or skips persisting/publishing `kind:9322`.
 pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleTipResult, String> {
-    if req.amount_grains == 0 {
-        return Err("Tip amount must be greater than 0 grains".to_string());
-    }
-    if !req.anonymous && !*nostr_client::HAS_SIGNER.peek() {
-        return Err("Sign in to send a public Scruple tip (or toggle Anonymous)".to_string());
-    }
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_send_tip", async move {
+        if req.amount_grains == 0 {
+            return Err("Tip amount must be greater than 0 grains".to_string());
+        }
+        if !req.anonymous && !*nostr_client::HAS_SIGNER.peek() {
+            return Err("Sign in to send a public Scruple tip (or toggle Anonymous)".to_string());
+        }
 
-    let recipient_hex = req.recipient_pubkey.trim().to_ascii_lowercase();
-    let target_lock_key = format!(
-        "{}:{}",
-        recipient_hex,
-        req.target_event_id.as_deref().unwrap_or("")
-    );
-    let _in_flight = InFlightTargetGuard::try_acquire(target_lock_key)?;
+        let recipient_hex = req.recipient_pubkey.trim().to_ascii_lowercase();
+        let target_lock_key = format!(
+            "{}:{}",
+            recipient_hex,
+            req.target_event_id.as_deref().unwrap_or("")
+        );
+        let _in_flight = InFlightTargetGuard::try_acquire(target_lock_key)?;
 
-    let config = fetch_tip_config(&recipient_hex, false)
-        .await?
-        .ok_or_else(|| {
-            "Recipient has not published a kind:10022 Scruple Tip Configuration yet".to_string()
-        })?;
+        let config = fetch_tip_config(&recipient_hex, false)
+            .await?
+            .ok_or_else(|| {
+                "Recipient has not published a kind:10022 Scruple Tip Configuration yet".to_string()
+            })?;
 
-    let receiver_pk_bytes: [u8; PK_LEN] = hex::decode(&config.active_sqisign_pk)
-        .map_err(|e| format!("Invalid recipient SQIsign pubkey: {e}"))?
-        .try_into()
-        .map_err(|_| "Recipient SQIsign pubkey must be 83 bytes".to_string())?;
+        let receiver_pk_bytes: [u8; PK_LEN] = hex::decode(&config.active_sqisign_pk)
+            .map_err(|e| format!("Invalid recipient SQIsign pubkey: {e}"))?
+            .try_into()
+            .map_err(|_| "Recipient SQIsign pubkey must be 83 bytes".to_string())?;
 
-    // Determine signing pubkey upfront so context_hash binds the exact `.pubkey` of `kind:9322`.
-    let ephemeral_keys = if req.anonymous {
-        Some(Keys::generate())
-    } else {
-        None
-    };
-    let sender_pubkey_hex = match &ephemeral_keys {
-        Some(k) => k.public_key().to_hex(),
-        None => auth_store::get_pubkey()
-            .map(|s| s.to_ascii_lowercase())
-            .ok_or_else(|| "Not signed in".to_string())?,
-    };
-
-    let mut salt = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    let salt_hex = hex::encode(salt);
-    let context_hash = compute_tip_context_hash(
-        &sender_pubkey_hex,
-        &recipient_hex,
-        req.target_event_id.as_deref(),
-        req.target_coordinate.as_deref(),
-    )?;
-    let secret = derive_context_note_secret(&context_hash, 0, &salt);
-
-    let _op = acquire_operation("Proving STARK & sending Scruple tip…").await;
-    let send_res = {
-        let mut guard = SCRUPLE_ENGINES.lock().await;
-        let pair = guard
-            .as_mut()
-            .ok_or_else(|| "Initialize your Scruple wallet first".to_string())?;
-
-        // Choose a shared federation listed in recipient's `kind:10022` that has sufficient balance.
-        let balances = pair.ecash.balances();
-        let chosen = if let Some(ref explicit_fed) = req.federation_id {
-            let norm = explicit_fed.trim().to_ascii_lowercase();
-            if !config.accepts_federation(&norm) {
-                return Err(
-                    "Selected federation is not accepted by recipient's kind:10022".to_string(),
-                );
-            }
-            balances
-                .iter()
-                .find(|b| b.federation_id == norm)
-                .cloned()
-                .ok_or_else(|| "Selected federation is not joined in your wallet".to_string())?
+        // Determine signing pubkey upfront so context_hash binds the exact `.pubkey` of `kind:9322`.
+        let ephemeral_keys = if req.anonymous {
+            Some(Keys::generate())
         } else {
-            balances
-                .iter()
-                .filter(|b| {
-                    config.accepts_federation(&b.federation_id)
-                        && req.amount_grains > b.swap_fee_grains
-                        && b.unspent_grains >= req.amount_grains.saturating_add(b.swap_fee_grains)
-                })
-                .max_by_key(|b| b.unspent_grains)
-                .cloned()
-                .ok_or_else(|| {
-                    "No shared funded Scruple federation matches recipient's kind:10022 mints (or amount <= swap fee)"
-                        .to_string()
-                })?
+            None
+        };
+        let sender_pubkey_hex = match &ephemeral_keys {
+            Some(k) => k.public_key().to_hex(),
+            None => auth_store::get_pubkey()
+                .map(|s| s.to_ascii_lowercase())
+                .ok_or_else(|| "Not signed in".to_string())?,
         };
 
-        if req.amount_grains <= chosen.swap_fee_grains {
-            return Err(format!(
-                "Tip amount ({} grains) must exceed federation swap fee ({} grains)",
-                req.amount_grains, chosen.swap_fee_grains
-            ));
+        let mut salt = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let salt_hex = hex::encode(salt);
+        let context_hash = compute_tip_context_hash(
+            &sender_pubkey_hex,
+            &recipient_hex,
+            req.target_event_id.as_deref(),
+            req.target_coordinate.as_deref(),
+        )?;
+        let secret = derive_context_note_secret(&context_hash, 0, &salt);
+
+        let recovery_tip_id = format!("scruple_tip_{}", uuid::Uuid::new_v4());
+        let now_secs = crate::platform::timestamp::now_secs();
+
+        let _op = acquire_operation("Proving STARK & sending Scruple tip…").await;
+        let (send_res, gateway_hint, unsent_rec) = {
+            let mut guard = SCRUPLE_ENGINES.lock().await;
+            if !auth_store::session_current(session_gen) {
+                return Err("Account session changed during Scruple tip send".to_string());
+            }
+            let pair = guard
+                .as_mut()
+                .ok_or_else(|| "Initialize your Scruple wallet first".to_string())?;
+            ensure_engines_fresh_before_mutation(pair).await?;
+
+            // Choose a shared federation listed in recipient's `kind:10022` that has sufficient balance.
+            let balances = pair.ecash.balances();
+            let chosen = if let Some(ref explicit_fed) = req.federation_id {
+                let norm = explicit_fed.trim().to_ascii_lowercase();
+                if !config.accepts_federation(&norm) {
+                    return Err(
+                        "Selected federation is not accepted by recipient's kind:10022".to_string(),
+                    );
+                }
+                balances
+                    .iter()
+                    .find(|b| b.federation_id == norm)
+                    .cloned()
+                    .ok_or_else(|| "Selected federation is not joined in your wallet".to_string())?
+            } else {
+                balances
+                    .iter()
+                    .filter(|b| {
+                        config.accepts_federation(&b.federation_id)
+                            && req.amount_grains > b.swap_fee_grains
+                            && b.unspent_grains >= req.amount_grains.saturating_add(b.swap_fee_grains)
+                    })
+                    .max_by_key(|b| b.unspent_grains)
+                    .cloned()
+                    .ok_or_else(|| {
+                        "No shared funded Scruple federation matches recipient's kind:10022 mints (or amount <= swap fee)"
+                            .to_string()
+                    })?
+            };
+
+            if req.amount_grains <= chosen.swap_fee_grains {
+                return Err(format!(
+                    "Tip amount ({} grains) must exceed federation swap fee ({} grains)",
+                    req.amount_grains, chosen.swap_fee_grains
+                ));
+            }
+
+            let fed_id = super::init::parse_fed_id_hex(&chosen.federation_id)?;
+            let res = pair
+                .ecash
+                .send_p2pk(
+                    &fed_id,
+                    req.amount_grains,
+                    receiver_pk_bytes,
+                    0, // irrevocable tip
+                    Some(secret),
+                    &req.comment,
+                )
+                .await
+                .map_err(|e| record_scruple_error(&e))?;
+
+            // Enrich the send activity record with the recipient's Nostr pubkey for Activity UI.
+            let _ = pair
+                .ecash
+                .record_activity_dedup(EcashTxRecord {
+                    id: format!("send:{}", res.swap.request_id),
+                    kind: EcashTxKind::SendTip,
+                    fed_id_hex: res.fed_id_hex.clone(),
+                    amount_grains: res.amount_grains,
+                    fee_grains: res.fee_grains,
+                    timestamp: now_secs,
+                    memo: req.comment.clone(),
+                    reference: Some(res.swap.request_id.clone()),
+                    counterparty_pubkey: Some(recipient_hex.clone()),
+                })
+                .await;
+
+            // CRITICAL FUND SAFETY (B12 + P1-7): Persist the P2PK-locked `scashA...` tip token
+            // inside the ENCRYPTED eCash vault IMMEDIATELY after federation minting and BEFORE
+            // signing/enqueuing `kind:9322`, so a signing prompt dismissal, crash, or relay error
+            // never loses the minted irrevocable tip token or leaks it into plaintext storage.
+            let gateway_hint = config
+                .gateway_for_federation(&res.fed_id_hex)
+                .map(str::to_string);
+            let rec = StoredUnsentTipRecord {
+                id: recovery_tip_id.clone(),
+                recipient_pubkey: recipient_hex.clone(),
+                fed_id: res.fed_id_hex.clone(),
+                amount_grains: req.amount_grains,
+                comment: req.comment.clone(),
+                token: res.token.clone(),
+                salt_hex: Some(salt_hex.clone()),
+                gateway_url: gateway_hint.clone(),
+                locktime: 0,
+                anonymous: req.anonymous,
+                created_at: now_secs,
+                last_error: "Pending relay publish".to_string(),
+                target_event_id: req.target_event_id.clone(),
+                target_coordinate: req.target_coordinate.clone(),
+                target_kind: req.target_kind,
+            };
+            let _ = pair.ecash.upsert_stored_unsent_tip(rec.clone()).await;
+
+            if auth_store::session_current(session_gen) {
+                sync_signals_from_engines(pair);
+            }
+            (res, gateway_hint, rec)
+        };
+
+        // Record our newly minted note commitments as federation-verified for live feed totals.
+        if let Ok(decoded_tok) =
+            nostrblue_protocol::scruple_tips::decode_scash_token_offline(&send_res.token)
+        {
+            let cms: Vec<[u8; 32]> = decoded_tok
+                .notes
+                .iter()
+                .filter_map(|n| n.commitment(&decoded_tok.fed_id).ok())
+                .collect();
+            if !cms.is_empty() {
+                super::signals::record_verified_tip_commitments(&cms);
+            }
         }
 
-        let fed_id = super::init::parse_fed_id_hex(&chosen.federation_id)?;
-        let res = pair
-            .ecash
-            .send_p2pk(
-                &fed_id,
-                req.amount_grains,
-                receiver_pk_bytes,
-                0, // irrevocable tip
-                Some(secret),
-                &req.comment,
+        let target_relays = resolve_recipient_tip_relays(&config).await;
+        let first_relay_hint = target_relays.first().map(String::as_str);
+
+        let tags = build_tip_tags(&ScrupleTipTagParams {
+            scash_token: &send_res.token,
+            salt_hex: Some(&salt_hex),
+            recipient_pubkey: &recipient_hex,
+            fed_id: &send_res.fed_id_hex,
+            gateway_url: gateway_hint.as_deref(),
+            amount_grains: req.amount_grains,
+            target_event_id: req.target_event_id.as_deref(),
+            target_relay_hint: first_relay_hint,
+            target_coordinate: req.target_coordinate.as_deref(),
+            target_kind: req.target_kind,
+        })?;
+        let builder = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), req.comment).tags(tags);
+
+        let publish_res: Result<(), String> = if let Some(keys) = ephemeral_keys {
+            match builder.finalize(&keys) {
+                Ok(signed) => {
+                    publish_queue::enqueue_to_relays_and_outbox(
+                        signed,
+                        QueueEventType::Other("scruple".to_string()),
+                        &target_relays,
+                    )
+                    .await;
+                    Ok(())
+                }
+                Err(e) => Err(format!("Failed to sign anonymous tip event ({e})")),
+            }
+        } else {
+            publish_queue::enqueue_builder_to_relays_and_outbox(
+                builder,
+                QueueEventType::Other("scruple".to_string()),
+                &target_relays,
             )
             .await
-            .map_err(|e| record_scruple_error(&e))?;
+            .map(|_| ())
+            .map_err(|e| format!("Failed to publish kind:9322 Scruple tip ({e})"))
+        };
 
-        // Enrich the send activity record with the recipient's Nostr pubkey for Activity UI.
-        let _ = pair
-            .ecash
-            .record_activity_dedup(EcashTxRecord {
-                id: format!("send:{}", res.swap.request_id),
-                kind: EcashTxKind::SendTip,
-                fed_id_hex: res.fed_id_hex.clone(),
-                amount_grains: res.amount_grains,
-                fee_grains: res.fee_grains,
-                timestamp: crate::platform::timestamp::now_secs(),
-                memo: req.comment.clone(),
-                reference: Some(res.swap.request_id.clone()),
-                counterparty_pubkey: Some(recipient_hex.clone()),
-            })
-            .await;
-
-        sync_signals_from_engines(pair);
-        res
-    };
-
-    // CRITICAL FUND SAFETY (B12): Persist the P2PK-locked `scashA...` tip token
-    // locally IMMEDIATELY after federation minting and BEFORE signing/enqueuing
-    // `kind:9322`, so a signing prompt dismissal, crash, or relay error never
-    // loses the minted irrevocable tip token.
-    let recovery_tip_id = format!("scruple_tip_{}", uuid::Uuid::new_v4());
-    let owner_pk = auth_store::get_pubkey().map(|s| s.to_ascii_lowercase());
-    let gateway_hint = config
-        .gateway_for_federation(&send_res.fed_id_hex)
-        .map(str::to_string);
-    let now_secs = crate::platform::timestamp::now_secs();
-    if let Some(ref pk) = owner_pk {
-        let mut saved = load_stored_unsent_tips(pk);
-        saved.push(StoredUnsentTip {
-            id: recovery_tip_id.clone(),
-            recipient_pubkey: recipient_hex.clone(),
-            fed_id: send_res.fed_id_hex.clone(),
-            amount_grains: req.amount_grains,
-            comment: req.comment.clone(),
-            token: send_res.token.clone(),
-            salt_hex: Some(salt_hex.clone()),
-            gateway_url: gateway_hint.clone(),
-            locktime: 0,
-            anonymous: req.anonymous,
-            created_at: now_secs,
-            last_error: "Pending relay publish".to_string(),
-            target_event_id: req.target_event_id.clone(),
-            target_coordinate: req.target_coordinate.clone(),
-            target_kind: req.target_kind,
-        });
-        save_stored_unsent_tips(pk, &saved);
-    }
-
-    // Record our newly minted note commitments as federation-verified for live feed totals.
-    if let Ok(decoded_tok) =
-        nostrblue_protocol::scruple_tips::decode_scash_token_offline(&send_res.token)
-    {
-        let cms: Vec<[u8; 32]> = decoded_tok
-            .notes
-            .iter()
-            .filter_map(|n| n.commitment(&decoded_tok.fed_id).ok())
-            .collect();
-        if !cms.is_empty() {
-            super::signals::record_verified_tip_commitments(&cms);
-        }
-    }
-
-    let target_relays = resolve_recipient_tip_relays(&config).await;
-    let first_relay_hint = target_relays.first().map(String::as_str);
-
-    let tags = build_tip_tags(&ScrupleTipTagParams {
-        scash_token: &send_res.token,
-        salt_hex: Some(&salt_hex),
-        recipient_pubkey: &recipient_hex,
-        fed_id: &send_res.fed_id_hex,
-        gateway_url: gateway_hint.as_deref(),
-        amount_grains: req.amount_grains,
-        target_event_id: req.target_event_id.as_deref(),
-        target_relay_hint: first_relay_hint,
-        target_coordinate: req.target_coordinate.as_deref(),
-        target_kind: req.target_kind,
-    })?;
-    let builder = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), req.comment).tags(tags);
-
-    let publish_res: Result<(), String> = if let Some(keys) = ephemeral_keys {
-        match builder.finalize(&keys) {
-            Ok(signed) => {
-                publish_queue::enqueue_to_relays_and_outbox(
-                    signed,
-                    QueueEventType::Other("scruple".to_string()),
-                    &target_relays,
-                )
-                .await;
-                Ok(())
-            }
-            Err(e) => Err(format!("Failed to sign anonymous tip event ({e})")),
-        }
-    } else {
-        publish_queue::enqueue_builder_to_relays_and_outbox(
-            builder,
-            QueueEventType::Other("scruple".to_string()),
-            &target_relays,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("Failed to publish kind:9322 Scruple tip ({e})"))
-    };
-
-    match publish_res {
-        Ok(()) => {
-            if let Some(ref pk) = owner_pk {
-                let mut saved = load_stored_unsent_tips(pk);
-                saved.retain(|entry| entry.id != recovery_tip_id);
-                save_stored_unsent_tips(pk, &saved);
-            }
-            Ok(SendScrupleTipResult {
-                amount_grains: send_res.amount_grains,
-            })
-        }
-        Err(err) => {
-            if let Some(ref pk) = owner_pk {
-                let mut saved = load_stored_unsent_tips(pk);
-                if let Some(entry) = saved.iter_mut().find(|e| e.id == recovery_tip_id) {
-                    entry.last_error = err.clone();
+        match publish_res {
+            Ok(()) => {
+                let mut guard = SCRUPLE_ENGINES.lock().await;
+                if let Some(pair) = guard.as_mut() {
+                    let _ = pair.ecash.remove_stored_unsent_tip(&recovery_tip_id).await;
+                    if auth_store::session_current(session_gen) {
+                        sync_signals_from_engines(pair);
+                    }
                 }
-                save_stored_unsent_tips(pk, &saved);
+                Ok(SendScrupleTipResult {
+                    amount_grains: send_res.amount_grains,
+                })
             }
-            Err(format!(
-                "{err}. Your P2PK tip token was saved locally in Scruple Wallet for safe retry."
-            ))
+            Err(err) => {
+                let mut updated = unsent_rec;
+                updated.last_error = err.clone();
+                let mut guard = SCRUPLE_ENGINES.lock().await;
+                if let Some(pair) = guard.as_mut() {
+                    let _ = pair.ecash.upsert_stored_unsent_tip(updated).await;
+                    if auth_store::session_current(session_gen) {
+                        sync_signals_from_engines(pair);
+                    }
+                }
+                Err(format!(
+                    "{err}. Your P2PK tip token was saved encrypted in Scruple Wallet for safe retry."
+                ))
+            }
         }
-    }
+    })
+    .await
 }
 
-/// Retry publishing a stranded B12 unsent `kind:9322` Scruple tip from local recovery storage.
+/// Retry publishing a stranded B12 unsent `kind:9322` Scruple tip from encrypted vault storage.
 pub async fn retry_publish_unsent_tip(id: &str) -> Result<(), String> {
-    let owner_pk = auth_store::get_pubkey()
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| "Not signed in".to_string())?;
-    let mut saved = load_stored_unsent_tips(&owner_pk);
-    let tip = saved
-        .iter()
-        .find(|t| t.id == id)
-        .cloned()
-        .ok_or_else(|| "Stranded tip not found".to_string())?;
+    let tip = {
+        let guard = SCRUPLE_ENGINES.lock().await;
+        let pair = guard
+            .as_ref()
+            .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
+        pair.ecash
+            .stored_unsent_tips()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| "Stranded tip not found".to_string())?
+    };
 
     let target_relays = match fetch_tip_config(&tip.recipient_pubkey, false).await {
         Ok(Some(cfg)) => resolve_recipient_tip_relays(&cfg).await,
@@ -1074,22 +1131,28 @@ pub async fn retry_publish_unsent_tip(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to publish stranded tip: {e}"))?;
     }
 
-    saved.retain(|t| t.id != id);
-    save_stored_unsent_tips(&owner_pk, &saved);
+    let mut guard = SCRUPLE_ENGINES.lock().await;
+    if let Some(pair) = guard.as_mut() {
+        let _ = pair.ecash.remove_stored_unsent_tip(id).await;
+        sync_signals_from_engines(pair);
+    }
     Ok(())
 }
 
 /// Reclaim a stranded P2PK tip via `P2pkWitness::Refund` if it carries an elapsed `locktime > 0`.
 pub async fn reclaim_unsent_tip_refund(id: &str) -> Result<u64, String> {
-    let owner_pk = auth_store::get_pubkey()
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| "Not signed in".to_string())?;
-    let mut saved = load_stored_unsent_tips(&owner_pk);
-    let tip = saved
-        .iter()
-        .find(|t| t.id == id)
-        .cloned()
-        .ok_or_else(|| "Stranded tip not found".to_string())?;
+    let tip = {
+        let guard = SCRUPLE_ENGINES.lock().await;
+        let pair = guard
+            .as_ref()
+            .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
+        pair.ecash
+            .stored_unsent_tips()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| "Stranded tip not found".to_string())?
+    };
     if tip.locktime == 0 {
         return Err(
             "This tip is irrevocable (no refund locktime). Retry publishing to Nostr or copy the token to send directly to the recipient."
@@ -1097,32 +1160,280 @@ pub async fn reclaim_unsent_tip_refund(id: &str) -> Result<u64, String> {
         );
     }
     let note = super::init::reclaim_expired_p2pk_token(&tip.token).await?;
-    saved.retain(|t| t.id != id);
-    save_stored_unsent_tips(&owner_pk, &saved);
+    let mut guard = SCRUPLE_ENGINES.lock().await;
+    if let Some(pair) = guard.as_mut() {
+        let _ = pair.ecash.remove_stored_unsent_tip(id).await;
+        sync_signals_from_engines(pair);
+    }
     Ok(note.amount)
 }
 
-/// Retrieve the raw `scashA...` token string for a stranded unsent tip (for manual delivery).
-pub fn get_unsent_tip_token(id: &str) -> Result<String, String> {
-    let owner_pk = auth_store::get_pubkey()
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| "Not signed in".to_string())?;
-    load_stored_unsent_tips(&owner_pk)
-        .into_iter()
+/// Retrieve the raw `scashA...` token string for a stranded unsent tip from the encrypted vault
+/// (for manual delivery).
+pub async fn get_unsent_tip_token(id: &str) -> Result<String, String> {
+    let guard = SCRUPLE_ENGINES.lock().await;
+    let pair = guard
+        .as_ref()
+        .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
+    pair.ecash
+        .stored_unsent_tips()
+        .iter()
         .find(|t| t.id == id)
-        .map(|t| t.token)
+        .map(|t| t.token.clone())
         .ok_or_else(|| "Stranded tip not found".to_string())
 }
 
-/// Remove a stranded unsent tip entry after the user confirms manual delivery or abandonment.
-pub fn dismiss_unsent_tip(id: &str) -> Result<(), String> {
-    let owner_pk = auth_store::get_pubkey()
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| "Not signed in".to_string())?;
-    let mut saved = load_stored_unsent_tips(&owner_pk);
-    saved.retain(|t| t.id != id);
-    save_stored_unsent_tips(&owner_pk, &saved);
+/// Remove a stranded unsent tip entry from the encrypted vault after the user confirms manual
+/// delivery or abandonment.
+pub async fn dismiss_unsent_tip(id: &str) -> Result<(), String> {
+    let mut guard = SCRUPLE_ENGINES.lock().await;
+    let pair = guard
+        .as_mut()
+        .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
+    let _ = pair.ecash.remove_stored_unsent_tip(id).await;
+    sync_signals_from_engines(pair);
     Ok(())
+}
+
+fn pending_tips_storage_key(pubkey: &str) -> String {
+    format!("nostr_blue_scruple_pending_tips_{pubkey}")
+}
+
+/// Hydrate persisted unclaimed/recent `PendingScrupleTip` entries into reactive store on wallet open.
+pub(crate) fn load_pending_tips_into_store(pubkey: &str) {
+    let key = pending_tips_storage_key(pubkey);
+    let saved: Vec<PendingScrupleTip> = crate::platform::storage::get(&key).unwrap_or_default();
+    if !saved.is_empty() {
+        SCRUPLE_WALLET.resolve().pending_tips().set(saved);
+    }
+}
+
+fn save_pending_tips(pubkey: &str, tips: &[PendingScrupleTip]) {
+    let key = pending_tips_storage_key(pubkey);
+    let _ = crate::platform::storage::set(&key, &tips);
+}
+
+/// Compute the highest safe persistent `tip_cursor` timestamp (`P0-9`):
+/// NEVER advances past the oldest event whose status is still `Pending`, `Claiming`, or `Failed`,
+/// so manual-claim users and transient mint/CORS failures never permanently lose unclaimed tips.
+pub(crate) fn compute_safe_tip_cursor(
+    saved_cursor: u64,
+    max_seen_ts: u64,
+    pending_tips: &[PendingScrupleTip],
+) -> u64 {
+    let min_unclaimed_ts = pending_tips
+        .iter()
+        .filter(|t| !matches!(t.status, PendingTipStatus::Claimed))
+        .map(|t| t.created_at)
+        .min();
+    match min_unclaimed_ts {
+        Some(min_ts) => max_seen_ts.min(min_ts.saturating_sub(1)),
+        None => max_seen_ts.max(saved_cursor),
+    }
+}
+
+/// Extract all per-note claim dedup keys (`nf:` -> `cm:`) and 32-byte commitments from a decoded
+/// SIP-0002 token (`P1-7`: multi-note tips dedup across ALL notes, never just `notes[0]`).
+pub(crate) fn extract_token_claim_keys_and_cms(
+    token: &nostrblue_protocol::scruple_tips::DecodedScashToken,
+) -> (Vec<String>, Vec<[u8; 32]>) {
+    let mut keys = Vec::with_capacity(token.notes.len());
+    let mut cms = Vec::with_capacity(token.notes.len());
+    for note in &token.notes {
+        if let Ok(cm) = note.commitment(&token.fed_id) {
+            let nf = nostrblue_scruple::compute_nullifier(
+                &token.fed_id,
+                note.tree_id,
+                &cm,
+                &note.secret,
+            );
+            keys.push(note_claim_key(Some(&nf), &cm));
+            cms.push(cm);
+        }
+    }
+    (keys, cms)
+}
+
+fn all_notes_already_claimed(claim_keys: &[String], cms: &[[u8; 32]]) -> bool {
+    if claim_keys.is_empty() {
+        return true;
+    }
+    let claimed_set = CLAIMED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    claim_keys.iter().enumerate().all(|(idx, k)| {
+        claimed_set.contains(k) || cms.get(idx).is_some_and(is_tip_commitment_claimed)
+    })
+}
+
+fn mark_tip_notes_claimed(owner_pk: &str, claim_keys: &[String], cms: &[[u8; 32]]) {
+    {
+        let mut claimed_set = CLAIMED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        for k in claim_keys {
+            claimed_set.insert(k.clone());
+        }
+    }
+    if !cms.is_empty() {
+        super::signals::record_verified_tip_commitments(cms);
+        record_claimed_tip_commitments(Some(owner_pk), cms);
+    }
+}
+
+/// Query historical `kind:9322` Nostr tips (received AND sent) during full 24-word wallet restore
+/// (`P1-6`). Strictly validates against `joined_fed_ids` (NEVER auto-joins untrusted `fed_url`s!)
+/// and gates `SendTip` history import on seed-to-account SQIsign key identity match.
+pub(crate) async fn sweep_historical_tip_history(
+    owner_pk_hex: &str,
+    owned_sqisign_pks: &[String],
+    joined_fed_ids: &[String],
+    remote_cfg: Option<&ScrupleTipConfig>,
+) -> Result<(Vec<EcashTxRecord>, bool), String> {
+    let my_pk = PublicKey::parse(owner_pk_hex)
+        .map_err(|e| format!("Invalid owner pubkey for tip history sweep: {e}"))?;
+    let rx_filter = Filter::new()
+        .kind(Kind::Custom(KIND_SCRUPLE_TIP))
+        .pubkey(my_pk)
+        .limit(250);
+    let tx_filter = Filter::new()
+        .kind(Kind::Custom(KIND_SCRUPLE_TIP))
+        .author(my_pk)
+        .limit(250);
+
+    let mut events = nostr_client::fetch(rx_filter.clone(), FetchProfile::Ui)
+        .await
+        .unwrap_or_default();
+    events.extend(
+        nostr_client::fetch(tx_filter.clone(), FetchProfile::Ui)
+            .await
+            .unwrap_or_default(),
+    );
+
+    let custom_relays: Vec<RelayUrl> = remote_cfg
+        .map(|cfg| cfg.relays.clone())
+        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone())
+        .into_iter()
+        .filter_map(|r| RelayUrl::parse(&r).ok())
+        .collect();
+    if !custom_relays.is_empty() {
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
+            .into_iter()
+            .map(|u| (u, vec![rx_filter.clone(), tx_filter.clone()]))
+            .collect();
+        if let Ok(extra) = nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Ui).await
+        {
+            events.extend(extra);
+        }
+    }
+    let client_opt = nostr_client::NOSTR_CLIENT.peek().clone();
+    if let Some(client) = client_opt {
+        if let Ok(idx_rx) =
+            relay::nip65::fetch_events_from_indexers(&client, rx_filter, Duration::from_secs(4))
+                .await
+        {
+            events.extend(idx_rx);
+        }
+        if let Ok(idx_tx) =
+            relay::nip65::fetch_events_from_indexers(&client, tx_filter, Duration::from_secs(4))
+                .await
+        {
+            events.extend(idx_tx);
+        }
+    }
+
+    let mut seen_ids = HashSet::new();
+    events.retain(|ev| seen_ids.insert(ev.id));
+
+    let mut incoming_records: Vec<EcashTxRecord> = Vec::new();
+    let mut outgoing_candidates: Vec<EcashTxRecord> = Vec::new();
+    let mut matched_incoming_seed = false;
+
+    for ev in &events {
+        let Ok(parsed) = parse_tip_event(ev) else {
+            continue;
+        };
+        // CRITICAL security guardrail (`P1-6`): NEVER auto-join untrusted `fed_url` from
+        // incoming `kind:9322` events — only accept events from already-joined federations!
+        if !joined_fed_ids
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&parsed.fed_id))
+        {
+            continue;
+        }
+        if parsed.recipient_pubkey.eq_ignore_ascii_case(owner_pk_hex) {
+            let locked_to_owned = parsed.token.notes.iter().all(|n| {
+                n.p2pk_lock.as_ref().is_some_and(|l| {
+                    owned_sqisign_pks
+                        .iter()
+                        .any(|pk| pk.eq_ignore_ascii_case(&l.receiver_pk_hex()))
+                })
+            });
+            if !locked_to_owned {
+                continue;
+            }
+            matched_incoming_seed = true;
+            incoming_records.push(EcashTxRecord {
+                id: format!("tip_hist_rx:{}", parsed.event_id),
+                kind: EcashTxKind::Receive,
+                fed_id_hex: parsed.fed_id.clone(),
+                amount_grains: parsed.total_grains,
+                fee_grains: 0,
+                timestamp: parsed.created_at,
+                memo: if parsed.comment.trim().is_empty() {
+                    "Incoming Scruple tip".to_string()
+                } else {
+                    parsed.comment.clone()
+                },
+                reference: Some(parsed.event_id.clone()),
+                counterparty_pubkey: Some(parsed.sender_pubkey.clone()),
+            });
+        } else if parsed.sender_pubkey.eq_ignore_ascii_case(owner_pk_hex) {
+            outgoing_candidates.push(EcashTxRecord {
+                id: format!("tip_hist_tx:{}", parsed.event_id),
+                kind: EcashTxKind::SendTip,
+                fed_id_hex: parsed.fed_id.clone(),
+                amount_grains: parsed.total_grains,
+                fee_grains: 0,
+                timestamp: parsed.created_at,
+                memo: parsed.comment.clone(),
+                reference: Some(parsed.event_id.clone()),
+                counterparty_pubkey: Some(parsed.recipient_pubkey.clone()),
+            });
+        }
+    }
+
+    // Gate `SendTip` history import on seed-to-account identity match (`P1-6`): restored SQIsign
+    // pubkey matches `kind:10022` `active`/`prev` OR matched >= 1 valid incoming tip.
+    let cfg_matches_seed = remote_cfg.is_some_and(|cfg| {
+        std::iter::once(&cfg.active_sqisign_pk)
+            .chain(cfg.prev_sqisign_pks.iter())
+            .any(|remote_pk| {
+                owned_sqisign_pks
+                    .iter()
+                    .any(|mine| mine.eq_ignore_ascii_case(remote_pk))
+            })
+    });
+    let seed_matches_account = cfg_matches_seed || matched_incoming_seed;
+    let mut combined = incoming_records;
+    if seed_matches_account {
+        combined.extend(outgoing_candidates);
+    }
+    Ok((combined, seed_matches_account))
+}
+
+struct ClaimCandidate {
+    tip: PendingScrupleTip,
+    claim_keys: Vec<String>,
+    commitments: Vec<[u8; 32]>,
+    /// `Some(tree_id)` if all notes share one tree AND fit in `MAX_SWAP_INPUTS` (batchable).
+    batchable_tree_id: Option<u32>,
+    note_count: usize,
+}
+
+fn tip_activity_ctx(tip: &PendingScrupleTip) -> TipActivityContext {
+    TipActivityContext {
+        event_id: tip.event_id.clone(),
+        sender_pubkey: tip.sender_pubkey.clone(),
+        comment: tip.comment.clone(),
+        created_at: tip.created_at,
+    }
 }
 
 /// Fetch incoming `kind:9322` Scruple Tips targeting the active account's pubkey & accepted
@@ -1130,6 +1441,14 @@ pub fn dismiss_unsent_tip(id: &str) -> Result<(), String> {
 /// matching all owned SQIsign lock keys (including rotated `pubkey_prev`), and batch-claiming
 /// up to `MAX_SWAP_INPUTS = 4` notes per STARK proof.
 pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
+    fetch_and_claim_incoming_tips_with_options(false).await
+}
+
+/// Variant of [`fetch_and_claim_incoming_tips`] allowing `ignore_cursor = true` during
+/// full 24-word wallet restore so historical unclaimed tips are always rediscovered (`P0-9`).
+pub async fn fetch_and_claim_incoming_tips_with_options(
+    ignore_cursor: bool,
+) -> Result<usize, String> {
     if !*nostr_client::HAS_SIGNER.peek() || !*relay::USER_RELAYS_APPLIED.peek() {
         return Ok(0);
     }
@@ -1160,12 +1479,16 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
 
     let u_tag = SingleLetterTag::from_char('u').expect("valid single-letter tag");
     let cursor_key = tip_cursor_storage_key(&my_pk_hex);
-    let saved_cursor: Option<u64> = crate::platform::storage::get(&cursor_key).ok();
+    let saved_cursor: Option<u64> = if ignore_cursor {
+        None
+    } else {
+        crate::platform::storage::get(&cursor_key).ok()
+    };
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_SCRUPLE_TIP))
         .pubkey(my_pk)
         .custom_tags(u_tag, accepted_feds.clone())
-        .limit(100);
+        .limit(if ignore_cursor { 250 } else { 100 });
     if let Some(c) = saved_cursor.filter(|&v| v > TIP_CURSOR_OVERLAP_SECS) {
         filter = filter.since(Timestamp::from(c.saturating_sub(TIP_CURSOR_OVERLAP_SECS)));
     }
@@ -1201,7 +1524,7 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
     events.retain(|ev| seen_event_ids.insert(ev.id));
 
     let mut max_seen_ts = saved_cursor.unwrap_or(0);
-    let mut to_claim: Vec<(PendingScrupleTip, String, u32, usize)> = Vec::new();
+    let mut to_claim: Vec<ClaimCandidate> = Vec::new();
     for ev in &events {
         max_seen_ts = max_seen_ts.max(ev.created_at.as_secs());
         let Ok(parsed) = parse_tip_event(ev) else {
@@ -1222,30 +1545,20 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
         if !locked_to_me {
             continue;
         }
-        let Some(first_note) = parsed.token.notes.first() else {
+        let (claim_keys, commitments) = extract_token_claim_keys_and_cms(&parsed.token);
+        let Some(first_cm) = commitments.first() else {
             continue;
         };
-        let Ok(first_cm) = first_note.commitment(&parsed.token.fed_id) else {
-            continue;
-        };
-        let first_nf = nostrblue_scruple::compute_nullifier(
-            &parsed.token.fed_id,
-            first_note.tree_id,
-            &first_cm,
-            &first_note.secret,
-        );
-        let claim_dedup_key = note_claim_key(Some(&first_nf), &first_cm);
-        if CLAIMED_KEYS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&claim_dedup_key)
-        {
+        if all_notes_already_claimed(&claim_keys, &commitments) {
             continue;
         }
-        let tree_id = first_note.tree_id;
+        let first_tree = parsed.token.notes[0].tree_id;
+        let single_tree = parsed.token.notes.iter().all(|n| n.tree_id == first_tree);
         let note_count = parsed.token.notes.len();
-        to_claim.push((
-            PendingScrupleTip {
+        let batchable_tree_id =
+            (single_tree && note_count <= MAX_SWAP_INPUTS).then_some(first_tree);
+        to_claim.push(ClaimCandidate {
+            tip: PendingScrupleTip {
                 event_id: parsed.event_id,
                 sender_pubkey: parsed.sender_pubkey,
                 fed_id: parsed.fed_id,
@@ -1257,220 +1570,279 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
                 created_at: parsed.created_at,
                 status: PendingTipStatus::Pending,
             },
-            claim_dedup_key,
-            tree_id,
+            claim_keys,
+            commitments,
+            batchable_tree_id,
             note_count,
-        ));
-    }
-
-    if max_seen_ts > saved_cursor.unwrap_or(0) {
-        let _ = crate::platform::storage::set(&cursor_key, &max_seen_ts);
-    }
-
-    if to_claim.is_empty() {
-        return Ok(0);
+        });
     }
 
     let auto_claim = SCRUPLE_WALLET.resolve().prefs().peek().tips_auto_claim;
     let mut updated_pending = SCRUPLE_WALLET.resolve().pending_tips().peek().clone();
     let mut claimed_count = 0usize;
 
+    // Also re-enqueue any previously persisted Pending/Failed tips when auto_claim is enabled
+    // so transient mint/CORS failures retry automatically on next sync.
+    if auto_claim {
+        for existing in updated_pending.iter() {
+            if matches!(existing.status, PendingTipStatus::Claimed)
+                || to_claim.iter().any(|c| c.tip.event_id == existing.event_id)
+                || !accepted_feds.iter().any(|f| f == &existing.fed_id)
+            {
+                continue;
+            }
+            if let Ok(decoded) =
+                nostrblue_protocol::scruple_tips::decode_scash_token_offline(&existing.raw_token)
+                && !decoded.notes.is_empty()
+            {
+                let (claim_keys, commitments) = extract_token_claim_keys_and_cms(&decoded);
+                if !all_notes_already_claimed(&claim_keys, &commitments) {
+                    let first_tree = decoded.notes[0].tree_id;
+                    let single_tree = decoded.notes.iter().all(|n| n.tree_id == first_tree);
+                    let note_count = decoded.notes.len();
+                    let batchable_tree_id =
+                        (single_tree && note_count <= MAX_SWAP_INPUTS).then_some(first_tree);
+                    to_claim.push(ClaimCandidate {
+                        tip: existing.clone(),
+                        claim_keys,
+                        commitments,
+                        batchable_tree_id,
+                        note_count,
+                    });
+                }
+            }
+        }
+    }
+
+    if to_claim.is_empty() {
+        let safe_cursor = compute_safe_tip_cursor(
+            saved_cursor.unwrap_or(0),
+            max_seen_ts,
+            &updated_pending,
+        );
+        if safe_cursor > saved_cursor.unwrap_or(0) {
+            let _ = crate::platform::storage::set(&cursor_key, &safe_cursor);
+        }
+        return Ok(0);
+    }
+
     if !auto_claim {
-        for (tip, _, _, _) in to_claim {
-            if !updated_pending.iter().any(|p| p.event_id == tip.event_id) {
-                updated_pending.push(tip);
+        for cand in to_claim {
+            if !updated_pending
+                .iter()
+                .any(|p| p.event_id == cand.tip.event_id)
+            {
+                updated_pending.push(cand.tip);
             }
         }
         updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         updated_pending.truncate(100);
+        save_pending_tips(&my_pk_hex, &updated_pending);
+        let safe_cursor = compute_safe_tip_cursor(
+            saved_cursor.unwrap_or(0),
+            max_seen_ts,
+            &updated_pending,
+        );
+        let _ = crate::platform::storage::set(&cursor_key, &safe_cursor);
         SCRUPLE_WALLET.resolve().pending_tips().set(updated_pending);
         return Ok(0);
     }
 
-    // Group claimable tips by `(fed_id, tree_id)` so we can batch up to `MAX_SWAP_INPUTS` (4)
-    // notes into a SINGLE STARK proof!
-    type ClaimableTipGroup = Vec<(PendingScrupleTip, String, usize)>;
-    let mut by_fed_tree: BTreeMap<(String, u32), ClaimableTipGroup> = BTreeMap::new();
-    for (tip, claim_key, tree_id, note_count) in to_claim {
+    // Group single-tree `<= MAX_SWAP_INPUTS` tips by `(fed_id, tree_id)` so we can batch up to 4
+    // notes into a SINGLE STARK proof; multi-tree or `>4`-note tips run individually via
+    // `receive_token_with_tip_context` which chunks across trees cleanly.
+    let mut by_fed_tree: BTreeMap<(String, u32), Vec<ClaimCandidate>> = BTreeMap::new();
+    let mut solo_candidates: Vec<ClaimCandidate> = Vec::new();
+    for cand in to_claim {
         if updated_pending
             .iter()
-            .any(|p| p.commitment_hex == tip.commitment_hex && p.status == PendingTipStatus::Claimed)
+            .any(|p| p.event_id == cand.tip.event_id && p.status == PendingTipStatus::Claimed)
         {
             continue;
         }
-        by_fed_tree
-            .entry((tip.fed_id.clone(), tree_id))
-            .or_default()
-            .push((tip, claim_key, note_count));
+        if let Some(tree_id) = cand.batchable_tree_id {
+            by_fed_tree
+                .entry((cand.tip.fed_id.clone(), tree_id))
+                .or_default()
+                .push(cand);
+        } else {
+            solo_candidates.push(cand);
+        }
     }
 
+    let mut all_batches: Vec<Vec<ClaimCandidate>> = Vec::new();
     for (_group_key, items) in by_fed_tree {
-        // Pack into batches whose summed note count <= MAX_SWAP_INPUTS (4).
-        let mut batches: Vec<Vec<(PendingScrupleTip, String)>> = Vec::new();
-        let mut current: Vec<(PendingScrupleTip, String)> = Vec::new();
+        let mut current: Vec<ClaimCandidate> = Vec::new();
         let mut current_notes = 0usize;
-        for (tip, ckey, ncount) in items {
-            if !current.is_empty() && current_notes + ncount > MAX_SWAP_INPUTS {
-                batches.push(std::mem::take(&mut current));
+        for cand in items {
+            if !current.is_empty() && current_notes + cand.note_count > MAX_SWAP_INPUTS {
+                all_batches.push(std::mem::take(&mut current));
                 current_notes = 0;
             }
-            current.push((tip, ckey));
-            current_notes += ncount;
+            current_notes += cand.note_count;
+            current.push(cand);
         }
         if !current.is_empty() {
-            batches.push(current);
+            all_batches.push(current);
+        }
+    }
+    for solo in solo_candidates {
+        all_batches.push(vec![solo]);
+    }
+
+    for batch in all_batches {
+        // Persist `PendingTipStatus::Claiming` into the reactive store BEFORE awaiting STARK prove (`P1-7`).
+        for cand in &batch {
+            let mut claiming_tip = cand.tip.clone();
+            claiming_tip.status = PendingTipStatus::Claiming;
+            updated_pending.retain(|p| p.event_id != claiming_tip.event_id);
+            updated_pending.push(claiming_tip);
+        }
+        updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        SCRUPLE_WALLET
+            .resolve()
+            .pending_tips()
+            .set(updated_pending.clone());
+
+        let _op = acquire_operation("Claiming incoming Scruple tips…").await;
+        if batch.len() > 1 {
+            let raw_tokens: Vec<String> = batch.iter().map(|c| c.tip.raw_token.clone()).collect();
+            let tip_ctxs: Vec<TipActivityContext> =
+                batch.iter().map(|c| tip_activity_ctx(&c.tip)).collect();
+            let batch_res = {
+                let mut guard = SCRUPLE_ENGINES.lock().await;
+                match guard.as_mut() {
+                    Some(pair) => {
+                        let r = pair
+                            .ecash
+                            .receive_tokens_batch_with_tip_contexts(&raw_tokens, Some(&tip_ctxs))
+                            .await;
+                        if r.is_ok() {
+                            sync_signals_from_engines(pair);
+                        }
+                        r
+                    }
+                    None => Err(nostrblue_scruple::ScrupleError::InvalidArgument(
+                        "Scruple wallet not initialized".into(),
+                    )),
+                }
+            };
+            if batch_res.is_ok() {
+                for mut cand in batch {
+                    mark_tip_notes_claimed(&my_pk_hex, &cand.claim_keys, &cand.commitments);
+                    cand.tip.status = PendingTipStatus::Claimed;
+                    claimed_count += 1;
+                    updated_pending.retain(|p| p.event_id != cand.tip.event_id);
+                    updated_pending.push(cand.tip);
+                }
+                continue;
+            }
+            // Batch swap failed (e.g., one tip was already claimed); fall back to claiming individually
+            // so one spent/bad tip never poisons the other tips in the batch!
         }
 
-        for batch in batches {
-            let _op = acquire_operation("Claiming incoming Scruple tips…").await;
-            if batch.len() > 1 {
-                let raw_tokens: Vec<String> =
-                    batch.iter().map(|(t, _)| t.raw_token.clone()).collect();
-                let batch_res = {
-                    let mut guard = SCRUPLE_ENGINES.lock().await;
-                    match guard.as_mut() {
-                        Some(pair) => {
-                            let r = pair.ecash.receive_tokens_batch(&raw_tokens).await;
-                            if r.is_ok() {
-                                for (tip, _) in &batch {
-                                    let _ = pair
-                                        .ecash
-                                        .record_activity_dedup(EcashTxRecord {
-                                            id: format!("tip_rx:{}", tip.event_id),
-                                            kind: EcashTxKind::Receive,
-                                            fed_id_hex: tip.fed_id.clone(),
-                                            amount_grains: tip.amount_grains,
-                                            fee_grains: 0,
-                                            timestamp: tip.created_at,
-                                            memo: if tip.comment.trim().is_empty() {
-                                                "Incoming Scruple tip".to_string()
-                                            } else {
-                                                tip.comment.clone()
-                                            },
-                                            reference: Some(tip.event_id.clone()),
-                                            counterparty_pubkey: Some(tip.sender_pubkey.clone()),
-                                        })
-                                        .await;
-                                }
-                                sync_signals_from_engines(pair);
-                            }
-                            r
+        for mut cand in batch {
+            let ctx = tip_activity_ctx(&cand.tip);
+            let claim_res = {
+                let mut guard = SCRUPLE_ENGINES.lock().await;
+                match guard.as_mut() {
+                    Some(pair) => {
+                        let r = pair
+                            .ecash
+                            .receive_token_with_tip_context(&cand.tip.raw_token, Some(ctx))
+                            .await;
+                        if r.is_ok() {
+                            sync_signals_from_engines(pair);
                         }
-                        None => Err(nostrblue_scruple::ScrupleError::InvalidArgument(
-                            "Scruple wallet not initialized".into(),
-                        )),
+                        r
                     }
-                };
-                if batch_res.is_ok() {
-                    for (mut tip, ckey) in batch {
-                        record_verified_commitments_for_raw_token(&tip.raw_token);
-                        CLAIMED_KEYS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(ckey);
-                        tip.status = PendingTipStatus::Claimed;
-                        claimed_count += 1;
-                        updated_pending.retain(|p| p.event_id != tip.event_id);
-                        updated_pending.push(tip);
-                    }
-                    continue;
+                    None => Err(nostrblue_scruple::ScrupleError::InvalidArgument(
+                        "Scruple wallet not initialized".into(),
+                    )),
                 }
-                // Batch swap failed (e.g., one tip was already claimed); fall back to claiming individually
-                // so one spent/bad tip never poisons the other tips in the batch!
-            }
+            };
 
-            for (mut tip, ckey) in batch {
-                tip.status = PendingTipStatus::Claiming;
-                let claim_res = {
-                    let mut guard = SCRUPLE_ENGINES.lock().await;
-                    match guard.as_mut() {
-                        Some(pair) => {
-                            let r = pair.ecash.receive_token(&tip.raw_token).await;
-                            if r.is_ok() {
-                                let _ = pair
-                                    .ecash
-                                    .record_activity_dedup(EcashTxRecord {
-                                        id: format!("tip_rx:{}", tip.event_id),
-                                        kind: EcashTxKind::Receive,
-                                        fed_id_hex: tip.fed_id.clone(),
-                                        amount_grains: tip.amount_grains,
-                                        fee_grains: 0,
-                                        timestamp: tip.created_at,
-                                        memo: if tip.comment.trim().is_empty() {
-                                            "Incoming Scruple tip".to_string()
-                                        } else {
-                                            tip.comment.clone()
-                                        },
-                                        reference: Some(tip.event_id.clone()),
-                                        counterparty_pubkey: Some(tip.sender_pubkey.clone()),
-                                    })
-                                    .await;
-                                sync_signals_from_engines(pair);
-                            }
-                            r
-                        }
-                        None => Err(nostrblue_scruple::ScrupleError::InvalidArgument(
-                            "Scruple wallet not initialized".into(),
-                        )),
-                    }
-                };
-
-                match claim_res {
-                    Ok(_) => {
-                        record_verified_commitments_for_raw_token(&tip.raw_token);
-                        CLAIMED_KEYS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(ckey);
-                        tip.status = PendingTipStatus::Claimed;
-                        claimed_count += 1;
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let lower = msg.to_ascii_lowercase();
-                        // Already spent/claimed (SIP-0002 code 4002 NULLIFIER_ALREADY_SPENT, local
-                        // duplicate claim, or double spend). Never treat 4003 (NULLIFIER_PENDING) or
-                        // 1003 (BODY_TOO_LARGE) as claimed.
-                        let is_already_claimed = matches!(
-                            &e,
-                            nostrblue_scruple::ScrupleError::Api { code: 4002, .. }
-                        ) || lower.contains("already spent")
-                            || lower.contains("already been claimed")
-                            || lower.contains("already claimed")
-                            || lower.contains("double spend");
-                        if is_already_claimed {
-                            CLAIMED_KEYS
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(ckey);
-                            tip.status = PendingTipStatus::Claimed;
-                        } else {
-                            tip.status = PendingTipStatus::Failed(msg);
-                        }
+            match claim_res {
+                Ok(_) => {
+                    mark_tip_notes_claimed(&my_pk_hex, &cand.claim_keys, &cand.commitments);
+                    cand.tip.status = PendingTipStatus::Claimed;
+                    claimed_count += 1;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    // Already spent/claimed (SIP-0002 code 4002 NULLIFIER_ALREADY_SPENT, local
+                    // duplicate claim, or double spend). Never treat 4003 (NULLIFIER_PENDING) or
+                    // 1003 (BODY_TOO_LARGE) as claimed.
+                    let is_already_claimed = matches!(
+                        &e,
+                        nostrblue_scruple::ScrupleError::Api { code: 4002, .. }
+                    ) || lower.contains("already spent")
+                        || lower.contains("already been claimed")
+                        || lower.contains("already claimed")
+                        || lower.contains("double spend");
+                    if is_already_claimed {
+                        mark_tip_notes_claimed(&my_pk_hex, &cand.claim_keys, &cand.commitments);
+                        cand.tip.status = PendingTipStatus::Claimed;
+                    } else {
+                        cand.tip.status = PendingTipStatus::Failed(msg);
                     }
                 }
-                updated_pending.retain(|p| p.event_id != tip.event_id);
-                updated_pending.push(tip);
             }
+            updated_pending.retain(|p| p.event_id != cand.tip.event_id);
+            updated_pending.push(cand.tip);
         }
     }
 
     updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     updated_pending.truncate(100);
+    save_pending_tips(&my_pk_hex, &updated_pending);
+    let safe_cursor = compute_safe_tip_cursor(
+        saved_cursor.unwrap_or(0),
+        max_seen_ts,
+        &updated_pending,
+    );
+    let _ = crate::platform::storage::set(&cursor_key, &safe_cursor);
     SCRUPLE_WALLET.resolve().pending_tips().set(updated_pending);
     Ok(claimed_count)
 }
 
-fn record_verified_commitments_for_raw_token(raw_token: &str) {
-    if let Ok(decoded_tok) = nostrblue_protocol::scruple_tips::decode_scash_token_offline(raw_token)
-    {
-        let cms: Vec<[u8; 32]> = decoded_tok
-            .notes
-            .iter()
-            .filter_map(|n| n.commitment(&decoded_tok.fed_id).ok())
-            .collect();
-        if !cms.is_empty() {
-            super::signals::record_verified_tip_commitments(&cms);
+#[cfg(test)]
+mod pr0d_tip_tests {
+    use super::*;
+
+    fn sample_pending_tip(id: &str, created_at: u64, status: PendingTipStatus) -> PendingScrupleTip {
+        PendingScrupleTip {
+            event_id: id.into(),
+            sender_pubkey: "aa".repeat(32),
+            fed_id: "bb".repeat(32),
+            amount_grains: 5_000,
+            comment: String::new(),
+            raw_token: "scashA...".into(),
+            commitment_hex: "cc".repeat(32),
+            target_event_id: None,
+            created_at,
+            status,
         }
+    }
+
+    #[test]
+    fn tip_cursor_does_not_advance_past_unclaimed_tip() {
+        let tips = vec![
+            sample_pending_tip("ev_claimed_old", 1_000, PendingTipStatus::Claimed),
+            sample_pending_tip("ev_failed_mid", 2_000, PendingTipStatus::Failed("mint offline".into())),
+            sample_pending_tip("ev_claimed_new", 3_000, PendingTipStatus::Claimed),
+        ];
+        // Even though max_seen_ts is 3_000, ev_failed_mid at 2_000 is still unclaimed:
+        // cursor MUST NOT advance past 1_999!
+        assert_eq!(compute_safe_tip_cursor(900, 3_000, &tips), 1_999);
+
+        // Once all tips are Claimed, cursor safely advances to 3_000.
+        let all_claimed = vec![
+            sample_pending_tip("ev_claimed_old", 1_000, PendingTipStatus::Claimed),
+            sample_pending_tip("ev_failed_mid", 2_000, PendingTipStatus::Claimed),
+            sample_pending_tip("ev_claimed_new", 3_000, PendingTipStatus::Claimed),
+        ];
+        assert_eq!(compute_safe_tip_cursor(900, 3_000, &all_claimed), 3_000);
     }
 }

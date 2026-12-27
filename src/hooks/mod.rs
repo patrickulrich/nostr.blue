@@ -93,7 +93,9 @@ pub use use_paginated_feed::{
 };
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 #[cfg(feature = "mostro")]
-pub use use_mostro_chat_channel::use_mostro_chat_channel;
+pub use use_mostro_chat_channel::{
+    use_mostro_chat_channel, use_mostro_chat_channel_with_mode, ChatChannelMode,
+};
 #[cfg(feature = "ai_chat")]
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 #[cfg(feature = "ai_chat")]

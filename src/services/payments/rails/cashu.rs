@@ -294,6 +294,125 @@ pub async fn pay_direct(
     }
 }
 
+async fn discard_unexecuted_melt_quote(quote_id: &str) {
+    use cdk_common::database::WalletDatabase;
+    use crate::stores::cashu::PendingMeltQuotesStoreStoreExt;
+    use dioxus::prelude::{ReadableExt, WritableExt};
+    let localstore = crate::stores::cashu::SHARED_LOCALSTORE.peek().clone();
+    if let Some(ls) = localstore {
+        let _ = ls.remove_melt_quote(quote_id).await;
+    }
+    crate::stores::cashu::PENDING_MELT_QUOTES
+        .resolve()
+        .data()
+        .write()
+        .retain(|q| q.quote_id != quote_id);
+}
+
+async fn execute_validated_melt_quote(
+    mint_url: String,
+    quote_id: String,
+    quote_amount_sats: u64,
+    quote_fee_reserve_sats: u64,
+    target: &PaymentTarget,
+) -> CoordinatorPayOutcome {
+    let rail_id = rail_ids::CASHU_LIGHTNING;
+    if quote_amount_sats != target.amount_sats {
+        discard_unexecuted_melt_quote(&quote_id).await;
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: format!(
+                "Mint melt quote amount ({quote_amount_sats} sats) does not match expected payment ({} sats).",
+                target.amount_sats
+            ),
+        };
+    }
+    // CDK 0.18.8 places no ceiling on mint-quoted `fee_reserve`; enforce a bounded
+    // reserve cap (5% with a 50-sat floor for micro-payments and 10,000-sat hard cap)
+    // so a malicious mint cannot drain funds via an exorbitant fee reserve.
+    let max_fee_reserve = (target.amount_sats / 20).clamp(50, 10_000);
+    if quote_fee_reserve_sats > max_fee_reserve {
+        discard_unexecuted_melt_quote(&quote_id).await;
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: format!(
+                "Mint melt fee reserve ({quote_fee_reserve_sats} sats) exceeds maximum safe cap ({max_fee_reserve} sats)."
+            ),
+        };
+    }
+    match crate::stores::cashu::melt_tokens(mint_url, quote_id).await {
+        Ok(crate::stores::cashu::MeltExecutionOutcome::Paid { preimage, fee_paid }) => {
+            CoordinatorPayOutcome::Paid {
+                rail_id: rail_id.to_string(),
+                proof_medium: "lightning".to_string(),
+                proof: preimage
+                    .filter(|p| p.len() == 64 && p.chars().all(|c| c.is_ascii_hexdigit()))
+                    .unwrap_or_else(|| "manual_payment".to_string()),
+                reference: None,
+                fee: Some(AssetAmount::sats(fee_paid)),
+            }
+        }
+        Ok(crate::stores::cashu::MeltExecutionOutcome::Pending { .. }) => {
+            CoordinatorPayOutcome::Ambiguous {
+                rail_id: rail_id.to_string(),
+                reason: "Cashu melt is still pending confirmation at the mint.".to_string(),
+            }
+        }
+        Ok(crate::stores::cashu::MeltExecutionOutcome::Ambiguous { reason, .. }) => {
+            CoordinatorPayOutcome::Ambiguous {
+                rail_id: rail_id.to_string(),
+                reason: format!("Cashu melt outcome uncertain (do not retry until recovery completes): {reason}"),
+            }
+        }
+        Ok(crate::stores::cashu::MeltExecutionOutcome::Failed { reason }) => {
+            CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: false,
+                reason,
+            }
+        }
+        Err(reason) => CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason,
+        },
+    }
+}
+
+/// Execute a Lightning melt reusing an existing [`CashuMeltPreview`] quote ID
+/// (prevents leaking a duplicate melt quote on the mint after fee preview).
+#[allow(dead_code)]
+pub async fn pay_lightning_melt_with_preview(
+    target: &PaymentTarget,
+    preview: &CashuMeltPreview,
+) -> CoordinatorPayOutcome {
+    let rail_id = rail_ids::CASHU_LIGHTNING;
+    let Some(invoice) = target.bolt11.as_deref() else {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: "No Lightning invoice available to melt Cashu proofs.".to_string(),
+        };
+    };
+    if let Err(err) = validate_bolt11_for_target(invoice, target) {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: err,
+        };
+    }
+    execute_validated_melt_quote(
+        preview.mint_url.clone(),
+        preview.quote_id.clone(),
+        preview.amount_sats,
+        preview.fee_reserve_sats,
+        target,
+    )
+    .await
+}
+
 pub async fn pay_lightning_melt(
     target: &PaymentTarget,
     selected_mint: Option<&str>,
@@ -335,65 +454,12 @@ pub async fn pay_lightning_melt(
             };
         }
     };
-    if quote.amount != target.amount_sats {
-        return CoordinatorPayOutcome::Failed {
-            rail_id: rail_id.to_string(),
-            before_publish: true,
-            reason: format!(
-                "Mint melt quote amount ({} sats) does not match expected payment ({} sats).",
-                quote.amount, target.amount_sats
-            ),
-        };
-    }
-    // CDK 0.18.8 places no ceiling on mint-quoted `fee_reserve`; enforce a bounded
-    // reserve cap (5% with a 50-sat floor for micro-payments and 10,000-sat hard cap)
-    // so a malicious mint cannot drain funds via an exorbitant fee reserve.
-    let max_fee_reserve = (target.amount_sats / 20).clamp(50, 10_000);
-    if quote.fee_reserve > max_fee_reserve {
-        return CoordinatorPayOutcome::Failed {
-            rail_id: rail_id.to_string(),
-            before_publish: true,
-            reason: format!(
-                "Mint melt fee reserve ({} sats) exceeds maximum safe cap ({} sats).",
-                quote.fee_reserve, max_fee_reserve
-            ),
-        };
-    }
-    match crate::stores::cashu::melt_tokens(mint_url, quote.quote_id).await {
-        Ok(crate::stores::cashu::MeltExecutionOutcome::Paid { preimage, fee_paid }) => {
-            CoordinatorPayOutcome::Paid {
-                rail_id: rail_id.to_string(),
-                proof_medium: "lightning".to_string(),
-                proof: preimage
-                    .filter(|p| p.len() == 64 && p.chars().all(|c| c.is_ascii_hexdigit()))
-                    .unwrap_or_else(|| "manual_payment".to_string()),
-                reference: None,
-                fee: Some(AssetAmount::sats(fee_paid)),
-            }
-        }
-        Ok(crate::stores::cashu::MeltExecutionOutcome::Pending { .. }) => {
-            CoordinatorPayOutcome::Ambiguous {
-                rail_id: rail_id.to_string(),
-                reason: "Cashu melt is still pending confirmation at the mint.".to_string(),
-            }
-        }
-        Ok(crate::stores::cashu::MeltExecutionOutcome::Ambiguous { reason, .. }) => {
-            CoordinatorPayOutcome::Ambiguous {
-                rail_id: rail_id.to_string(),
-                reason: format!("Cashu melt outcome uncertain (do not retry until recovery completes): {reason}"),
-            }
-        }
-        Ok(crate::stores::cashu::MeltExecutionOutcome::Failed { reason }) => {
-            CoordinatorPayOutcome::Failed {
-                rail_id: rail_id.to_string(),
-                before_publish: false,
-                reason,
-            }
-        }
-        Err(reason) => CoordinatorPayOutcome::Failed {
-            rail_id: rail_id.to_string(),
-            before_publish: true,
-            reason,
-        },
-    }
+    execute_validated_melt_quote(
+        mint_url,
+        quote.quote_id,
+        quote.amount,
+        quote.fee_reserve,
+        target,
+    )
+    .await
 }

@@ -29,7 +29,6 @@ use std::result::Result;
 use crate::platform::storage;
 use crate::stores::auth_store;
 use crate::stores::nostr_client;
-use crate::stores::publish_queue::{self, types::QueueEventType};
 
 /// NIP-78 d-tag for the notifications list event.
 pub const NOTIFICATIONS_D_TAG: &str = "nostr.blue/p2p/notifications";
@@ -82,8 +81,20 @@ pub static NOTIFICATIONS: GlobalSignal<Vec<MostroNotification>> = Signal::global
 
 // ── Local cache ───────────────────────────────────────────────────────
 
+fn scoped_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .or_else(|| {
+            auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        })
+        .map(|pk| format!("{CACHE_KEY_PREFIX}{pk}"))
+}
+
 fn scoped_cache_key() -> Option<String> {
-    auth_store::get_pubkey().map(|pk| format!("{CACHE_KEY_PREFIX}{pk}"))
+    scoped_cache_key_for(None)
 }
 
 fn read_cache() -> Vec<MostroNotification> {
@@ -224,15 +235,24 @@ pub fn clear_all_for_daemon(daemon_pk: Option<&str>) {
 }
 
 /// Wipe local state. Used on logout.
-pub fn reset() {
-    if let Some(key) = scoped_cache_key() {
-        let _ = storage::delete(&key);
+/// Clear in-memory notifications and dirty flag only (pure memory — safe on
+/// Web Vault lock and `account_reset::reset_account_signals`).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *NOTIFICATIONS.write() = Vec::new();
     }
-    let _ = storage::delete(LEGACY_CACHE_KEY);
-    *NOTIFICATIONS.write() = Vec::new();
     *dirty_cell()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = false;
+}
+
+/// Wipe local encrypted cache and in-memory notifications for `account_pubkey`.
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    if let Some(key) = scoped_cache_key_for(account_pubkey) {
+        let _ = storage::delete(&key);
+    }
+    let _ = storage::delete(LEGACY_CACHE_KEY);
+    clear_memory();
 }
 
 /// Count of unread notifications for the active daemon (falls back to all when
@@ -430,44 +450,38 @@ fn publish_debounced() {
     mark_dirty();
 }
 
-/// Publish the current notification list as an encrypted NIP-78 event.
-/// Mirrors `trade_store::publish` and `nip78::accept_p2p_terms`.
+/// Merge notifications decoded from `MostroPrefsBlob` into local state without
+/// re-marking `PUBLISH_DIRTY` (prevents feedback publish loops).
+pub fn merge_from_blob(remote: Vec<MostroNotification>) {
+    if remote.is_empty() {
+        return;
+    }
+    let _ = merge_remote(remote);
+}
+
+/// Persist the current notification list locally and enqueue a debounced save
+/// of the unified encrypted `MostroPrefsBlob` (`nostr.blue/p2p`).
+///
+/// Consolidating notifications into `MostroPrefsBlob` eliminates legacy
+/// standalone `nostr.blue/p2p/notifications` publishes that triggered
+/// unsolicited 60-second external signer popups (NIP-07/46/55).
 pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
-
     let snapshot: Vec<MostroNotification> = NOTIFICATIONS.read().clone();
+    let _ = write_cache(&snapshot);
 
-    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
-        NOTIFICATIONS_D_TAG,
-        &snapshot,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            // Fail closed: never publish P2P trade notification history in
-            // plaintext on public relays. Keep `PUBLISH_DIRTY` set so the
-            // next tick retries once Mostro keys are initialized.
-            log::debug!("Skipping encrypted notifications publish (keys unavailable): {e}");
-            return Ok(());
-        }
-    };
+    if !*nostr_client::HAS_SIGNER.peek()
+        || !*crate::stores::relay::USER_RELAYS_APPLIED.peek()
+        || super::keys::try_get().is_none()
+    {
+        log::debug!("Deferring Mostro notifications blob sync until signer/relays/keys are ready");
+        return Ok(());
+    }
 
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign notifications: {e}"))?;
+    crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
 
-    publish_queue::enqueue_and_await(
-        event,
-        QueueEventType::Other("p2p_notifications".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| format!("Failed to publish notifications: {e}"))?;
-
-    // Clear the dirty flag now that we've queued the publish.
     *dirty_cell()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = false;

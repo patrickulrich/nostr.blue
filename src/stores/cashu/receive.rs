@@ -3,7 +3,7 @@
 //! Functions for receiving ecash tokens with optional DLEQ verification.
 use super::internal::{
     cleanup_spent_proofs_internal, collect_p2pk_signing_keys, create_ephemeral_wallet,
-    is_p2pk_unlock_error, is_token_already_spent_error,
+    is_p2pk_unlock_error, is_token_already_spent_error, is_token_pending_error,
 };
 use super::proofs::{cdk_proof_to_proof_data, register_proofs_in_event_map};
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
@@ -41,6 +41,42 @@ pub struct TokenPreview {
     /// P2PK lock info if token is locked
     pub p2pk_locked: Option<P2PKLockInfo>,
 }
+/// Synchronous, strictly offline token summary parsed directly from a Cashu token string.
+///
+/// Used to enforce the unknown-mint trust prompt synchronously on submit (even
+/// before the debounced network preview finishes) and to capture accurate mint URL
+/// and amount when storing tokens for offline receive.
+///
+/// Returns `(normalized_mint_url, gross_value_sats, unit_str, is_new_mint)`.
+pub fn parse_token_summary_offline(
+    token_string: &str,
+) -> Result<(String, u64, String, bool), String> {
+    use cdk::nuts::Token;
+    use std::str::FromStr;
+    let sanitized = sanitize_and_validate_token(token_string)?;
+    let token =
+        Token::from_str(&sanitized).map_err(|e| format!("Invalid Cashu token format: {}", e))?;
+    let mint_url = normalize_mint_url(
+        &token
+            .mint_url()
+            .map_err(|e| format!("Token missing mint URL: {}", e))?
+            .to_string(),
+    );
+    let value = u64::from(
+        token
+            .value()
+            .map_err(|e| format!("Invalid token amount: {}", e))?,
+    );
+    let unit = token
+        .unit()
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| "sat".to_string());
+    let is_new_mint = !super::mint_mgmt::get_mints()
+        .iter()
+        .any(|m| super::utils::mint_matches(m, &mint_url));
+    Ok((mint_url, value, unit, is_new_mint))
+}
+
 /// Preview a token without receiving it
 ///
 /// Uses CDK's get_token_data() to extract token information including:
@@ -261,6 +297,9 @@ pub async fn receive_tokens_with_options(
     // routes through `create_ephemeral_wallet` → `get_or_create_wallet`
     // (validating there would recurse). Known mints were validated when
     // first added; skip them so receives don't re-fetch mint info.
+    let was_new_mint = !super::mint_mgmt::get_mints()
+        .iter()
+        .any(|m| super::utils::mint_matches(m, &mint_url));
     if !cashu_cdk_bridge::has_mint(&mint_url).await {
         super::mint_mgmt::validate_mint_for_wallet(&mint_url).await?;
     }
@@ -331,6 +370,12 @@ pub async fn receive_tokens_with_options(
     let amount_received = match wallet.receive(&token_to_parse, receive_opts).await {
         Ok(amount) => amount,
         Err(e) => {
+            if is_token_pending_error(&e) {
+                log::warn!("Token is currently pending at the mint: {}", e);
+                return Err(
+                    "This token is currently pending at the mint (another redemption may be in progress). Please wait a moment and try again.".to_string()
+                );
+            }
             if is_token_already_spent_error(&e) {
                 log::warn!("Token already spent or redeemed, checking for spent proofs in wallet");
                 match cleanup_spent_proofs_internal(&mint_url).await {
@@ -381,10 +426,45 @@ pub async fn receive_tokens_with_options(
         .into_iter()
         .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
         .collect();
+    // If this token introduced a newly trusted mint, add it to WALLET_STATE.mints
+    // and publish an updated NIP-60 kind:17375 wallet snapshot so other devices
+    // discover the new mint too.
+    if was_new_mint
+        && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
+    {
+        log::warn!(
+            "Received tokens from new mint {} but failed to update kind:17375 wallet list: {}",
+            mint_url,
+            e
+        );
+    }
     let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let event_id =
-        super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
-    log::info!("Queued token event: {}", event_id);
+    // Never abort after `wallet.receive()` already claimed the proofs at the mint:
+    // if NIP-60 publishing fails, record a local `pending_*` token event so balance
+    // updates immediately and orphan sync retries NIP-60 publication.
+    let event_id = match super::events::publish_token_event(
+        &mint_url,
+        "sat",
+        &proof_data,
+        vec![],
+        None,
+    )
+    .await
+    {
+        Ok(id) => {
+            log::info!("Queued token event: {}", id);
+            id
+        }
+        Err(e) => {
+            log::warn!(
+                "Received {} sats at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
+                u64::from(amount_received),
+                mint_url,
+                e
+            );
+            format!("pending_{}", uuid::Uuid::new_v4())
+        }
+    };
     {
         let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
@@ -401,12 +481,13 @@ pub async fn receive_tokens_with_options(
         log::info!("Updated balance after receive");
     }
     let amount = u64::from(amount_received);
-    if let Err(e) =
-        super::events::create_history_event("in", amount, vec![event_id.clone()], vec![]).await
+    if !event_id.starts_with("pending_")
+        && let Err(e) =
+            super::events::create_history_event("in", amount, vec![event_id.clone()], vec![]).await
     {
         log::error!("Failed to create history event: {}", e);
     }
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after receive: {}", e);
     }
     Ok(amount)
@@ -424,6 +505,9 @@ pub async fn receive_proofs_with_extra_keys(
     memo: Option<String>,
 ) -> Result<u64, String> {
     let mint_url = normalize_mint_url(mint_url);
+    let was_new_mint = !super::mint_mgmt::get_mints()
+        .iter()
+        .any(|m| super::utils::mint_matches(m, &mint_url));
     if !cashu_cdk_bridge::has_mint(&mint_url).await {
         super::mint_mgmt::validate_mint_for_wallet(&mint_url).await?;
     }
@@ -457,6 +541,15 @@ pub async fn receive_proofs_with_extra_keys(
         .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
         .map(cdk_proof_to_proof_data)
         .collect();
+    if was_new_mint
+        && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
+    {
+        log::warn!(
+            "Swept escrow tokens from new mint {} but failed to update kind:17375 wallet list: {}",
+            mint_url,
+            e
+        );
+    }
     if !new_proofs.is_empty() {
         let event_id = match super::events::publish_token_event(
             &mint_url,
@@ -487,8 +580,11 @@ pub async fn receive_proofs_with_extra_keys(
             register_proofs_in_event_map(&event_id, &new_proofs);
             super::signals::update_wallet_balances();
         }
-        let _ = super::events::create_history_event("in", amount, vec![event_id], vec![]).await;
+        if !event_id.starts_with("pending_") {
+            let _ =
+                super::events::create_history_event("in", amount, vec![event_id], vec![]).await;
+        }
     }
-    let _ = cashu_cdk_bridge::sync_wallet_state().await;
+    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
     Ok(amount)
 }

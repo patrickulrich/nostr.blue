@@ -242,7 +242,11 @@ pub async fn estimate_legacy_sweep_fees() -> Vec<MintSweepEstimate> {
 }
 
 /// Return `(unswept_proof_count, unswept_sats)` for proofs carried over from a
-/// legacy seed that are still live in `WALLET_TOKENS` (auto-pruning spent ones).
+/// legacy seed that are still live in `WALLET_TOKENS`.
+///
+/// Pure read-only calculation — safe to invoke inside a Dioxus `use_memo`
+/// without triggering signal writes or storage I/O during render. Call
+/// [`prune_unswept_legacy_secrets_from_wallet`] from post-sync/post-spend hooks.
 pub fn unswept_legacy_stats() -> (usize, u64) {
     let tracked = UNSWEPT_LEGACY_SECRETS.read().clone();
     if tracked.is_empty() {
@@ -251,23 +255,37 @@ pub fn unswept_legacy_stats() -> (usize, u64) {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
-    let mut live_secrets: HashSet<String> = HashSet::new();
     let mut count = 0usize;
     let mut total_sats = 0u64;
     for token in tokens.iter() {
         for proof in &token.proofs {
-            if proof.state.is_spendable() {
-                live_secrets.insert(proof.secret.clone());
-                if tracked.contains(&proof.secret) {
-                    count += 1;
-                    total_sats = total_sats.saturating_add(proof.amount);
-                }
+            if proof.state.is_spendable() && tracked.contains(&proof.secret) {
+                count += 1;
+                total_sats = total_sats.saturating_add(proof.amount);
             }
         }
     }
+    (count, total_sats)
+}
+
+/// Prune any spent or swept secrets from `UNSWEPT_LEGACY_SECRETS` against the
+/// current spendable proofs in `WALLET_TOKENS`. Must be called outside render /
+/// `use_memo` (e.g., after `sync_wallet_state`).
+pub fn prune_unswept_legacy_secrets_from_wallet() {
+    if UNSWEPT_LEGACY_SECRETS.peek().is_empty() {
+        return;
+    }
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.peek();
+    let live_secrets: HashSet<String> = tokens
+        .iter()
+        .flat_map(|t| t.proofs.iter())
+        .filter(|p| p.state.is_spendable())
+        .map(|p| p.secret.clone())
+        .collect();
     drop(tokens);
     onboarding::prune_unswept_legacy_secrets(&live_secrets);
-    (count, total_sats)
 }
 
 /// Estimate per-mint sweep fees strictly for remaining unswept legacy-seed proofs
@@ -351,6 +369,7 @@ pub async fn run_legacy_wallet_conversion(
     let pending_nz_ids: Vec<String> = super::nutzap_signals::PENDING_NUTZAPS
         .peek()
         .iter()
+        .filter(|nz| matches!(nz.status, super::nutzap::NutzapStatus::Pending))
         .map(|nz| nz.event_id.clone())
         .collect();
     for event_id in pending_nz_ids {
@@ -405,11 +424,12 @@ pub async fn run_legacy_wallet_conversion(
             .await
             .map_err(|e| format!("Failed to commit archived keys & recovery phrase to web vault: {e}"))?;
         onboarding::set_funds_schema_version(onboarding::schema_version_for_phrase(&valid_phrase));
-        onboarding::set_conversion_stage(ConversionStage::Archived);
-        // Publish encrypted UserPrefsBlob containing archived keys + new phrase first.
+        // Publish encrypted UserPrefsBlob containing archived keys + new phrase BEFORE
+        // advancing CONVERSION_STAGE to Archived so a failed relay backup is retried on resume.
         crate::stores::user_prefs::sidecar::publish_main_now()
             .await
             .map_err(|e| format!("Failed to back up archived keys & recovery phrase: {e}"))?;
+        onboarding::set_conversion_stage(ConversionStage::Archived);
     }
 
     // ── Stage 2: Side-by-Side Seed-Scoped DB Re-Key & Swap / Roll-on-Spend ─

@@ -14,6 +14,7 @@ use scruple_cash_zk::{
 };
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroize;
 
 fn js_err(msg: impl ToString) -> JsValue {
     JsValue::from_str(&msg.to_string())
@@ -88,12 +89,12 @@ fn parse_public_inputs(req: &ProveSwapMeltRequestDto) -> Result<SwapMeltPublicIn
 /// returning the raw proof encoded as standard Base64.
 #[wasm_bindgen]
 pub fn prove_swap_melt_json(payload_json: &str) -> Result<String, JsValue> {
-    let req: ProveSwapMeltRequestDto =
+    let mut req: ProveSwapMeltRequestDto =
         serde_json::from_str(payload_json).map_err(|e| js_err(format!("invalid JSON: {e}")))?;
     let pub_inputs = parse_public_inputs(&req).map_err(js_err)?;
 
     let mut inputs = Vec::with_capacity(req.inputs.len());
-    for inp in req.inputs {
+    for mut inp in std::mem::take(&mut req.inputs) {
         let mut path = Vec::with_capacity(inp.merkle_path_hex.len());
         for s in inp.merkle_path_hex {
             path.push(decode_hex_32(&s, "merkle_sibling").map_err(js_err)?);
@@ -101,8 +102,11 @@ pub fn prove_swap_melt_json(payload_json: &str) -> Result<String, JsValue> {
         let merkle_path: [Hash32; TREE_DEPTH] = path
             .try_into()
             .map_err(|_| js_err(format!("expected {TREE_DEPTH} merkle siblings")))?;
+        let secret_res = decode_hex_32(&inp.secret_hex, "input.secret");
+        inp.secret_hex.zeroize();
+        let secret = secret_res.map_err(js_err)?;
         inputs.push(InputNoteWitness {
-            secret: decode_hex_32(&inp.secret_hex, "input.secret").map_err(js_err)?,
+            secret,
             amount: inp.amount,
             leaf_index: inp.leaf_index,
             merkle_path,
@@ -110,7 +114,7 @@ pub fn prove_swap_melt_json(payload_json: &str) -> Result<String, JsValue> {
     }
 
     let mut outputs = Vec::with_capacity(req.outputs.len());
-    for out in req.outputs {
+    for out in std::mem::take(&mut req.outputs) {
         outputs.push(OutputNoteWitness {
             out_note_id: decode_hex_32(&out.out_note_id_hex, "output.out_note_id")
                 .map_err(js_err)?,
@@ -120,8 +124,13 @@ pub fn prove_swap_melt_json(payload_json: &str) -> Result<String, JsValue> {
         });
     }
 
-    let witness = SwapMeltWitness { inputs, outputs };
-    let proof = prove_swap_melt(&pub_inputs, &witness).map_err(js_err)?;
+    let mut witness = SwapMeltWitness { inputs, outputs };
+    let prove_res = prove_swap_melt(&pub_inputs, &witness);
+    // Immediately zeroize every input note secret in WASM linear memory regardless of prove outcome.
+    for inp in &mut witness.inputs {
+        inp.secret.zeroize();
+    }
+    let proof = prove_res.map_err(js_err)?;
     Ok(BASE64_STD.encode(proof.as_bytes()))
 }
 

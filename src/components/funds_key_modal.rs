@@ -39,6 +39,7 @@ fn FundsKeyModalInner() -> Element {
             .unwrap_or_default()
     });
     let mut import_input = use_signal(String::new);
+    let mut reveal_import_words = use_signal(|| false);
     let mut backup_confirmed = use_signal(|| false);
     let mut unverified_generate_override = use_signal(|| false);
     let mut retrying_backup = use_signal(|| false);
@@ -205,9 +206,9 @@ fn FundsKeyModalInner() -> Element {
             }
             DialogDescription { class: "text-sm text-muted-foreground",
                 if is_legacy_12_upgrade {
-                    "Upgrading from 12 to 24 words unlocks post-quantum Scruple wallets while preserving your Cashu legacy keys, automatically archiving your prior 12-word Bitcoin Cash phrase for 1-click sweep, and keeping your existing Mostro P2P identity untouched by default."
+                    "Upgrading from 12 to 24 words unlocks post-quantum Scruple wallets while preserving your Cashu legacy keys, automatically archiving your prior 12-word Spark & Bitcoin Cash phrases for 1-click sweep, and keeping your existing Mostro P2P identity untouched by default."
                 } else {
-                    "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Cashu ecash wallet, Bitcoin Cash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Cashu, Bitcoin Cash & Mostro)."
+                    "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Spark Bitcoin Lightning wallet, Cashu ecash wallet, Bitcoin Cash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Spark, Cashu, Bitcoin Cash & Mostro)."
                 }
             }
             if prefs_checking || *retrying_backup.read() {
@@ -339,15 +340,69 @@ fn FundsKeyModalInner() -> Element {
                 }
                 }
             } else {
-                div { class: "space-y-2",
-                    label { class: "block text-xs font-medium text-foreground",
-                        "Enter 12 or 24 BIP-39 words separated by spaces (24 words recommended for post-quantum Scruple support)"
-                    }
-                    textarea {
-                        class: "w-full h-28 p-3 text-sm font-mono rounded-lg border border-border bg-background text-foreground resize-none",
-                        placeholder: "word1 word2 word3 ... word24",
-                        value: "{import_input}",
-                        oninput: move |evt| import_input.set(evt.value()),
+                {
+                    let raw_import = import_input.read().clone();
+                    let has_nsec_paste = raw_import.to_ascii_lowercase().contains("nsec1");
+                    let normalized_count = onboarding::normalize_bip39_mnemonic_input(&raw_import)
+                        .map(|n| n.split_whitespace().count())
+                        .unwrap_or(0);
+                    rsx! {
+                        div { class: "space-y-2",
+                            div { class: "flex items-center justify-between gap-2",
+                                label { class: "block text-xs font-medium text-foreground",
+                                    "Enter 12 or 24 BIP-39 words (spaces, commas, or numbered lists supported)"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "text-[11px] font-medium text-primary hover:underline cursor-pointer shrink-0",
+                                    onclick: move |_| {
+                                        let next = !*reveal_import_words.peek();
+                                        reveal_import_words.set(next);
+                                    },
+                                    if *reveal_import_words.read() { "Hide words" } else { "Show words" }
+                                }
+                            }
+                            if *reveal_import_words.read() {
+                                textarea {
+                                    class: "w-full h-28 p-3 text-sm font-mono rounded-lg border border-border bg-background text-foreground resize-none",
+                                    autocomplete: "off",
+                                    autocorrect: "off",
+                                    spellcheck: "false",
+                                    placeholder: "word1 word2 word3 ... word24",
+                                    value: "{import_input}",
+                                    oninput: move |evt| {
+                                        import_input.set(evt.value());
+                                        error.set(None);
+                                    },
+                                }
+                            } else {
+                                input {
+                                    r#type: "password",
+                                    class: "w-full p-3 text-sm font-mono rounded-lg border border-border bg-background text-foreground",
+                                    autocomplete: "off",
+                                    autocorrect: "off",
+                                    spellcheck: "false",
+                                    placeholder: "Paste or type 12 or 24 words (masked)",
+                                    value: "{import_input}",
+                                    oninput: move |evt| {
+                                        import_input.set(evt.value());
+                                        error.set(None);
+                                    },
+                                }
+                            }
+                            if has_nsec_paste {
+                                div { class: "p-2.5 rounded-lg bg-destructive/10 border border-destructive/30 text-destructive text-xs flex items-start gap-2",
+                                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                    span {
+                                        "Blocked: that looks like a Nostr private key (nsec1...). Paste only your 12- or 24-word BIP-39 Funds Recovery Phrase here."
+                                    }
+                                }
+                            } else if normalized_count > 0 {
+                                p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                    "{normalized_count} word(s) detected (24 words recommended for post-quantum Scruple support)"
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -47,6 +47,7 @@ pub fn maybe_trade_index(keys: &MostroKeys, trade_index: u32) -> Option<i64> {
 /// - `user@domain` Lightning Address patterns
 ///
 /// Returns `Ok(())` if valid, `Err(reason)` otherwise.
+#[cfg(test)]
 pub fn validate_invoice(input: &str) -> std::result::Result<(), String> {
     validate_invoice_with_amount(input, None)
 }
@@ -217,6 +218,7 @@ pub fn validate_invoice_for_node_full(
     }
 }
 
+#[cfg(test)]
 pub fn validate_invoice_with_amount(
     input: &str,
     expected_sats: Option<u64>,

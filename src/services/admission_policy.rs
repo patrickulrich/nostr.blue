@@ -65,6 +65,7 @@ fn is_large_content_kind(kind: Kind) -> bool {
             | 30_024
             | 30_041
             | 30_078
+            | 30_406
             | 30_443
             | 30_817
             | 30_818
@@ -115,7 +116,7 @@ pub fn relay_limits() -> nostr_sdk::relay::RelayLimits {
         .set_max_size_per_kind(Kind::ContactList, Some(LARGE_SERIALIZED_BYTES as u32));
     for k in [
         13u16, 443, 445, 1_059, 1_617, 1_618, 1_987, 7_375, 17_375, 30_023, 30_024, 30_040,
-        30_041, 30_078, 30_443, 30_618, 30_817, 30_818, 31_234, 39_001, 39_002, 39_089,
+        30_041, 30_078, 30_406, 30_443, 30_618, 30_817, 30_818, 31_234, 39_001, 39_002, 39_089,
     ] {
         let kind = Kind::from(k);
         events = events.set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32));

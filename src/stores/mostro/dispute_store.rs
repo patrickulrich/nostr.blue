@@ -53,6 +53,16 @@ impl DisputeStatus {
             Self::CooperativelyCanceled => "Cooperatively Canceled",
         }
     }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::SellerRefunded
+                | Self::Settled
+                | Self::Released
+                | Self::CooperativelyCanceled
+        )
+    }
 }
 
 /// Who initiated the dispute.
@@ -131,8 +141,10 @@ pub fn parse_dispute_event(event: &Event) -> Option<Dispute> {
         .tags
         .iter()
         .find(|t| t.kind() == "published_at")
+        .or_else(|| event.tags.iter().find(|t| t.kind() == "created_at"))
         .and_then(|t| t.content())
-        .and_then(|s| s.parse::<i64>().ok());
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&ts| ts > 0);
 
     Some(Dispute {
         dispute_id,
@@ -145,10 +157,14 @@ pub fn parse_dispute_event(event: &Event) -> Option<Dispute> {
 }
 
 /// Pure monotonic upsert into a dispute list (testable without Dioxus runtime).
-/// Rejects older revisions (`dispute.created_at < existing.created_at`).
+/// Rejects older revisions (`dispute.created_at < existing.created_at`) AND
+/// refuses to let any non-terminal revision overwrite a finalized terminal status.
 pub(crate) fn upsert_in_vec(list: &mut Vec<Dispute>, dispute: Dispute) -> bool {
     if let Some(existing) = list.iter_mut().find(|d| d.dispute_id == dispute.dispute_id) {
         if dispute.created_at < existing.created_at {
+            return false;
+        }
+        if existing.status.is_terminal() && !dispute.status.is_terminal() {
             return false;
         }
         *existing = dispute;
@@ -204,39 +220,44 @@ pub fn clear_all() {
 /// This helper lets `apply_mostro_action` proactively advance the dispute
 /// store when it sees a `Released` action on a trade that has an open
 /// dispute — closing the gap.
-pub fn mark_auto_closed_by_release(dispute_id: &str) {
+fn mark_terminal_status(dispute_id: &str, target: DisputeStatus, reason: &str) {
+    let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = DISPUTES.write();
     let mut changed = false;
     if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id)
-        && matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress)
+        && !d.status.is_terminal()
     {
-        d.status = DisputeStatus::Released;
+        d.status = target;
+        d.created_at = d.created_at.max(now);
         changed = true;
     }
     drop(list);
     if changed {
-        log::debug!(
-            "dispute {dispute_id} auto-advanced to Released via seller release"
-        );
+        log::debug!("dispute {dispute_id} advanced to {target:?} via {reason}");
     }
+}
+
+pub fn mark_auto_closed_by_release(dispute_id: &str) {
+    mark_terminal_status(dispute_id, DisputeStatus::Released, "seller release");
 }
 
 /// Defense-in-depth dispute auto-close on cooperative cancel.
 pub fn mark_auto_closed_by_cancel(dispute_id: &str) {
-    let mut list = DISPUTES.write();
-    let mut changed = false;
-    if let Some(d) = list.iter_mut().find(|d| d.dispute_id == dispute_id)
-        && matches!(d.status, DisputeStatus::Initiated | DisputeStatus::InProgress)
-    {
-        d.status = DisputeStatus::CooperativelyCanceled;
-        changed = true;
-    }
-    drop(list);
-    if changed {
-        log::debug!(
-            "dispute {dispute_id} auto-advanced to CooperativelyCanceled via cooperative cancel"
-        );
-    }
+    mark_terminal_status(
+        dispute_id,
+        DisputeStatus::CooperativelyCanceled,
+        "cooperative cancel",
+    );
+}
+
+/// Immediately advance local dispute status when `Action::AdminSettled` arrives.
+pub fn mark_admin_settled(dispute_id: &str) {
+    mark_terminal_status(dispute_id, DisputeStatus::Settled, "admin settle");
+}
+
+/// Immediately advance local dispute status when `Action::AdminCanceled` arrives.
+pub fn mark_admin_canceled(dispute_id: &str) {
+    mark_terminal_status(dispute_id, DisputeStatus::SellerRefunded, "admin cancel");
 }
 
 #[cfg(test)]
@@ -295,5 +316,45 @@ mod tests {
             "older dispute event must not overwrite newer state"
         );
         assert_eq!(list[0].status, DisputeStatus::Settled);
+
+        // Even with a newer created_at, a non-terminal event must never reopen a terminal dispute.
+        let reopen = Dispute {
+            dispute_id: "disp-1".to_string(),
+            status: DisputeStatus::InProgress,
+            daemon_pubkey: "aa".repeat(32),
+            created_at: 300,
+            published_at: Some(100),
+            initiator: DisputeInitiator::Unknown,
+        };
+        assert!(
+            !upsert_in_vec(&mut list, reopen),
+            "terminal dispute status must be immutable against non-terminal regressions"
+        );
+        assert_eq!(list[0].status, DisputeStatus::Settled);
+    }
+
+    #[test]
+    fn parse_dispute_event_supports_legacy_created_at_tag_and_ignores_non_positive() {
+        let daemon = Keys::generate();
+        let legacy = EventBuilder::new(Kind::Custom(38386), "")
+            .tag(Tag::parse(["d", "disp-legacy"]).unwrap())
+            .tag(Tag::parse(["s", "in-progress"]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "dispute"]).unwrap())
+            .tag(Tag::parse(["created_at", "1700000050"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let parsed = parse_dispute_event(&legacy).expect("legacy tag parses");
+        assert_eq!(parsed.published_at, Some(1_700_000_050));
+
+        let zero_ts = EventBuilder::new(Kind::Custom(38386), "")
+            .tag(Tag::parse(["d", "disp-zero"]).unwrap())
+            .tag(Tag::parse(["s", "initiated"]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "dispute"]).unwrap())
+            .tag(Tag::parse(["published_at", "0"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        assert_eq!(parse_dispute_event(&zero_ts).unwrap().published_at, None);
     }
 }

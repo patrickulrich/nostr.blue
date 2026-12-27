@@ -43,6 +43,7 @@ pub struct ShopFilterState {
 
 impl ShopFilterState {
     /// Count of user-visible active filters (for FilterSheet badge).
+    #[allow(dead_code)]
     pub fn active_filter_count(&self) -> usize {
         let mut count = 0;
         if self.category.is_some() {
@@ -73,6 +74,7 @@ impl ShopFilterState {
     }
 
     /// Check if any filters are active.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.category.is_none()
             && self.min_price_sats.is_none()
@@ -600,6 +602,7 @@ mod tests {
             published_at: None,
             created_at,
             status: None,
+            ..Default::default()
         }
     }
 

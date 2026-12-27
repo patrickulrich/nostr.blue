@@ -18,10 +18,15 @@ use dioxus::prelude::*;
 #[cfg(feature = "cashu")]
 #[component]
 pub fn CashuWallet() -> Element {
-    let auth = auth_store::AUTH_STATE.read();
-    let wallet_status = cashu::WALLET_STATUS.read();
-    let wallet_state = cashu::WALLET_STATE.read();
-    let terms_status = cashu::TERMS_ACCEPTED.read();
+    // Clone/copy global signal values upfront so no `ReadableRef` guard spans `rsx!`.
+    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
+    let wallet_status = cashu::WALLET_STATUS.read().clone();
+    let wallet_state_uninitialized = cashu::WALLET_STATE
+        .read()
+        .as_ref()
+        .map(|w| !w.initialized)
+        .unwrap_or(false);
+    let terms_status = *cashu::TERMS_ACCEPTED.read();
     let mut show_setup_wizard = use_signal(|| false);
     let mut show_send_modal = use_signal(|| false);
     let mut show_receive_modal = use_signal(|| false);
@@ -38,10 +43,11 @@ pub fn CashuWallet() -> Element {
     let mut show_nutzap_inbox_modal = use_signal(|| false);
     let mut refreshing = use_signal(|| false);
     let mut backup_status = use_signal(|| None::<String>);
-    // NUT-27 reveal-phrase flow: confirm → derive 24 words → display.
+    // NUT-27 reveal-phrase flow: confirm → derive words + sensitivity → display.
     let mut show_reveal_backup_confirm = use_signal(|| false);
-    let mut backup_words = use_signal(|| None::<Vec<String>>);
+    let mut backup_phrase_info = use_signal(|| None::<cashu::mint_backup::BackupPhraseInfo>);
     let mut init_started = use_signal(|| false);
+    let mut last_init_session = use_signal(|| None::<u64>);
 
     // Ensure secondary display-currency FX rates are fresh for the balance card.
     use_effect(move || {
@@ -51,17 +57,23 @@ pub fn CashuWallet() -> Element {
     });
 
     use_effect(move || {
+        let auth_now = auth_store::AUTH_STATE.read().is_authenticated;
+        let current_gen = auth_store::session_generation();
+        if *last_init_session.peek() != Some(current_gen) {
+            last_init_session.set(Some(current_gen));
+            init_started.set(false);
+        }
+        if !auth_now {
+            init_started.set(false);
+            return;
+        }
         if *init_started.peek() {
             return;
         }
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if !auth_store::is_authenticated()
-            || !client_initialized
-            || !has_signer
-            || !relays_applied
-        {
+        if !client_initialized || !has_signer || !relays_applied {
             return;
         }
         let terms = *cashu::TERMS_ACCEPTED.read();
@@ -70,13 +82,22 @@ pub fn CashuWallet() -> Element {
             spawn(async move {
                 match cashu::check_terms_accepted().await {
                     Ok(accepted) => {
+                        if !auth_store::session_current(current_gen) {
+                            return;
+                        }
                         if accepted
                             && let Err(e) = cashu::init_wallet().await
                         {
                             log::error!("Failed to initialize wallet: {}", e);
                         }
                     }
-                    Err(e) => log::error!("Failed to check terms: {}", e),
+                    Err(e) => {
+                        log::error!("Failed to check terms: {}", e);
+                        // Allow retry after a transient relay/signer error.
+                        if let Ok(mut w) = init_started.try_write() {
+                            *w = false;
+                        }
+                    }
                 }
             });
             return;
@@ -96,13 +117,9 @@ pub fn CashuWallet() -> Element {
         }
     });
 
-    let should_show_wizard = wallet_state
-        .as_ref()
-        .map(|w| !w.initialized)
-        .unwrap_or(false)
-        || *show_setup_wizard.read();
+    let should_show_wizard = wallet_state_uninitialized || *show_setup_wizard.read();
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-    let is_ready = matches!(*wallet_status, cashu::WalletStatus::Ready) && !should_show_wizard;
+    let is_ready = matches!(wallet_status, cashu::WalletStatus::Ready) && !should_show_wizard;
 
     rsx! {
         div { class: "min-h-dynamic-screen bg-background pb-mobile-shell sm:pb-safe-player",
@@ -159,7 +176,7 @@ pub fn CashuWallet() -> Element {
                 }
             }
 
-            if !auth.is_authenticated {
+            if !is_authenticated {
                 div { class: "flex flex-col items-center justify-center py-20 px-6 text-center max-w-md mx-auto",
                     div { class: "w-14 h-14 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center mb-4",
                         LockIcon { class: "w-6 h-6".to_string() }
@@ -171,7 +188,7 @@ pub fn CashuWallet() -> Element {
                         "Connect your account to create or access your NIP-60 encrypted Cashu wallet."
                     }
                 }
-            } else if *terms_status == Some(false) {
+            } else if terms_status == Some(false) {
                 crate::components::TermsAcceptanceModal {
                     terms: crate::components::Terms::CashuWallet,
                     on_accept: move |_| {
@@ -186,7 +203,7 @@ pub fn CashuWallet() -> Element {
                 || !*nostr_client::HAS_SIGNER.read()
                 || !*crate::stores::relay::USER_RELAYS_APPLIED.read()
                 || terms_status.is_none()
-                || matches!(*wallet_status, cashu::WalletStatus::Loading)
+                || matches!(wallet_status, cashu::WalletStatus::Loading)
             {
                 div { class: "max-w-4xl mx-auto p-4 space-y-6 animate-pulse",
                     div { class: "rounded-2xl bg-card border border-border/70 p-6 space-y-5",
@@ -227,7 +244,7 @@ pub fn CashuWallet() -> Element {
                         }
                     }
                 }
-            } else if let cashu::WalletStatus::Error(error_msg) = &*wallet_status {
+            } else if let cashu::WalletStatus::Error(ref error_msg) = wallet_status {
                 div { class: "flex flex-col items-center justify-center py-16 px-6 text-center max-w-lg mx-auto space-y-4",
                     div { class: "w-14 h-14 rounded-full nb-orb-surface text-destructive flex items-center justify-center",
                         AlertTriangleIcon { class: "w-6 h-6".to_string() }
@@ -424,43 +441,59 @@ pub fn CashuWallet() -> Element {
                             if let Some(status) = cashu::SEED_RECOVERY_STATUS.read().as_ref() {
                                 p { class: "text-xs font-medium text-emerald-700 dark:text-emerald-400", "{status}" }
                             }
-                            if let Some(words) = backup_words.read().as_ref() {
-                                div { class: "rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-2.5",
-                                    p { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
-                                        "Write these 24 words down. Anyone with them can read your mint list (not your funds). Losing your Nostr login loses the phrase unless written down."
-                                    }
-                                    {
-                                        let phrase = words.join(" ");
-                                        rsx! {
+                            if let Some(info) = backup_phrase_info.read().as_ref() {
+                                {
+                                    let word_count = info.words.len();
+                                    let is_master = info.is_master_funding_key;
+                                    let phrase = info.words.join(" ");
+                                    let box_class = if is_master {
+                                        "rounded-xl border border-destructive/40 bg-destructive/10 p-3.5 space-y-2.5"
+                                    } else {
+                                        "rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-2.5"
+                                    };
+                                    let warn_class = if is_master {
+                                        "text-xs font-semibold text-destructive"
+                                    } else {
+                                        "text-xs font-semibold text-amber-700 dark:text-amber-300"
+                                    };
+                                    rsx! {
+                                        div { class: "{box_class}",
+                                            p { class: "{warn_class}",
+                                                if is_master {
+                                                    "Write these {word_count} words down safely and NEVER share them. This is your master BIP-39 Funding Key — anyone with these words controls ALL funds across your built-in wallets (Cashu, Spark, Bitcoin Cash, Scruple, and Mostro) as well as your NUT-27 mint list."
+                                                } else {
+                                                    "Write these {word_count} words down. Anyone with them can read your NUT-27 mint list (not your funds). Losing your Nostr login loses this phrase unless written down."
+                                                }
+                                            }
                                             p { class: "text-xs sm:text-sm font-mono break-words leading-relaxed text-foreground bg-background/80 rounded-lg p-3 border border-border/60",
                                                 "{phrase}"
                                             }
+                                            button {
+                                                r#type: "button",
+                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-card border border-border hover:bg-accent rounded-full transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    let phrase = backup_phrase_info
+                                                        .read()
+                                                        .as_ref()
+                                                        .map(|i| i.words.join(" "))
+                                                        .unwrap_or_default();
+                                                    spawn(async move {
+                                                        match crate::platform::clipboard::copy_to_clipboard(&phrase).await {
+                                                            Ok(()) => backup_status.set(Some(
+                                                                "Recovery phrase copied".to_string(),
+                                                            )),
+                                                            Err(e) => {
+                                                                backup_status.set(Some(format!(
+                                                                    "Copy failed: {e}"
+                                                                )))
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                                CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                                "Copy phrase"
+                                            }
                                         }
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-card border border-border hover:bg-accent rounded-full transition cursor-pointer",
-                                        onclick: move |_| {
-                                            let phrase = backup_words
-                                                .read()
-                                                .clone()
-                                                .unwrap_or_default()
-                                                .join(" ");
-                                            spawn(async move {
-                                                match crate::platform::clipboard::copy_to_clipboard(&phrase).await {
-                                                    Ok(()) => backup_status.set(Some(
-                                                        "Backup phrase copied".to_string(),
-                                                    )),
-                                                    Err(e) => {
-                                                        backup_status.set(Some(format!(
-                                                            "Copy failed: {e}"
-                                                        )))
-                                                    }
-                                                }
-                                            });
-                                        },
-                                        CopyIcon { class: "w-3.5 h-3.5".to_string() }
-                                        "Copy phrase"
                                     }
                                 }
                             }
@@ -534,25 +567,44 @@ pub fn CashuWallet() -> Element {
                 crate::components::cashu::NutzapInbox { on_close: move |_| show_nutzap_inbox_modal.set(false) }
             }
             if *show_reveal_backup_confirm.read() {
-                crate::components::ConfirmModal {
-                    title: "Reveal backup phrase?".to_string(),
-                    message: "The 24-word phrase behind your NUT-27 mint-list backup will be \
-                              shown on screen. Anyone with these words can read your mint list."
-                        .to_string(),
-                    confirm_text: Some("Reveal".to_string()),
-                    on_confirm: move |_| {
-                        show_reveal_backup_confirm.set(false);
-                        spawn(async move {
-                            match cashu::mint_backup::backup_mnemonic_words().await {
-                                Ok(words) => backup_words.set(Some(words)),
-                                Err(e) => {
-                                    log::warn!("Failed to derive backup phrase: {e}");
-                                    backup_status.set(Some(e));
-                                }
-                            }
-                        });
-                    },
-                    on_cancel: move |_| show_reveal_backup_confirm.set(false),
+                {
+                    let is_master = cashu::mint_backup::cashu_uses_unified_funding_key();
+                    let title = if is_master {
+                        "Reveal master Funding Key phrase?".to_string()
+                    } else {
+                        "Reveal mint-list backup phrase?".to_string()
+                    };
+                    let message = if is_master {
+                        "Your master BIP-39 Funding Key recovery phrase will be shown on screen. \
+                         Anyone with these words controls ALL funds across your built-in wallets \
+                         (Cashu, Spark, Bitcoin Cash, Scruple, and Mostro) and your NUT-27 mint list. \
+                         Make sure nobody is looking at your screen."
+                            .to_string()
+                    } else {
+                        "The 24-word phrase behind your legacy NUT-27 mint-list backup will be \
+                         shown on screen. Anyone with these words can read your mint list."
+                            .to_string()
+                    };
+                    rsx! {
+                        crate::components::ConfirmModal {
+                            title,
+                            message,
+                            confirm_text: Some("Reveal".to_string()),
+                            on_confirm: move |_| {
+                                show_reveal_backup_confirm.set(false);
+                                spawn(async move {
+                                    match cashu::mint_backup::backup_mnemonic_info().await {
+                                        Ok(info) => backup_phrase_info.set(Some(info)),
+                                        Err(e) => {
+                                            log::warn!("Failed to derive backup phrase: {e}");
+                                            backup_status.set(Some(e));
+                                        }
+                                    }
+                                });
+                            },
+                            on_cancel: move |_| show_reveal_backup_confirm.set(false),
+                        }
+                    }
                 }
             }
         }

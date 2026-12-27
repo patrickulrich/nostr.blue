@@ -7,12 +7,7 @@
 //! 38383 `source` tag. See `nip78.rs` for terms-of-service NIP-78
 //! publication + check. See `restore.rs` for session restore pipeline.
 
-use nostr::message::SubscriptionId;
-use nostr::key::PublicKey;
 use dioxus::prelude::*;
-
-pub static PENDING_CREATE_SUB: GlobalSignal<Option<(SubscriptionId, PublicKey)>> =
-    Signal::global(|| None);
 
 pub static TRADE_UNREAD: GlobalSignal<usize> = Signal::global(|| 0);
 
@@ -33,6 +28,25 @@ pub static ACTIVE_TRADE_VIEW_ID: GlobalSignal<Option<String>> = Signal::global(|
 /// arriving in the background were silently dropped.
 pub static MOSTRO_BACKGROUND_TOASTS: GlobalSignal<Vec<(String, String)>> =
     Signal::global(Vec::new);
+
+/// Number of currently mounted Mostro modal/sheet overlays registered with
+/// Android/mobile hardware back navigation (`back_navigation.rs`).
+pub static MOSTRO_OVERLAY_OPEN_COUNT: GlobalSignal<usize> = Signal::global(|| 0);
+
+/// Monotonic counter bumped by `back_navigation::close_topmost_mobile_overlay()`
+/// when the user presses hardware Back while a Mostro overlay is open.
+pub static MOSTRO_OVERLAY_DISMISS_NONCE: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Dismiss any open Mostro modal/sheet overlay on mobile hardware back.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+pub fn dismiss_topmost_mostro_overlay() -> bool {
+    if *MOSTRO_OVERLAY_OPEN_COUNT.peek() > 0 {
+        let next = MOSTRO_OVERLAY_DISMISS_NONCE.peek().wrapping_add(1);
+        *MOSTRO_OVERLAY_DISMISS_NONCE.write() = next;
+        return true;
+    }
+    false
+}
 
 /// Phase 2.3: enqueue a toast to be drained by the root-level drainer.
 pub fn enqueue_background_toast(title: String, body: String) {
@@ -120,7 +134,7 @@ pub use client::{
 pub use flow::{
     accept_cancel, add_bond_invoice, add_invoice, admin_add_solver, cancel, dispute, fiat_sent,
     last_trade_index, new_order, rate_user, release, request_orders, restore_session,
-    take_buy, take_sell, validate_invoice, validate_invoice_with_amount, SolverPermission,
+    take_buy, take_sell, SolverPermission,
 };
 #[allow(unused_imports)]
 pub use keys::{
@@ -138,8 +152,7 @@ pub use notification_store::{
     init_from_cache as init_notifications_from_cache,
     mark_read as mark_notification_read,
     push as push_notification, refresh_from_relays as refresh_notifications,
-    reset as reset_notifications, MostroNotification,
-    NOTIFICATIONS, NOTIFICATIONS_D_TAG,
+    MostroNotification, NOTIFICATIONS, NOTIFICATIONS_D_TAG,
 };
 #[allow(unused_imports)]
 pub use node_config::{
@@ -147,8 +160,9 @@ pub use node_config::{
     save_config as save_node_config,
     sync_relays_from_nip65, try_get as try_get_node_config, update_pow_from_event,
     update_relays_from_nip65_event, validate_against_node_limits,
-    MostroNodeConfig, MostroNodeInfo, MOSTRO_NODE_CONFIG, MOSTRO_NODE_INFO, NODE_CONFIG_D_TAG,
-    NODE_CONFIG_VERSION,
+    MostroNodeConfig, MostroNodeInfo, ResolvedDaemon, KNOWN_DAEMONS, MOSTRO_NODE_CONFIG,
+    MOSTRO_NODE_INFO, NODE_CONFIG_D_TAG, NODE_CONFIG_VERSION,
+    resolve_daemon_for_trade, monitored_daemon_relays,
 };
 #[allow(unused_imports)]
 pub use restore::{
@@ -173,78 +187,100 @@ pub use ratings::{
 #[allow(unused_imports)]
 pub use trade_store::{
     active_trades, active_trades_for_daemon, all_trades_for_daemon, apply_status,
-    find_by_order_id, init_from_cache as init_trades_from_cache,
+    apply_status_with_recovery, find_by_order_id, init_from_cache as init_trades_from_cache,
     insert_range_child_placeholder,
     is_status_transition_allowed,
-    publish as publish_trades, refresh_from_relays as refresh_trades, remove as remove_trade,
-    upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES, TRADES_D_TAG,
+    publish as publish_trades, remove as remove_trade,
+    upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES,
 };
 
-/// The in-memory half of the Mostro reset: signal writes and nothing else.
+/// The in-memory half of the Mostro reset: pure signal & RAM writes and nothing
+/// else (zero disk or network I/O).
 ///
-/// `stores::account_reset` calls it from its pure-memory registry, which is
-/// the half the logout contract test runs — so a Mostro store that is not
-/// cleared here fails that test (the creation ledger used to).
+/// `stores::account_reset` calls it from `reset_account_signals()`, which runs
+/// on BOTH logout AND Web Vault lock (`reset_in_memory_account_state`) AND is
+/// verified by the account-reset contract test — so every Mostro signal cleared
+/// here is automatically wiped on Vault lock too.
 pub fn reset_mostro_memory() {
     creation_ledger::reset();
-    *PENDING_CREATE_SUB.write() = None;
     *TRADE_UNREAD.write() = 0;
     *ACTIVE_TRADE_VIEW_ID.write() = None;
     *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
+    *MOSTRO_OVERLAY_OPEN_COUNT.write() = 0;
+    *MOSTRO_OVERLAY_DISMISS_NONCE.write() = 0;
     deeplink::clear_pending_daemon_switch_prompt();
     dispute_store::clear_all();
     ratings::clear_ratings();
     waiter::clear_all();
-    restore::clear_own_reputation();
+    dedup::clear();
+    crate::services::mostro_push::clear_session_state();
+    trade_store::clear_memory();
+    notification_store::clear_memory();
+    node_config::clear_memory();
+    nip78::clear_memory();
+    restore::clear_memory();
     reputation_portability::clear_memory();
     solver_dms::clear_memory();
     health_store::clear_all();
     pending_retry::clear();
-    chat_read_state::clear_unread_version();
+    chat_read_state::clear_memory();
     crate::services::payments::btc_price::clear_mostro_rates();
     crate::stores::social::p2p_store::clear_caches();
 }
 
-/// The storage half of the Mostro reset: the identity, the local node-config
-/// cache, and the stores that delete their persisted copies. `reset_node_config`
-/// is false only when a deletion request was published in its place.
+/// The storage half of the Mostro reset: deletes every `{account_pubkey}`-scoped
+/// persistent cache even after `clear_auth()` has nulled `auth_store::get_pubkey()`.
 ///
-/// Synchronous, no async — `stores::account_reset` calls it on logout, in
-/// the span after `clear_auth` and before the next `await`. The step that
-/// must be ordered *before* it (dropping the monitor subscriptions, so a
-/// still-queued monitor callback cannot repopulate the cleared stores) stays
-/// with the caller; see [`reset_mostro`].
-pub fn reset_mostro_state() {
-    reset_mostro_storage_inner(true, false);
+/// Synchronous, no async — `stores::account_reset::reset_all_account_state` calls
+/// it on logout with the `pubkey` captured before `clear_auth()`.
+pub fn reset_mostro_state(account_pubkey: Option<&str>) {
+    reset_mostro_storage_inner(account_pubkey, true, false);
 }
 
 /// Reset the Mostro stores for the "Reset Mostro data" settings action.
-///
-/// The trade/dispute monitors hold dispatcher subscriptions bound to the node
-/// and session being reset, so they are dropped first. With
-/// `publish_node_config` a deletion request for the daemon configuration is
-/// published (and is the node-config reset); without it the local node-config
-/// cache is reset instead. Logout does not come through here — it needs the
-/// synchronous [`reset_mostro_state`] — but performs the same two steps in
-/// the same order: `client::unregister_monitors`, then the reset.
 pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
+    let account_pubkey = crate::stores::auth_store::get_pubkey();
     client::unregister_monitors().await;
     if publish_node_config {
         node_config::clear_config().await?;
     }
-    reset_mostro_storage_inner(!publish_node_config, true);
+    reset_mostro_storage_inner(account_pubkey.as_deref(), !publish_node_config, true);
     reset_mostro_memory();
     Ok(())
 }
 
-fn reset_mostro_storage_inner(reset_node_config: bool, wipe_persisted_mnemonic: bool) {
-    // Clear chat transcripts and read state BEFORE `trade_store::clear_all()`
+/// Wipe only local identity-bound Mostro session caches (trades, chats, read
+/// states, notifications, attestations, solver inbox, ledger, dedup, restore)
+/// while preserving daemon selection (`MOSTRO_NODE_CONFIG`) and UI preferences
+/// (`MOSTRO_SETTINGS`). Used by `keys::replace_identity_session` on seed import.
+pub(crate) fn reset_identity_session_caches(account_pubkey: Option<&str>) {
+    chat_read_state::reset_all_for_account(account_pubkey);
+    chat_log::clear_all_for_account(account_pubkey);
+    reputation_portability::reset_for_account(account_pubkey);
+    solver_dms::reset_for_account(account_pubkey);
+    trade_store::clear_all_for_account(account_pubkey);
+    notification_store::reset_for_account(account_pubkey);
+    creation_ledger::reset();
+    dispute_store::clear_all();
+    waiter::clear_all();
+    dedup::clear();
+    pending_retry::clear();
+    restore::reset();
+}
+
+fn reset_mostro_storage_inner(
+    account_pubkey: Option<&str>,
+    reset_node_config: bool,
+    wipe_persisted_mnemonic: bool,
+) {
+    // Clear chat transcripts and read state BEFORE `trade_store::clear_all_for_account()`
     // so both indexed and trade-referenced storage keys are wiped cleanly.
-    chat_read_state::reset_all();
-    chat_log::clear_all();
-    reputation_portability::reset();
-    solver_dms::reset();
-    admin_keys::clear();
+    chat_read_state::reset_all_for_account(account_pubkey);
+    chat_log::clear_all_for_account(account_pubkey);
+    reputation_portability::reset_for_account(account_pubkey);
+    solver_dms::reset_for_account(account_pubkey);
+    admin_keys::clear_for_account(account_pubkey);
+    crate::stores::ui::p2p_settings::reset_for_account(account_pubkey);
     if wipe_persisted_mnemonic {
         keys::reset();
     } else {
@@ -253,10 +289,10 @@ fn reset_mostro_storage_inner(reset_node_config: bool, wipe_persisted_mnemonic: 
     if reset_node_config {
         node_config::reset();
     }
-    trade_store::clear_all();
-    crate::services::mostro_push::clear_registered_keys();
+    trade_store::clear_all_for_account(account_pubkey);
+    crate::services::mostro_push::clear_for_account(account_pubkey);
     nip78::reset();
-    notification_store::reset();
+    notification_store::reset_for_account(account_pubkey);
     restore::reset();
 }
 

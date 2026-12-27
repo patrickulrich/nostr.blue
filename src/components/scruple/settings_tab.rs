@@ -3,7 +3,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
-use nostrblue_scruple::DEFAULT_FEDERATION_URL;
+use nostrblue_scruple::{FederationStatus, DEFAULT_FEDERATION_URL};
 use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{
@@ -35,6 +35,9 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let transport_mode = *store.electrum_transport_mode().read();
     let chain_height = *store.l1_chain_height().read();
     let net_dsproofs = *store.l1_network_dsproof_count().read();
+    let storage_persisted = *store.storage_persisted().read();
+    let l1_pending_count = store.l1_pending_txs().read().len();
+    let scruplepay_connector = store.scruplepay_connector().read().clone();
 
     // Join mint state
     let mut join_url = use_signal(String::new);
@@ -47,7 +50,31 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let mut leave_confirm_fed = use_signal(|| Option::<(String, String)>::None);
     let mut reserves_modal_open = use_signal(|| false);
     let mut reserves_title = use_signal(String::new);
+    let mut reserves_val = use_signal(|| Option::<serde_json::Value>::None);
     let mut reserves_json = use_signal(String::new);
+    let mut reserves_action = use_action(move |(fid, nm): (String, String)| async move {
+        let val = scruple::get_federation_reserves(&fid)
+            .await
+            .map_err(dioxus::CapturedError::from_display)?;
+        Ok::<(String, serde_json::Value), dioxus::CapturedError>((nm, val))
+    });
+    use_effect(move || {
+        let Some(res) = reserves_action.value() else {
+            return;
+        };
+        match res {
+            Ok(sig) => {
+                let (nm, val) = sig.read().clone();
+                reserves_title.set(format!("Proof of Reserves · {nm}"));
+                reserves_json.set(
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                );
+                reserves_val.set(Some(val));
+                reserves_modal_open.set(true);
+            }
+            Err(e) => mint_feedback.set(Some(Err(e.to_string()))),
+        }
+    });
     let mut cap_edit_fed = use_signal(|| Option::<String>::None);
     let mut cap_input = use_signal(String::new);
     let mut proxy_edit_fed = use_signal(|| Option::<String>::None);
@@ -68,17 +95,42 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let mut electrum_busy = use_signal(|| false);
     let mut electrum_msg = use_signal(|| Option::<Result<String, String>>::None);
 
+    // Web WASM Global Default CORS Proxy state (`P1-8`, strictly wasm32-only in runtime)
+    let mut global_cors_input =
+        use_signal(|| prefs.default_cors_proxy_url.clone().unwrap_or_default());
+    let mut last_synced_global_cors =
+        use_signal(|| prefs.default_cors_proxy_url.clone().unwrap_or_default());
+    let mut global_cors_busy = use_signal(|| false);
+    let mut global_cors_msg = use_signal(|| Option::<Result<String, String>>::None);
+
     // Full 24-Word Restore Wizard Modal
     let mut restore_modal_open = use_signal(|| false);
     let mut restore_extra_mints = use_signal(String::new);
     let mut restore_busy = use_signal(|| false);
     let mut restore_error = use_signal(|| Option::<String>::None);
 
+    // Guarded Release Stuck L1 Pending Locks escape hatch (`P1-3`)
+    let mut release_locks_confirm_open = use_signal(|| false);
+    let mut release_locks_busy = use_signal(|| false);
+    let mut release_locks_msg = use_signal(|| Option::<Result<String, String>>::None);
+
+    // Optional Merchant ScruplePay Connector (`P2-2`; API key stored strictly in encrypted vault)
+    let mut sp_url_input = use_signal(String::new);
+    let mut sp_store_id_input = use_signal(String::new);
+    let mut sp_api_key_input = use_signal(String::new);
+    let mut sp_busy = use_signal(|| false);
+    let mut sp_msg = use_signal(|| Option::<Result<String, String>>::None);
+
     // Sync NIP-78 loaded preferences into inputs if user hasn't edited them away from last sync.
     {
         let current_relays_str = prefs.tip_relays.join(", ");
         let current_electrum_str = prefs.electrum_url.clone();
-        use_effect(use_reactive!(|(current_relays_str, current_electrum_str)| {
+        let current_global_cors_str = prefs.default_cors_proxy_url.clone().unwrap_or_default();
+        use_effect(use_reactive!(|(
+            current_relays_str,
+            current_electrum_str,
+            current_global_cors_str
+        )| {
             if *relays_input.peek() == *last_synced_relays.peek()
                 && current_relays_str != *last_synced_relays.peek()
             {
@@ -90,6 +142,12 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
             {
                 electrum_input.set(current_electrum_str.clone());
                 last_synced_electrum.set(current_electrum_str);
+            }
+            if *global_cors_input.peek() == *last_synced_global_cors.peek()
+                && current_global_cors_str != *last_synced_global_cors.peek()
+            {
+                global_cors_input.set(current_global_cors_str.clone());
+                last_synced_global_cors.set(current_global_cors_str);
             }
         }));
     }
@@ -139,6 +197,9 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         }
                     }
                     span { class: "text-[11px] text-muted-foreground", "Mainnet · SIP-0002" }
+                }
+                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                    "Spending (eCash) is designed for everyday pocket change (default 100 XSL soft cap per mint). Periodically sweep larger balances to self-custodial Saving (L1) or native xsl1z… multisig vaults."
                 }
 
                 // Join new federation bar
@@ -248,31 +309,39 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                                             }
                                         }
 
+                                        if fed.status == FederationStatus::Migrating {
+                                            div { class: "rounded-lg border border-amber-500/45 bg-amber-500/10 p-2.5 flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-200",
+                                                span { class: "font-semibold",
+                                                    "Federation is MIGRATING — withdraw eCash to Saving (L1) before shutdown."
+                                                }
+                                            }
+                                        }
+                                        if let Some(sunset) = fed.earliest_retired_sunset_unix {
+                                            {
+                                                let now_s = crate::platform::timestamp::now_secs();
+                                                let days_left = sunset.saturating_sub(now_s) / 86_400;
+                                                rsx! {
+                                                    div { class: "rounded-lg border border-amber-500/35 bg-amber-500/[0.06] px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 tabular-nums",
+                                                        if sunset <= now_s {
+                                                            "Retired commitment tree sunset reached — upgrade remaining notes immediately."
+                                                        } else {
+                                                            "Retired commitment tree sunset in ~{days_left} day(s) ({fed.retired_tree_note_count} note(s) affected)."
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         div { class: "flex flex-wrap items-center gap-1.5",
                                             button {
                                                 r#type: "button",
-                                                disabled: is_busy,
+                                                disabled: is_busy || reserves_action.pending(),
                                                 class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
                                                 onclick: move |_| {
-                                                    let f = fid_res.clone();
-                                                    let nm = name_res.clone();
-                                                    mint_busy_fed.set(Some(f.clone()));
-                                                    spawn(async move {
-                                                        match scruple::get_federation_reserves(&f).await {
-                                                            Ok(val) => {
-                                                                reserves_title.set(format!("Proof of Reserves · {nm}"));
-                                                                reserves_json.set(
-                                                                    serde_json::to_string_pretty(&val)
-                                                                        .unwrap_or_else(|_| val.to_string()),
-                                                                );
-                                                                reserves_modal_open.set(true);
-                                                            }
-                                                            Err(e) => mint_feedback.set(Some(Err(e))),
-                                                        }
-                                                        mint_busy_fed.set(None);
-                                                    });
+                                                    mint_feedback.set(None);
+                                                    reserves_action.call((fid_res.clone(), name_res.clone()));
                                                 },
-                                                "Reserves Audit"
+                                                if reserves_action.pending() { "Auditing…" } else { "Reserves Audit" }
                                             }
                                             if fed.unspent_note_count > 1 {
                                                 button {
@@ -617,9 +686,12 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                                                     r#type: "button",
                                                     class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
                                                     onclick: move |_| {
-                                                        if let Ok(tok) = scruple::get_unsent_tip_token(&uid_copy) {
-                                                            copied_unsent_token.set(Some(tok));
-                                                        }
+                                                        let id = uid_copy.clone();
+                                                        spawn(async move {
+                                                            if let Ok(tok) = scruple::get_unsent_tip_token(&id).await {
+                                                                copied_unsent_token.set(Some(tok));
+                                                            }
+                                                        });
                                                     },
                                                     "Show Token"
                                                 }
@@ -646,7 +718,10 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                                                     r#type: "button",
                                                     class: "px-2 py-1 rounded-lg text-[11px] text-muted-foreground hover:text-destructive cursor-pointer",
                                                     onclick: move |_| {
-                                                        let _ = scruple::dismiss_unsent_tip(&uid_dismiss);
+                                                        let id = uid_dismiss.clone();
+                                                        spawn(async move {
+                                                            let _ = scruple::dismiss_unsent_tip(&id).await;
+                                                        });
                                                     },
                                                     "Dismiss"
                                                 }
@@ -772,15 +847,229 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         },
                     }
                 }
+
+                // Web WASM Global Default CORS Proxy (opt-in, encrypted NIP-78 synced, ignored on Desktop/Android)
+                div { class: "pt-3 border-t border-border/60 space-y-2",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                        span { class: "text-xs font-semibold text-foreground",
+                            "Global Default Web CORS Proxy (Optional)"
+                        }
+                        span { class: "px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-medium",
+                            "Web Browser Only · Ignored on Desktop & Android"
+                        }
+                    }
+                    p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                        "Direct browser connections are always tried first when blank. If a federation gateway lacks browser CORS headers, configure your own HTTPS CORS proxy here (overridable per mint). Privacy note: a CORS proxy can observe your IP address and request timing, while M-of-N ML-DSA-65 attestations and STARK proofs still prevent fund theft or balance forgery."
+                    }
+                    div { class: "flex flex-col sm:flex-row gap-2",
+                        input {
+                            r#type: "text",
+                            class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                            placeholder: "https://your-cors-proxy.example (leave blank for direct)",
+                            value: "{global_cors_input.read()}",
+                            oninput: move |evt| global_cors_input.set(evt.value()),
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *global_cors_busy.read(),
+                            class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                            onclick: move |_| {
+                                let proxy = global_cors_input.peek().trim().to_string();
+                                let test_gw = feds
+                                    .first()
+                                    .and_then(|f| f.guardian_urls.first().cloned())
+                                    .unwrap_or_else(|| DEFAULT_FEDERATION_URL.to_string());
+                                global_cors_busy.set(true);
+                                global_cors_msg.set(None);
+                                spawn(async move {
+                                    if proxy.is_empty() {
+                                        match scruple::set_default_cors_proxy(None).await {
+                                            Ok(()) => global_cors_msg.set(Some(Ok(
+                                                "Cleared global CORS proxy (using direct browser fetch)."
+                                                    .to_string(),
+                                            ))),
+                                            Err(e) => global_cors_msg.set(Some(Err(e))),
+                                        }
+                                    } else {
+                                        match scruple::test_and_save_default_cors_proxy(&proxy, &test_gw).await {
+                                            Ok(detail) => global_cors_msg.set(Some(Ok(detail))),
+                                            Err(e) => global_cors_msg.set(Some(Err(e))),
+                                        }
+                                    }
+                                    global_cors_busy.set(false);
+                                });
+                            },
+                            if *global_cors_busy.read() { "Testing…" } else { "Test & Save" }
+                        }
+                        if !global_cors_input.read().trim().is_empty() || prefs.default_cors_proxy_url.is_some() {
+                            button {
+                                r#type: "button",
+                                disabled: *global_cors_busy.read(),
+                                class: "px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    global_cors_busy.set(true);
+                                    global_cors_msg.set(None);
+                                    spawn(async move {
+                                        match scruple::set_default_cors_proxy(None).await {
+                                            Ok(()) => {
+                                                global_cors_input.set(String::new());
+                                                last_synced_global_cors.set(String::new());
+                                                global_cors_msg.set(Some(Ok("Cleared global CORS proxy.".to_string())));
+                                            }
+                                            Err(e) => global_cors_msg.set(Some(Err(e))),
+                                        }
+                                        global_cors_busy.set(false);
+                                    });
+                                },
+                                "Clear"
+                            }
+                        }
+                    }
+                    if let Some(ref msg) = *global_cors_msg.read() {
+                        match msg {
+                            Ok(ok) => rsx! {
+                                p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                            },
+                            Err(err) => rsx! {
+                                p { class: "text-xs text-destructive break-words", "{err}" }
+                            },
+                        }
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════════════
+            // 3b. Merchant ScruplePay Store Connector (Optional, Encrypted Vault)
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        ShieldIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground",
+                            "Merchant ScruplePay Connector (Optional)"
+                        }
+                    }
+                    if scruplepay_connector.is_some() {
+                        span { class: "px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold",
+                            "Connected"
+                        }
+                    }
+                }
+                p { class: "text-xs text-muted-foreground leading-relaxed",
+                    "Connect your self-hosted ScruplePay store with a least-privilege API key (invoices:write, invoices:read, store:read) to issue 1-click hosted checkouts in Marketplace Seller Orders with watch-only cold custody. Your sp_… key is stored strictly inside your encrypted Scruple vault."
+                }
+                if let Some(ref conn) = scruplepay_connector {
+                    div { class: "rounded-xl border border-border bg-muted/25 p-3 flex flex-wrap items-center justify-between gap-2 text-xs",
+                        div { class: "space-y-0.5 min-w-0",
+                            p { class: "font-semibold text-foreground truncate",
+                                "{conn.store_name.as_deref().unwrap_or(&conn.store_id)}"
+                            }
+                            p { class: "font-mono text-[11px] text-muted-foreground break-all",
+                                "{conn.base_url} · store {conn.store_id}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *sp_busy.read(),
+                            class: "px-3 py-1.5 rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 text-xs font-semibold cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                sp_busy.set(true);
+                                sp_msg.set(None);
+                                spawn(async move {
+                                    match scruple::scruplepay::clear_merchant_scruplepay_connector().await {
+                                        Ok(()) => sp_msg.set(Some(Ok("Disconnected ScruplePay merchant connector.".to_string()))),
+                                        Err(e) => sp_msg.set(Some(Err(e))),
+                                    }
+                                    sp_busy.set(false);
+                                });
+                            },
+                            "Disconnect"
+                        }
+                    }
+                } else {
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                        input {
+                            r#type: "text",
+                            class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                            placeholder: "https://pay.yourstore.com",
+                            value: "{sp_url_input.read()}",
+                            oninput: move |evt| sp_url_input.set(evt.value()),
+                        }
+                        input {
+                            r#type: "text",
+                            class: "px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                            placeholder: "Store ID (e.g. st_01abc...)",
+                            value: "{sp_store_id_input.read()}",
+                            oninput: move |evt| sp_store_id_input.set(evt.value()),
+                        }
+                    }
+                    div { class: "flex flex-col sm:flex-row gap-2",
+                        input {
+                            r#type: "password",
+                            autocomplete: "off",
+                            class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                            placeholder: "Scoped API key (sp_...)",
+                            value: "{sp_api_key_input.read()}",
+                            oninput: move |evt| sp_api_key_input.set(evt.value()),
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *sp_busy.read()
+                                || sp_url_input.read().trim().is_empty()
+                                || sp_store_id_input.read().trim().is_empty()
+                                || sp_api_key_input.read().trim().is_empty(),
+                            class: "px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                            onclick: move |_| {
+                                let base = sp_url_input.peek().clone();
+                                let sid = sp_store_id_input.peek().clone();
+                                let key = sp_api_key_input.peek().clone();
+                                sp_busy.set(true);
+                                sp_msg.set(None);
+                                spawn(async move {
+                                    match scruple::scruplepay::save_merchant_scruplepay_connector(base, sid, key).await {
+                                        Ok(summary) => {
+                                            sp_api_key_input.set(String::new());
+                                            sp_msg.set(Some(Ok(format!(
+                                                "Verified & encrypted ScruplePay connector for {}.",
+                                                summary.store_name.as_deref().unwrap_or(&summary.store_id)
+                                            ))));
+                                        }
+                                        Err(e) => sp_msg.set(Some(Err(e))),
+                                    }
+                                    sp_busy.set(false);
+                                });
+                            },
+                            if *sp_busy.read() { "Verifying…" } else { "Verify & Save" }
+                        }
+                    }
+                }
+                if let Some(ref msg) = *sp_msg.read() {
+                    match msg {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
+                }
             }
 
             // ══════════════════════════════════════════════════════════════
             // 4. Backup & Full 24-Word Wallet Restore
             // ══════════════════════════════════════════════════════════════
             section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
-                div { class: "flex items-center gap-2",
-                    KeyIcon { class: "w-4 h-4 text-teal-500".to_string() }
-                    h2 { class: "text-sm font-semibold text-foreground", "Backup & Seed Restore" }
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        KeyIcon { class: "w-4 h-4 text-teal-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground", "Backup & Seed Restore" }
+                    }
+                    if storage_persisted == Some(false) {
+                        span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[11px] font-medium",
+                            AlertTriangleIcon { class: "w-3 h-3".to_string() }
+                            "Browser Storage Not Persistent — Back Up Your 24-Word Key"
+                        }
+                    }
                 }
                 p { class: "text-xs text-muted-foreground leading-relaxed",
                     "Both your Spending eCash notes and Saving L1 coins are derived deterministically from your 24-word Funding Key. Back it up offline, or run a full restore across all discovered mints, L1 Electrum, and Nostr tips."
@@ -805,18 +1094,124 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                         "Restore Wallet from Seed"
                     }
+                    if l1_pending_count > 0 {
+                        button {
+                            r#type: "button",
+                            disabled: *release_locks_busy.read(),
+                            class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 text-xs font-semibold cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                release_locks_msg.set(None);
+                                release_locks_confirm_open.set(true);
+                            },
+                            AlertTriangleIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Release Stuck Pending Locks ({l1_pending_count})"
+                        }
+                    }
+                }
+                if let Some(ref msg) = *release_locks_msg.read() {
+                    match msg {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
                 }
             }
 
-            // ── Proof-of-Reserves Modal ──
+            // ── Proof-of-Reserves & Solvency Health Modal (`P3-4`) ──
             Modal {
                 open: reserves_modal_open,
                 title: Some(reserves_title.read().clone()),
                 size: ModalSize::Lg,
                 on_close: move |_| reserves_modal_open.set(false),
                 ModalBody {
-                    pre { class: "p-3 rounded-xl bg-muted/40 border border-border font-mono text-[11px] overflow-x-auto max-h-96 whitespace-pre-wrap",
-                        "{reserves_json.read()}"
+                    div { class: "space-y-3 text-xs",
+                        if let Some(ref val) = *reserves_val.read() {
+                            {
+                                let is_solvent = val.get("is_solvent").and_then(|v| v.as_bool());
+                                let deficit = val
+                                    .get("deficit_grains")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let cold = val
+                                    .get("cold_vault_balance_grains")
+                                    .or_else(|| val.get("cold_balance_grains"))
+                                    .and_then(|v| v.as_u64());
+                                let hot = val
+                                    .get("hot_vault_balance_grains")
+                                    .or_else(|| val.get("hot_balance_grains"))
+                                    .and_then(|v| v.as_u64());
+                                let liabilities = val
+                                    .get("total_liabilities_grains")
+                                    .or_else(|| val.get("outstanding_liabilities_grains"))
+                                    .and_then(|v| v.as_u64());
+                                let cb_tripped = val
+                                    .get("circuit_breaker_tripped")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let fast_paused = val
+                                    .get("fast_confirmations_paused")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                rsx! {
+                                    div { class: "space-y-2.5",
+                                        if let Some(solvent) = is_solvent {
+                                            div {
+                                                class: if solvent && deficit == 0 {
+                                                    "rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300 font-semibold"
+                                                } else {
+                                                    "rounded-xl border border-destructive/50 bg-destructive/10 p-3 flex items-center justify-between gap-2 text-destructive font-semibold"
+                                                },
+                                                span {
+                                                    if solvent && deficit == 0 {
+                                                        "✓ Federation Reports Fully Solvent"
+                                                    } else {
+                                                        "⚠ Solvency Deficit Reported: {format_grains_exact(deficit)}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if cb_tripped {
+                                            div { class: "rounded-xl border border-destructive/50 bg-destructive/10 p-2.5 text-destructive font-semibold",
+                                                "Circuit breaker tripped — mint deposits/withdrawals may be temporarily restricted."
+                                            }
+                                        }
+                                        if fast_paused {
+                                            div { class: "rounded-xl border border-amber-500/45 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-200 font-medium",
+                                                "Fast 0-conf/1-conf mint confirmations are currently paused by guardians."
+                                            }
+                                        }
+                                        if cold.is_some() || hot.is_some() || liabilities.is_some() {
+                                            div { class: "grid grid-cols-1 sm:grid-cols-3 gap-2",
+                                                if let Some(c) = cold {
+                                                    div { class: "rounded-xl border border-border bg-muted/30 p-2.5 space-y-0.5",
+                                                        span { class: "text-[10px] uppercase tracking-wider text-muted-foreground block", "Cold Vault" }
+                                                        span { class: "font-mono font-semibold text-foreground tabular-nums", "{format_scruple_unit(c, unit)}" }
+                                                    }
+                                                }
+                                                if let Some(h) = hot {
+                                                    div { class: "rounded-xl border border-border bg-muted/30 p-2.5 space-y-0.5",
+                                                        span { class: "text-[10px] uppercase tracking-wider text-muted-foreground block", "Hot Vault" }
+                                                        span { class: "font-mono font-semibold text-foreground tabular-nums", "{format_scruple_unit(h, unit)}" }
+                                                    }
+                                                }
+                                                if let Some(l) = liabilities {
+                                                    div { class: "rounded-xl border border-border bg-muted/30 p-2.5 space-y-0.5",
+                                                        span { class: "text-[10px] uppercase tracking-wider text-muted-foreground block", "Liabilities" }
+                                                        span { class: "font-mono font-semibold text-foreground tabular-nums", "{format_scruple_unit(l, unit)}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pre { class: "p-3 rounded-xl bg-muted/40 border border-border font-mono text-[11px] overflow-x-auto max-h-80 whitespace-pre-wrap",
+                            "{reserves_json.read()}"
+                        }
                     }
                 }
             }
@@ -913,6 +1308,31 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                             on_cancel: move |_| leave_confirm_fed.set(None),
                         }
                     }
+                }
+            }
+
+            if *release_locks_confirm_open.read() {
+                ConfirmModal {
+                    title: "Release Stuck Pending L1 Locks?".to_string(),
+                    message: "Marks all unconfirmed outgoing L1 transactions as locally abandoned so their UTXOs can be spent again. Only use this if you confirmed the pending transaction was evicted from the mempool; if it confirms on-chain later, the next sync reconciles it automatically.".to_string(),
+                    confirm_text: Some("Release Locks".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    destructive: true,
+                    busy: *release_locks_busy.read(),
+                    on_confirm: move |_| {
+                        release_locks_busy.set(true);
+                        spawn(async move {
+                            match scruple::clear_all_stale_l1_pending().await {
+                                Ok(n) => release_locks_msg.set(Some(Ok(format!(
+                                    "Released {n} pending L1 transaction lock(s)."
+                                )))),
+                                Err(e) => release_locks_msg.set(Some(Err(e))),
+                            }
+                            release_locks_busy.set(false);
+                            release_locks_confirm_open.set(false);
+                        });
+                    },
+                    on_cancel: move |_| release_locks_confirm_open.set(false),
                 }
             }
 

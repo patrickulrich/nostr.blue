@@ -2,7 +2,7 @@
 //! attachments, and the history kept on the device.
 
 use super::encrypted_attachment::AttachmentMeta;
-use dioxus::prelude::ReadableExt;
+use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,11 +84,22 @@ fn current_account_scope() -> Option<String> {
     crate::stores::auth_store::get_pubkey().filter(|s| !s.is_empty())
 }
 
-fn chat_index_key() -> String {
-    match current_account_scope() {
+fn normalized_scope(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(current_account_scope)
+}
+
+fn chat_index_key_for(account_pubkey: Option<&str>) -> String {
+    match normalized_scope(account_pubkey) {
         Some(acct) => format!("{CHAT_INDEX_KEY_PREFIX}/{acct}"),
         None => CHAT_INDEX_KEY_PREFIX.to_string(),
     }
+}
+
+fn chat_index_key() -> String {
+    chat_index_key_for(None)
 }
 
 fn record_chat_storage_key(storage_key: &str) {
@@ -132,11 +143,15 @@ fn decrypt_from_storage(raw: &str) -> Option<String> {
     }
 }
 
-pub fn chat_storage_key(order_id: &str) -> String {
-    match current_account_scope() {
+pub fn chat_storage_key_for(account_pubkey: Option<&str>, order_id: &str) -> String {
+    match normalized_scope(account_pubkey) {
         Some(acct) => format!("mostro/chat/{acct}/{order_id}"),
         None => format!("mostro/chat/{order_id}"),
     }
+}
+
+pub fn chat_storage_key(order_id: &str) -> String {
+    chat_storage_key_for(None, order_id)
 }
 
 fn legacy_chat_storage_key(order_id: &str) -> String {
@@ -173,10 +188,11 @@ pub fn save_chat_messages(order_id: &str, messages: &[ChatMsg]) {
     }
 }
 
-/// Wipe all locally stored trade & dispute chat logs for the active account.
-/// Called on logout / Mostro reset BEFORE `trade_store::clear_all()`.
-pub fn clear_all() {
-    let idx_key = chat_index_key();
+/// Wipe all locally stored trade & dispute chat logs for `account_pubkey`
+/// (falling back to the active account). Called on logout / Mostro reset
+/// BEFORE `trade_store::clear_all_for_account()`.
+pub fn clear_all_for_account(account_pubkey: Option<&str>) {
+    let idx_key = chat_index_key_for(account_pubkey);
     if let Ok(json) = crate::platform::storage::get::<String>(&idx_key)
         && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
     {
@@ -188,13 +204,21 @@ pub fn clear_all() {
     let _ = crate::platform::storage::delete(CHAT_INDEX_KEY_PREFIX);
 
     // Also sweep legacy unscoped and scoped keys referenced by cached trades.
-    let trades = super::trade_store::TRADES.read().clone();
-    for trade in &trades {
-        let _ = crate::platform::storage::delete(&chat_storage_key(&trade.order_id));
-        let _ = crate::platform::storage::delete(&legacy_chat_storage_key(&trade.order_id));
-        if let Some(ref did) = trade.dispute_id {
-            let _ = crate::platform::storage::delete(&dispute_chat_storage_key(did));
-            let _ = crate::platform::storage::delete(&legacy_dispute_chat_storage_key(did));
+    if dioxus_core::Runtime::try_current().is_some() {
+        let trades = super::trade_store::TRADES.read().clone();
+        for trade in &trades {
+            let _ = crate::platform::storage::delete(&chat_storage_key_for(
+                account_pubkey,
+                &trade.order_id,
+            ));
+            let _ = crate::platform::storage::delete(&legacy_chat_storage_key(&trade.order_id));
+            if let Some(ref did) = trade.dispute_id {
+                let _ = crate::platform::storage::delete(&dispute_chat_storage_key_for(
+                    account_pubkey,
+                    did,
+                ));
+                let _ = crate::platform::storage::delete(&legacy_dispute_chat_storage_key(did));
+            }
         }
     }
 }
@@ -296,11 +320,15 @@ pub struct DisputeChatMsg {
     pub attachment: Option<AttachmentMeta>,
 }
 
-pub fn dispute_chat_storage_key(dispute_id: &str) -> String {
-    match current_account_scope() {
+pub fn dispute_chat_storage_key_for(account_pubkey: Option<&str>, dispute_id: &str) -> String {
+    match normalized_scope(account_pubkey) {
         Some(acct) => format!("mostro/dispute-chat/{acct}/{dispute_id}"),
         None => format!("mostro/dispute-chat/{dispute_id}"),
     }
+}
+
+pub fn dispute_chat_storage_key(dispute_id: &str) -> String {
+    dispute_chat_storage_key_for(None, dispute_id)
 }
 
 fn legacy_dispute_chat_storage_key(dispute_id: &str) -> String {

@@ -128,6 +128,14 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         default_on: false,
         items: &[SidebarItem::BchWallet],
     },
+    #[cfg(feature = "spark")]
+    FeatureHubPreset {
+        id: "spark",
+        title: "Spark Lightning Wallet (BTC)",
+        description: "Self-custodial Bitcoin Lightning wallet, hosted Lightning Address & on-chain deposits/exits",
+        default_on: false,
+        items: &[SidebarItem::SparkWallet],
+    },
     FeatureHubPreset {
         id: "media",
         title: "Music, Podcasts & Live",
@@ -381,7 +389,7 @@ pub fn Welcome() -> Element {
             }
             if info.is_fully_set_up() {
                 step.set(WelcomeStep::WelcomeBack);
-            } else if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))
+            } else if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))
                 && info.funds_key_status.is_confirmed_absent()
             {
                 step.set(WelcomeStep::FundsKey);
@@ -628,7 +636,7 @@ pub fn Welcome() -> Element {
                                             "Unverified".to_string()
                                         },
                                     }
-                                    if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch")) {
+                                    if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark")) {
                                         HealthTile {
                                             title: "Funding Key Backup",
                                             ready: *onboarding::FUNDS_KEY_READY.read()
@@ -669,7 +677,7 @@ pub fn Welcome() -> Element {
                                     }
                                 }
 
-                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))
+                                if cfg!(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch", feature = "spark"))
                                     && !*onboarding::FUNDS_KEY_READY.read()
                                     && d.funds_key_status == onboarding::DiscoveryStatus::FetchFailed
                                 {
@@ -805,6 +813,9 @@ pub fn Welcome() -> Element {
 
                         let funding_key_targets = {
                             let mut parts: Vec<&'static str> = Vec::new();
+                            if selected_rails_snap.iter().any(|r| r == rail_ids::SPARK) {
+                                parts.push("Bitcoin (Spark Lightning)");
+                            }
                             if selected_rails_snap.iter().any(|r| {
                                 r == rail_ids::CASHU_DIRECT || r == rail_ids::CASHU_LIGHTNING
                             }) {
@@ -886,7 +897,7 @@ pub fn Welcome() -> Element {
                                             "Currencies & Payment Providers"
                                         }
                                         p { class: "text-xs text-muted-foreground",
-                                            if cfg!(any(feature = "cashu", feature = "scruple", feature = "bch")) {
+                                            if cfg!(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")) {
                                                 "Choose which currencies to use and how you want to send and receive payments. Enable any combination of providers or turn payments off."
                                             } else {
                                                 "Choose how you want to send Bitcoin Lightning zaps (connect NWC, use QR/copy invoices, or turn payments off)."
@@ -957,6 +968,34 @@ pub fn Welcome() -> Element {
 
                                             if btc_on {
                                                 div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
+                                                    {
+                                                        #[cfg(feature = "spark")]
+                                                        {
+                                                            let spark_on = selected_rails_snap.iter().any(|r| r == rail_ids::SPARK);
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: if spark_on {
+                                                                        "text-left p-3 rounded-xl border-2 border-primary bg-primary/5 space-y-1 transition cursor-pointer"
+                                                                    } else {
+                                                                        "text-left p-3 rounded-xl border border-border bg-background hover:bg-accent/40 space-y-1 transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_welcome_rail(rail_ids::SPARK),
+                                                                    div { class: "flex items-center justify-between gap-2",
+                                                                        span { class: "text-xs font-semibold text-foreground", "Spark Lightning" }
+                                                                        span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded bg-orange-500/12 text-orange-700 dark:text-orange-300",
+                                                                            if spark_on { "24-word key" } else { "Off" }
+                                                                        }
+                                                                    }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Self-custodial Lightning, hosted address & BTC L1 (import your own key anytime in /sparkwallet)" }
+                                                                }
+                                                            }
+                                                        }
+                                                        #[cfg(not(feature = "spark"))]
+                                                        {
+                                                            rsx! {}
+                                                        }
+                                                    }
                                                     {
                                                         #[cfg(feature = "cashu")]
                                                         {
@@ -1561,8 +1600,20 @@ pub fn Welcome() -> Element {
                                                 }
                                                 // Sync Step 5 Feature Hubs to match Step 3 provider selections.
                                                 {
-                                                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch"))]
+                                                    #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
                                                     let mut hubs = enabled_hubs.write();
+                                                    #[cfg(feature = "spark")]
+                                                    {
+                                                        let has_spark = pay_on
+                                                            && rails_to_save
+                                                                .iter()
+                                                                .any(|r| r == rail_ids::SPARK);
+                                                        if has_spark {
+                                                            hubs.insert("spark".to_string());
+                                                        } else {
+                                                            hubs.remove("spark");
+                                                        }
+                                                    }
                                                     #[cfg(feature = "cashu")]
                                                     {
                                                         let has_cashu = pay_on

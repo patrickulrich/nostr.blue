@@ -332,11 +332,14 @@ fn normalize_gateway_url(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
     match parsed.scheme() {
         "https" => Some(trimmed.to_string()),
         "http" => {
-            // Allow Tor `.onion` or localhost development gateways over http.
-            let host = parsed.host_str().unwrap_or("");
+            // Allow Tor `.onion` (including explicit `:port`) or localhost dev gateways over http.
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
             if host.ends_with(".onion") || host == "localhost" || host == "127.0.0.1" {
                 Some(trimmed.to_string())
             } else {
@@ -1619,5 +1622,23 @@ mod tests {
         assert!(note_observer_key(&cm).starts_with("cm:"));
         assert!(note_claim_key(Some(&nf), &cm).starts_with("nf:"));
         assert_eq!(note_claim_key(None, &cm), note_observer_key(&cm));
+    }
+
+    #[test]
+    fn normalizes_onion_with_port_mint_url() {
+        assert_eq!(
+            normalize_gateway_url("http://scruplemint56charsaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:8080/").as_deref(),
+            Some("http://scruplemint56charsaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:8080")
+        );
+        assert_eq!(
+            normalize_gateway_url("http://scruplemint.onion:9001").as_deref(),
+            Some("http://scruplemint.onion:9001")
+        );
+        // Plaintext clearnet HTTP and embedded credentials must still be rejected.
+        assert_eq!(normalize_gateway_url("http://mint.example.com:8080"), None);
+        assert_eq!(
+            normalize_gateway_url("https://user:pass@mint.example.com"),
+            None
+        );
     }
 }

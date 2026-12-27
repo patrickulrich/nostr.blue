@@ -65,6 +65,10 @@ impl FeeRatePresets {
 
     /// Derive outlier-resistant `Eco / Normal / Priority` presets from `scruple-electrum`'s
     /// `blockchain.estimatefee` (`[1]`, `[3]`, `[6]`) and `mempool.get_fee_histogram`.
+    ///
+    /// Note: `scruple-electrum` returns cumulative byte counts sorted descending by fee rate
+    /// (`[[rate_hi, cum_hi], ..., [rate_lo, total_bytes]]`). We convert cumulative counts into
+    /// exact per-bin deltas before evaluating `QUIET_MEMPOOL_BYTES` and percentiles.
     pub fn from_electrum_signals(
         min_relay_fee: u64,
         est_1_block: Option<u64>,
@@ -74,7 +78,7 @@ impl FeeRatePresets {
         mempool_txs: usize,
     ) -> Self {
         let min = min_relay_fee.max(MIN_RELAY_FEE_PER_BYTE).max(1);
-        let total_bytes: u64 = histogram.iter().fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+        let (total_bytes, per_bin_deltas) = histogram_per_bin_deltas(histogram);
 
         if total_bytes < QUIET_MEMPOOL_BYTES as u64 {
             return Self::quiet_defaults(min, mempool_txs, total_bytes);
@@ -82,8 +86,8 @@ impl FeeRatePresets {
 
         let cap = min.saturating_mul(MAX_AUTO_FEE_MULTIPLIER);
         let eco = est_6_block.unwrap_or(min).clamp(min, cap);
-        let hist_p50 = weighted_histogram_percentile(histogram, 0.50);
-        let hist_p90 = weighted_histogram_percentile(histogram, 0.90);
+        let hist_p50 = weighted_histogram_percentile(&per_bin_deltas, 0.50);
+        let hist_p90 = weighted_histogram_percentile(&per_bin_deltas, 0.90);
 
         let raw_normal = est_3_block
             .or(hist_p50)
@@ -105,15 +109,39 @@ impl FeeRatePresets {
     }
 }
 
-fn weighted_histogram_percentile(histogram: &[FeeHistogramEntry], p: f64) -> Option<u64> {
+/// Convert `scruple-electrum`'s cumulative `mempool.get_fee_histogram` entries into
+/// `(total_bytes, per_bin_deltas)` where `per_bin_deltas` contains `(fee_rate, delta_bytes)`.
+fn histogram_per_bin_deltas(histogram: &[FeeHistogramEntry]) -> (u64, Vec<(f64, u64)>) {
     let mut entries: Vec<(f64, u64)> = histogram
         .iter()
         .filter(|e| e.fee_rate_per_byte.is_finite() && e.fee_rate_per_byte > 0.0 && e.bytes > 0)
         .map(|e| (e.fee_rate_per_byte, e.bytes))
         .collect();
     if entries.is_empty() {
+        return (0, Vec::new());
+    }
+    // Sort descending by fee rate (matching wire order); for equal rates place smaller cum first.
+    entries.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut prev_cum = 0u64;
+    let mut total_bytes = 0u64;
+    let mut deltas = Vec::with_capacity(entries.len());
+    for (rate, cum) in entries {
+        let delta = cum.saturating_sub(prev_cum);
+        prev_cum = prev_cum.max(cum);
+        total_bytes = total_bytes.max(cum);
+        if delta > 0 {
+            deltas.push((rate, delta));
+        }
+    }
+    (total_bytes, deltas)
+}
+
+fn weighted_histogram_percentile(per_bin_deltas: &[(f64, u64)], p: f64) -> Option<u64> {
+    if per_bin_deltas.is_empty() {
         return None;
     }
+    let mut entries: Vec<(f64, u64)> = per_bin_deltas.to_vec();
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
     let total: u64 = entries.iter().fold(0u64, |acc, (_, b)| acc.saturating_add(*b));
     if total == 0 {
@@ -173,5 +201,52 @@ mod tests {
         assert!(is_high_fee(51, 1_000));
         assert!(!is_high_fee(50, 1_000));
         assert!(is_high_fee(1, 0));
+    }
+
+    #[test]
+    fn cumulative_histogram_does_not_overcount_total_bytes() {
+        // 10 cumulative bins climbing from 10 KB to 100 KB total mempool.
+        // A naive sum would produce 550 KB (>= 500 KB QUIET_MEMPOOL_BYTES) and break anchoring!
+        let hist: Vec<FeeHistogramEntry> = (0..10)
+            .map(|i| FeeHistogramEntry {
+                fee_rate_per_byte: (100 - i * 10) as f64,
+                bytes: ((i + 1) * 10_000) as u64,
+            })
+            .collect();
+        let p = FeeRatePresets::from_electrum_signals(1, Some(90), Some(50), Some(10), &hist, 40);
+        assert_eq!(p.mempool_bytes, 100_000);
+        assert_eq!(p.min, 1);
+        assert_eq!(p.normal, 2);
+        assert_eq!(p.priority, 5);
+    }
+
+    #[test]
+    fn cumulative_histogram_computes_exact_p50_p90_deltas() {
+        // Total mempool = 1_000_000 B:
+        // - rate 50: 100_000 B delta (cum 100_000) -> top 10%
+        // - rate 10: 300_000 B delta (cum 400_000) -> 60%..90%
+        // - rate 2:  600_000 B delta (cum 1_000_000) -> 0%..60%
+        let hist = vec![
+            FeeHistogramEntry {
+                fee_rate_per_byte: 50.0,
+                bytes: 100_000,
+            },
+            FeeHistogramEntry {
+                fee_rate_per_byte: 10.0,
+                bytes: 400_000,
+            },
+            FeeHistogramEntry {
+                fee_rate_per_byte: 2.0,
+                bytes: 1_000_000,
+            },
+        ];
+        // Leave est_1 / est_3 None so presets use histogram p50 and p90 directly.
+        // Ascending deltas: (2, 600k), (10, 300k), (50, 100k).
+        // p50 (500k) -> rate 2; p90 (900k) -> rate 10.
+        let p = FeeRatePresets::from_electrum_signals(1, None, None, Some(1), &hist, 500);
+        assert_eq!(p.mempool_bytes, 1_000_000);
+        assert_eq!(p.min, 1);
+        assert_eq!(p.normal, 2);
+        assert_eq!(p.priority, 10);
     }
 }

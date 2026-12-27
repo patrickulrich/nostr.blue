@@ -8,10 +8,44 @@ use dioxus::prelude::*;
 ///
 /// Caller MUST already hold `try_acquire_mint_lock(mint_url)` so concurrent
 /// mint operations cannot race with counter derivation or NIP-60 publishing.
+///
+/// Includes a CDK `0.18.8` safeguard for upstream commit `fdae41d22`:
+/// snapshots existing non-unspent (`Pending`, `PendingSpent`, `Reserved`) proof
+/// states and `used_by_operation` tags before `restore_with_opts()` and restores
+/// them afterward so NUT-09 restore never reverts unclaimed outbound sends back
+/// to `State::Unspent` or publishes them as spendable NIP-60 proofs.
 pub(crate) async fn restore_wallet_proofs_locked(
     wallet: &cdk::Wallet,
     mint_url: &str,
 ) -> Result<u64, cdk::Error> {
+    use cdk::nuts::State;
+    use cdk_common::database::WalletDatabase;
+
+    let localstore = super::super::signals::SHARED_LOCALSTORE.peek().clone();
+    let preserved_non_unspent: std::collections::HashMap<
+        cdk::nuts::PublicKey,
+        (State, Option<uuid::Uuid>, String),
+    > = if let Some(ref ls) = localstore {
+        ls.get_proofs(
+            Some(wallet.mint_url.clone()),
+            Some(wallet.unit.clone()),
+            Some(vec![State::Pending, State::PendingSpent, State::Reserved]),
+            None,
+        )
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|info| {
+            (
+                info.y,
+                (info.state, info.used_by_operation, info.proof.secret.to_string()),
+            )
+        })
+        .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let pre_secrets: std::collections::HashSet<String> = wallet
         .get_unspent_proofs()
         .await
@@ -20,15 +54,54 @@ pub(crate) async fn restore_wallet_proofs_locked(
     let recovered = wallet
         .restore_with_opts(cdk::wallet::NUT13Options::default())
         .await?;
-    let amount = u64::from(recovered.unspent);
-    if amount > 0
-        && let Ok(post_proofs) = wallet.get_unspent_proofs().await
+
+    // CDK 0.18.8 commit `fdae41d22` safeguard: re-apply preserved non-unspent
+    // proof states if `restore_with_opts()` overwrote them to `State::Unspent`.
+    if let Some(ref ls) = localstore
+        && !preserved_non_unspent.is_empty()
     {
+        let ys: Vec<cdk::nuts::PublicKey> = preserved_non_unspent.keys().copied().collect();
+        if let Ok(current_infos) = ls.get_proofs_by_ys(ys).await {
+            let mut restored_infos = Vec::new();
+            for mut info in current_infos {
+                if info.state == State::Unspent
+                    && let Some(&(orig_state, orig_op, _)) = preserved_non_unspent.get(&info.y)
+                {
+                    info.state = orig_state;
+                    info.used_by_operation = orig_op;
+                    restored_infos.push(info);
+                }
+            }
+            if !restored_infos.is_empty()
+                && let Err(e) = ls.update_proofs(restored_infos, vec![]).await
+            {
+                log::warn!(
+                    "Failed to restore preserved non-unspent proof states after NUT-09 restore on {}: {}",
+                    mint_url,
+                    e
+                );
+            }
+        }
+    }
+
+    let preserved_secrets: std::collections::HashSet<&str> = preserved_non_unspent
+        .values()
+        .map(|(_, _, sec)| sec.as_str())
+        .collect();
+    let mut restored_unspent_sats = 0u64;
+    if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
         let newly_restored: Vec<ProofData> = post_proofs
             .iter()
-            .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+            .filter(|p| {
+                let sec = p.secret.to_string();
+                !pre_secrets.contains(&sec) && !preserved_secrets.contains(sec.as_str())
+            })
             .map(super::super::proofs::cdk_proof_to_proof_data)
             .collect();
+        restored_unspent_sats = newly_restored
+            .iter()
+            .map(|p| p.amount)
+            .fold(0u64, u64::saturating_add);
         if !newly_restored.is_empty()
             && let Err(e) = super::super::events::publish_orphaned_proofs_event(
                 mint_url,
@@ -45,6 +118,13 @@ pub(crate) async fn restore_wallet_proofs_locked(
             );
         }
     }
+    let amount = if restored_unspent_sats > 0 {
+        restored_unspent_sats
+    } else if preserved_non_unspent.is_empty() {
+        u64::from(recovered.unspent)
+    } else {
+        0
+    };
     Ok(amount)
 }
 
@@ -207,6 +287,60 @@ pub struct CdkSagaRecoveryResult {
     pub failed: usize,
 }
 
+/// CDK `0.18.8` PR `#2968` workaround: release any `MintQuote` whose
+/// `used_by_operation` references a saga ID that is no longer present in
+/// `localstore.get_incomplete_sagas()`.
+pub(crate) async fn release_orphaned_mint_quote_reservations() {
+    use cdk_common::database::WalletDatabase;
+    let Some(localstore) = super::super::signals::SHARED_LOCALSTORE.peek().clone() else {
+        return;
+    };
+    let active_sagas: std::collections::HashSet<uuid::Uuid> = match localstore
+        .get_incomplete_sagas()
+        .await
+    {
+        Ok(sagas) => sagas.into_iter().map(|s| s.id).collect(),
+        Err(e) => {
+            log::warn!(
+                "release_orphaned_mint_quote_reservations: failed to read incomplete sagas: {}",
+                e
+            );
+            return;
+        }
+    };
+    let quotes = match localstore.get_mint_quotes().await {
+        Ok(q) => q,
+        Err(e) => {
+            log::warn!(
+                "release_orphaned_mint_quote_reservations: failed to read mint quotes: {}",
+                e
+            );
+            return;
+        }
+    };
+    let mut released_ops: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
+    for quote in quotes {
+        if let Some(ref op_str) = quote.used_by_operation
+            && let Ok(op_id) = uuid::Uuid::parse_str(op_str)
+            && !active_sagas.contains(&op_id)
+            && released_ops.insert(op_id)
+        {
+            if let Err(e) = localstore.release_mint_quote(&op_id).await {
+                log::warn!(
+                    "Failed to release orphaned mint quote reservation for op {}: {}",
+                    op_id,
+                    e
+                );
+            } else {
+                log::info!(
+                    "Released orphaned mint quote reservation for completed saga {}",
+                    op_id
+                );
+            }
+        }
+    }
+}
+
 pub async fn recover_cdk_sagas() -> CdkSagaRecoveryResult {
     use crate::stores::cashu_cdk_bridge::MULTI_WALLET;
     let repo = match MULTI_WALLET.read().as_ref() {
@@ -227,6 +361,15 @@ pub async fn recover_cdk_sagas() -> CdkSagaRecoveryResult {
         ..Default::default()
     };
     for wallet in &wallets {
+        let mint_norm = super::super::utils::normalize_mint_url(&wallet.mint_url.to_string());
+        let Some(_lock_guard) = try_acquire_mint_lock(&mint_norm) else {
+            log::debug!(
+                "Skipping CDK saga recovery for {} - operation in progress",
+                mint_norm
+            );
+            result.skipped += 1;
+            continue;
+        };
         match wallet.recover_incomplete_sagas().await {
             Ok(report) => {
                 if report.recovered > 0
@@ -258,6 +401,7 @@ pub async fn recover_cdk_sagas() -> CdkSagaRecoveryResult {
             }
         }
     }
+    release_orphaned_mint_quote_reservations().await;
     if result.recovered > 0 || result.compensated > 0 || result.failed > 0 {
         log::info!(
             "CDK saga recovery complete: {} recovered, {} compensated, {} skipped, {} failed across {} wallet(s)",

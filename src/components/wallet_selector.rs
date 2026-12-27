@@ -42,7 +42,11 @@ pub fn WalletRailPicker(
     if !payments_enabled && options.is_empty() {
         let disabled_msg = match resolved_asset {
             Some(PaymentAsset::BtcSats) => {
-                "Turn payments on and choose your preferred Bitcoin providers (Cashu, NWC, WebLN, or QR / external wallet) in Payments & Wallets."
+                if cfg!(feature = "spark") {
+                    "Turn payments on and choose your preferred Bitcoin providers (Spark, Cashu, NWC, WebLN, or QR / external wallet) in Payments & Wallets."
+                } else {
+                    "Turn payments on and choose your preferred Bitcoin providers (Cashu, NWC, WebLN, or QR / external wallet) in Payments & Wallets."
+                }
             }
             Some(PaymentAsset::ScrupleGrains) => {
                 "Turn payments on and enable Scruple (eCash or L1 on-chain) anytime in Payments & Wallets."
@@ -221,6 +225,9 @@ fn render_rail_icon(rail_id: &str) -> Element {
         },
         rail_ids::BCH_ONCHAIN => rsx! {
             BchIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400" }
+        },
+        rail_ids::SPARK => rsx! {
+            BoltIcon { class: "w-4 h-4 text-orange-500" }
         },
         rail_ids::NWC | rail_ids::WEBLN => rsx! {
             BoltIcon { class: "w-4 h-4 text-amber-500" }

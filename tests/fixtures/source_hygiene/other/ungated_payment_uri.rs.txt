@@ -4,5 +4,6 @@ fn bad_donate_link() {
         a { href: "scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93", "Pay XSL" }
         a { href: "scash:scashAexample", "Claim" }
         a { href: "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603", "Pay BCH" }
+        a { href: "spark:sp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq000000", "Pay Spark" }
     };
 }

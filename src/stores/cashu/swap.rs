@@ -26,10 +26,12 @@
 //!
 //! Currently marked as dead_code - functions not yet wired to UI.
 use super::events::update_token_event_id;
-use super::internal::get_or_create_wallet;
+use super::internal::{
+    build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
+    safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+};
 use super::proofs::{
-    cdk_proof_to_proof_data, get_event_ids_for_proofs, proof_data_to_cdk_proof,
-    register_proofs_in_event_map,
+    cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
 };
 use super::signals::InFlightGuard;
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
@@ -42,6 +44,9 @@ use crate::stores::{cashu_cdk_bridge, nostr_client};
 use cdk::nuts::SpendingConditions;
 use dioxus::prelude::ReadableExt;
 use nostr::prelude::EventId;
+
+/// Maximum number of proofs per mint swap batch (prevents mint payload limits).
+const BATCH_PROOF_SIZE: usize = 100;
 /// Options for swap operations
 #[derive(Debug, Clone, Default)]
 pub struct SwapOptions {
@@ -130,8 +135,11 @@ pub async fn execute_swap_with_nip60(
                 .to_string(),
         );
     }
-    let input_secrets: Vec<String> = input_proofs.iter().map(|p| p.secret.clone()).collect();
-    let event_ids_to_delete = get_event_ids_for_proofs(&input_secrets);
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url);
+    let event_ids_to_replace: Vec<String> = event_secrets_before
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
     let cdk_proofs: Vec<cdk::nuts::Proof> = input_proofs
         .iter()
         .map(proof_data_to_cdk_proof)
@@ -142,12 +150,6 @@ pub async fn execute_swap_with_nip60(
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Input value overflow")?;
     let input_count = cdk_proofs.len();
-    use std::collections::HashSet;
-    let input_ys: HashSet<String> = cdk_proofs
-        .iter()
-        .map(|p| p.y().map(|y| y.to_string()))
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(|e| format!("Failed to compute Y value for input proof: {}", e))?;
     log::info!(
         "Executing NIP-60 swap: {} proofs ({} sats) at {}",
         input_count,
@@ -166,120 +168,76 @@ pub async fn execute_swap_with_nip60(
     };
     super::signals::add_in_flight_send_request(in_flight);
     let mut in_flight_guard = InFlightGuard::new(tx_id.clone());
-    let wallet = get_or_create_wallet(&mint_url).await?;
-    let pre_swap_proofs = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to get pre-swap proofs: {}", e))?;
-    let pre_swap_ys: HashSet<String> = pre_swap_proofs
-        .iter()
-        .map(|p| p.y().map(|y| y.to_string()))
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(|e| format!("Failed to compute Y for pre-swap proof: {}", e))?;
-    log::debug!(
-        "Pre-swap snapshot: {} existing unspent proofs",
-        pre_swap_ys.len()
-    );
+    // Inject NIP-60 proofs into CDK localstore first so `wallet.swap` can reserve them.
+    let wallet = create_ephemeral_wallet(&mint_url, cdk_proofs.clone()).await?;
     let amount = options.amount.map(cdk::Amount::from);
     let split_target = cdk::amount::SplitTarget::default();
-    let swap_result = wallet
-        .swap(
-            amount,
-            split_target,
-            cdk_proofs,
-            options.conditions.clone(),
-            options.include_fee,
-            false,
-        )
-        .await;
-    let swap_result = swap_result.map_err(|e| format!("Swap failed: {}", e))?;
-    let output_proofs = match swap_result {
-        Some(send_proofs) => {
-            let all_unspent = wallet
-                .get_unspent_proofs()
+    if amount.is_none() && options.conditions.is_none() && cdk_proofs.len() > BATCH_PROOF_SIZE {
+        for (idx, chunk) in cdk_proofs.chunks(BATCH_PROOF_SIZE).enumerate() {
+            wallet
+                .swap(
+                    None,
+                    split_target.clone(),
+                    chunk.to_vec(),
+                    None,
+                    options.include_fee,
+                    false,
+                )
                 .await
-                .map_err(|e| format!("Failed to get proofs after swap: {}", e))?;
-            let mut seen_ys: HashSet<String> = HashSet::new();
-            let merged: Vec<cdk::nuts::Proof> = send_proofs
-                .iter()
-                .chain(all_unspent.iter())
-                .map(|p| {
-                    let y = p
-                        .y()
-                        .map_err(|e| {
-                            format!(
-                                "Failed to compute Y for proof (amount={} sats): {} - this indicates a critical error",
-                                u64::from(p.amount),
-                                e,
-                            )
-                        })?;
-                    Ok((p.clone(), y.to_string()))
-                })
-                .collect::<Result<Vec<_>, String>>()?
-                .into_iter()
-                .filter(|(_, y_str)| {
-                    if input_ys.contains(y_str) || pre_swap_ys.contains(y_str)
-                        || seen_ys.contains(y_str)
-                    {
-                        false
-                    } else {
-                        seen_ys.insert(y_str.clone());
-                        true
-                    }
-                })
-                .map(|(p, _)| p)
-                .collect();
-            if merged.len() > send_proofs.len() {
-                log::info!(
-                    "Swap produced {} send proofs + {} change proofs",
-                    send_proofs.len(),
-                    merged.len() - send_proofs.len()
-                );
-            }
-            merged
+                .map_err(|e| format!("Swap batch {} failed: {}", idx + 1, e))?;
         }
-        None => {
-            let all_unspent = wallet
-                .get_unspent_proofs()
-                .await
-                .map_err(|e| format!("Failed to get swapped proofs: {}", e))?;
-            let mut new_proofs = Vec::new();
-            for p in all_unspent {
-                let y = p
-                    .y()
-                    .map_err(|e| {
-                        format!(
-                            "CRITICAL: Y_VALUE_COMPUTATION_FAILED - proof_amount={} sats, error='{}' - aborting to prevent fund loss",
-                            u64::from(p.amount),
-                            e,
-                        )
-                    })?;
-                if !input_ys.contains(&y.to_string()) && !pre_swap_ys.contains(&y.to_string()) {
-                    new_proofs.push(p);
-                }
-            }
-            new_proofs
-        }
-    };
+    } else {
+        wallet
+            .swap(
+                amount,
+                split_target,
+                cdk_proofs,
+                options.conditions.clone(),
+                options.include_fee,
+                false,
+            )
+            .await
+            .map_err(|e| format!("Swap failed: {}", e))?;
+    }
+    let non_spent = get_non_spent_proofs_for_mint(&mint_url, cdk::nuts::CurrencyUnit::Sat).await?;
+    let output_proofs = non_spent.unspent;
     let output_value: u64 = output_proofs
         .iter()
         .map(|p| u64::from(p.amount))
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Output value overflow")?;
     let fee_paid = input_value.saturating_sub(output_value);
+    let retained_secrets: std::collections::HashSet<String> = output_proofs
+        .iter()
+        .map(|p| p.secret.to_string())
+        .collect();
+    let preserved_non_unspent = build_preserved_non_unspent_tokens(
+        &mint_url,
+        "sat",
+        &event_secrets_before,
+        &non_spent.non_unspent,
+        &non_spent.protected_secrets,
+    );
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_swap(
         &mint_url,
         &output_proofs,
-        &event_ids_to_delete,
+        preserved_non_unspent,
+        &event_ids_to_replace,
         &pending_event_id,
     )?;
     in_flight_guard.dismiss();
     super::signals::remove_in_flight_send_request(&tx_id);
+    let del_candidates = safe_nip09_deletion_event_ids(
+        &event_secrets_before,
+        &retained_secrets,
+        &non_spent.protected_secrets,
+        true,
+    );
     let publish_outcome = match publish_swap_events(
         &mint_url,
         &output_proofs,
-        &event_ids_to_delete,
+        &del_candidates,
         &pending_event_id,
     )
     .await
@@ -304,34 +262,25 @@ pub async fn execute_swap_with_nip60(
             SwapPublishOutcome::RetryQueued
         }
     };
-    let final_event_id = match &publish_outcome {
-        SwapPublishOutcome::Published { event_id }
-        | SwapPublishOutcome::PublishedWithFollowUpError { event_id, .. } => event_id.clone(),
-        SwapPublishOutcome::RetryQueued => pending_event_id.clone(),
-    };
-    let valid_created: Vec<String> = if final_event_id.starts_with("pending_") {
-        vec![]
-    } else {
-        vec![final_event_id.clone()]
-    };
-    let valid_destroyed: Vec<String> = event_ids_to_delete
+    let replacement_published = matches!(
+        publish_outcome,
+        SwapPublishOutcome::Published { .. } | SwapPublishOutcome::PublishedWithFollowUpError { .. }
+    );
+    let safe_deletions = safe_nip09_deletion_event_ids(
+        &event_secrets_before,
+        &retained_secrets,
+        &non_spent.protected_secrets,
+        replacement_published,
+    );
+    let valid_destroyed: Vec<String> = safe_deletions
         .iter()
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    if !valid_created.is_empty()
-        && let Err(e) = super::events::create_history_event(
-            "in",
-            output_value,
-            valid_created.clone(),
-            valid_destroyed.clone(),
-        )
-        .await
-        {
-            log::error!("Failed to create history event: {}", e);
-        }
+    // Self-swaps/refreshes do not change net funds (aside from mint fees), so do
+    // not emit a misleading `"in"` spending-history event for the full balance.
     let publish_outcome = match publish_outcome {
-        SwapPublishOutcome::Published { event_id } if !valid_created.is_empty() => {
+        SwapPublishOutcome::Published { event_id } if !valid_destroyed.is_empty() => {
             if let Some(client) = nostr_client::get_client() {
                 match record_deletion_follow_up(
                     publish_deletion_events(&client, &valid_destroyed).await,
@@ -364,7 +313,7 @@ pub async fn execute_swap_with_nip60(
             follow_up_err
         );
     }
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync wallet state: {}", e);
     }
     log::info!(
@@ -385,27 +334,36 @@ pub async fn execute_swap_with_nip60(
 fn update_local_state_after_swap(
     mint_url: &str,
     output_proofs: &[cdk::nuts::Proof],
+    mut preserved_tokens: Vec<TokenData>,
     event_ids_to_delete: &[String],
     new_event_id: &str,
 ) -> Result<(), String> {
-    if output_proofs.is_empty() {
-        return Err("Cannot update state with empty output proofs".to_string());
+    if !output_proofs.is_empty() {
+        let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
+        preserved_tokens.push(TokenData {
+            event_id: new_event_id.to_string(),
+            mint: normalize_mint_url(mint_url),
+            unit: "sat".to_string(),
+            proofs: proof_data.clone(),
+            created_at: now_secs(),
+        });
+        let new_balance =
+            super::signals::atomic_token_replace(preserved_tokens, event_ids_to_delete)?;
+        super::proofs::rebuild_proof_event_map();
+        register_proofs_in_event_map(new_event_id, &proof_data);
+        log::info!(
+            "Local state updated after swap. Balance: {} sats",
+            new_balance
+        );
+    } else {
+        let new_balance =
+            super::signals::atomic_token_replace(preserved_tokens, event_ids_to_delete)?;
+        super::proofs::rebuild_proof_event_map();
+        log::info!(
+            "Local state updated after swap (0 unspent remaining). Balance: {} sats",
+            new_balance
+        );
     }
-    let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let new_token = TokenData {
-        event_id: new_event_id.to_string(),
-        mint: normalize_mint_url(mint_url),
-        unit: "sat".to_string(),
-        proofs: proof_data.clone(),
-        created_at: now_secs(),
-    };
-    let new_balance = super::signals::atomic_token_replace(vec![new_token], event_ids_to_delete)?;
-    super::proofs::rebuild_proof_event_map();
-    register_proofs_in_event_map(new_event_id, &proof_data);
-    log::info!(
-        "Local state updated after swap. Balance: {} sats",
-        new_balance
-    );
     Ok(())
 }
 /// Publish swap events to Nostr using nostr-sdk NIP-60 types

@@ -96,6 +96,7 @@ pub async fn fetch_history() -> Result<(), String> {
                     Ok(pairs) => {
                         let mut direction = TransactionDirection::In;
                         let mut amount: Option<u64> = None;
+                        let mut unit = "sat".to_string();
                         let mut created_tokens = Vec::new();
                         let mut destroyed_tokens = Vec::new();
                         for pair in pairs {
@@ -111,6 +112,13 @@ pub async fn fetch_history() -> Result<(), String> {
                                         } else {
                                             TransactionDirection::Out
                                         };
+                                    }
+                                }
+                                "unit" => {
+                                    if let Some(val) = pair.get(1)
+                                        && !val.trim().is_empty()
+                                    {
+                                        unit = val.trim().to_string();
                                     }
                                 }
                                 "amount" => {
@@ -161,7 +169,7 @@ pub async fn fetch_history() -> Result<(), String> {
                                 event_id: event.id.to_hex(),
                                 direction,
                                 amount: parsed_amount,
-                                unit: "sat".to_string(),
+                                unit,
                                 created_at: event.created_at.as_secs(),
                                 created_tokens,
                                 destroyed_tokens,
@@ -204,15 +212,18 @@ pub async fn fetch_history() -> Result<(), String> {
                 log::info!("Full history sync: {} items", history.len());
                 *WALLET_HISTORY.resolve().data().write() = history;
             }
-            let new_sync_ts = Timestamp::now().as_secs();
+            // Subtract a 60s clock-skew overlap window (same pattern as `fetch_tokens`)
+            // and merge into the latest `SYNC_STATE` so concurrent token syncs are not clobbered.
+            let new_sync_ts = crate::platform::timestamp::now_secs().saturating_sub(60);
+            let latest_sync = SYNC_STATE.read().clone().or(sync_state);
             let new_sync_state = SyncState {
-                last_token_sync: sync_state.as_ref().map(|s| s.last_token_sync).unwrap_or(0),
+                last_token_sync: latest_sync.as_ref().map(|s| s.last_token_sync).unwrap_or(0),
                 last_history_sync: new_sync_ts,
-                last_deletion_sync: sync_state
+                last_deletion_sync: latest_sync
                     .as_ref()
                     .map(|s| s.last_deletion_sync)
                     .unwrap_or(0),
-                known_token_event_ids: sync_state
+                known_token_event_ids: latest_sync
                     .as_ref()
                     .map(|s| s.known_token_event_ids.clone())
                     .unwrap_or_default(),

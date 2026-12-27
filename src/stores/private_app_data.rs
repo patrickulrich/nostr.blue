@@ -32,7 +32,6 @@
 #[cfg(test)]
 use base64::Engine;
 use nostr::nips::nip44::{self, Version};
-use nostr::event::{EventBuilder, Kind, Tag};
 use nostr::key::{PublicKey, SecretKey};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -149,24 +148,6 @@ pub fn looks_encrypted(content: &str) -> bool {
         return matches!(bytes.first(), Some(0x02));
     }
     false
-}
-
-/// Build a kind 30078 event with encrypted content.
-///
-/// Serializes `payload` to JSON, encrypts the JSON to self via NIP-44 using
-/// the Mostro identity key, and returns an `EventBuilder` ready for
-/// `publish_queue::signing::sign_event_builder` + `publish_queue::enqueue`.
-///
-/// Returns `Err("Mostro keys not initialized")` when keys are absent —
-/// callers should handle that case gracefully (typically: persist locally
-/// only, defer the relay publish until keys become available).
-pub fn build_encrypted_event_builder<T: Serialize>(
-    d_tag: &str,
-    payload: &T,
-) -> Result<EventBuilder, String> {
-    let json = serde_json::to_string(payload).map_err(|e| format!("serialize: {e}"))?;
-    let encrypted = encrypt_to_self(&json)?;
-    Ok(EventBuilder::new(Kind::from(30078), encrypted).tag(Tag::identifier(d_tag)))
 }
 
 #[cfg(test)]

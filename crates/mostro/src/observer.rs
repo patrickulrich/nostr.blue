@@ -74,13 +74,23 @@ pub async fn decode_observer_chat_event(
     allowed_signers: &[PublicKey],
     event: &Event,
 ) -> Result<ChatMessage, String> {
+    decode_observer_chat_event_at(shared, allowed_signers, event, Timestamp::now().as_secs()).await
+}
+
+/// Deterministic-clock variant of [`decode_observer_chat_event`].
+pub async fn decode_observer_chat_event_at(
+    shared: &SharedKey,
+    allowed_signers: &[PublicKey],
+    event: &Event,
+    now_secs: u64,
+) -> Result<ChatMessage, String> {
     let (conv, sign) = shared
         .chat_keys()
         .map_err(|e| format!("observer chat key derivation failed: {e}"))?;
     let sign_pk = sign.public_key();
 
     if !allowed_signers.is_empty() {
-        return crate::chat::decode_chat_event(shared, &sign_pk, allowed_signers, event).await;
+        return crate::chat::decode_chat_event_at(shared, &sign_pk, allowed_signers, event, now_secs).await;
     }
 
     if event.kind == Kind::PrivateDirectMessage {
@@ -92,8 +102,7 @@ pub async fn decode_observer_chat_event(
             (Some(pk), None) if pk == conv.public_key().to_hex() => {}
             _ => return Err("outer event missing exact conversation p tag".to_string()),
         }
-        let now = Timestamp::now();
-        if event.created_at.as_secs() > now.as_secs().saturating_add(CHAT_MAX_CLOCK_SKEW_SECS) {
+        if event.created_at.as_secs() > now_secs.saturating_add(CHAT_MAX_CLOCK_SKEW_SECS) {
             return Err("outer event dated too far in the future".to_string());
         }
         if event.content.len() > CHAT_MAX_CONTENT_BYTES {

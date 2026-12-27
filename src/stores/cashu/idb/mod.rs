@@ -306,7 +306,9 @@ impl IndexedDbDatabase {
             .await
             .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
         let mut results = Vec::new();
-        for js_val in js_values.flatten() {
+        for js_val_res in js_values {
+            let js_val = js_val_res
+                .map_err(|e| Self::make_error(format!("Get all item error: {:?}", e)))?;
             if !js_val.is_undefined() && !js_val.is_null()
                 && let Some(json_str) = js_val.as_string() {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {
@@ -348,8 +350,22 @@ impl IndexedDbDatabase {
         let js_values = values_req
             .await
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-        let mut results = Vec::new();
-        for (key_js, val_js) in js_keys.flatten().zip(js_values.flatten()) {
+        let keys: Vec<JsValue> = js_keys
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::make_error(format!("Key decode error in {}: {:?}", store_name, e)))?;
+        let values: Vec<JsValue> = js_values
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::make_error(format!("Value decode error in {}: {:?}", store_name, e)))?;
+        if keys.len() != values.len() {
+            return Err(Self::make_error(format!(
+                "IndexedDB key/value length mismatch in {}: {} keys vs {} values",
+                store_name,
+                keys.len(),
+                values.len()
+            )));
+        }
+        let mut results = Vec::with_capacity(keys.len());
+        for (key_js, val_js) in keys.into_iter().zip(values) {
             if !val_js.is_undefined() && !val_js.is_null()
                 && let (Some(key_str), Some(json_str)) = (key_js.as_string(), val_js.as_string()) {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {
@@ -473,5 +489,20 @@ impl IndexedDbDatabase {
         &self,
     ) -> Result<Option<Vec<crate::stores::cashu::nutzap::PendingNutzap>>, database::Error> {
         self.get_value(STORE_PENDING_NUTZAPS, "current").await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn put_corrupt_counter_for_test(
+        &self,
+        is_derivation: bool,
+        key: &str,
+    ) -> Result<(), database::Error> {
+        let store_name = if is_derivation {
+            STORE_DERIVATION_COUNTERS
+        } else {
+            STORE_KEYSET_COUNTERS
+        };
+        self.put_value(store_name, key, &"corrupt-not-a-number")
+            .await
     }
 }

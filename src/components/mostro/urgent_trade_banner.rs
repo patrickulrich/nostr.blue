@@ -9,8 +9,10 @@ use dioxus::prelude::*;
 pub(crate) fn is_urgent_for_user(trade: &Trade) -> Option<String> {
     let now = crate::platform::timestamp::now_secs() as i64;
     let requires_payer = if dioxus_core::Runtime::try_current().is_some() {
-        crate::stores::mostro::node_config::try_get()
-            .is_some_and(|c| c.payer_declaration_required.unwrap_or(false))
+        crate::stores::mostro::node_config::resolve_daemon_for_trade(trade)
+            .ok()
+            .and_then(|d| d.config.payer_declaration_required)
+            .unwrap_or(false)
     } else {
         false
     };
@@ -22,17 +24,37 @@ pub(crate) fn is_urgent_for_user(trade: &Trade) -> Option<String> {
 pub fn MostroUrgentTradeBanner() -> Element {
     let route = use_route::<Route>();
     let mut dismissed_keys = use_signal(std::collections::HashSet::<String>::new);
+    let mut tick = use_signal(|| 0u64);
+
+    // Periodic 30s tick so time-sensitive deadlines (bond claims, hold-invoice
+    // urgency) re-evaluate while the banner stays mounted.
+    use_future(move || async move {
+        loop {
+            crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
+            let next = tick.peek().wrapping_add(1);
+            tick.set(next);
+        }
+    });
+    let _ = *tick.read();
+
+    // Already on My Trades where urgent trades lead the page.
+    if matches!(route, Route::MostroMyTrades {}) {
+        return rsx! {};
+    }
 
     let current_open_order = match &route {
         Route::MostroTradeDetail { order_id } => Some(order_id.clone()),
         _ => None,
     };
 
-    let all_urgent: Vec<(Trade, String, String)> = trade_store::all_trades_for_daemon()
+    let all_urgent: Vec<(Trade, String, String)> = trade_store::all_trades()
         .into_iter()
         .filter_map(|t| {
             let prompt = is_urgent_for_user(&t)?;
-            let key = format!("{}:{:?}:{}", t.order_id, t.status, t.needs_bond_payout);
+            let key = format!(
+                "{}:{:?}:{}:{}:{:?}",
+                t.order_id, t.status, t.needs_bond_payout, t.payer_declared_by_me, t.cancel_initiator
+            );
             Some((t, prompt, key))
         })
         .filter(|(t, _, key)| {
@@ -51,43 +73,45 @@ pub fn MostroUrgentTradeBanner() -> Element {
 
     rsx! {
         div { class: "border-b border-amber-500/30 bg-background/95 shadow-sm lg:shadow-none backdrop-blur-md text-xs",
-            div { class: "bg-amber-500/10 px-4 py-2 flex items-center justify-between gap-3",
-            div { class: "flex items-center gap-2 min-w-0",
-                AlertTriangleIcon { class: "w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
-                span { class: "font-semibold text-amber-800 dark:text-amber-300 shrink-0",
-                    if extra_count > 0 {
-                        {format!("Active Mostro Trades (+{extra_count})")}
-                    } else {
-                        "Active Mostro Trade"
+            div { class: "bg-amber-500/10 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 min-w-0 flex-1",
+                    AlertTriangleIcon { class: "w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
+                    div { class: "min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5",
+                        span { class: "font-semibold text-amber-800 dark:text-amber-300 shrink-0",
+                            if extra_count > 0 {
+                                {format!("Active Trades (+{extra_count})")}
+                            } else {
+                                "Active Trade"
+                            }
+                        }
+                        span { class: "text-foreground truncate",
+                            "{prompt} · {trade.fiat_amount} {trade.fiat_code}"
+                        }
                     }
                 }
-                span { class: "text-foreground truncate",
-                    "— {prompt} ({trade.fiat_amount} {trade.fiat_code})"
+                div { class: "flex items-center gap-1.5 shrink-0",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-medium transition cursor-pointer",
+                        onclick: move |_| {
+                            let _ = nav.push(Route::MostroTradeDetail {
+                                order_id: target_order_id.clone(),
+                            });
+                        },
+                        span { "Open" }
+                        ArrowRightLineIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                        title: "Dismiss",
+                        "aria-label": "Dismiss active trade banner",
+                        onclick: move |_| {
+                            dismissed_keys.write().insert(key.clone());
+                        },
+                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
                 }
-            }
-            div { class: "flex items-center gap-2 shrink-0",
-                button {
-                    r#type: "button",
-                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-medium transition cursor-pointer",
-                    onclick: move |_| {
-                        let _ = nav.push(Route::MostroTradeDetail {
-                            order_id: target_order_id.clone(),
-                        });
-                    },
-                    span { "Jump to Trade" }
-                    ArrowRightLineIcon { class: "w-3.5 h-3.5".to_string() }
-                }
-                button {
-                    r#type: "button",
-                    class: "p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
-                    title: "Dismiss",
-                    "aria-label": "Dismiss active trade banner",
-                    onclick: move |_| {
-                        dismissed_keys.write().insert(key.clone());
-                    },
-                    XIcon { class: "w-3.5 h-3.5".to_string() }
-                }
-            }
             }
         }
     }

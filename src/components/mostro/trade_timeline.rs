@@ -133,7 +133,10 @@ fn is_truly_terminal(status: TradeStatus) -> bool {
 
 #[component]
 pub fn TradeTimeline(trade: Trade) -> Element {
-    let node_cfg = crate::stores::mostro::MOSTRO_NODE_CONFIG.read().clone();
+    let node_cfg = crate::stores::mostro::resolve_daemon_for_trade(&trade)
+        .ok()
+        .map(|r| r.config)
+        .or_else(|| crate::stores::mostro::MOSTRO_NODE_CONFIG.read().clone());
     let is_cashu = crate::stores::mostro::cashu_escrow::is_cashu_trade(&trade, node_cfg.as_ref());
     let steps = build_steps(&trade, is_cashu);
     let off_track = is_off_track(trade.status);
@@ -150,41 +153,6 @@ pub fn TradeTimeline(trade: Trade) -> Element {
                 if off_track {
                     {render_off_track_badge(&trade.status)}
                 }
-            }
-            // Dedicated high-contrast alert banner for abnormal / paused states
-            match trade.status {
-                TradeStatus::PaymentFailed => {
-                    let guidance = trade
-                        .payment_failed_reason
-                        .as_deref()
-                        .and_then(crate::stores::mostro::client::payment_failed_code_guidance)
-                        .unwrap_or("Submit a fresh invoice or wait for the daemon's automatic retry.");
-                    rsx! {
-                        div { class: "p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300",
-                            p { class: "font-semibold mb-0.5", "Payout Failed — Action Needed" }
-                            p { "{guidance}" }
-                        }
-                    }
-                }
-                TradeStatus::Dispute => rsx! {
-                    div { class: "p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-red-700 dark:text-red-300",
-                        p { class: "font-semibold mb-0.5", "Dispute Active" }
-                        p { "A Mostro solver will review evidence in Dispute Chat and resolve escrow." }
-                    }
-                },
-                TradeStatus::CancelPending => rsx! {
-                    div { class: "p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300",
-                        p { class: "font-semibold mb-0.5", "Mutual Cancel Requested" }
-                        p {
-                            if trade.fiat_was_sent {
-                                "Fiat was already marked sent — only accept cancel if funds were returned."
-                            } else {
-                                "Waiting for both sides to confirm cooperative cancellation."
-                            }
-                        }
-                    }
-                },
-                _ => rsx! {},
             }
         }
     }
@@ -226,22 +194,22 @@ fn render_off_track_badge(status: &TradeStatus) -> Element {
             TradeStatus::Canceled => (
                 "Canceled".to_string(),
                 "text-muted-foreground",
-                "w-2.5 h-2.5 rounded-full bg-red-500 shrink-0",
+                "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::CooperativelyCanceled => (
                 "Mutual Cancel".to_string(),
                 "text-muted-foreground",
-                "w-2.5 h-2.5 rounded-full bg-red-500 shrink-0",
+                "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::CanceledByAdmin => (
                 "Admin Canceled".to_string(),
-                "text-red-500",
-                "w-2.5 h-2.5 rounded-full bg-red-500 shrink-0",
+                "text-destructive",
+                "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             TradeStatus::Expired => (
                 "Expired".to_string(),
-                "text-red-500",
-                "w-2.5 h-2.5 rounded-full bg-red-500 shrink-0",
+                "text-destructive",
+                "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             _ => (String::new(), "", ""),
         }
@@ -254,8 +222,8 @@ fn render_off_track_badge(status: &TradeStatus) -> Element {
             ),
             TradeStatus::Dispute => (
                 "In Dispute".to_string(),
-                "text-red-600 dark:text-red-400",
-                "w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0",
+                "text-destructive",
+                "w-2.5 h-2.5 rounded-full bg-destructive shrink-0",
             ),
             _ => (String::new(), "", ""),
         }

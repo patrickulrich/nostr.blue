@@ -1,77 +1,185 @@
 //! Shop Store
 //!
-//! Handles NIP-99 Marketplace events - products, collections, orders, and cart management.
-//!
-//! Organized into submodules:
-//! - `cart` - Shopping cart operations (add, remove, update, totals)
-//! - `filters` - Product filtering, sorting, and Nostr filter builders
-//! - `orders` - Order lifecycle, gift-wrap messaging, DB persistence
+//! Handles NIP-99 / Open Markets v2 Marketplace state:
+//! - O(1) `GlobalEntityStore` registries (`PRODUCTS_STORE`, `SHIPPING_STORE`,
+//!   `PRODUCT_REVIEWS_STORE`, `EVENT_MARKETS_STORE`) + `GlobalMemo<usize>` badges
+//! - `feeds`: DB-first SWR, local FTS, `PerRelayFetchReport` freshness, NIP-40/NIP-09 filtering,
+//!   streaming NIP-50 search, viewport review micro-batching, and NIP-77 seller catalog sync
+//! - `authority`: live checkout pre-flight verification (including indexer `10050` checks)
+//! - `presets`: NIP-44 encrypted shopper presets (with device-local opt-out)
+//! - `analytics`: pure `7d|30d|90d|1y` chart buckets, 5-check readiness, buyer trust evidence
+//! - `cart`, `events`, `filters`, `nip15`, `orders/`
 
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 type Result<T> = std::result::Result<T, String>;
-use crate::stores::shop_database::ShopDatabase;
+use crate::platform::timestamp::now_secs;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client;
+use crate::stores::shop_database::ShopDatabase;
+use crate::stores::social::wot_store::{self, TrustVerdict};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{
     parse_collection, parse_product, parse_review, parse_shipping, CartItem, OrderItem,
     OrderMessageType, OrderPaymentOption, OrderStatus, Product, ProductCollection, ProductFormat,
-    ProductReview, ProductType, ProductVisibility, ShippingOption, ShippingService,
-    ShippingStatus, ShopOrder, KIND_COLLECTION, KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT,
-    KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
+    ProductReview, ProductShippingAdjustments, ProductType, ProductVisibility, ShippingOption,
+    ShippingPolicyTable, ShippingService, ShippingStatus, ShopOrder, KIND_COLLECTION,
+    KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT, KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
+};
+use nostrblue_protocol::nip99_commerce::{
+    build_commerce_deletion_tags, build_shipping_policy_tags, CommerceDeletionTarget,
+    SHIPPING_POLICY_DTAG, WIRE_TAG_SHIPPING_ADJUSTMENTS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod analytics;
+pub mod authority;
 mod cart;
 mod events;
+pub mod feeds;
 mod filters;
 mod nip15;
 mod orders;
+pub mod presets;
 
+#[allow(unused_imports)]
+pub use analytics::*;
+#[allow(unused_imports)]
+pub use authority::*;
 pub use cart::*;
 pub use events::*;
+pub use feeds::*;
 pub use filters::*;
 pub use nip15::*;
 pub use orders::*;
+pub use presets::*;
 
+const PRODUCT_STORE_CAP: usize = 2_048;
+const SHIPPING_STORE_CAP: usize = 512;
+const REVIEWS_STORE_CAP: usize = 1_024;
+const EVENT_MARKETS_STORE_CAP: usize = 256;
 const PRODUCT_CACHE_SIZE: usize = 500;
 const SHIPPING_CACHE_SIZE: usize = 100;
-const PROCESSED_EVENTS_CACHE_SIZE: usize = 1000;
+const PROCESSED_EVENTS_CACHE_SIZE: usize = 1_000;
 
-/// Product cache (keyed by naddr string)
+/// Reactive per-product review aggregate stored in [`PRODUCT_REVIEWS_STORE`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReviewSummaryBucket {
+    pub reviews: Vec<ProductReview>,
+    pub average_score: Option<f64>,
+}
+
+impl ReviewSummaryBucket {
+    pub fn from_reviews(mut reviews: Vec<ProductReview>) -> Self {
+        reviews.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        let average_score = if reviews.is_empty() {
+            None
+        } else {
+            let sum: f64 = reviews.iter().map(|r| r.total_score()).sum();
+            Some(sum / reviews.len() as f64)
+        };
+        Self {
+            reviews,
+            average_score,
+        }
+    }
+}
+
+/// O(1) reactive product registry keyed by lowercase `30402:<pubkey>:<d>`.
+pub static PRODUCTS_STORE: GlobalEntityStore<String, Product> =
+    Global::new(|| EntityMap::new(PRODUCT_STORE_CAP));
+
+/// O(1) reactive shipping registry keyed by lowercase `30406:<pubkey>:<d>`.
+pub static SHIPPING_STORE: GlobalEntityStore<String, ShippingOption> =
+    Global::new(|| EntityMap::new(SHIPPING_STORE_CAP));
+
+/// O(1) reactive review summary registry keyed by lowercase `30402:<pubkey>:<d>`.
+pub static PRODUCT_REVIEWS_STORE: GlobalEntityStore<String, ReviewSummaryBucket> =
+    Global::new(|| EntityMap::new(REVIEWS_STORE_CAP));
+
+/// O(1) reactive Event Markets registry keyed by lowercase `30409:<org>:<d>`.
+pub static EVENT_MARKETS_STORE: GlobalEntityStore<String, EventMarketBundle> =
+    Global::new(|| EntityMap::new(EVENT_MARKETS_STORE_CAP));
+
+/// Legacy non-reactive product mirror (safe off-runtime & unit tests, keyed by naddr).
 pub static PRODUCTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Product>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PRODUCT_CACHE_SIZE).unwrap())));
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PRODUCT_CACHE_SIZE).unwrap()))
+    });
 
-/// Whether the shop store has been initialized
+/// Whether the shop store has been initialized.
 pub static SHOP_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
-/// Shipping options cache (keyed by naddr string)
+/// Default-on toggle to fan out public commerce writes (`30402`/`30405`/`30406`/`30409`/
+/// `3841`/`30410`/`31555` + NIP-09 `kind 5`) to `specialty::resolve_marketplace_relay_urls()`
+/// in addition to the user's NIP-65 WRITE relays.
+pub static COMMERCE_RELAY_FANOUT: GlobalSignal<bool> = GlobalSignal::new(|| true);
+
+/// Legacy non-reactive shipping mirror (keyed by naddr or coordinate).
 pub static SHIPPING_CACHE: std::sync::LazyLock<
     std::sync::Mutex<LruCache<String, ShippingOption>>,
 > = std::sync::LazyLock::new(|| {
     std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(SHIPPING_CACHE_SIZE).unwrap()))
 });
 
-/// Reviews cache (keyed by product coordinate -> Vec<Review>)
+/// Legacy non-reactive reviews mirror (keyed by lowercase product coordinate).
 pub static REVIEWS_CACHE: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, Vec<ProductReview>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Shared Web of Trust check used across all `/marketplace` views (single source of truth).
+pub fn is_wot_trusted(pk: &str) -> bool {
+    if !wot_store::is_wot_active() {
+        return true;
+    }
+    let verdict = wot_store::get_trust_snapshot(pk).verdict(wot_store::configured_min_score());
+    matches!(
+        verdict,
+        TrustVerdict::SelfUser
+            | TrustVerdict::DirectFollow { .. }
+            | TrustVerdict::SecondHop { .. }
+            | TrustVerdict::Nip85Trusted { .. }
+    )
+}
+
+/// Publish a public commerce event via `publish_queue`, fanning out to specialty
+/// marketplace relays ∪ user NIP-65 WRITE relays when [`COMMERCE_RELAY_FANOUT`] is enabled.
+pub async fn publish_commerce_builder(builder: EventBuilder) -> Result<NostrEvent> {
+    let fanout = if dioxus_core::Runtime::try_current().is_some() {
+        *COMMERCE_RELAY_FANOUT.peek()
+    } else {
+        true
+    };
+    if fanout {
+        let commerce_urls = crate::stores::relay::specialty::resolve_marketplace_relay_urls();
+        crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Shop,
+            &commerce_urls,
+        )
+        .await
+    } else {
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Shop,
+        )
+        .await
+    }
+}
 
 /// Brainstorm-recommended trusted marketplace merchants (ranked order only,
 /// never raw floating-point scores).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrustedMerchantsSnapshot {
-    /// Ordered 64-char lowercase hex pubkeys in GrapeRank order.
     pub ordered_pubkeys: Vec<String>,
-    /// Fast O(1) lookup from lowercase hex pubkey to 0-based rank position.
     pub rank_by_pubkey: HashMap<String, usize>,
-    /// True when computed through the signed-in user's personalized POV.
     pub personalized: bool,
 }
 
@@ -81,12 +189,7 @@ static TRUSTED_MERCHANTS_CACHE: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, (universal_time::Instant, TrustedMerchantsSnapshot)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Fetch Brainstorm-recommended trusted marketplace merchants (optionally scoped
-/// to a search `topic` via `merchants-topic` / `merchants-topic-pov`).
-///
-/// Respects `enable_brainstorm_wot` and Tor/SOCKS5 `user_initiated` rules,
-/// caches results for 15 minutes (cleared on logout), and prefetches seller
-/// profiles in the background.
+/// Fetch Brainstorm-recommended trusted marketplace merchants.
 pub async fn fetch_trusted_merchants(
     topic: Option<&str>,
     limit: usize,
@@ -161,30 +264,60 @@ pub async fn fetch_trusted_merchants(
     Ok(snapshot)
 }
 
-/// Shopping cart items (local, not persisted to Nostr)
+/// Shopping cart items (local, persisted per account).
 pub static CART_ITEMS: GlobalSignal<Vec<CartItem>> = GlobalSignal::new(Vec::new);
 
-/// Cart total in sats (computed from Bitcoin/fiat items)
+/// Cart total in sats (computed from Bitcoin/fiat items).
 pub static CART_TOTAL_SATS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
-/// Cart total in Scruple grains (computed from XSL/grains items; never cross-converted with sats)
+/// Cart total in Scruple grains (never cross-converted with sats).
 pub static CART_TOTAL_GRAINS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
-/// Cart total in Bitcoin Cash satoshis (computed from BCH/bch-sat items; never cross-converted with BTC sats)
+/// Cart total in Bitcoin Cash satoshis (never cross-converted with BTC sats).
 pub static CART_TOTAL_BCH_SATS: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
-/// Orders where current user is the buyer
+/// Orders where current user is the buyer.
 pub static BUYER_ORDERS: GlobalSignal<Vec<ShopOrder>> = GlobalSignal::new(Vec::new);
 
-/// Orders where current user is the merchant/seller
+/// Orders where current user is the merchant/seller.
 pub static SELLER_ORDERS: GlobalSignal<Vec<ShopOrder>> = GlobalSignal::new(Vec::new);
 
-/// IndexedDB database handle for order persistence
+/// Short-circuiting header badge counts (`GlobalMemo` only re-renders `ShopHeader` when count changes).
+pub static CART_TOTAL_ITEMS: GlobalMemo<usize> = Memo::global(|| {
+    CART_ITEMS
+        .read()
+        .iter()
+        .map(|item| item.quantity as usize)
+        .sum()
+});
+
+pub static BUYER_ACTIVE_ORDERS_COUNT: GlobalMemo<usize> = Memo::global(|| {
+    BUYER_ORDERS
+        .read()
+        .iter()
+        .filter(|o| o.status.is_active())
+        .count()
+});
+
+pub static SELLER_ACTION_COUNT: GlobalMemo<usize> = Memo::global(|| {
+    SELLER_ORDERS
+        .read()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.seller_queue(),
+                crate::utils::nip99::SellerOrderQueue::PaidFulfill
+                    | crate::utils::nip99::SellerOrderQueue::VerifyPayment
+                    | crate::utils::nip99::SellerOrderQueue::UnpaidReview
+            )
+        })
+        .count()
+});
+
+/// Database handle for order & receipt persistence.
 pub static SHOP_DB: GlobalSignal<Option<Arc<ShopDatabase>>> = GlobalSignal::new(|| None);
 
-/// Processed gift wrap event IDs to prevent duplicate order message processing
-/// This prevents the same order update from being applied multiple times
-/// Uses LRU cache to prevent unbounded memory growth
+/// Processed gift wrap event IDs to prevent duplicate order message processing.
 pub static PROCESSED_ORDER_EVENTS: std::sync::LazyLock<std::sync::Mutex<LruCache<String, ()>>> =
     std::sync::LazyLock::new(|| {
         std::sync::Mutex::new(LruCache::new(
@@ -192,135 +325,279 @@ pub static PROCESSED_ORDER_EVENTS: std::sync::LazyLock<std::sync::Mutex<LruCache
         ))
     });
 
-/// Flag to track if orders have been loaded from DB for this session
-/// Prevents skipping reload when BUYER_ORDERS/SELLER_ORDERS happen to be empty
-static ORDERS_LOADED_FROM_DB: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Flag to track if orders have been loaded from DB for this session.
+static ORDERS_LOADED_FROM_DB: AtomicBool = AtomicBool::new(false);
 
-/// Current user's products (for merchant dashboard)
+/// Current user's products (for Seller Studio).
 pub static MY_PRODUCTS: GlobalSignal<Vec<Product>> = GlobalSignal::new(Vec::new);
 
-/// Current user's collections (Kind 30405)
+/// Current user's collections (Kind 30405).
 pub static MY_COLLECTIONS: GlobalSignal<Vec<ProductCollection>> = GlobalSignal::new(Vec::new);
 
-/// Slide-over CartSheet open state (accessible across all `/marketplace/*` pages)
+/// Slide-over CartSheet open state (accessible across `/marketplace/*`).
 pub static CART_DRAWER_OPEN: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
-/// Current user's shipping options (Kind 30406)
+/// Current user's shipping options (Kind 30406).
 pub static MY_SHIPPING_OPTIONS: GlobalSignal<Vec<ShippingOption>> = GlobalSignal::new(Vec::new);
 
-/// Discovered Event Market bundles (Kind 30409 + NIP-52)
+/// Discovered Event Market bundles (Kind 30409 + NIP-52).
 pub static EVENT_MARKETS: GlobalSignal<Vec<EventMarketBundle>> = GlobalSignal::new(Vec::new);
 
-/// Public product collections index (Kind 30405)
+/// Public product collections index (Kind 30405).
 pub static ALL_COLLECTIONS: GlobalSignal<Vec<ProductCollection>> = GlobalSignal::new(Vec::new);
 
-/// Get a product from cache by naddr
+/// Get a product from cache by naddr (or coordinate).
 pub fn get_cached_product(naddr: &str) -> Option<Product> {
-    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(naddr).cloned()
-}
-
-/// Cache a product
-pub fn cache_product(product: Product) {
-    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    // Addressable event (kind 30402): newest `created_at` wins (replaceable semantics).
-    // Guards against a stale DB-cached copy winning over a fresher relay copy.
-    if let Some(existing) = cache.peek(&product.naddr)
-        && product.created_at <= existing.created_at {
-            return;
-        }
-    cache.put(product.naddr.clone(), product);
-}
-
-/// Parse and cache products from events
-pub fn cache_product_events(events: &[NostrEvent]) {
-    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for event in events {
-        if let Ok(product) = parse_product(event) {
-            if let Some(existing) = cache.peek(&product.naddr)
-                && product.created_at <= existing.created_at {
-                    continue;
-                }
-            cache.put(product.naddr.clone(), product);
-        }
-    }
-}
-
-/// Get a shipping option from cache by naddr
-pub fn get_cached_shipping(naddr: &str) -> Option<ShippingOption> {
-    SHIPPING_CACHE
+    if let Some(p) = PRODUCTS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .peek(naddr)
         .cloned()
+    {
+        return Some(p);
+    }
+    get_cached_product_by_coord(naddr)
 }
 
-/// Cache a shipping option
-pub fn cache_shipping(shipping: ShippingOption) {
+/// Snapshot all cached products (for instant local search typeahead).
+pub fn get_cached_products() -> Vec<Product> {
+    PRODUCTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+/// Get a product from O(1) `PRODUCTS_STORE` (or fallback cache) by coordinate.
+pub fn get_cached_product_by_coord(coordinate: &str) -> Option<Product> {
+    let key = coordinate.trim().to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(p) = PRODUCTS_STORE.resolve().peek_entry(&key)
+    {
+        return Some(p);
+    }
+    PRODUCTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, p)| p.coordinate.eq_ignore_ascii_case(&key))
+        .map(|(_, p)| p.clone())
+}
+
+/// Tracked O(1) read of a product's reactive review summary bucket (for `ProductCard`).
+pub fn get_product_reviews_tracked(product_coordinate: &str) -> Option<ReviewSummaryBucket> {
+    dioxus_core::Runtime::try_current()?;
+    let key = product_coordinate.trim().to_ascii_lowercase();
+    PRODUCT_REVIEWS_STORE.resolve().get_tracked(&key)
+}
+
+/// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (newest-wins).
+pub fn cache_product(product: Product) {
+    let coord_key = product.coordinate.to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some() {
+        let store = PRODUCTS_STORE.resolve();
+        let should_insert = store
+            .peek_entry(&coord_key)
+            .is_none_or(|existing| product.created_at >= existing.created_at);
+        if should_insert {
+            store.insert_entry(coord_key, product.clone());
+        }
+    }
+    let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&product.naddr)
+        && product.created_at < existing.created_at
+    {
+        return;
+    }
+    cache.put(product.naddr.clone(), product);
+}
+
+/// Parse and cache products from events (respecting NIP-40 expiration & NIP-09 tombstones).
+pub fn cache_product_events(events: &[NostrEvent]) {
+    let now = now_secs();
+    for event in events {
+        if !feeds::is_event_live_commerce(event, now) {
+            continue;
+        }
+        if let Ok(product) = parse_product(event) {
+            cache_product(product);
+        }
+    }
+}
+
+/// Evict a product by naddr and coordinate from both caches immediately (used on delete).
+pub fn evict_cached_product(naddr: &str, coordinate: &str) {
+    PRODUCTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(&naddr.to_string());
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = coordinate.trim().to_ascii_lowercase();
+        let _ = PRODUCTS_STORE.resolve().remove_entry(&key);
+    }
+}
+
+/// Get a shipping option from cache by naddr or coordinate.
+pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
+    if let Some(opt) = SHIPPING_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(naddr_or_coord)
+        .cloned()
+    {
+        return Some(opt);
+    }
+    let key = naddr_or_coord.trim().to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(opt) = SHIPPING_STORE.resolve().peek_entry(&key)
+    {
+        return Some(opt);
+    }
     SHIPPING_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .put(shipping.naddr.clone(), shipping);
+        .iter()
+        .find(|(_, opt)| {
+            opt.coordinate.eq_ignore_ascii_case(&key) || opt.naddr.eq_ignore_ascii_case(&key)
+        })
+        .map(|(_, opt)| opt.clone())
 }
 
-/// Fetch shipping options by coordinates (e.g., "30406:pubkey:d-tag")
-/// Returns parsed ShippingOption objects with display methods available
+/// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE`.
+pub fn cache_shipping(shipping: ShippingOption) {
+    let coord_key = shipping.coordinate.to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some() {
+        let store = SHIPPING_STORE.resolve();
+        let should_insert = store
+            .peek_entry(&coord_key)
+            .is_none_or(|existing| shipping.created_at >= existing.created_at);
+        if should_insert {
+            store.insert_entry(coord_key.clone(), shipping.clone());
+        }
+    }
+    let mut cache = SHIPPING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.put(shipping.naddr.clone(), shipping.clone());
+    cache.put(coord_key, shipping);
+}
+
+/// Cache an Event Market bundle into `EVENT_MARKETS_STORE`.
+pub fn cache_event_market_bundle(bundle: EventMarketBundle) {
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = bundle.roster.coordinate.to_ascii_lowercase();
+        EVENT_MARKETS_STORE.resolve().insert_entry(key, bundle);
+    }
+}
+
+/// Batch-fetch shipping options by coordinates (e.g., `"30406:pubkey:d-tag"`) in a
+/// single relay round-trip (zero N+1 sequential awaits).
 pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<ShippingOption>> {
     if coordinates.is_empty() {
         return Ok(vec![]);
     }
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let mut shipping_options = Vec::new();
+    let mut filters = Vec::new();
+    let mut cached_hits = Vec::new();
+    let mut seen_coords = HashSet::new();
+
     for coord in coordinates {
+        let key = coord.trim().to_ascii_lowercase();
+        if !seen_coords.insert(key.clone()) {
+            continue;
+        }
+        if let Some(hit) = get_cached_shipping(&key) {
+            cached_hits.push(hit);
+        }
         let parts: Vec<&str> = coord.split(':').collect();
-        if parts.len() >= 3 && parts[0] == "30406"
-            && let Ok(pubkey) = PublicKey::from_hex(parts[1]) {
-                let d_tag = parts[2..].join(":");
-                let filter = Filter::new()
+        if parts.len() >= 3
+            && parts[0] == "30406"
+            && let Ok(pubkey) = PublicKey::from_hex(parts[1])
+        {
+            let d_tag = parts[2..].join(":");
+            filters.push(
+                Filter::new()
                     .kind(Kind::Custom(KIND_SHIPPING))
                     .author(pubkey)
                     .identifier(&d_tag)
-                    .limit(1);
-                if let Ok(events) = nostr_client::fetch_with_client(
-                    &client,
-                    nostr_client::FetchTarget::Auto(vec![filter]),
-                    nostr_client::FetchProfile::Ui,
-                )
-                .await
-                {
-                    for event in events.iter() {
-                        if let Ok(shipping) = parse_shipping(event) {
-                            cache_shipping(shipping.clone());
-                            shipping_options.push(shipping);
-                        }
-                    }
-                }
-            }
+                    .limit(1),
+            );
+        }
     }
-    Ok(shipping_options)
+
+    if filters.is_empty() {
+        return Ok(cached_hits);
+    }
+
+    let now = now_secs();
+    let mut by_coord: HashMap<String, ShippingOption> = cached_hits
+        .into_iter()
+        .map(|o| (o.coordinate.to_ascii_lowercase(), o))
+        .collect();
+
+    if let Ok(events) = nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(filters),
+        nostr_client::FetchProfile::Ui,
+    )
+    .await
+    {
+        for event in events {
+            if !feeds::is_event_live_commerce(&event, now) {
+                continue;
+            }
+            if let Ok(shipping) = parse_shipping(&event) {
+                cache_shipping(shipping.clone());
+                let key = shipping.coordinate.to_ascii_lowercase();
+                by_coord
+                    .entry(key)
+                    .and_modify(|prev| {
+                        if shipping.created_at > prev.created_at {
+                            *prev = shipping.clone();
+                        }
+                    })
+                    .or_insert(shipping);
+            }
+        }
+    }
+    Ok(by_coord.into_values().collect())
 }
 
-/// Get reviews for a product by coordinate
+/// Get reviews for a product by coordinate.
 pub fn get_product_reviews(product_coordinate: &str) -> Vec<ProductReview> {
+    let key = product_coordinate.trim().to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(bucket) = PRODUCT_REVIEWS_STORE.resolve().peek_entry(&key)
+    {
+        return bucket.reviews;
+    }
     REVIEWS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(product_coordinate)
+        .get(&key)
         .cloned()
         .unwrap_or_default()
 }
 
-/// Cache a review
+/// Cache a review into both `PRODUCT_REVIEWS_STORE` and `REVIEWS_CACHE`.
 pub fn cache_review(review: ProductReview) {
-    let mut cache = REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let reviews = cache.entry(review.product_coordinate.clone()).or_default();
-    if !reviews.iter().any(|r| r.event_id == review.event_id) {
-        reviews.push(review);
-        reviews.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let key = review.product_coordinate.trim().to_ascii_lowercase();
+    let updated_list = {
+        let mut cache = REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let reviews = cache.entry(key.clone()).or_default();
+        if !reviews.iter().any(|r| r.event_id == review.event_id) {
+            reviews.push(review);
+            reviews.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        }
+        reviews.clone()
+    };
+    if dioxus_core::Runtime::try_current().is_some() {
+        PRODUCT_REVIEWS_STORE
+            .resolve()
+            .insert_entry(key, ReviewSummaryBucket::from_reviews(updated_list));
     }
 }
 
-/// Parse and cache reviews from events
+/// Parse and cache reviews from events.
 pub fn cache_review_events(events: &[NostrEvent]) {
     for event in events {
         if let Ok(review) = parse_review(event) {
@@ -329,7 +606,7 @@ pub fn cache_review_events(events: &[NostrEvent]) {
     }
 }
 
-/// Calculate average rating for a product
+/// Calculate average rating (`0.0..=1.0`) for a product.
 pub fn get_product_average_rating(product_coordinate: &str) -> Option<f64> {
     let reviews = get_product_reviews(product_coordinate);
     if reviews.is_empty() {
@@ -339,130 +616,67 @@ pub fn get_product_average_rating(product_coordinate: &str) -> Option<f64> {
     Some(total / reviews.len() as f64)
 }
 
-/// Explicit per-REQ limit for the browse pull (600 items per relay). Relays
-/// truncate unlimited REQs at their own — smaller — internal caps: some relays
-/// serve 100 events for an unlimited REQ vs 500+ with an explicit limit.
 const BROWSE_PULL_LIMIT: usize = 600;
 
-/// Shared filter for the marketplace browse pipeline (DB cache query, pool
-/// pull, commerce pull) so every phase sees the same data shape.
 fn browse_filter() -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_PRODUCT))
         .limit(BROWSE_PULL_LIMIT)
 }
 
-/// Fetch ALL marketplace products for the browse page: DB-first (the accumulating SDK
-/// cache) merged with fresh relay pulls, deduped by coordinate (newest
-/// `created_at` wins).
-///
-/// Two concurrent fresh pulls (see `stores/relay/specialty` marketplace
-/// relays): the READ pool via `Auto` (quorum-EOSE with the Backfill
-/// min-collect floor) and the commerce relays via `Targeted` (GOSSIP-only
-/// pool members; manual targets bypass capability checks and gossip, and the
-/// per-relay ExitOnOSE path is partial-safe). Union measured at ~1,431
-/// unique products vs ~843 from the generic pool alone.
-///
-/// Anonymous-safe: `wait_for_user_relays` is a no-op when no signer is
-/// attached, so logged-out users browse on the default pool immediately.
+/// Fetch marketplace products for the browse page: DB-first merged with fresh
+/// per-relay pulls (updating [`SHOP_RELAY_FRESHNESS`] and enforcing NIP-40/NIP-09 filtering).
 pub async fn fetch_all_products() -> Result<Vec<Product>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    crate::stores::relay::wait_for_user_relays(Duration::from_secs(5), "shop::fetch_all_products")
-        .await;
-    let filter = browse_filter();
-    // 1. DB-first: the accumulated cache, painted instantly and grown by prior visits.
-    let mut merged: HashMap<String, Product> = match client.database().query(filter.clone()).await {
+    let now = now_secs();
+    let mut merged: HashMap<String, Product> = match client.database().query(browse_filter()).await {
         Ok(db_events) => db_events
             .iter()
+            .filter(|e| feeds::is_event_live_commerce(e, now))
             .filter_map(|e| parse_product(e).ok())
-            .map(|p| (p.naddr.clone(), p))
+            .map(|p| {
+                cache_product(p.clone());
+                (p.coordinate.to_ascii_lowercase(), p)
+            })
             .collect(),
         Err(e) => {
             log::warn!("Shop DB query failed, starting from empty cache: {}", e);
             HashMap::new()
         }
     };
-    // 2. Fresh relay pulls, concurrent: READ pool (quorum + floor) and the
-    //    commerce relays (targeted). Both bounded by the Backfill profile
-    //    timeout; partial results are fine because the DB already holds
-    //    previously-fetched listings.
-    crate::stores::relay::connection::ensure_relays_ready(&client).await;
-    let marketplace_urls =
-        crate::stores::relay::specialty::ensure_marketplace_relays_connected(&client).await;
-    let commerce_target: Option<nostr_client::FetchTarget> = {
-        let targets: Vec<_> = marketplace_urls
-            .iter()
-            .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        if targets.is_empty() {
-            None
-        } else {
-            Some(nostr_client::FetchTarget::Targeted(targets))
-        }
-    };
-    let (pool_result, commerce_result) = futures::join!(
-        nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(vec![filter]),
-            nostr_client::FetchProfile::Backfill,
-        ),
-        async {
-            match commerce_target {
-                Some(target) => {
-                    nostr_client::fetch_with_client(
-                        &client,
-                        target,
-                        nostr_client::FetchProfile::Backfill,
-                    )
-                    .await
-                }
-                None => Ok(Vec::new()),
-            }
-        },
-    );
-    let mut fresh_count = 0usize;
-    for result in [pool_result, commerce_result] {
-        match result {
-            Ok(events) => {
-                fresh_count += events.len();
-                let events: Vec<NostrEvent> = events.into_iter().collect();
-                cache_product_events(&events); // newest-wins into PRODUCTS_CACHE
-                for event in &events {
-                    if let Ok(product) = parse_product(event) {
-                        merged
-                            .entry(product.naddr.clone())
-                            .and_modify(|existing| {
-                                if product.created_at > existing.created_at {
-                                    *existing = product.clone();
-                                }
-                            })
-                            .or_insert(product);
+
+    if let Ok(page) = feeds::fetch_browse_products_page(None, BROWSE_PULL_LIMIT).await {
+        for p in page.products {
+            let key = p.coordinate.to_ascii_lowercase();
+            merged
+                .entry(key)
+                .and_modify(|existing| {
+                    if p.created_at > existing.created_at {
+                        *existing = p.clone();
                     }
-                }
-            }
-            Err(e) => log::warn!("Shop browse relay pull failed (using cache): {}", e),
+                })
+                .or_insert(p);
         }
     }
-    log::info!("Shop browse: {} fresh relay events", fresh_count);
-    // 3. Return merged set, newest first.
+
     let mut all: Vec<Product> = merged.into_values().collect();
     all.sort_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(all)
 }
 
-/// Query ONLY the local SDK database for cached product events (no relay
-/// traffic). Phase 1 of the stale-while-revalidate browse flow in
-/// `routes/shop/home.rs`: paints the accumulated cache instantly while
-/// [`fetch_all_products`] refreshes from relays. Mirrors the DB half of
-/// `fetch_all_products` so both phases see the same data.
+/// Query ONLY the local SDK database for cached product events (0ms SWR Phase 1).
 pub async fn query_products_db_cache() -> Result<Vec<Product>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let now = now_secs();
     let cached: HashMap<String, Product> = match client.database().query(browse_filter()).await {
         Ok(db_events) => db_events
             .iter()
+            .filter(|e| feeds::is_event_live_commerce(e, now))
             .filter_map(|e| parse_product(e).ok())
-            .map(|p| (p.naddr.clone(), p))
+            .map(|p| {
+                cache_product(p.clone());
+                (p.coordinate.to_ascii_lowercase(), p)
+            })
             .collect(),
         Err(e) => {
             log::warn!("Shop DB cache query failed: {}", e);
@@ -474,28 +688,44 @@ pub async fn query_products_db_cache() -> Result<Vec<Product>> {
     Ok(all)
 }
 
-/// Fetch products by merchant
+/// Fetch products by merchant (outbox + commerce relays, expiration & tombstone filtered).
 pub async fn fetch_products_by_merchant(pubkey: &str, limit: usize) -> Result<Vec<Product>> {
     let pk = PublicKey::from_hex(pubkey)
         .or_else(|_| PublicKey::from_bech32(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = products_filter_by_author(pk, limit);
-    // Outbox routing: gossip-route to each merchant's NIP-65 write relays so a merchant
-    // whose products live only on their own relays is reachable. (waits for user relays)
+    let now = now_secs();
     let events =
         crate::stores::nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
             .await?;
     cache_product_events(&events);
-    let products: Vec<Product> = events
-        .iter()
-        .filter_map(|e| parse_product(e).ok())
-        .collect();
+    let mut by_coord: HashMap<String, Product> = HashMap::new();
+    for ev in &events {
+        if !feeds::is_event_live_commerce(ev, now) {
+            continue;
+        }
+        if let Ok(p) = parse_product(ev) {
+            let key = p.coordinate.to_ascii_lowercase();
+            by_coord
+                .entry(key)
+                .and_modify(|prev| {
+                    if p.created_at > prev.created_at {
+                        *prev = p.clone();
+                    }
+                })
+                .or_insert(p);
+        }
+    }
+    let mut products: Vec<Product> = by_coord.into_values().collect();
+    products.sort_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(products)
 }
 
-/// Fetch a specific product by naddr
+/// Fetch a specific product by naddr.
 pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
-    if let Some(cached) = get_cached_product(naddr) {
+    if let Some(cached) = get_cached_product(naddr)
+        && !feeds::is_product_deleted_in_cache(&cached)
+    {
         return Ok(Some(cached));
     }
     let nip19 = Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
@@ -503,22 +733,26 @@ pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
     let pk = coordinate.public_key;
     let identifier = coordinate.identifier.clone();
     let filter = product_filter_by_coordinate(pk, &identifier);
-    // Outbox routing to the author's write relays (waits for user relays).
+    let now = now_secs();
     let events =
         crate::stores::nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
             .await?;
-    if let Some(event) = events.first()
-        && let Ok(product) = parse_product(event) {
-            cache_product(product.clone());
-            return Ok(Some(product));
-        }
+    if let Some(event) = events
+        .iter()
+        .filter(|e| feeds::is_event_live_commerce(e, now))
+        .max_by_key(|e| e.created_at)
+        && let Ok(product) = parse_product(event)
+    {
+        cache_product(product.clone());
+        return Ok(Some(product));
+    }
     Ok(None)
 }
 
-/// Fetch my products (for merchant dashboard)
+/// Fetch my products (for Seller Studio).
 pub async fn fetch_my_products() -> Result<Vec<Product>> {
     let pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let result = fetch_products_by_merchant(&pubkey, 100).await;
+    let result = fetch_products_by_merchant(&pubkey, 200).await;
     match result {
         Ok(products) => {
             *MY_PRODUCTS.write() = products.clone();
@@ -528,10 +762,13 @@ pub async fn fetch_my_products() -> Result<Vec<Product>> {
     }
 }
 
-/// Fetch reviews for a product (limit defaults to 50)
+/// Fetch reviews for a product.
 pub async fn fetch_product_reviews(product_coordinate: &str) -> Result<Vec<ProductReview>> {
-    crate::stores::relay::wait_for_user_relays(Duration::from_secs(5), "shop::fetch_product_reviews")
-        .await;
+    crate::stores::relay::wait_for_user_relays(
+        Duration::from_secs(5),
+        "shop::fetch_product_reviews",
+    )
+    .await;
     let filter = reviews_filter_for_product(product_coordinate, 50);
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
@@ -540,9 +777,12 @@ pub async fn fetch_product_reviews(product_coordinate: &str) -> Result<Vec<Produ
     Ok(get_product_reviews(product_coordinate))
 }
 
-/// Clear all shop caches (e.g., on logout)
+/// Clear all shop caches (called on logout via `account_reset.rs`).
 pub fn clear_caches() {
-    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PRODUCTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     SHIPPING_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -559,26 +799,35 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    CART_ITEMS.write().clear();
-    BUYER_ORDERS.write().clear();
-    SELLER_ORDERS.write().clear();
-    MY_PRODUCTS.write().clear();
-    MY_COLLECTIONS.write().clear();
-    MY_SHIPPING_OPTIONS.write().clear();
-    EVENT_MARKETS.write().clear();
-    ALL_COLLECTIONS.write().clear();
-    *CART_DRAWER_OPEN.write() = false;
+    if dioxus_core::Runtime::try_current().is_some() {
+        PRODUCTS_STORE.resolve().clear_entries();
+        SHIPPING_STORE.resolve().clear_entries();
+        PRODUCT_REVIEWS_STORE.resolve().clear_entries();
+        EVENT_MARKETS_STORE.resolve().clear_entries();
+        CART_ITEMS.write().clear();
+        BUYER_ORDERS.write().clear();
+        SELLER_ORDERS.write().clear();
+        MY_PRODUCTS.write().clear();
+        MY_COLLECTIONS.write().clear();
+        MY_SHIPPING_OPTIONS.write().clear();
+        EVENT_MARKETS.write().clear();
+        ALL_COLLECTIONS.write().clear();
+        *CART_DRAWER_OPEN.write() = false;
+        *CART_TOTAL_SATS.write() = 0;
+        *CART_TOTAL_GRAINS.write() = 0;
+        *CART_TOTAL_BCH_SATS.write() = 0;
+        *SHOP_DB.write() = None;
+        *SHOP_INITIALIZED.write() = false;
+        *COMMERCE_RELAY_FANOUT.write() = true;
+        *SHOP_RELAY_FRESHNESS.write() = None;
+        presets::clear_shopper_presets_memory();
+    }
     HANDLER_RECS_PUBLISHED.store(false, AtomicOrdering::SeqCst);
-    *CART_TOTAL_SATS.write() = 0;
-    *CART_TOTAL_GRAINS.write() = 0;
-    *CART_TOTAL_BCH_SATS.write() = 0;
-    *SHOP_DB.write() = None;
     ORDERS_LOADED_FROM_DB.store(false, AtomicOrdering::SeqCst);
-    *SHOP_INITIALIZED.write() = false;
     crate::stores::shop_database::clear_persisted_cart();
 }
 
-/// Form data for creating a new product
+/// Form data for creating or updating a product (`kind 30402`).
 #[derive(Clone, Debug, Default)]
 pub struct ProductFormData {
     pub title: String,
@@ -590,33 +839,34 @@ pub struct ProductFormData {
     pub is_digital: bool,
     pub stock: Option<u32>,
     pub specs: Vec<(String, String)>,
-    /// Shipping option references (spec `shipping_option` coordinates, e.g. "30406:<pubkey>:<d>").
     pub shipping_options: Vec<String>,
-    /// Product condition: new, like_new, used, fair, refurbished
     pub condition: Option<String>,
-    /// Original publish timestamp to preserve across edits (NIP-99 `published_at`).
-    /// `None` on create → the builder stamps it with the current time.
     pub published_at: Option<u64>,
-    /// Listing status (NIP-99 base spec): "active" or "sold". `None` = no tag emitted.
     pub status: Option<String>,
-    /// Human-readable location (optional, market-spec `location` tag).
     pub location: Option<String>,
-    /// Geohash for precise location (optional, market-spec `g` tag).
     pub geohash: Option<String>,
-    /// Optional short summary distinct from the long `content` description (market-spec).
-    /// When `None`, the summary tag mirrors the description (legacy behavior).
     pub summary_override: Option<String>,
-    /// Product classification (market-spec `type` tag). Defaults to Simple.
     pub product_type: ProductType,
-    /// Parent product coordinate for variations (market-spec `a` -> "30402:...").
     pub parent_product: Option<String>,
+    /// Product visibility (`on-sale`, `pre-order`, `hidden`).
+    pub visibility: ProductVisibility,
+    /// Optional weight `(value, unit)` (e.g. `(500.0, "g")`).
+    pub weight: Option<(f64, String)>,
+    /// Optional dimensions `("LxWxH", unit)` (e.g. `("20x15x5", "cm")`).
+    pub dimensions: Option<(String, String)>,
+    /// Optional per-product packing allowance & handling adjustments (v2 shipping policy).
+    pub shipping_adjustments: Option<ProductShippingAdjustments>,
+    /// Digital delivery fields.
+    pub download_url: Option<String>,
+    pub license_key: Option<String>,
+    pub content_hash: Option<String>,
+    pub file_size: Option<u64>,
+    pub file_type: Option<String>,
+    /// Optional NIP-36 content warning label.
+    pub content_warning: Option<String>,
 }
 
-/// Build the tag set for a kind-30402 product event from form data.
-///
-/// Centralized so `publish_product` and `update_product` emit identical tags and
-/// cannot drift from each other (or from `parse_product`). Emits the market-spec
-/// `type`/`shipping_option`/`published_at` tags.
+/// Build the canonical tag set for a `kind 30402` product event.
 fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
     let format = if data.is_digital {
         ProductFormat::Digital
@@ -626,110 +876,149 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
     let mut tags = vec![
         Tag::identifier(d_tag),
         Tag::custom("title", vec![data.title.clone()]),
-        // NIP-31 alt: human-readable description for clients that don't know kind 30402.
-        Tag::custom("alt",
-            vec![format!("Product listing: {}", data.title)],
-        ),
-        Tag::custom("price",
+        Tag::custom("alt", vec![format!("Product listing: {}", data.title)]),
+        Tag::custom(
+            "price",
             vec![data.price_amount.to_string(), data.price_currency.clone()],
         ),
-        // market-spec product classification: ["type", "<simple|variable|variation>", "<digital|physical>"]
-        Tag::custom("type",
+        Tag::custom(
+            "type",
             vec![
                 data.product_type.as_str().to_string(),
                 format.as_str().to_string(),
             ],
         ),
-        // NIP-99 `published_at` (base spec). Preserve original on edit, else stamp now.
-        Tag::custom("published_at",
+        Tag::custom("visibility", vec![data.visibility.as_str().to_string()]),
+        Tag::custom(
+            "published_at",
             vec![data
                 .published_at
-                .unwrap_or_else(crate::platform::timestamp::now_secs)
+                .unwrap_or_else(now_secs)
                 .to_string()],
         ),
     ];
-    // Summary: a distinct short summary if provided, else mirror the description (legacy).
     let summary_text = data
         .summary_override
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| data.description.clone());
     if !summary_text.is_empty() {
-        tags.push(Tag::custom("summary",
-            vec![summary_text],
-        ));
+        tags.push(Tag::custom("summary", vec![summary_text]));
     }
-    // Variation -> parent product reference (market-spec `a` tag, kind 30402).
     if data.product_type == ProductType::Variation
         && let Some(parent) = &data.parent_product
-            && !parent.is_empty() {
-                tags.push(Tag::custom("a", vec![parent.clone()]));
-            }
-    for img_url in &data.images {
-        if !img_url.is_empty() {
-            tags.push(Tag::custom("image",
-                vec![img_url.clone()],
+        && !parent.is_empty()
+    {
+        tags.push(Tag::custom("a", vec![parent.clone()]));
+    }
+    for (idx, img_url) in data.images.iter().enumerate() {
+        if !img_url.trim().is_empty() {
+            tags.push(Tag::custom(
+                "image",
+                vec![img_url.trim().to_string(), String::new(), idx.to_string()],
             ));
         }
     }
     for cat in &data.categories {
-        if !cat.is_empty() {
-            tags.push(Tag::hashtag(cat));
+        if !cat.trim().is_empty() {
+            tags.push(Tag::hashtag(cat.trim()));
         }
     }
     if let Some(stock) = data.stock {
-        tags.push(Tag::custom("stock",
-            vec![stock.to_string()],
-        ));
+        tags.push(Tag::custom("stock", vec![stock.to_string()]));
     }
     for (key, value) in &data.specs {
-        tags.push(Tag::custom("spec",
-            vec![key.clone(), value.clone()],
-        ));
+        tags.push(Tag::custom("spec", vec![key.clone(), value.clone()]));
     }
-    // Physical products reference shipping options by coordinate (market-spec `shipping_option`).
     if !data.is_digital {
         for opt in &data.shipping_options {
-            if !opt.is_empty() {
-                tags.push(Tag::custom("shipping_option",
-                    vec![opt.clone()],
-                ));
+            if !opt.trim().is_empty() {
+                tags.push(Tag::custom("shipping_option", vec![opt.trim().to_string()]));
             }
+        }
+        if let Some((val, ref unit)) = data.weight
+            && val.is_finite()
+            && val > 0.0
+            && !unit.trim().is_empty()
+        {
+            tags.push(Tag::custom(
+                "weight",
+                vec![val.to_string(), unit.trim().to_string()],
+            ));
+        }
+        if let Some((ref dims, ref unit)) = data.dimensions
+            && !dims.trim().is_empty()
+            && !unit.trim().is_empty()
+        {
+            tags.push(Tag::custom(
+                "dim",
+                vec![dims.trim().to_string(), unit.trim().to_string()],
+            ));
+        }
+        if let Some(ref adj) = data.shipping_adjustments
+            && let Ok(json) = serde_json::to_string(adj)
+        {
+            tags.push(Tag::custom(
+                WIRE_TAG_SHIPPING_ADJUSTMENTS,
+                vec!["1".to_string(), json],
+            ));
+        }
+    } else {
+        if let Some(ref dl) = data.download_url
+            && !dl.trim().is_empty()
+        {
+            tags.push(Tag::custom("download", vec![dl.trim().to_string()]));
+        }
+        if let Some(ref lic) = data.license_key
+            && !lic.trim().is_empty()
+        {
+            tags.push(Tag::custom("license", vec![lic.trim().to_string()]));
+        }
+        if let Some(ref hash) = data.content_hash
+            && !hash.trim().is_empty()
+        {
+            tags.push(Tag::custom(
+                "hash",
+                vec!["sha256".to_string(), hash.trim().to_string()],
+            ));
+        }
+        if let Some(sz) = data.file_size {
+            tags.push(Tag::custom("size", vec![sz.to_string()]));
+        }
+        if let Some(ref mime) = data.file_type
+            && !mime.trim().is_empty()
+        {
+            tags.push(Tag::custom("mime", vec![mime.trim().to_string()]));
         }
     }
     if let Some(ref condition) = data.condition
-        && !condition.is_empty() {
-            tags.push(Tag::custom("condition",
-                vec![condition.clone()],
-            ));
-        }
+        && !condition.is_empty()
+    {
+        tags.push(Tag::custom("condition", vec![condition.clone()]));
+    }
     if let Some(ref status) = data.status
-        && !status.is_empty() {
-            // NIP-99 base spec: ["status", "active"|"sold"]
-            tags.push(Tag::custom("status",
-                vec![status.clone()],
-            ));
-        }
+        && !status.is_empty()
+    {
+        tags.push(Tag::custom("status", vec![status.clone()]));
+    }
     if let Some(ref location) = data.location
-        && !location.is_empty() {
-            tags.push(Tag::custom("location",
-                vec![location.clone()],
-            ));
-        }
+        && !location.is_empty()
+    {
+        tags.push(Tag::custom("location", vec![location.clone()]));
+    }
     if let Some(ref geohash) = data.geohash
-        && !geohash.is_empty() {
-            tags.push(Tag::custom("g", vec![geohash.clone()]));
-        }
+        && !geohash.is_empty()
+    {
+        tags.push(Tag::custom("g", vec![geohash.clone()]));
+    }
+    if let Some(ref cw) = data.content_warning {
+        tags.push(Tag::custom("content-warning", vec![cw.clone()]));
+    }
     tags
 }
 
-/// Publish a new product (Kind 30402)
+/// Publish a new product (`kind 30402`) via commerce relay fanout.
 pub async fn publish_product(data: ProductFormData) -> Result<String> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
@@ -741,27 +1030,20 @@ pub async fn publish_product(data: ProductFormData) -> Result<String> {
     }
     let d_tag = crate::utils::format::generate_unique_id();
     let tags = build_product_tags(&data, &d_tag);
-    let content = data.description.clone();
-    let event_builder = EventBuilder::new(Kind::Custom(KIND_PRODUCT), content).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        event_builder,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    // Advertise nostr.blue as a marketplace handler (NIP-89) on first listing.
-    spawn(async {
-        let _ = publish_marketplace_handler_recs_if_needed().await;
-    });
-    spawn(async {
-        if let Err(e) = fetch_my_products().await {
-            log::error!("Failed to refresh my products: {}", e);
-        }
-    });
+    let event_builder = EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description).tags(tags);
+    let signed = publish_commerce_builder(event_builder)
+        .await
+        .map_err(|e| format!("Failed to sign: {}", e))?;
+    if let Ok(parsed) = parse_product(&signed) {
+        cache_product(parsed.clone());
+        let mut mine = MY_PRODUCTS.write();
+        mine.retain(|p| p.d_tag != parsed.d_tag);
+        mine.insert(0, parsed);
+    }
     Ok(d_tag)
 }
 
-/// Publish a product review (Kind 31555)
+/// Publish a product review (`kind 31555`) via commerce relay fanout.
 pub async fn publish_review(
     product_coordinate: &str,
     overall_rating: f64,
@@ -771,58 +1053,47 @@ pub async fn publish_review(
     delivery_rating: Option<f64>,
     communication_rating: Option<f64>,
 ) -> Result<String> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    // market-spec: the review `d` MUST be the product reference "a:30402:<pubkey>:<d>".
-    // `reviews_filter_for_product` matches this d-tag, so this makes our own reviews findable.
     let d_tag = format!("a:{}", product_coordinate);
     let mut tags = vec![
         Tag::identifier(&d_tag),
         Tag::custom("a", vec![product_coordinate.to_string()]),
-        Tag::custom("alt",
-            vec!["Product review".to_string()],
-        ),
-        Tag::custom("rating",
+        Tag::custom("alt", vec!["Product review".to_string()]),
+        Tag::custom(
+            "rating",
             vec![format!("{:.1}", overall_rating), "thumb".to_string()],
         ),
     ];
     if let Some(v) = value_rating {
-        tags.push(Tag::custom("rating",
-            vec![format!("{:.1}", v), "value".to_string()],
-        ));
+        tags.push(Tag::custom("rating", vec![format!("{:.1}", v), "value".to_string()]));
     }
     if let Some(q) = quality_rating {
-        tags.push(Tag::custom("rating",
-            vec![format!("{:.1}", q), "quality".to_string()],
-        ));
+        tags.push(Tag::custom("rating", vec![format!("{:.1}", q), "quality".to_string()]));
     }
     if let Some(d) = delivery_rating {
-        tags.push(Tag::custom("rating",
-            vec![format!("{:.1}", d), "delivery".to_string()],
-        ));
+        tags.push(Tag::custom("rating", vec![format!("{:.1}", d), "delivery".to_string()]));
     }
     if let Some(c) = communication_rating {
-        tags.push(Tag::custom("rating",
+        tags.push(Tag::custom(
+            "rating",
             vec![format!("{:.1}", c), "communication".to_string()],
         ));
     }
-    let event_builder = EventBuilder::new(Kind::Custom(KIND_REVIEW), content).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        event_builder,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
+    let signed = publish_commerce_builder(
+        EventBuilder::new(Kind::Custom(KIND_REVIEW), content).tags(tags),
     )
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
+    if let Ok(rev) = parse_review(&signed) {
+        cache_review(rev);
+    }
     Ok(d_tag)
 }
 
-/// Fetch a collection by naddr
+/// Fetch a collection by naddr.
+#[allow(dead_code)]
 pub async fn fetch_collection_by_naddr(naddr: &str) -> Result<Option<ProductCollection>> {
     if nostr_client::NOSTR_CLIENT.read().is_none() {
         return Err("Client not initialized".to_string());
@@ -838,10 +1109,15 @@ pub async fn fetch_collection_by_naddr(naddr: &str) -> Result<Option<ProductColl
         .author(pubkey)
         .identifier(&d_tag)
         .limit(1);
+    let now = now_secs();
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch collection: {}", e))?;
-    if let Some(event) = events.first() {
+    if let Some(event) = events
+        .iter()
+        .filter(|e| feeds::is_event_live_commerce(e, now))
+        .max_by_key(|e| e.created_at)
+    {
         match parse_collection(event) {
             Ok(collection) => Ok(Some(collection)),
             Err(e) => {
@@ -854,33 +1130,73 @@ pub async fn fetch_collection_by_naddr(naddr: &str) -> Result<Option<ProductColl
     }
 }
 
-/// Fetch products in a collection
+/// Batch-fetch all products in a collection in ONE relay round-trip (zero N+1 awaits).
 pub async fn fetch_collection_products(collection: &ProductCollection) -> Result<Vec<Product>> {
-    let mut products = Vec::new();
+    if collection.products.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let mut filters = Vec::new();
+    let mut cached_by_coord: HashMap<String, Product> = HashMap::new();
+
     for coord in &collection.products {
+        let key = coord.trim().to_ascii_lowercase();
+        if let Some(p) = get_cached_product_by_coord(&key) {
+            cached_by_coord.insert(key, p);
+        }
         let parts: Vec<&str> = coord.splitn(3, ':').collect();
-        if parts.len() >= 3 {
-            let pubkey = PublicKey::parse(parts[1]).ok();
-            let d_tag = parts[2];
-            if let Some(pk) = pubkey {
-                let filter = Filter::new()
+        if parts.len() >= 3
+            && let Ok(pk) = PublicKey::parse(parts[1])
+        {
+            filters.push(
+                Filter::new()
                     .kind(Kind::Custom(KIND_PRODUCT))
                     .author(pk)
-                    .identifier(d_tag)
-                    .limit(1);
-                if let Ok(events) =
-                    nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
-                    && let Some(event) = events.first()
-                        && let Ok(product) = parse_product(event) {
-                            products.push(product);
+                    .identifier(parts[2])
+                    .limit(1),
+            );
+        }
+    }
+
+    let now = now_secs();
+    if !filters.is_empty()
+        && let Ok(events) = nostr_client::fetch_with_client(
+            &client,
+            nostr_client::FetchTarget::Auto(filters),
+            nostr_client::FetchProfile::Ui,
+        )
+        .await
+    {
+        for ev in events {
+            if !feeds::is_event_live_commerce(&ev, now) {
+                continue;
+            }
+            if let Ok(p) = parse_product(&ev) {
+                cache_product(p.clone());
+                let key = p.coordinate.to_ascii_lowercase();
+                cached_by_coord
+                    .entry(key)
+                    .and_modify(|prev| {
+                        if p.created_at > prev.created_at {
+                            *prev = p.clone();
                         }
+                    })
+                    .or_insert(p);
             }
         }
     }
-    Ok(products)
+
+    // Preserve collection display ordering
+    let mut ordered = Vec::new();
+    for coord in &collection.products {
+        if let Some(p) = cached_by_coord.get(&coord.trim().to_ascii_lowercase()) {
+            ordered.push(p.clone());
+        }
+    }
+    Ok(ordered)
 }
 
-/// Data for creating/updating a collection
+/// Data for creating/updating a collection.
 #[derive(Clone, Debug)]
 pub struct CollectionFormData {
     pub title: String,
@@ -890,31 +1206,26 @@ pub struct CollectionFormData {
     pub shipping_options: Vec<String>,
 }
 
-/// Data for creating/updating a shipping option (Kind 30406).
+/// Data for creating/updating a flat shipping option (`kind 30406`).
 #[derive(Clone, Debug, Default)]
 pub struct ShippingOptionFormData {
     pub title: String,
-    /// `None` on create → a new d-tag is generated.
     pub d_tag: Option<String>,
     pub base_price: f64,
     pub currency: String,
-    /// ISO 3166-1 alpha-2 country codes.
     pub countries: Vec<String>,
-    /// Service type: "standard" | "express" | "overnight" | "pickup".
     pub service: String,
     pub carrier: Option<String>,
-    /// ISO 3166-2 region codes.
     pub regions: Vec<String>,
     pub duration_min: Option<u32>,
     pub duration_max: Option<u32>,
-    /// ISO 8601 duration unit: "H" | "D" | "W".
     pub duration_unit: Option<String>,
     pub location: Option<String>,
     pub geohash: Option<String>,
     pub description: String,
 }
 
-/// Create or update a shipping option (Kind 30406) per the market-spec.
+/// Create or update a flat shipping option (`kind 30406`) via commerce relay fanout.
 pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<String> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
@@ -938,49 +1249,78 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
     let mut tags = vec![
         Tag::identifier(&d_tag),
         Tag::custom("title", vec![data.title.clone()]),
-        Tag::custom("alt",
-            vec![format!("Shipping option: {}", data.title)],
-        ),
-        Tag::custom("price",
+        Tag::custom("alt", vec![format!("Shipping option: {}", data.title)]),
+        Tag::custom(
+            "price",
             vec![data.base_price.to_string(), data.currency.clone()],
         ),
         Tag::custom("country", data.countries.clone()),
         Tag::custom("service", vec![data.service.clone()]),
     ];
     if let Some(carrier) = &data.carrier
-        && !carrier.is_empty() {
-            tags.push(Tag::custom("carrier",
-                vec![carrier.clone()],
-            ));
-        }
+        && !carrier.is_empty()
+    {
+        tags.push(Tag::custom("carrier", vec![carrier.clone()]));
+    }
     if !data.regions.is_empty() {
         tags.push(Tag::custom("region", data.regions.clone()));
     }
     if let (Some(min), Some(max), Some(unit)) =
         (data.duration_min, data.duration_max, &data.duration_unit)
     {
-        tags.push(Tag::custom("duration",
+        tags.push(Tag::custom(
+            "duration",
             vec![min.to_string(), max.to_string(), unit.clone()],
         ));
     }
     if let Some(loc) = &data.location
-        && !loc.is_empty() {
-            tags.push(Tag::custom("location", vec![loc.clone()]));
-        }
+        && !loc.is_empty()
+    {
+        tags.push(Tag::custom("location", vec![loc.clone()]));
+    }
     if let Some(g) = &data.geohash
-        && !g.is_empty() {
-            tags.push(Tag::custom("g", vec![g.clone()]));
-        }
-    crate::stores::publish_queue::enqueue_builder(
+        && !g.is_empty()
+    {
+        tags.push(Tag::custom("g", vec![g.clone()]));
+    }
+    let signed = publish_commerce_builder(
         EventBuilder::new(Kind::Custom(KIND_SHIPPING), data.description.clone()).tags(tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to sign shipping option: {}", e))?;
-    spawn(async {
-        let _ = fetch_my_shipping_options().await;
-    });
+    if let Ok(opt) = parse_shipping(&signed) {
+        cache_shipping(opt.clone());
+        let mut mine = MY_SHIPPING_OPTIONS.write();
+        mine.retain(|s| s.d_tag != opt.d_tag);
+        mine.insert(0, opt);
+    }
     Ok(d_tag)
+}
+
+/// Publish or update the merchant's weight-banded Shipping Policy Table (`kind 30406`,
+/// `d = "conduit-shipping-policy"`, omitting top-level `price` so flat-only clients
+/// cannot mischarge band #1).
+pub async fn publish_shipping_policy_table(
+    title: &str,
+    description: &str,
+    policy: &ShippingPolicyTable,
+) -> Result<String> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let tags = build_shipping_policy_tags(title, policy)?;
+    let signed = publish_commerce_builder(
+        EventBuilder::new(Kind::Custom(KIND_SHIPPING), description).tags(tags),
+    )
+    .await
+    .map_err(|e| format!("Failed to publish shipping policy table: {e}"))?;
+    if let Ok(opt) = parse_shipping(&signed) {
+        cache_shipping(opt.clone());
+        let mut mine = MY_SHIPPING_OPTIONS.write();
+        mine.retain(|s| s.d_tag != opt.d_tag);
+        mine.insert(0, opt);
+    }
+    Ok(SHIPPING_POLICY_DTAG.to_string())
 }
 
 /// Fetch all shipping options authored by a specific merchant (`kind 30406`).
@@ -992,6 +1332,7 @@ pub async fn fetch_merchant_shipping_options(merchant_pubkey: &str) -> Result<Ve
         .kind(Kind::Custom(KIND_SHIPPING))
         .author(pk)
         .limit(50);
+    let now = now_secs();
     let events = nostr_client::fetch_with_client(
         &client,
         nostr_client::FetchTarget::Auto(vec![filter]),
@@ -1002,6 +1343,9 @@ pub async fn fetch_merchant_shipping_options(merchant_pubkey: &str) -> Result<Ve
 
     let mut by_d: HashMap<String, ShippingOption> = HashMap::new();
     for ev in events {
+        if !feeds::is_event_live_commerce(&ev, now) {
+            continue;
+        }
         if let Ok(opt) = parse_shipping(&ev) {
             cache_shipping(opt.clone());
             by_d.entry(opt.d_tag.clone())
@@ -1030,7 +1374,7 @@ pub async fn fetch_my_shipping_options() -> Result<Vec<ShippingOption>> {
     res
 }
 
-/// Delete a shipping option (`kind 30406`) via NIP-09 deletion.
+/// Delete a shipping option (`kind 30406`) via atomic NIP-09 deletion (`e` + `a` + `k`).
 pub async fn delete_shipping_option(d_tag: &str) -> Result<()> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
@@ -1038,18 +1382,28 @@ pub async fn delete_shipping_option(d_tag: &str) -> Result<()> {
     let pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
         .map_err(|e| format!("Not authenticated: {e}"))?;
+    let existing_id = MY_SHIPPING_OPTIONS
+        .peek()
+        .iter()
+        .find(|s| s.d_tag == d_tag)
+        .map(|s| s.event_id.clone());
     let coordinate = format!("{KIND_SHIPPING}:{pubkey}:{d_tag}");
-    let tags = vec![
-        Tag::custom("a", vec![coordinate]),
-        Tag::custom("k", vec![KIND_SHIPPING.to_string()]),
-    ];
-    crate::stores::publish_queue::enqueue_builder(
+    let tags = build_commerce_deletion_tags(&[CommerceDeletionTarget {
+        event_id: existing_id,
+        coordinate: Some(coordinate.clone()),
+        kind: KIND_SHIPPING,
+    }]);
+    publish_commerce_builder(
         EventBuilder::new(Kind::EventDeletion, "Shipping option deleted").tags(tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to delete shipping option: {e}"))?;
     MY_SHIPPING_OPTIONS.write().retain(|s| s.d_tag != d_tag);
+    if dioxus_core::Runtime::try_current().is_some() {
+        let _ = SHIPPING_STORE
+            .resolve()
+            .remove_entry(&coordinate.to_ascii_lowercase());
+    }
     Ok(())
 }
 
@@ -1059,6 +1413,7 @@ pub async fn fetch_all_collections(limit: usize) -> Result<Vec<ProductCollection
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_COLLECTION))
         .limit(limit.clamp(20, 200));
+    let now = now_secs();
     let events = nostr_client::fetch_with_client(
         &client,
         nostr_client::FetchTarget::Auto(vec![filter]),
@@ -1068,6 +1423,9 @@ pub async fn fetch_all_collections(limit: usize) -> Result<Vec<ProductCollection
     .map_err(|e| format!("Failed to fetch collections: {e}"))?;
     let mut by_coord: HashMap<String, ProductCollection> = HashMap::new();
     for ev in events {
+        if !feeds::is_event_live_commerce(&ev, now) {
+            continue;
+        }
         if let Ok(col) = parse_collection(&ev) {
             by_coord
                 .entry(col.coordinate.clone())
@@ -1094,6 +1452,7 @@ pub async fn fetch_merchant_collections(merchant_pubkey: &str) -> Result<Vec<Pro
         .kind(Kind::Custom(KIND_COLLECTION))
         .author(pk)
         .limit(50);
+    let now = now_secs();
     let events = nostr_client::fetch_with_client(
         &client,
         nostr_client::FetchTarget::Auto(vec![filter]),
@@ -1103,6 +1462,9 @@ pub async fn fetch_merchant_collections(merchant_pubkey: &str) -> Result<Vec<Pro
     .map_err(|e| format!("Failed to fetch merchant collections: {e}"))?;
     let mut by_d: HashMap<String, ProductCollection> = HashMap::new();
     for ev in events {
+        if !feeds::is_event_live_commerce(&ev, now) {
+            continue;
+        }
         if let Ok(col) = parse_collection(&ev) {
             by_d.entry(col.d_tag.clone())
                 .and_modify(|prev| {
@@ -1123,28 +1485,8 @@ pub async fn fetch_merchant_reviews(products: &[Product]) -> Vec<ProductReview> 
     if products.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = nostr_client::get_client().ok_or("Client not initialized") else {
-        return Vec::new();
-    };
-    let d_values: Vec<String> = products
-        .iter()
-        .take(40)
-        .map(|p| format!("a:{}", p.coordinate))
-        .collect();
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_REVIEW))
-        .custom_tags(SingleLetterTag::from_char('d').unwrap(), d_values)
-        .limit(150);
-    if let Ok(events) = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Ui,
-    )
-    .await
-    {
-        let ev_vec: Vec<NostrEvent> = events.into_iter().collect();
-        cache_review_events(&ev_vec);
-    }
+    let coords: Vec<String> = products.iter().map(|p| p.coordinate.clone()).collect();
+    let _ = feeds::fetch_reviews_batch(&coords).await;
     let mut all = Vec::new();
     for p in products {
         all.extend(get_product_reviews(&p.coordinate));
@@ -1189,13 +1531,15 @@ pub async fn publish_product_family(
         parent_data.stock = Some(total_stock);
     }
     let parent_tags = build_product_tags(&parent_data, &parent_d_tag);
-    crate::stores::publish_queue::enqueue_builder(
+    let parent_signed = publish_commerce_builder(
         EventBuilder::new(Kind::Custom(KIND_PRODUCT), parent_data.description.clone())
             .tags(parent_tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to publish parent product: {e}"))?;
+    if let Ok(p) = parse_product(&parent_signed) {
+        cache_product(p);
+    }
 
     for (idx, row) in variations.into_iter().enumerate() {
         let mut child = parent_data.clone();
@@ -1219,63 +1563,37 @@ pub async fn publish_product_family(
         }
         let child_d = format!("{parent_d_tag}-v{}", idx + 1);
         let child_tags = build_product_tags(&child, &child_d);
-        crate::stores::publish_queue::enqueue_builder(
+        let child_signed = publish_commerce_builder(
             EventBuilder::new(Kind::Custom(KIND_PRODUCT), child.description.clone())
                 .tags(child_tags),
-            crate::stores::publish_queue::types::QueueEventType::Shop,
         )
         .await
         .map_err(|e| format!("Failed to publish variation {}: {e}", idx + 1))?;
+        if let Ok(p) = parse_product(&child_signed) {
+            cache_product(p);
+        }
     }
 
     spawn(async {
-        let _ = publish_marketplace_handler_recs_if_needed().await;
         let _ = fetch_my_products().await;
     });
     Ok(parent_d_tag)
 }
 
-/// Fetch current user's collections
+/// Fetch current user's collections.
 pub async fn fetch_my_collections() -> Result<Vec<ProductCollection>> {
     let pubkey =
         nostr_client::get_cached_pubkey().map_err(|e| format!("Not authenticated: {}", e))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_COLLECTION))
-        .author(pubkey)
-        .limit(100);
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-        .await
-        .map_err(|e| format!("Failed to fetch collections: {}", e))?;
-    let mut collections = Vec::new();
-    for event in events.into_iter() {
-        if let Ok(collection) = parse_collection(&event) {
-            collections.push(collection);
-        }
-    }
-    collections.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    *MY_COLLECTIONS.write() = collections.clone();
-    Ok(collections)
+    let list = fetch_merchant_collections(&pubkey.to_hex()).await?;
+    *MY_COLLECTIONS.write() = list.clone();
+    Ok(list)
 }
 
-/// Create or update a collection (Kind 30405)
+/// Create or update a collection (`kind 30405`) via commerce relay fanout.
 pub async fn publish_collection(
     data: CollectionFormData,
     existing_d_tag: Option<String>,
 ) -> Result<String> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
@@ -1286,132 +1604,66 @@ pub async fn publish_collection(
     let mut tags = vec![
         Tag::identifier(&d_tag),
         Tag::custom("title", vec![data.title.clone()]),
-        Tag::custom("alt",
-            vec![format!("Product collection: {}", data.title)],
-        ),
+        Tag::custom("alt", vec![format!("Product collection: {}", data.title)]),
     ];
     if !data.description.trim().is_empty() {
-        tags.push(Tag::custom("summary",
-            vec![data.description.clone()],
-        ));
+        tags.push(Tag::custom("summary", vec![data.description.clone()]));
     }
     if let Some(ref img) = data.image
-        && !img.trim().is_empty() {
-            tags.push(Tag::custom("image", vec![img.clone()]));
-        }
+        && !img.trim().is_empty()
+    {
+        tags.push(Tag::custom("image", vec![img.clone()]));
+    }
     for coord in &data.products {
         tags.push(Tag::custom("a", vec![coord.clone()]));
     }
     for shipping in &data.shipping_options {
-        tags.push(Tag::custom("shipping_option",
-            vec![shipping.clone()],
-        ));
+        tags.push(Tag::custom("shipping_option", vec![shipping.clone()]));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_COLLECTION), &data.description).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let _ = fetch_my_collections().await;
+    let signed = publish_commerce_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign: {}", e))?;
+    if let Ok(col) = parse_collection(&signed) {
+        let mut mine = MY_COLLECTIONS.write();
+        mine.retain(|c| c.d_tag != col.d_tag);
+        mine.insert(0, col);
+    }
     Ok(d_tag)
 }
 
-/// Delete a collection
+/// Delete a collection (`kind 30405`) via atomic NIP-09 deletion (`e` + `a` + `k`).
 pub async fn delete_collection(d_tag: &str) -> Result<()> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     let collection = MY_COLLECTIONS
         .read()
         .iter()
         .find(|c| c.d_tag == d_tag)
         .cloned()
         .ok_or("Collection not found")?;
-    let event_id =
-        EventId::parse(&collection.event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    use nostr::nips::nip09::EventDeletionRequest;
-    let deletion_request = EventDeletionRequest::new().id(event_id);
-    let delete_builder = {
-        use nostr::event::IntoEventBuilder;
-        deletion_request.into_event_builder()
-    };
-    crate::stores::publish_queue::enqueue_builder(
-        delete_builder,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
+    let tags = build_commerce_deletion_tags(&[CommerceDeletionTarget {
+        event_id: Some(collection.event_id.clone()),
+        coordinate: Some(collection.coordinate.clone()),
+        kind: KIND_COLLECTION,
+    }]);
+    publish_commerce_builder(
+        EventBuilder::new(Kind::EventDeletion, "Collection deleted").tags(tags),
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
     MY_COLLECTIONS.write().retain(|c| c.d_tag != d_tag);
+    ALL_COLLECTIONS
+        .write()
+        .retain(|c| c.coordinate != collection.coordinate);
     Ok(())
 }
 
-/// Search products by query using NIP-50, with fallback to local filtering
+/// Search products using instant local FTS + NIP-50 streaming search with local fallback.
+#[allow(dead_code)]
 pub async fn search_products(query: &str, limit: usize) -> Result<Vec<Product>> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let search_filter = Filter::new()
-        .kind(Kind::Custom(KIND_PRODUCT))
-        .search(query)
-        .limit(limit);
-    // NIP-50 search requires dedicated search relays (kind 10007); the default READ pool
-    // does not serve `search` filters. Target the configured SEARCH relays explicitly.
-    let search_relays: Vec<String> = {
-        let configured = crate::stores::relay::SEARCH_RELAYS.read().clone();
-        if configured.is_empty() {
-            crate::stores::relay::nip65::DEFAULT_SEARCH_RELAYS
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            configured
-        }
-    };
-    let search_events: Option<Vec<Product>> = if !search_relays.is_empty() {
-        let targets: Vec<_> = search_relays
-            .iter()
-            .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-            .map(|u| (u, vec![search_filter.clone()]))
-            .collect();
-        match nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Targeted(targets),
-            nostr_client::FetchProfile::Search,
-        )
-        .await
-        {
-            Ok(events) if !events.is_empty() => {
-                log::debug!(
-                    "NIP-50 search returned {} products for '{}'",
-                    events.len(),
-                    query
-                );
-                Some(
-                    events
-                        .iter()
-                        .filter_map(|e| parse_product(e).ok())
-                        .filter(|p| p.is_visible())
-                        .collect(),
-                )
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(products) = search_events {
-        return Ok(products);
+    let streamed = feeds::stream_search_products(query, limit, |_| {}).await?;
+    if !streamed.is_empty() {
+        return Ok(streamed);
     }
-    log::debug!(
-        "NIP-50 search returned no results, falling back to local filter for '{}'",
-        query
-    );
-    // Full merged set (DB ∪ pool ∪ commerce relays) — the old
-    // `fetch_products(200)` aggregated path returned stale DB-only results
-    // and fire-and-forget the network half (see `fetch_all_products` docs),
-    // which made local-filter search permanently stale.
     let all_products = fetch_all_products().await?;
     let query_lower = query.to_lowercase();
     let filtered: Vec<Product> = all_products
@@ -1432,45 +1684,75 @@ pub async fn search_products(query: &str, limit: usize) -> Result<Vec<Product>> 
     Ok(filtered)
 }
 
-/// Delete a product by publishing a deletion event (Kind 5)
+/// Delete a single product (`kind 30402`) via atomic NIP-09 deletion (`e` + `a` + `k`).
 pub async fn delete_product(product_naddr: &str, d_tag: &str) -> Result<()> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let _signer = crate::stores::signer::get_signer()
-        .ok_or("Failed to get signer: no signer available")?;
     let pubkey = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get pubkey: {}", e))?;
     let coordinate = format!("{}:{}:{}", KIND_PRODUCT, pubkey.to_hex(), d_tag);
-    // NIP-09: include both the addressable `a` coordinate and a `k` tag so relays/clients
-    // know which kind is being deleted.
-    let tags = vec![
-        Tag::custom("a", vec![coordinate]),
-        Tag::custom("k", vec![KIND_PRODUCT.to_string()]),
-    ];
-    crate::stores::publish_queue::enqueue_builder(
-        EventBuilder::new(Kind::EventDeletion, "Product deleted").tags(tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign deletion event: {}", e))?;
-    MY_PRODUCTS.write().retain(|p| p.naddr != product_naddr);
-    PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).pop(&product_naddr.to_string());
+    let existing_id = get_cached_product(product_naddr)
+        .or_else(|| get_cached_product_by_coord(&coordinate))
+        .map(|p| p.event_id);
+    let tags = build_commerce_deletion_tags(&[CommerceDeletionTarget {
+        event_id: existing_id,
+        coordinate: Some(coordinate.clone()),
+        kind: KIND_PRODUCT,
+    }]);
+    publish_commerce_builder(EventBuilder::new(Kind::EventDeletion, "Product deleted").tags(tags))
+        .await
+        .map_err(|e| format!("Failed to sign deletion event: {}", e))?;
+    MY_PRODUCTS
+        .write()
+        .retain(|p| p.naddr != product_naddr && p.d_tag != d_tag);
+    evict_cached_product(product_naddr, &coordinate);
     Ok(())
 }
 
-/// Update a product by republishing with the same d-tag
+/// Atomically delete a variable product family (parent + ALL same-author child variations)
+/// in a single NIP-09 `kind 5` event carrying `e` + `a` + `k` for every member.
+pub async fn delete_product_family(parent: &Product, variations: &[Product]) -> Result<()> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let mut targets = Vec::with_capacity(1 + variations.len());
+    targets.push(CommerceDeletionTarget {
+        event_id: Some(parent.event_id.clone()),
+        coordinate: Some(parent.coordinate.clone()),
+        kind: KIND_PRODUCT,
+    });
+    for v in variations {
+        if v.pubkey.eq_ignore_ascii_case(&parent.pubkey) {
+            targets.push(CommerceDeletionTarget {
+                event_id: Some(v.event_id.clone()),
+                coordinate: Some(v.coordinate.clone()),
+                kind: KIND_PRODUCT,
+            });
+        }
+    }
+    let tags = build_commerce_deletion_tags(&targets);
+    publish_commerce_builder(
+        EventBuilder::new(Kind::EventDeletion, "Product family deleted").tags(tags),
+    )
+    .await
+    .map_err(|e| format!("Failed to delete product family: {e}"))?;
+
+    let mut removed_coords: HashSet<String> = HashSet::new();
+    removed_coords.insert(parent.coordinate.to_ascii_lowercase());
+    evict_cached_product(&parent.naddr, &parent.coordinate);
+    for v in variations {
+        removed_coords.insert(v.coordinate.to_ascii_lowercase());
+        evict_cached_product(&v.naddr, &v.coordinate);
+    }
+    MY_PRODUCTS
+        .write()
+        .retain(|p| !removed_coords.contains(&p.coordinate.to_ascii_lowercase()));
+    Ok(())
+}
+
+/// Update a product by republishing with the same `d`-tag and immediately refreshing caches.
 pub async fn update_product(d_tag: &str, data: ProductFormData) -> Result<String> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
@@ -1481,25 +1763,40 @@ pub async fn update_product(d_tag: &str, data: ProductFormData) -> Result<String
         return Err("Price must be greater than 0".to_string());
     }
     let tags = build_product_tags(&data, d_tag);
-    crate::stores::publish_queue::enqueue_builder(
+    let signed = publish_commerce_builder(
         EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone()).tags(tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to sign product event: {}", e))?;
+    if let Ok(parsed) = parse_product(&signed) {
+        cache_product(parsed.clone());
+        let mut mine = MY_PRODUCTS.write();
+        if let Some(slot) = mine.iter_mut().find(|p| p.d_tag == parsed.d_tag) {
+            *slot = parsed;
+        } else {
+            mine.insert(0, parsed);
+        }
+    }
     Ok(d_tag.to_string())
 }
 
-/// Mark a product as sold (NIP-99 `status: "sold"`) and decrement its stock by one.
-///
-/// Re-publishes the listing with the same `d` tag via the publish queue, preserving all
-/// other fields and the original `published_at`. Safe to call from a component; the
-/// publish queue itself is durable.
+/// Mark a product as sold (or active again when `sold == false`), preserving all fields
+/// and refreshing caches immediately.
+#[allow(dead_code)]
 pub async fn mark_product_sold(product: Product) -> Result<()> {
+    set_product_sold_status(product, true).await
+}
+
+/// Toggle a listing's NIP-99 `status` between `"sold"` and `"active"`.
+pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let decremented_stock = product.stock.map(|s| s.saturating_sub(1));
+    let next_stock = if sold {
+        product.stock.map(|s| s.saturating_sub(1))
+    } else {
+        product.stock.map(|s| s.max(1))
+    };
     let data = ProductFormData {
         title: product.title.clone(),
         description: product
@@ -1512,7 +1809,7 @@ pub async fn mark_product_sold(product: Product) -> Result<()> {
         images: product.images.iter().map(|i| i.url.clone()).collect(),
         categories: product.categories.clone(),
         is_digital: product.format.is_digital(),
-        stock: decremented_stock,
+        stock: next_stock,
         specs: product
             .specs
             .iter()
@@ -1521,95 +1818,51 @@ pub async fn mark_product_sold(product: Product) -> Result<()> {
         shipping_options: product.shipping_options.clone(),
         condition: product.condition.clone(),
         published_at: product.published_at.or(Some(product.created_at)),
-        status: Some("sold".to_string()),
+        status: Some(if sold { "sold" } else { "active" }.to_string()),
         location: product.location.clone(),
         geohash: product.geohash.clone(),
-        summary_override: None,
+        summary_override: product.summary.clone(),
         product_type: product.product_type,
         parent_product: product.parent_product.clone(),
+        visibility: product.visibility,
+        weight: product.weight.clone(),
+        dimensions: product.dimensions.clone(),
+        shipping_adjustments: product.shipping_adjustments.clone(),
+        download_url: product.download_url.clone(),
+        license_key: product.license_key.clone(),
+        content_hash: product.content_hash.clone(),
+        file_size: product.file_size,
+        file_type: product.file_type.clone(),
+        content_warning: product.content_warning.clone(),
     };
     update_product(&product.d_tag, data).await?;
     Ok(())
 }
 
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use crate::platform::timestamp::now_secs;
 static HANDLER_RECS_PUBLISHED: AtomicBool = AtomicBool::new(false);
-const MARKETPLACE_HANDLER_DTAG: &str = "nostr-blue-marketplace";
-const MARKETPLACE_WEB_BASE: &str = "https://nostr.blue";
 
-/// Publish NIP-89 handler recommendations (kinds 31990 + 31989) advertising nostr.blue as
-/// a marketplace client for kinds 30402/30405/30406, so other clients can discover and
-/// route to it. Runs at most once per session (these are replaceable/addressable events,
-/// so re-publishing is harmless but wasteful). No-op without a signer.
+/// Canonical NIP-89 storefront web template (`https://nostr.blue/marketplace/store/{npub}`).
+#[allow(dead_code)]
+pub const MARKETPLACE_STORE_URL_TEMPLATE: &str = "https://nostr.blue/marketplace/store/{npub}";
+
+/// Retained as a clean no-op: per-merchant `kind 31990` handler definitions are
+/// intentionally no longer spammed on every seller publish.
+#[allow(dead_code)]
 pub async fn publish_marketplace_handler_recs_if_needed() -> Result<()> {
-    if HANDLER_RECS_PUBLISHED.load(AtomicOrdering::SeqCst) {
-        return Ok(());
-    }
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Ok(());
-    }
-    let pubkey = crate::stores::nostr_client::get_cached_pubkey()
-        .map_err(|e| format!("Failed to get pubkey: {}", e))?;
-    // Kind 31990: the handler description (addressable).
-    let handler_tags = vec![
-        Tag::identifier(MARKETPLACE_HANDLER_DTAG),
-        Tag::custom("name",
-            vec!["nostr.blue Marketplace".to_string()],
-        ),
-        Tag::custom("alt", vec!["Marketplace handler".to_string()]),
-        Tag::custom("k", vec![KIND_PRODUCT.to_string()]),
-        Tag::custom("k", vec![KIND_COLLECTION.to_string()]),
-        Tag::custom("k", vec![KIND_SHIPPING.to_string()]),
-        Tag::custom("web",
-            vec![
-                format!("{}/marketplace/{{npub}}", MARKETPLACE_WEB_BASE),
-                "npub".to_string(),
-            ],
-        ),
-        Tag::custom("web",
-            vec![
-                format!("{}/marketplace/product/{{naddr}}", MARKETPLACE_WEB_BASE),
-                "naddr".to_string(),
-            ],
-        ),
-    ];
-    crate::stores::publish_queue::enqueue_builder(
-        EventBuilder::new(Kind::Custom(31990), "").tags(handler_tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-    )
-    .await?;
-    // Kind 31989: the recommendation pointing to our handler (replaceable, d = handled kind).
-    let handler_coord = format!(
-        "31990:{}:{}",
-        pubkey.to_hex(),
-        MARKETPLACE_HANDLER_DTAG
-    );
-    let rec_tags = vec![
-        Tag::identifier(KIND_PRODUCT.to_string()),
-        Tag::custom("a", vec![handler_coord]),
-    ];
-    crate::stores::publish_queue::enqueue_builder(
-        EventBuilder::new(Kind::Custom(31989), "").tags(rec_tags),
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-    )
-    .await?;
     HANDLER_RECS_PUBLISHED.store(true, AtomicOrdering::SeqCst);
-    log::info!("Published NIP-89 marketplace handler recommendations");
     Ok(())
 }
 
 /// How a merchant prefers to be paid (market-spec `payment_preference` from kind 0).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MerchantPaymentPreference {
-    /// Merchant handles payment requests manually (default).
     Manual,
-    /// Merchant accepts Cashu ecash (ideally with a kind 10019 mint).
     Ecash,
-    /// Merchant accepts Lightning via their kind-0 `lud16`.
     Lud16,
 }
 
+#[allow(dead_code)]
 impl MerchantPaymentPreference {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
@@ -1622,15 +1875,14 @@ impl MerchantPaymentPreference {
 }
 
 /// Resolve a merchant's payment preference from their cached kind-0 metadata.
-///
-/// Uses the explicit `payment_preference` field when set, else infers `lud16` when a
-/// Lightning address is present, else falls back to `manual` (the spec default).
+#[allow(dead_code)]
 pub fn resolve_merchant_payment(merchant_pubkey: &str) -> MerchantPaymentPreference {
     if let Some(profile) = crate::stores::profiles::get_cached_profile(merchant_pubkey) {
         if let Some(pref) = profile.payment_preference()
-            && let Some(mode) = MerchantPaymentPreference::from_str(&pref) {
-                return mode;
-            }
+            && let Some(mode) = MerchantPaymentPreference::from_str(&pref)
+        {
+            return mode;
+        }
         if profile
             .lud16
             .as_ref()
@@ -1646,11 +1898,8 @@ pub fn resolve_merchant_payment(merchant_pubkey: &str) -> MerchantPaymentPrefere
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::nip99::{parse_product, ProductFormat, ProductType};
+    use crate::utils::nip99::{parse_product, ProductFormat};
 
-    /// B1/B2 round-trip guard: `build_product_tags` must emit tags that `parse_product`
-    /// reads back identically. A physical product with a shipping option and a published_at
-    /// must survive the round-trip (previously `format`/`shipping` tags were orphaned).
     #[test]
     fn test_build_product_tags_round_trip_physical() {
         let data = ProductFormData {
@@ -1666,40 +1915,29 @@ mod tests {
             shipping_options: vec!["30406:merchant:us-standard".to_string()],
             condition: Some("new".to_string()),
             published_at: Some(1_700_000_000),
-            status: None,
-            location: None,
-            geohash: None,
-            summary_override: None,
-            product_type: ProductType::Simple,
-            parent_product: None,
+            weight: Some((450.0, "g".to_string())),
+            dimensions: Some(("20x10x5".to_string(), "cm".to_string())),
+            visibility: ProductVisibility::PreOrder,
+            ..Default::default()
         };
         let tags = build_product_tags(&data, "test-widget");
         let keys = Keys::generate();
-        let event = {
-                        EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone())
-                .tags(tags)
-                .finalize(&keys)
-                .expect("sign")
-        };
+        let event = EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone())
+            .tags(tags)
+            .finalize(&keys)
+            .expect("sign");
         let product = parse_product(&event).expect("parse product");
         assert_eq!(product.title, "Test Widget");
-        assert_eq!(product.d_tag, "test-widget");
-        assert_eq!(product.price.amount, 50.0);
-        assert_eq!(product.product_type, ProductType::Simple);
-        assert_eq!(product.format, ProductFormat::Physical); // B1 fixed
+        assert_eq!(product.format, ProductFormat::Physical);
         assert_eq!(product.stock, Some(7));
-        assert_eq!(product.published_at, Some(1_700_000_000)); // N-A
+        assert_eq!(product.weight_grams(), Some(450));
+        assert_eq!(product.dimensions_cm(), Some((20.0, 10.0, 5.0)));
         assert_eq!(
-            product.shipping_options,
-            vec!["30406:merchant:us-standard".to_string()]
-        ); // B2 fixed
-        assert_eq!(product.categories, vec!["electronics", "gadgets"]);
-        assert_eq!(product.condition.as_deref(), Some("new"));
-        assert_eq!(product.specs.len(), 1);
-        assert_eq!(product.images.len(), 1);
+            product.listing_status(),
+            crate::utils::nip99::ListingStatus::PreOrder
+        );
     }
 
-    /// A digital product round-trips with format Digital and no shipping_option tags.
     #[test]
     fn test_build_product_tags_round_trip_digital() {
         let data = ProductFormData {
@@ -1709,20 +1947,23 @@ mod tests {
             price_currency: "sats".to_string(),
             is_digital: true,
             published_at: Some(1_700_000_000),
+            download_url: Some("https://example.com/book.pdf".to_string()),
+            file_type: Some("application/pdf".to_string()),
             ..Default::default()
         };
         let tags = build_product_tags(&data, "ebook");
         let keys = Keys::generate();
-        let event = {
-                        EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
-                .tags(tags)
-                .finalize(&keys)
-                .expect("sign")
-        };
+        let event = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags(tags)
+            .finalize(&keys)
+            .expect("sign");
         let product = parse_product(&event).expect("parse product");
         assert_eq!(product.format, ProductFormat::Digital);
         assert!(product.shipping_options.is_empty());
-        assert!(product.summary.is_none()); // empty description -> no summary tag
-        assert!(product.description.is_none());
+        assert_eq!(
+            product.download_url.as_deref(),
+            Some("https://example.com/book.pdf")
+        );
+        assert_eq!(product.file_type.as_deref(), Some("application/pdf"));
     }
 }

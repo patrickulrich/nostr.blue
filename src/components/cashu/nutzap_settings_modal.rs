@@ -7,10 +7,13 @@
 //! - Configure delivery relays
 //! - Toggle auto-redemption
 //! - Publish/update kind:10019 event
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::icons::{CheckIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
@@ -33,12 +36,29 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
             .unwrap_or_else(|| "wss://relay.damus.io\nwss://nos.lol".to_string())
     });
     let mut auto_redeem_enabled = use_signal(|| auto_redeem);
+    let mut dirty = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut success_message = use_signal(|| Option::<String>::None);
+    let toast = consume_toast();
+    // Reactively sync form fields when MY_NUTZAP_INFO or NUTZAP_AUTO_REDEEM
+    // finishes hydrating from relays, unless the user already started editing.
+    use_effect(move || {
+        let latest_info = cashu::MY_NUTZAP_INFO.read().clone();
+        let latest_auto = *cashu::NUTZAP_AUTO_REDEEM.read();
+        if *dirty.peek() {
+            return;
+        }
+        if let Some(info) = latest_info {
+            selected_mints.set(info.mints.iter().map(|m| m.url.clone()).collect());
+            relay_input.set(info.relays.join("\n"));
+        }
+        auto_redeem_enabled.set(latest_auto);
+    });
     let all_mints = cashu::get_mints();
     let p2pk_pubkey = cashu::get_nutzap_p2pk_pubkey().ok();
     let mut toggle_mint = move |mint_url: String| {
+        dirty.set(true);
         let normalized = cashu::normalize_mint_url(&mint_url);
         let mut mints = selected_mints.write();
         if mints.iter().any(|m| cashu::mint_matches(m, &normalized)) {
@@ -96,34 +116,48 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
         is_publishing.set(true);
         error_message.set(None);
         success_message.set(None);
-        spawn(async move {
-            match cashu::publish_nutzap_info(mints, relays).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_publish_nutzap_settings", async move {
+            let outcome = cashu::publish_nutzap_info(mints, relays).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(event_id) => {
-                    *cashu::NUTZAP_AUTO_REDEEM.write() = auto_redeem_setting;
-                    success_message.set(Some(format!(
+                    let msg = format!(
                         "Nutzap info published! Event: {}...",
                         safe_slice(&event_id, 12),
-                    )));
-                    if let Err(e) = crate::platform::storage::set(
-                        "nostr_nutzap_auto_redeem",
-                        &auto_redeem_setting,
-                    ) {
-                        let msg = format!(
+                    );
+                    let mounted = success_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    if let Err(e) = cashu::set_nutzap_auto_redeem(auto_redeem_setting) {
+                        let err_msg = format!(
                             "Auto-redeem was updated for this session, but could not be saved for restart: {}",
                             e
                         );
-                        log::error!("{msg}");
-                        error_message.set(Some(msg));
+                        log::error!("{err_msg}");
+                        if let Ok(mut w) = error_message.try_write() {
+                            *w = Some(err_msg);
+                        }
                     }
                     if let Err(e) = cashu::start_nutzap_subscription().await {
                         log::warn!("Failed to start nutzap subscription: {}", e);
                     }
+                    if !mounted {
+                        toast_api.success(msg, ToastOptions::new().duration(Duration::from_secs(4)));
+                    }
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Failed to publish: {}", e)));
+                    let msg = format!("Failed to publish: {}", e);
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    if !mounted {
+                        toast_api.error(msg, ToastOptions::new().duration(Duration::from_secs(5)));
+                    }
                 }
             }
-            is_publishing.set(false);
+            if let Ok(mut w) = is_publishing.try_write() {
+                *w = false;
+            }
         });
     };
     rsx! {
@@ -219,7 +253,10 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                         class: "w-full px-4 py-3 bg-background border border-border rounded-lg font-mono text-sm min-h-[100px]",
                         placeholder: "wss://relay.damus.io\nwss://nos.lol",
                         value: relay_input.read().clone(),
-                        oninput: move |evt| relay_input.set(evt.value()),
+                        oninput: move |evt| {
+                            dirty.set(true);
+                            relay_input.set(evt.value());
+                        },
                     }
                 }
                 div { class: "flex items-center justify-between py-3",
@@ -235,6 +272,7 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                         aria_label: "Toggle automatic nutzap redemption",
                         class: if *auto_redeem_enabled.read() { "w-12 h-6 rounded-full bg-blue-500 relative transition-colors cursor-pointer" } else { "w-12 h-6 rounded-full bg-muted border border-border relative transition-colors cursor-pointer" },
                         onclick: move |_| {
+                            dirty.set(true);
                             let current = *auto_redeem_enabled.read();
                             auto_redeem_enabled.set(!current);
                         },

@@ -12,6 +12,7 @@
 use dioxus::prelude::*;
 
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::routes::Route;
 use crate::services::mostro_deeplink;
 use crate::utils::format::truncate_pubkey;
@@ -99,6 +100,7 @@ pub fn MostroDeepLinkHandler() -> Element {
     });
 
     let prompt = crate::stores::mostro::deeplink::PENDING_DAEMON_SWITCH_PROMPT.read().clone();
+    use_mostro_back_dismiss(prompt.is_some(), on_close_prompt);
     let Some(prompt) = prompt else {
         return rsx! {};
     };
@@ -144,7 +146,8 @@ pub fn MostroDeepLinkHandler() -> Element {
             }
             div { class: "flex flex-col gap-2 pt-2",
                 button {
-                    class: "w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50",
+                    r#type: "button",
+                    class: "w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
                     disabled: *switching.read(),
                     onclick: move |_| {
                         let p = prompt_for_confirm.clone();
@@ -186,7 +189,8 @@ pub fn MostroDeepLinkHandler() -> Element {
                     }
                 }
                 button {
-                    class: "w-full rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-accent transition disabled:opacity-50",
+                    r#type: "button",
+                    class: "w-full rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-accent transition disabled:opacity-50 cursor-pointer",
                     disabled: *switching.read(),
                     onclick: move |_| {
                         let naddr = prompt_for_view_only.naddr.clone();
@@ -197,7 +201,8 @@ pub fn MostroDeepLinkHandler() -> Element {
                     "View Order Without Switching"
                 }
                 button {
-                    class: "w-full py-1.5 text-xs text-muted-foreground hover:text-foreground transition",
+                    r#type: "button",
+                    class: "w-full py-1.5 text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
                     disabled: *switching.read(),
                     onclick: move |_| {
                         switch_error.set(None);

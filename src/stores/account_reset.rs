@@ -55,7 +55,7 @@ use crate::stores::{nostr_client, relay};
 /// The localStorage keys of the legacy global NIP-78 & device-global stores.
 /// They are global (not per-account), so the next login must not read the
 /// previous user's values from them before its own have loaded (`D9`).
-const LEGACY_NIP78_CACHE_KEYS: [&str; 17] = [
+const LEGACY_NIP78_CACHE_KEYS: [&str; 18] = [
     "nostr_blue_settings",
     "nostr_blue_sidebar_prefs",
     "nostr_blue_reaction_prefs",
@@ -73,6 +73,7 @@ const LEGACY_NIP78_CACHE_KEYS: [&str; 17] = [
     "nostr_blue_bible_recent_positions_v1",
     "nostr_blue_quran_favorite_editions",
     "nostr_blue_quran_last_position",
+    "nostr_nutzap_auto_redeem",
 ];
 
 /// Reset every account-scoped in-memory signal and static to its logged-out
@@ -96,13 +97,11 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         .set(crate::stores::settings_store::load_device_proxy_url());
     #[cfg(feature = "mostro")]
     {
-        mostro::admin_keys::clear();
+        mostro::admin_keys::clear_for_account(pubkey);
         // Storage-backed resets (see the module docs for why these are not in
-        // `reset_account_signals`). The Mostro reset drops the monitor-owned
-        // stores, so `logout` unregisters the monitors before coming here: a
-        // monitor callback still queued could otherwise repopulate them. (The
-        // pure-memory Mostro stores are already cleared, in `reset_account_signals`.)
-        mostro::reset_mostro_state();
+        // `reset_account_signals`). Passes `pubkey` explicitly because
+        // `clear_auth()` has already nulled `auth_store::get_pubkey()`.
+        mostro::reset_mostro_state(pubkey);
     }
     for key in LEGACY_NIP78_CACHE_KEYS {
         let _ = crate::platform::storage::delete(key);
@@ -226,6 +225,10 @@ fn reset_account_signals() {
     #[cfg(feature = "bch")]
     {
         crate::stores::bch::reset_bch_state();
+    }
+    #[cfg(feature = "spark")]
+    {
+        crate::stores::spark::reset_spark_state();
     }
     reset_nip78_preference_signals();
     reset_user_prefs_markers();
@@ -420,6 +423,8 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
     let _ = crate::platform::storage::delete(&format!("scruple_terms_accepted/{pk_lower}"));
     let _ = crate::platform::storage::delete(&format!("bch_terms_accepted/{pubkey}"));
     let _ = crate::platform::storage::delete(&format!("bch_terms_accepted/{pk_lower}"));
+    let _ = crate::platform::storage::delete(&format!("spark_terms_accepted/{pubkey}"));
+    let _ = crate::platform::storage::delete(&format!("spark_terms_accepted/{pk_lower}"));
     for prefix in [PREFS_CACHE_PREFIX, MOSTRO_PREFS_CACHE_PREFIX] {
         let _ = crate::platform::storage::delete(&format!("{prefix}{pubkey}"));
         let _ = crate::platform::storage::delete(&format!("{prefix}{pk_lower}"));
@@ -463,15 +468,12 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         format!("nb_dm_prefs_v1:{pk_lower}"),
         format!("nostr_blue_group_admins_v2_{pk_lower}"),
         format!("nostrblue_nip_oa_att_v1:{pk_lower}"),
-        format!("nostr_blue_scruple_blocked_quotes_{pk_lower}"),
-        format!("nostr_blue_scruple_paid_deposits_{pk_lower}"),
-        format!("nostr_blue_unsent_scruple_tips_{pk_lower}"),
-        format!("nostr_blue_scruple_tip_cursor_{pk_lower}"),
-        format!("nostr_blue_scruple_verified_cms_{pk_lower}"),
         format!("nostr_blue_bch_verified_tips_{pk_lower}"),
     ] {
         let _ = crate::platform::storage::delete(&key);
     }
+    #[cfg(feature = "scruple")]
+    crate::stores::scruple::storage::clear_scruple_auxiliary_storage_keys(pubkey);
     let _ = crate::platform::storage::delete_by_prefix(&format!("nostrblue_trip_pad_v1:{pubkey}:"));
     if pk_lower != pubkey {
         let _ =
@@ -571,6 +573,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/calendar_store/mod.rs", "LIVE_EVENT_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "MY_RSVP_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/cashu/nutzap_signals.rs", "MY_NUTZAP_INFO", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_ENABLED", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_SUBSCRIPTION_ACTIVE", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "PENDING_NUTZAPS", "stores/cashu/nutzap_signals.rs"),
@@ -650,6 +653,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/media/blossom_store/servers.rs", "SERVERS_LOADED", "stores/media/blossom_store/mod.rs"),
     ("stores/media/blossom_store/sync_queue.rs", "BLOSSOM_SYNC_QUEUE", "stores/media/blossom_store/sync_queue.rs"),
     ("stores/mostro/admin_keys.rs", "ADMIN_KEYS", "stores/mostro/admin_keys.rs"),
+    ("stores/mostro/chat_read_state.rs", "CHAT_TOTAL_UNREAD", "stores/mostro/chat_read_state.rs"),
+    ("stores/mostro/chat_read_state.rs", "CHAT_UNREAD_BY_HISTORY", "stores/mostro/chat_read_state.rs"),
     ("stores/mostro/chat_read_state.rs", "CHAT_UNREAD_VERSION", "stores/mostro/chat_read_state.rs"),
     ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER", "stores/mostro/creation_ledger.rs"),
     ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER_VERSION", "stores/mostro/creation_ledger.rs"),
@@ -660,10 +665,12 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/mostro/keys.rs", "MOSTRO_PRIVACY_MODE", "stores/mostro/keys.rs"),
     ("stores/mostro/mod.rs", "ACTIVE_TRADE_VIEW_ID", "stores/mostro/mod.rs"),
     ("stores/mostro/mod.rs", "MOSTRO_BACKGROUND_TOASTS", "stores/mostro/mod.rs"),
-    ("stores/mostro/mod.rs", "PENDING_CREATE_SUB", "stores/mostro/mod.rs"),
+    ("stores/mostro/mod.rs", "MOSTRO_OVERLAY_DISMISS_NONCE", "stores/mostro/mod.rs"),
+    ("stores/mostro/mod.rs", "MOSTRO_OVERLAY_OPEN_COUNT", "stores/mostro/mod.rs"),
     ("stores/mostro/mod.rs", "TRADE_UNREAD", "stores/mostro/mod.rs"),
     ("stores/mostro/nip78.rs", "P2P_TERMS_ACCEPTED", "stores/mostro/nip78.rs"),
     ("stores/mostro/nip78.rs", "P2P_TERMS_VERSION_ACCEPTED", "stores/mostro/nip78.rs"),
+    ("stores/mostro/node_config.rs", "KNOWN_DAEMONS", "stores/mostro/node_config.rs"),
     ("stores/mostro/node_config.rs", "MOSTRO_NODE_CONFIG", "stores/mostro/node_config.rs"),
     ("stores/mostro/node_config.rs", "MOSTRO_NODE_INFO", "stores/mostro/node_config.rs"),
     ("stores/mostro/notification_store.rs", "NOTIFICATIONS", "stores/mostro/notification_store.rs"),
@@ -730,9 +737,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bch/signals.rs", "BCH_ADDRESS_CACHE", "stores/bch/signals.rs"),
     ("stores/bch/signals.rs", "BCH_WALLET", "stores/bch/signals.rs"),
     ("stores/bch/verifier.rs", "VERIFIED_BCH_TIPS_VERSION", "stores/bch/verifier.rs"),
+    ("stores/spark/signals.rs", "SPARK_WALLET", "stores/spark/signals.rs"),
     ("stores/scruple/signals.rs", "SCRUPLE_TIP_CONFIG_CACHE", "stores/scruple/signals.rs"),
     ("stores/scruple/signals.rs", "SCRUPLE_WALLET", "stores/scruple/signals.rs"),
     ("stores/scruple/verifier.rs", "VERIFIED_TIP_COMMITMENTS_VERSION", "stores/scruple/verifier.rs"),
+    ("stores/shop_store/feeds.rs", "SHOP_RELAY_FRESHNESS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "ALL_COLLECTIONS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "BUYER_ORDERS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_DRAWER_OPEN", "stores/shop_store/mod.rs"),
@@ -740,13 +749,19 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "CART_TOTAL_SATS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "COMMERCE_RELAY_FANOUT", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "EVENT_MARKETS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "EVENT_MARKETS_STORE", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "MY_COLLECTIONS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "MY_PRODUCTS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "MY_SHIPPING_OPTIONS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "PRODUCTS_STORE", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "PRODUCT_REVIEWS_STORE", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "SELLER_ORDERS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "SHIPPING_STORE", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "SHOP_DB", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "SHOP_INITIALIZED", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/presets.rs", "SHOPPER_PRESETS", "stores/shop_store/presets.rs"),
     ("stores/signer.rs", "CURRENT_SIGNER", "stores/signer.rs"),
     ("stores/signer.rs", "SIGNER_INFO", "stores/signer.rs"),
     ("stores/social/attestation_store.rs", "ATTESTATIONS_BY_TARGET", "stores/social/attestation_store.rs"),
@@ -896,7 +911,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/faith_store.rs", "AVAILABLE_COMMENTARIES"),
     ("stores/faith_store.rs", "VOTD_CATEGORIES"),
     ("stores/faith_store.rs", "VOTD_DATASET"),
-    ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
     ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
     ("stores/deflock_store.rs", "CAMERAS"),
     ("stores/deflock_store.rs", "CAMERAS_LOADING"),
@@ -1395,7 +1409,7 @@ mod tests {
         ("mostro::admin_keys::ADMIN_KEYS", seed_admin_keys, admin_keys_cleared),
         #[cfg(feature = "mostro")]
         (
-            "mostro::TRADE_UNREAD, MOSTRO_BACKGROUND_TOASTS, PENDING_CREATE_SUB, creation_ledger::CREATION_LEDGER",
+            "mostro::TRADE_UNREAD, MOSTRO_BACKGROUND_TOASTS, CHAT_UNREAD_BY_HISTORY, CHAT_TOTAL_UNREAD, creation_ledger::CREATION_LEDGER",
             seed_mostro_memory,
             mostro_memory_cleared,
         ),
@@ -1602,10 +1616,9 @@ mod tests {
         *mostro::TRADE_UNREAD.write() = 3;
         *mostro::ACTIVE_TRADE_VIEW_ID.write() = Some("order-seed".to_string());
         *mostro::MOSTRO_BACKGROUND_TOASTS.write() = vec![("a".to_string(), "b".to_string())];
-        *mostro::PENDING_CREATE_SUB.write() = Some((
-            nostr::prelude::SubscriptionId::generate(),
-            Keys::generate().public_key(),
-        ));
+        *mostro::MOSTRO_OVERLAY_OPEN_COUNT.write() = 2;
+        *mostro::MOSTRO_OVERLAY_DISMISS_NONCE.write() = 5;
+        mostro::chat_read_state::record_incoming_unread("order-seed", mostro::chat_read_state::PEER);
         mostro::deeplink::set_pending_daemon_switch_prompt(
             mostro::deeplink::PendingDaemonSwitchPrompt {
                 order_id: "11111111-1111-1111-1111-111111111111".to_string(),
@@ -1710,9 +1723,38 @@ mod tests {
                 payment_method: "Zelle".to_string(),
                 buyer_invoice: None,
                 expires_at: None,
+                cashu_mint_url: None,
             },
             "aa".repeat(32),
         );
+        if let Ok(cfg) = mostro::MostroNodeConfig::new(
+            "aa".repeat(32),
+            vec!["wss://relay.mostro.network".to_string()],
+            Some("Test".to_string()),
+        ) {
+            mostro::node_config::record_known_daemon(&cfg);
+            *mostro::MOSTRO_NODE_CONFIG.write() = Some(cfg);
+        }
+        *mostro::MOSTRO_NODE_INFO.write() = Some(mostro::MostroNodeInfo::default());
+        *mostro::P2P_TERMS_ACCEPTED.write() = Some(true);
+        *mostro::P2P_TERMS_VERSION_ACCEPTED.write() = Some(1);
+        *mostro::RESTORE_STATE.write() = mostro::RestoreState {
+            stage: mostro::RestoreStage::Done,
+            restored_count: 2,
+            last_error: None,
+            started_at: 1000,
+        };
+        mostro::NOTIFICATIONS.write().push(mostro::MostroNotification {
+            id: "seed-notif".to_string(),
+            order_id: None,
+            dispute_id: None,
+            daemon_pubkey: "aa".repeat(32),
+            action_str: "pay-invoice".to_string(),
+            title: "Seed".to_string(),
+            body: "Seed".to_string(),
+            created_at: 1000,
+            read_at: None,
+        });
     }
     #[cfg(feature = "mostro")]
     fn mostro_memory_cleared() -> bool {
@@ -1720,7 +1762,13 @@ mod tests {
         *mostro::TRADE_UNREAD.peek() == 0
             && mostro::ACTIVE_TRADE_VIEW_ID.peek().is_none()
             && mostro::MOSTRO_BACKGROUND_TOASTS.peek().is_empty()
-            && mostro::PENDING_CREATE_SUB.peek().is_none()
+            && *mostro::MOSTRO_OVERLAY_OPEN_COUNT.peek() == 0
+            && *mostro::MOSTRO_OVERLAY_DISMISS_NONCE.peek() == 0
+            && *mostro::chat_read_state::CHAT_TOTAL_UNREAD.peek() == 0
+            && mostro::chat_read_state::CHAT_UNREAD_BY_HISTORY
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
             && mostro::deeplink::PENDING_DAEMON_SWITCH_PROMPT.peek().is_none()
             && mostro::creation_ledger::CREATION_LEDGER.peek().is_empty()
             && mostro::reputation_portability::SAVED_ATTESTATIONS.peek().is_empty()
@@ -1737,7 +1785,18 @@ mod tests {
                 .resolve()
                 .snapshot_entries()
                 .is_empty()
+            && mostro::TRADES.peek().is_empty()
             && *mostro::trade_store::TRADES_LIST_VERSION.peek() == 0
+            && mostro::NOTIFICATIONS.peek().is_empty()
+            && mostro::MOSTRO_NODE_CONFIG.peek().is_none()
+            && mostro::MOSTRO_NODE_INFO.peek().is_none()
+            && mostro::KNOWN_DAEMONS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && mostro::P2P_TERMS_ACCEPTED.peek().is_none()
+            && mostro::P2P_TERMS_VERSION_ACCEPTED.peek().is_none()
+            && mostro::RESTORE_STATE.peek().stage == mostro::RestoreStage::Idle
             && mostro::pending_retry::PENDING_TRADE_RETRY.peek().is_none()
     }
 
@@ -1983,6 +2042,11 @@ mod tests {
             .insert("proof-secret".to_string(), "event-id".to_string());
         *cashu::NUTZAP_ENABLED.write() = true;
         *cashu::NUTZAP_SUBSCRIPTION_ACTIVE.write() = true;
+        *cashu::NUTZAP_AUTO_REDEEM.write() = false;
+        cashu::mpp::MINT_MPP_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("https://mint.example".to_string(), (1.0, true));
         // The wallet's own record: the proof counters it kept for its mints,
         // its history and the quotes it was waiting on.
         *cashu::COUNTER_BACKUPS.write() = vec![cashu::CounterBackup {
@@ -2056,6 +2120,11 @@ mod tests {
                 .is_empty()
             && !*cashu::NUTZAP_ENABLED.peek()
             && !*cashu::NUTZAP_SUBSCRIPTION_ACTIVE.peek()
+            && *cashu::NUTZAP_AUTO_REDEEM.peek()
+            && cashu::mpp::MINT_MPP_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && cashu::COUNTER_BACKUPS.peek().is_empty()
             && cashu::WALLET_HISTORY.resolve().data().peek().is_empty()
             && cashu::PENDING_MINT_QUOTES.resolve().data().peek().is_empty()

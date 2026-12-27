@@ -1,99 +1,189 @@
-//! Single authoritative Mostro live session manager.
+//! Single authoritative multi-daemon Mostro live session manager.
 //!
 //! Always mounted in the root `Layout` (`routes/watchers.rs`). Subscribes
-//! reactively to Mostro daemon DMs (kind 14 NIP-44 direct pinned to
-//! `authors=[daemon]`, or kind 1059 gift-wrap fallback) on the configured
-//! daemon's relays for every active trade pubkey plus the Mostro identity key.
+//! reactively across ALL daemons hosting monitored trades using at most
+//! **2 REQs per relay** via `use_relay_subscription_targets`:
+//! 1. One multi-daemon DM subscription (`kind 14`, per-daemon `authors=[daemon]`,
+//!    chunked `<= 50` `#p` trade keys + active daemon identity key).
+//! 2. One multi-daemon peer & solver chat subscription (`kind 14`, chunked
+//!    `<= 50` `authors=[K_sign]` per relay, guarded by `ChannelGuard`).
 //!
-//! Owns:
-//! - Dedup via shared `mostro::dedup` (coherent with `backfill_active_trades`).
-//! - Action-first dispatch for account-scoped replies (`RestoreSession`,
-//!   `LastTradeIndex`, `Orders`, `UserInfo`), so full privacy mode never
-//!   swallows restore replies.
-//! - Multi-trade privacy-mode disambiguation (`build_trade_route_map` +
-//!   `select_matching_trade` using `message.id` and `request_id`).
-//! - Waiter wakeups (`waiter::try_satisfy_waiter`) for in-flight action buttons.
-//! - Range-order child `Action::NewOrder` parent linking.
-//! - Toasts, OS notifications, notification history, `TRADE_UNREAD`, and
-//!   unified `MostroPrefsBlob` persistence.
+//! Also hosts active daemon live metadata subscriptions (`kind 38385` node info,
+//! `kind 38389` health telemetry, and `kind 30078` `d="mostro-rates"`) so live
+//! exchange rates and health work across Hub, Create, Trade Detail, and Node Info.
 
+use crate::hooks::use_mostro_chat_channel::ChannelGuard;
 use crate::stores::mostro::client::{
-    active_trade_filter, apply_mostro_action_from, build_trade_route_map,
-    configured_daemon_pubkey, select_matching_trade, unwrap_mostro_response_from,
+    apply_mostro_action_from, build_trade_route_map_all_daemons, select_matching_trade,
+    unwrap_mostro_response_from, TradeRouteEntry,
 };
 use crate::stores::mostro::restore::handle_restore_event;
 use crate::stores::mostro::{
-    apply_status, chat, chat_log, chat_read_state, dedup, emit_toasts, enqueue_background_toast,
-    find_by_order_id, notification_store, notifications, publish_trades, remove_trade,
-    request_last_trade_index, trade_store, try_get as try_get_mostro_keys, try_get_node_config,
-    upsert_trade, waiter, ACTIVE_TRADE_VIEW_ID, TRADE_UNREAD,
+    apply_status_with_recovery, chat, chat_log, chat_read_state, dedup, emit_toasts,
+    enqueue_background_toast, find_by_order_id, health_store, node_config, notification_store,
+    notifications, parse_node_pubkey, publish_trades, remove_trade, request_last_trade_index,
+    trade_store, try_get as try_get_mostro_keys, try_get_node_config, upsert_trade, waiter,
+    ACTIVE_TRADE_VIEW_ID, MOSTRO_KEYS, MOSTRO_NODE_CONFIG, TRADE_UNREAD,
 };
 use dioxus::prelude::*;
 use mostro_core::chat::SharedKey;
 use mostro_core::prelude::{Action as MostroAction, CantDoReason, Payload as MostroPayload};
 use nostr::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+const MAX_PUBKEYS_PER_FILTER: usize = 50;
 
 /// Mount the global Mostro session manager. Call once from `routes/watchers.rs`.
 pub fn use_mostro_session() {
-    let keys_state = try_get_mostro_keys();
-    let node_cfg = try_get_node_config();
-    let identity_keys = keys_state.as_ref().map(|k| k.identity_keys.clone());
-    let identity_pk = identity_keys.as_ref().map(|k| k.public_key());
-    let node_relays_for_sub = node_cfg.map(|n| n.relays).unwrap_or_default();
+    let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let user_relays_applied = *crate::stores::nostr_client::USER_RELAYS_APPLIED.read();
+    let client_gen = crate::stores::nostr_client::client_generation();
+    let relays_gate_ready = client_initialized && (!has_signer || user_relays_applied);
 
-    // Reading `build_trade_route_map()` subscribes Layout to `TRADES` changes,
-    // automatically rebuilding the targeted subscription whenever a trade is
-    // created, taken, restored, or finalized.
-    let route_map = build_trade_route_map();
-    let mut all_pks: Vec<PublicKey> = route_map.keys().copied().collect();
-    if let Some(ipk) = identity_pk
-        && !all_pks.contains(&ipk)
-    {
-        all_pks.push(ipk);
-    }
+    // Reactive list of canonical relay URLs confirmed added to the nostr-sdk pool.
+    let mut connected_daemon_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let relay_stale = crate::hooks::use_stale_guard();
 
-    let session_filter =
-        if session_filter_ready(!all_pks.is_empty(), !node_relays_for_sub.is_empty()) {
-            Some(active_trade_filter(&all_pks))
+    let desired_relays_memo = use_memo(move || {
+        let _ver = *trade_store::TRADES_LIST_VERSION.read();
+        let _cfg = MOSTRO_NODE_CONFIG.read();
+        node_config::monitored_daemon_relays()
+    });
+
+    // Async pool-membership gate: add & connect all monitored daemon relays
+    // (`GOSSIP`, `SleepWhenIdle::Disabled`, respecting `BLOCKED_RELAYS` & E2E)
+    // BEFORE targeted subscriptions arm.
+    let desired_relays = desired_relays_memo.read().clone();
+    use_effect(use_reactive!(
+        |(relays_gate_ready, client_gen, desired_relays)| {
+            let _ = client_gen;
+            if !relays_gate_ready || desired_relays.is_empty() {
+                if !connected_daemon_relays.peek().is_empty() {
+                    connected_daemon_relays.set(Vec::new());
+                }
+                return;
+            }
+            let stamp = relay_stale.bump();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let mut pool_urls =
+                    crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+                        &client,
+                        &desired_relays,
+                    )
+                    .await;
+                if relay_stale.is_stale(stamp) {
+                    return;
+                }
+                pool_urls.sort();
+                pool_urls.dedup();
+                if *connected_daemon_relays.peek() != pool_urls {
+                    connected_daemon_relays.set(pool_urls);
+                }
+            });
+        }
+    ));
+
+    let pool_relays_set: BTreeSet<String> =
+        connected_daemon_relays.read().iter().cloned().collect();
+
+    // Memoized multi-daemon DM route map & canonical per-relay targets (`<= 1` REQ/relay).
+    let dm_plan = use_memo(move || {
+        let _ver = *trade_store::TRADES_LIST_VERSION.read();
+        let _keys = MOSTRO_KEYS.read();
+        let _cfg = MOSTRO_NODE_CONFIG.read();
+        let keys_state = try_get_mostro_keys();
+        let identity_pk = keys_state.as_ref().map(|k| k.identity_keys.public_key());
+        let active_cfg = try_get_node_config();
+        let active_daemon_pk = active_cfg
+            .as_ref()
+            .and_then(|c| parse_node_pubkey(&c.pubkey).ok());
+
+        let route_map = build_trade_route_map_all_daemons();
+        let mut daemon_relays: HashMap<PublicKey, Vec<String>> = HashMap::new();
+        for trade in trade_store::monitored_trades_all_daemons() {
+            if let Ok(resolved) = node_config::resolve_daemon_for_trade(&trade) {
+                let entry = daemon_relays.entry(resolved.pubkey).or_default();
+                for r in resolved.config.relays {
+                    if !entry.contains(&r) {
+                        entry.push(r);
+                    }
+                }
+            }
+        }
+        if let (Some(dpk), Some(cfg)) = (active_daemon_pk, active_cfg.as_ref()) {
+            let entry = daemon_relays.entry(dpk).or_default();
+            for r in &cfg.relays {
+                if !entry.contains(r) {
+                    entry.push(r.clone());
+                }
+            }
+        }
+        (route_map, daemon_relays, active_daemon_pk, identity_pk)
+    });
+
+    let dm_targets = {
+        let (route_map, daemon_relays, active_daemon_pk, identity_pk) = dm_plan.read().clone();
+        if pool_relays_set.is_empty() {
+            Vec::new()
         } else {
-            None
-        };
+            build_multi_daemon_dm_targets(
+                &route_map,
+                &daemon_relays,
+                active_daemon_pk,
+                identity_pk,
+                &pool_relays_set,
+            )
+        }
+    };
 
-    let id_keys_for_cb = identity_keys.clone();
-    crate::hooks::use_relay_subscription_to(
-        session_filter,
+    let identity_keys_for_cb = try_get_mostro_keys().map(|k| k.identity_keys);
+    let active_daemon_pk_for_cb = try_get_node_config()
+        .and_then(|c| parse_node_pubkey(&c.pubkey).ok());
+
+    crate::hooks::use_relay_subscription_targets(
+        dm_targets,
         None,
-        node_relays_for_sub.clone(),
         move |event: &nostr::event::Event| {
-            let event = event.clone();
             if dedup::is_seen(&event.id) {
                 return;
             }
-
-            let id_keys = id_keys_for_cb.clone();
+            let event = event.clone();
+            let id_keys = identity_keys_for_cb.clone();
+            let active_daemon_pk = active_daemon_pk_for_cb;
+            let session = crate::stores::auth_store::session_generation();
             spawn(async move {
-                let Some(expected_daemon) = configured_daemon_pubkey() else {
+                if !crate::stores::auth_store::session_current(session) {
                     return;
-                };
+                }
                 let recipient_pk = match event.tags.public_keys().next() {
                     Some(pk) => pk,
                     None => return,
                 };
 
-                // Step 1: If addressed to the identity key, check account-scoped
-                // restore/info actions FIRST before trade routing.
+                // Step 1: Account-scoped restore/info replies addressed to the
+                // identity key from the active daemon.
                 if let Some(ref ik) = id_keys
                     && recipient_pk == ik.public_key()
+                    && active_daemon_pk.is_some_and(|dpk| dpk == event.pubkey)
                     && handle_restore_event(&event, ik).await
                 {
                     dedup::mark_seen(event.id);
                     return;
                 }
+                if !crate::stores::auth_store::session_current(session) {
+                    return;
+                }
 
-                // Step 2: Route to active trade(s) matching `recipient_pk`.
-                let rm = build_trade_route_map();
-                let Some(candidates) = rm.get(&recipient_pk) else {
+                // Step 2: Multi-daemon trade routing pinned strictly to
+                // `(event.pubkey, recipient_pk)`.
+                let rm = build_trade_route_map_all_daemons();
+                let daemon_pk = event.pubkey;
+                let Some(candidates) = rm.get(&(daemon_pk, recipient_pk)) else {
                     return;
                 };
                 let Some(keys) = try_get_mostro_keys() else {
@@ -112,7 +202,7 @@ pub fn use_mostro_session() {
                 };
 
                 let unwrapped =
-                    match unwrap_mostro_response_from(&event, &tk, &expected_daemon).await {
+                    match unwrap_mostro_response_from(&event, &tk, &daemon_pk).await {
                         Ok(Some(u)) => u,
                         Ok(None) => return,
                         Err(e) => {
@@ -120,8 +210,10 @@ pub fn use_mostro_session() {
                             return;
                         }
                     };
-                // Mark seen ONLY AFTER signature/decryption verification succeeds
-                // (prevents pre-verify event-ID censorship poisoning).
+                if !crate::stores::auth_store::session_current(session) {
+                    return;
+                }
+                // Mark seen ONLY AFTER signature/decryption verification succeeds.
                 dedup::mark_seen(event.id);
 
                 let inner = unwrapped.message.get_inner_message_kind();
@@ -130,8 +222,6 @@ pub fn use_mostro_session() {
                     .inner_action()
                     .unwrap_or(MostroAction::CantDo);
 
-                // Double-check account-scoped actions (e.g. if delivered via
-                // legacy path) so they never get misrouted to a trade.
                 if matches!(
                     action,
                     MostroAction::RestoreSession
@@ -139,7 +229,9 @@ pub fn use_mostro_session() {
                         | MostroAction::Orders
                         | MostroAction::UserInfo
                 ) {
-                    if let Some(ref ik) = id_keys {
+                    if let Some(ref ik) = id_keys
+                        && active_daemon_pk.is_some_and(|dpk| dpk == daemon_pk)
+                    {
                         let _ = handle_restore_event(&event, ik).await;
                     }
                     return;
@@ -184,8 +276,7 @@ pub fn use_mostro_session() {
                 let my_pk_hex = tk.public_key().to_hex();
 
                 // Handle range-child `Action::NewOrder` BEFORE `apply_mostro_action_from`
-                // mutates `trade.order_id`: when `trade` is a `range-child-pending-*`
-                // placeholder, link its parent's `child_order_id` cleanly.
+                // mutates `trade.order_id`: link its parent's `child_order_id` cleanly.
                 if action == MostroAction::NewOrder
                     && original_order_id.starts_with("range-child-pending-")
                     && let Some(MostroPayload::Order(ref ord)) = payload
@@ -214,12 +305,13 @@ pub fn use_mostro_session() {
 
                 let action_for_side_effects = action.clone();
                 let payload_for_notify = payload.clone();
+                let allow_payment_failed_recovery = action == MostroAction::AddInvoice;
                 let (new_status, toasts) = apply_mostro_action_from(
                     &mut trade,
                     action,
                     &payload,
                     unwrapped.sender,
-                    &expected_daemon,
+                    &daemon_pk,
                     &my_pk_hex,
                 );
 
@@ -258,14 +350,9 @@ pub fn use_mostro_session() {
                     }
                 }
 
-                if let Some(ns) = new_status
-                    && trade_store::is_status_transition_allowed_for_role(
-                        trade.role,
-                        &trade.status,
-                        &ns,
-                    )
-                {
-                    trade = apply_status(&trade, ns);
+                if let Some(ns) = new_status {
+                    trade =
+                        apply_status_with_recovery(&trade, ns, allow_payment_failed_recovery);
                 }
 
                 let trade_changed = trade.status != old_status || trade != trade_before;
@@ -296,15 +383,40 @@ pub fn use_mostro_session() {
                     upsert_trade(trade.clone());
                     let _ = publish_trades().await;
 
-                    // Schedule a delayed own-reputation refresh after PurchaseCompleted
-                    // so newly received ratings reflect automatically.
-                    if action_for_side_effects == MostroAction::PurchaseCompleted
-                        && !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.read()
-                    {
-                        spawn(async move {
-                            crate::platform::timer::sleep(std::time::Duration::from_secs(45)).await;
-                            let _ = crate::stores::mostro::fetch_own_user_info().await;
-                        });
+                    if action_for_side_effects == MostroAction::PurchaseCompleted {
+                        // Automatically claim any paid Cashu mint quote used as buyer payout.
+                        #[cfg(feature = "cashu")]
+                        {
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "mostro_cashu_quote_claim",
+                                async move {
+                                    let (_, minted_sats) =
+                                        crate::stores::cashu::mint_all_pending_quotes().await;
+                                    if minted_sats > 0 {
+                                        log::info!(
+                                            "mostro: auto-claimed {minted_sats} sats from pending Cashu mint quote(s) on PurchaseCompleted"
+                                        );
+                                    }
+                                },
+                            );
+                        }
+
+                        // Schedule a delayed own-reputation refresh so newly received ratings reflect.
+                        if !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
+                            let rep_session = session;
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "mostro_rep_refresh",
+                                async move {
+                                    crate::platform::timer::sleep(std::time::Duration::from_secs(
+                                        45,
+                                    ))
+                                    .await;
+                                    if crate::stores::auth_store::session_current(rep_session) {
+                                        let _ = crate::stores::mostro::fetch_own_user_info().await;
+                                    }
+                                },
+                            );
+                        }
                     }
 
                     if !viewing_this_trade
@@ -322,8 +434,7 @@ pub fn use_mostro_session() {
                         waiter::prune_waiters_for_order(&trade.order_id);
                     }
 
-                    // Push inbox notification ONLY when the trade actually changed
-                    // (avoiding phantom unread counts on pure metadata/rejected events).
+                    // Push inbox notification ONLY when the trade actually changed.
                     if crate::stores::ui::p2p_settings::should_notify(&action_for_side_effects)
                         && let Some(mut n) = notifications::build_notification_at(
                             action_for_side_effects,
@@ -342,28 +453,39 @@ pub fn use_mostro_session() {
         },
     );
 
-    // Background peer & solver chat listener for monitored trades (active +
-    // post-terminal bond/rating grace window) so sidebar unread badges, chat
-    // history, and OS notifications work while browsing other routes.
-    let bg_chat_routes = build_background_chat_routes();
-    let bg_chat_sign_pks: Vec<PublicKey> = bg_chat_routes.keys().copied().collect();
-    let bg_chat_filter = if !bg_chat_sign_pks.is_empty() && !node_relays_for_sub.is_empty() {
-        Some(
-            Filter::new()
-                .kind(Kind::PrivateDirectMessage)
-                .authors(bg_chat_sign_pks)
-                .limit(0),
-        )
+    // Multi-daemon background peer & solver chat listener (`<= 1` REQ/relay)
+    // guarded by `ChannelGuard` (4096 outer-ID LRU + 30/min, 60-burst rate limit).
+    let chat_guard = use_hook(|| Arc::new(Mutex::new(ChannelGuard::new())));
+    let bg_chat_routes_memo = use_memo(move || {
+        let _ver = *trade_store::TRADES_LIST_VERSION.read();
+        let _keys = MOSTRO_KEYS.read();
+        let _cfg = MOSTRO_NODE_CONFIG.read();
+        build_background_chat_routes_all_daemons()
+    });
+    let bg_chat_routes = bg_chat_routes_memo.read().clone();
+    let bg_chat_targets = if pool_relays_set.is_empty() {
+        Vec::new()
     } else {
-        None
+        build_multi_daemon_chat_targets(&bg_chat_routes, &pool_relays_set)
     };
     let bg_chat_routes_cb = bg_chat_routes;
-    crate::hooks::use_relay_subscription_to(
-        bg_chat_filter,
+    let chat_guard_cb = chat_guard.clone();
+    crate::hooks::use_relay_subscription_targets(
+        bg_chat_targets,
         None,
-        node_relays_for_sub,
         move |event: &nostr::event::Event| {
             if dedup::is_seen(&event.id) {
+                return;
+            }
+            let accepted = match chat_guard_cb.lock() {
+                Ok(mut g) => g.accept(event.id),
+                Err(_) => true,
+            };
+            if !accepted {
+                log::debug!(
+                    "mostro session chat frame throttled/deduped: {}",
+                    event.id
+                );
                 return;
             }
             let Some(candidates) = bg_chat_routes_cb.get(&event.pubkey).cloned() else {
@@ -372,14 +494,15 @@ pub fn use_mostro_session() {
             let event = event.clone();
             let session = crate::stores::auth_store::session_generation();
             spawn(async move {
-                // Try each candidate route sharing this `sign_pubkey` until one decrypts.
+                let now_secs = crate::platform::timestamp::now_secs();
                 let mut matched = None;
                 for route in candidates {
-                    if let Ok(decoded) = chat::decode_chat_event(
+                    if let Ok(decoded) = chat::decode_chat_event_at(
                         &route.shared_key,
                         &route.sign_pubkey,
                         &route.allowed_signers,
                         &event,
+                        now_secs,
                     )
                     .await
                     {
@@ -394,13 +517,9 @@ pub fn use_mostro_session() {
                     return;
                 }
                 dedup::mark_seen(event.id);
-                // Ignore our own echoes.
-                if decoded.sender == route.my_trade_pubkey {
-                    return;
-                }
+
+                let is_me = decoded.sender == route.my_trade_pubkey;
                 let (content, attachments) = chat_log::decode_chat_content(&decoded.content);
-                // Persist into the per-trade/dispute chat log so opening or viewing
-                // the trade immediately reflects it (via `CHAT_UNREAD_VERSION`).
                 let history_key = if route.is_solver {
                     chat_log::ChatHistory::Dispute(route.dispute_id.clone())
                 } else {
@@ -411,12 +530,25 @@ pub fn use_mostro_session() {
                     sender_hex: decoded.sender.to_hex(),
                     content: content.clone(),
                     timestamp: decoded.created_at.as_secs() as i64,
-                    is_me: false,
+                    is_me,
                     attachments,
                 };
-                if !chat_log::ChatMsg::is_in(&existing, &msg) {
+                let newly_saved = if !chat_log::ChatMsg::is_in(&existing, &msg) {
                     existing.push(msg);
                     history_key.save(&existing);
+                    true
+                } else {
+                    false
+                };
+
+                // Persist own cross-device echoes BEFORE early-returning on
+                // unread counters & OS alerts so open panes immediately reflect
+                // messages sent from another device.
+                if is_me {
+                    if newly_saved {
+                        chat_read_state::bump_unread_version();
+                    }
+                    return;
                 }
 
                 let viewing_this_trade = ACTIVE_TRADE_VIEW_ID
@@ -424,10 +556,24 @@ pub fn use_mostro_session() {
                     .as_deref()
                     .is_some_and(|open_id| open_id == route.order_id);
                 if viewing_this_trade {
+                    if newly_saved {
+                        chat_read_state::bump_unread_version();
+                    }
                     return;
                 }
 
-                chat_read_state::bump_unread_version();
+                if newly_saved {
+                    if route.is_solver {
+                        if let Some(ref did) = route.dispute_id {
+                            chat_read_state::record_incoming_unread(did, chat_read_state::DISPUTE);
+                        }
+                    } else {
+                        chat_read_state::record_incoming_unread(
+                            &route.order_id,
+                            chat_read_state::PEER,
+                        );
+                    }
+                }
 
                 let action_str = if route.is_solver {
                     "dispute-chat-message"
@@ -446,9 +592,6 @@ pub fn use_mostro_session() {
                     preview
                 };
                 let ts = decoded.created_at.as_secs() as i64;
-                // Mark chat notification as already accounted for in `chat_read_state`
-                // so the sidebar badge does not double-count chat messages alongside
-                // `notification_store::unread_count_for_daemon`.
                 notification_store::push(notification_store::MostroNotification {
                     id: format!("{action_str}-{}-{}", route.order_id, event.id.to_hex()),
                     order_id: Some(route.order_id.clone()),
@@ -466,6 +609,76 @@ pub fn use_mostro_session() {
             });
         },
     );
+
+    // Active daemon live metadata subscriptions (kind 38385 capabilities,
+    // kind 38389 health telemetry, kind 30078 d="mostro-rates"), lifted here so
+    // exchange rates & health remain live on Hub, Create, Trade Detail, and Node Info.
+    let active_meta_targets = {
+        let active_cfg = try_get_node_config();
+        let active_pk = active_cfg
+            .as_ref()
+            .and_then(|c| parse_node_pubkey(&c.pubkey).ok());
+        match (active_cfg, active_pk) {
+            (Some(cfg), Some(pk)) if !pool_relays_set.is_empty() => {
+                let relays: Vec<String> = cfg
+                    .relays
+                    .iter()
+                    .filter_map(|r| RelayUrl::parse(r).ok().map(|u| u.to_string()))
+                    .filter(|r| pool_relays_set.contains(r))
+                    .collect();
+                if relays.is_empty() {
+                    Vec::new()
+                } else {
+                    let filters = vec![
+                        Filter::new()
+                            .kind(Kind::Custom(38385))
+                            .author(pk)
+                            .identifier(pk.to_hex())
+                            .limit(1),
+                        health_store::health_filter_for_daemon(pk),
+                        Filter::new()
+                            .kind(Kind::Custom(30078))
+                            .author(pk)
+                            .identifier("mostro-rates")
+                            .limit(1),
+                    ];
+                    let mut out: Vec<(String, Vec<Filter>)> = relays
+                        .into_iter()
+                        .map(|r| (r, filters.clone()))
+                        .collect();
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    out.dedup_by(|a, b| a.0 == b.0);
+                    out
+                }
+            }
+            _ => Vec::new(),
+        }
+    };
+    crate::hooks::use_relay_subscription_targets(
+        active_meta_targets,
+        None,
+        move |event: &nostr::event::Event| match event.kind.as_u16() {
+            38385 => {
+                node_config::update_pow_from_event(event);
+            }
+            38389 => {
+                health_store::ingest_health_event(event);
+            }
+            30078 => {
+                let expected_pk_opt = MOSTRO_NODE_CONFIG
+                    .peek()
+                    .as_ref()
+                    .and_then(|n| parse_node_pubkey(&n.pubkey).ok());
+                if let Some(expected_pk) = expected_pk_opt
+                    && let Err(e) =
+                        crate::services::btc_price::ingest_mostro_rates_event(event, &expected_pk)
+                {
+                    log::debug!("Mostro rates ingest skipped: {e}");
+                }
+            }
+            _ => {}
+        },
+    );
 }
 
 #[derive(Clone)]
@@ -473,6 +686,7 @@ struct BackgroundChatRoute {
     order_id: String,
     dispute_id: Option<String>,
     daemon_pubkey: String,
+    relays: Vec<String>,
     my_trade_pubkey: PublicKey,
     sign_pubkey: PublicKey,
     allowed_signers: [PublicKey; 2],
@@ -480,12 +694,28 @@ struct BackgroundChatRoute {
     is_solver: bool,
 }
 
-fn build_background_chat_routes() -> HashMap<PublicKey, Vec<BackgroundChatRoute>> {
+impl PartialEq for BackgroundChatRoute {
+    fn eq(&self, other: &Self) -> bool {
+        self.order_id == other.order_id
+            && self.dispute_id == other.dispute_id
+            && self.daemon_pubkey == other.daemon_pubkey
+            && self.relays == other.relays
+            && self.my_trade_pubkey == other.my_trade_pubkey
+            && self.sign_pubkey == other.sign_pubkey
+            && self.allowed_signers == other.allowed_signers
+            && self.is_solver == other.is_solver
+    }
+}
+
+fn build_background_chat_routes_all_daemons() -> HashMap<PublicKey, Vec<BackgroundChatRoute>> {
     let mut map: HashMap<PublicKey, Vec<BackgroundChatRoute>> = HashMap::new();
     let Some(keys) = try_get_mostro_keys() else {
         return map;
     };
-    for trade in trade_store::monitored_trades_for_daemon() {
+    for trade in trade_store::monitored_trades_all_daemons() {
+        let Ok(resolved) = node_config::resolve_daemon_for_trade(&trade) else {
+            continue;
+        };
         let Ok(tk) = keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode) else {
             continue;
         };
@@ -499,7 +729,8 @@ fn build_background_chat_routes() -> HashMap<PublicKey, Vec<BackgroundChatRoute>
             map.entry(sign_pk).or_default().push(BackgroundChatRoute {
                 order_id: trade.order_id.clone(),
                 dispute_id: trade.dispute_id.clone(),
-                daemon_pubkey: trade.daemon_pubkey.clone(),
+                daemon_pubkey: resolved.pubkey_hex.clone(),
+                relays: resolved.config.relays.clone(),
                 my_trade_pubkey: my_pk,
                 sign_pubkey: sign_pk,
                 allowed_signers: [my_pk, cp_pk],
@@ -516,7 +747,8 @@ fn build_background_chat_routes() -> HashMap<PublicKey, Vec<BackgroundChatRoute>
             map.entry(sign_pk).or_default().push(BackgroundChatRoute {
                 order_id: trade.order_id.clone(),
                 dispute_id: trade.dispute_id.clone(),
-                daemon_pubkey: trade.daemon_pubkey.clone(),
+                daemon_pubkey: resolved.pubkey_hex.clone(),
+                relays: resolved.config.relays.clone(),
                 my_trade_pubkey: my_pk,
                 sign_pubkey: sign_pk,
                 allowed_signers: [my_pk, sp_pk],
@@ -528,21 +760,145 @@ fn build_background_chat_routes() -> HashMap<PublicKey, Vec<BackgroundChatRoute>
     map
 }
 
-/// Pure decision (R9): may the session filter be built? Only with at least
-/// one key to listen for AND at least one daemon relay to target.
-pub(crate) fn session_filter_ready(has_keys: bool, has_relays: bool) -> bool {
-    has_keys && has_relays
+/// Group per-daemon trade pubkeys by canonical relay URL (`<= 1` REQ per relay,
+/// each filter chunked to `<= 50` `#p` pubkeys and canonically sorted so
+/// `use_relay_subscription_targets` never churns on identical inputs).
+pub(crate) fn build_multi_daemon_dm_targets(
+    route_map: &HashMap<(PublicKey, PublicKey), Vec<TradeRouteEntry>>,
+    daemon_relays: &HashMap<PublicKey, Vec<String>>,
+    active_daemon_pk: Option<PublicKey>,
+    identity_pk: Option<PublicKey>,
+    pool_relays: &BTreeSet<String>,
+) -> Vec<(String, Vec<Filter>)> {
+    let mut by_daemon: BTreeMap<PublicKey, BTreeSet<PublicKey>> = BTreeMap::new();
+    for (daemon_pk, trade_pk) in route_map.keys() {
+        by_daemon.entry(*daemon_pk).or_default().insert(*trade_pk);
+    }
+    if let (Some(dpk), Some(ipk)) = (active_daemon_pk, identity_pk) {
+        by_daemon.entry(dpk).or_default().insert(ipk);
+    }
+
+    let mut per_relay: BTreeMap<String, Vec<Filter>> = BTreeMap::new();
+    for (daemon_pk, pks_set) in by_daemon {
+        if pks_set.is_empty() {
+            continue;
+        }
+        let Some(relays) = daemon_relays.get(&daemon_pk) else {
+            continue;
+        };
+        let pks: Vec<PublicKey> = pks_set.into_iter().collect();
+        let filters: Vec<Filter> = pks
+            .chunks(MAX_PUBKEYS_PER_FILTER)
+            .map(|chunk| {
+                Filter::new()
+                    .kind(Kind::PrivateDirectMessage)
+                    .author(daemon_pk)
+                    .pubkeys(chunk.iter().copied())
+                    .limit(0)
+            })
+            .collect();
+        let mut target_relays: BTreeSet<String> = BTreeSet::new();
+        for raw in relays {
+            if let Ok(parsed) = RelayUrl::parse(raw) {
+                let canon = parsed.to_string();
+                if pool_relays.contains(&canon) {
+                    target_relays.insert(canon);
+                }
+            }
+        }
+        for relay_url in target_relays {
+            per_relay
+                .entry(relay_url)
+                .or_default()
+                .extend(filters.clone());
+        }
+    }
+    per_relay.into_iter().collect()
+}
+
+fn build_multi_daemon_chat_targets(
+    routes: &HashMap<PublicKey, Vec<BackgroundChatRoute>>,
+    pool_relays: &BTreeSet<String>,
+) -> Vec<(String, Vec<Filter>)> {
+    let mut by_relay: BTreeMap<String, BTreeSet<PublicKey>> = BTreeMap::new();
+    for (sign_pk, entries) in routes {
+        for entry in entries {
+            for raw in &entry.relays {
+                if let Ok(parsed) = RelayUrl::parse(raw) {
+                    let canon = parsed.to_string();
+                    if pool_relays.contains(&canon) {
+                        by_relay.entry(canon).or_default().insert(*sign_pk);
+                    }
+                }
+            }
+        }
+    }
+    by_relay
+        .into_iter()
+        .filter_map(|(relay_url, pks_set)| {
+            if pks_set.is_empty() {
+                return None;
+            }
+            let pks: Vec<PublicKey> = pks_set.into_iter().collect();
+            let filters: Vec<Filter> = pks
+                .chunks(MAX_PUBKEYS_PER_FILTER)
+                .map(|chunk| {
+                    Filter::new()
+                        .kind(Kind::PrivateDirectMessage)
+                        .authors(chunk.iter().copied())
+                        .limit(0)
+                })
+                .collect();
+            Some((relay_url, filters))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::session_filter_ready;
+    use super::*;
 
     #[test]
-    fn filter_requires_keys_and_relays() {
-        assert!(session_filter_ready(true, true));
-        assert!(!session_filter_ready(false, true));
-        assert!(!session_filter_ready(true, false));
-        assert!(!session_filter_ready(false, false));
+    fn multi_daemon_dm_targets_deduplicates_shared_relay_into_single_target() {
+        let daemon_a = Keys::generate().public_key();
+        let daemon_b = Keys::generate().public_key();
+        let trade_1 = Keys::generate().public_key();
+        let trade_2 = Keys::generate().public_key();
+
+        let mut route_map: HashMap<(PublicKey, PublicKey), Vec<TradeRouteEntry>> = HashMap::new();
+        route_map.insert(
+            (daemon_a, trade_1),
+            vec![TradeRouteEntry {
+                trade_index: 1,
+                order_id: "ord-1".to_string(),
+                privacy_mode: false,
+                last_request_id: None,
+            }],
+        );
+        route_map.insert(
+            (daemon_b, trade_2),
+            vec![TradeRouteEntry {
+                trade_index: 2,
+                order_id: "ord-2".to_string(),
+                privacy_mode: false,
+                last_request_id: None,
+            }],
+        );
+
+        let shared_relay = "wss://relay.mostro.network/".to_string();
+        let only_b = "wss://relay-b.example.com/".to_string();
+        let mut daemon_relays = HashMap::new();
+        daemon_relays.insert(daemon_a, vec![shared_relay.clone()]);
+        daemon_relays.insert(daemon_b, vec![shared_relay.clone(), only_b.clone()]);
+        let pool: BTreeSet<String> = [shared_relay.clone(), only_b.clone()].into_iter().collect();
+
+        let targets = build_multi_daemon_dm_targets(&route_map, &daemon_relays, None, None, &pool);
+        // Exactly 2 relay entries: shared_relay gets 2 daemon-scoped filters in ONE REQ,
+        // only_b gets 1 filter.
+        assert_eq!(targets.len(), 2);
+        let shared = targets.iter().find(|(u, _)| u == &shared_relay).unwrap();
+        assert_eq!(shared.1.len(), 2);
+        let b_only = targets.iter().find(|(u, _)| u == &only_b).unwrap();
+        assert_eq!(b_only.1.len(), 1);
     }
 }

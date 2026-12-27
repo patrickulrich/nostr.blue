@@ -1085,5 +1085,10 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
+        SidebarItem::SparkWallet => {
+            rsx! {
+                crate::components::icons::BoltIcon { class: class.to_string() }
+            }
+        }
     }
 }

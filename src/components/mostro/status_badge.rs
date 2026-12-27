@@ -9,26 +9,29 @@ use dioxus::prelude::*;
 pub fn P2PStatusBadge(status: OrderStatus) -> Element {
     let (class, label) = match status {
         OrderStatus::Pending => (
-            "bg-yellow-500/20 text-yellow-600 dark:text-yellow-400",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
             "Pending",
         ),
         OrderStatus::InProgress => (
-            "bg-blue-500/20 text-blue-600 dark:text-blue-400",
+            "bg-blue-500/15 text-blue-700 dark:text-blue-300",
             "In Progress",
         ),
         OrderStatus::Success => (
-            "bg-green-500/20 text-green-600 dark:text-green-400",
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
             "Completed",
         ),
         OrderStatus::CompletedByAdmin => (
-            "bg-green-500/20 text-green-600 dark:text-green-400",
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
             "Completed (Admin)",
         ),
         OrderStatus::Canceled => (
-            "bg-gray-500/20 text-gray-600 dark:text-gray-400",
+            "bg-muted text-muted-foreground",
             "Canceled",
         ),
-        OrderStatus::Expired => ("bg-red-500/20 text-red-600 dark:text-red-400", "Expired"),
+        OrderStatus::Expired => (
+            "bg-destructive/15 text-destructive",
+            "Expired",
+        ),
         OrderStatus::Unknown => (
             "bg-muted text-muted-foreground",
             "Unknown",
@@ -38,15 +41,32 @@ pub fn P2PStatusBadge(status: OrderStatus) -> Element {
         span { class: "px-2 py-0.5 text-xs font-medium rounded-full {class}", "{label}" }
     }
 }
-/// Order type badge (Buy/Sell)
+/// Taker-first order polarity badge:
+/// - Maker `Sell` order → taker **BUY BTC** (Emerald)
+/// - Maker `Buy` order → taker **SELL BTC** (Amber)
+///
+/// Never uses `destructive`/red for order direction; `destructive` is reserved
+/// exclusively for errors, disputes, and bond slashes.
 #[component]
 pub fn P2PTypeBadge(order_type: OrderType) -> Element {
-    let (class, label) = match order_type {
-        OrderType::Buy => ("bg-green-500/20 text-green-600 dark:text-green-400", "BUY"),
-        OrderType::Sell => ("bg-red-500/20 text-red-600 dark:text-red-400", "SELL"),
+    let (class, label, title) = match order_type {
+        OrderType::Sell => (
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30",
+            "BUY BTC",
+            "Maker sells BTC — take this order to buy BTC",
+        ),
+        OrderType::Buy => (
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30",
+            "SELL BTC",
+            "Maker buys BTC — take this order to sell BTC",
+        ),
     };
     rsx! {
-        span { class: "px-2 py-1 text-xs font-bold rounded {class}", "{label}" }
+        span {
+            class: "inline-flex items-center px-2 py-0.5 text-[11px] font-bold tracking-wide rounded-lg {class}",
+            title: "{title}",
+            "{label}"
+        }
     }
 }
 /// Layer badge (Lightning/Onchain/Liquid/Cashu) using crisp SVG icons.

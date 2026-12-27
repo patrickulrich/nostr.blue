@@ -20,6 +20,7 @@ scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", r
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 wasm-bindgen = "=0.2.128"
+zeroize = "1.8"
 
 [profile.release]
 opt-level = "s"

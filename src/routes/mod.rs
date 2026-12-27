@@ -27,6 +27,8 @@ pub mod cashu_wallet;
 pub mod scruple_wallet;
 #[cfg(feature = "bch")]
 pub mod bch_wallet;
+#[cfg(feature = "spark")]
+pub mod spark_wallet;
 pub mod chats;
 pub mod citations;
 #[cfg(feature = "code_hosting")]
@@ -109,6 +111,8 @@ use cashu_wallet::CashuWallet;
 use scruple_wallet::ScrupleWallet;
 #[cfg(feature = "bch")]
 use bch_wallet::BchWallet;
+#[cfg(feature = "spark")]
+use spark_wallet::SparkWallet;
 use chats::{ChatDetail, ChatNew, Chats};
 use citations::{CitationsHome};
 #[cfg(feature = "code_hosting")]
@@ -179,10 +183,13 @@ use settings::SettingsAi;
 #[cfg(feature = "mostro")]
 use settings::SettingsMostro;
 #[cfg(feature = "marketplace")]
+pub use shop::ShopBrowseQuery;
+#[cfg(feature = "marketplace")]
 use shop::{
-    ShopCart, ShopCheckout, ShopCollectionNew, ShopCollections, ShopEventDetail, ShopEvents,
-    ShopHome, ShopLegacy, ShopLegacyStall, ShopMerchant, ShopMerchantOrders, ShopMerchants,
-    ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew, ShopStorefront,
+    ShopCart, ShopCheckout, ShopCollectionNew, ShopCollections, ShopEventDetail, ShopEventNew,
+    ShopEvents, ShopHome, ShopLegacy, ShopLegacyStall, ShopMerchant, ShopMerchantOrders,
+    ShopMerchants, ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew,
+    ShopShippingPolicy, ShopStorefront,
 };
 use sites::{SiteBrowser, SiteNew, SitesHome};
 use terms::Terms;

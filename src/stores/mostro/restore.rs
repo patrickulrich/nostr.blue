@@ -115,10 +115,18 @@ pub fn init_from_cache() {
         }
 }
 
+/// Clear in-memory restore state and own reputation only (pure memory — safe on
+/// Web Vault lock and `account_reset::reset_account_signals`).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *RESTORE_STATE.write() = RestoreState::default();
+        *OWN_REPUTATION.write() = None;
+    }
+}
+
 pub fn reset() {
     let _ = crate::platform::storage::delete(RESTORE_STATE_KEY);
-    *RESTORE_STATE.write() = RestoreState::default();
-    *OWN_REPUTATION.write() = None;
+    clear_memory();
 }
 
 /// E5: True if a restore is currently in flight (sending or waiting for
@@ -206,9 +214,14 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
         return Err("No daemon relays configured".to_string());
     }
 
-    super::client::ensure_node_relays_connected().await;
-
     let expected_gen = crate::stores::auth_store::session_generation();
+    super::client::ensure_node_relays_connected().await;
+    let message = flow::user_info();
+    let pow = resolve_effective_pow(&node, daemon_pk).await;
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Err("Session changed while fetching user info".to_string());
+    }
+
     let ephemeral_keys = Keys::generate();
     let ephemeral_pk = ephemeral_keys.public_key();
     let reply_filter = Filter::new()
@@ -229,8 +242,6 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
     )
     .await?;
 
-    let message = flow::user_info();
-    let pow = resolve_effective_pow(&node, daemon_pk).await;
     if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
@@ -324,9 +335,14 @@ pub async fn request_last_trade_index() -> Result<(), String> {
         return Err("No daemon relays configured".to_string());
     }
 
-    super::client::ensure_node_relays_connected().await;
-
     let expected_gen = crate::stores::auth_store::session_generation();
+    super::client::ensure_node_relays_connected().await;
+    let message = flow::last_trade_index();
+    let pow = resolve_effective_pow(&node, node_pk).await;
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Ok(());
+    }
+
     let ephemeral_keys = Keys::generate();
     let ephemeral_pk = ephemeral_keys.public_key();
     let reply_filter = Filter::new()
@@ -347,8 +363,6 @@ pub async fn request_last_trade_index() -> Result<(), String> {
     )
     .await?;
 
-    let message = flow::last_trade_index();
-    let pow = resolve_effective_pow(&node, node_pk).await;
     if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
@@ -440,9 +454,8 @@ async fn request_restore_inner() -> Result<(), String> {
         return Err("No daemon relays configured".to_string());
     }
 
-    super::client::ensure_node_relays_connected().await;
-
     let expected_gen = crate::stores::auth_store::session_generation();
+    super::client::ensure_node_relays_connected().await;
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::SendingRequest,
@@ -451,6 +464,12 @@ async fn request_restore_inner() -> Result<(), String> {
         started_at: 0,
     };
     persist_state();
+
+    let message = flow::restore_session();
+    let pow = resolve_effective_pow(&node, node_pk).await;
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Ok(());
+    }
 
     // Use a fresh ephemeral outer keypair for v2 kind-14 restore traffic so
     // our long-lived identity pubkey is never exposed on public relays. The
@@ -476,9 +495,6 @@ async fn request_restore_inner() -> Result<(), String> {
         "mostro restore_session",
     )
     .await?;
-
-    let message = flow::restore_session();
-    let pow = resolve_effective_pow(&node, node_pk).await;
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -1012,14 +1028,15 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 needs_bond_payout: false,
                 bond_payout_amount_sats: None,
                 bond_payout_accepted: false,
+                bond_payout_completed: false,
                 terminal_at: None,
                 counterparty_reputation: None,
                 payer_declaration_hash: None,
                 payer_declared_by_me: false,
                 payer_history: None,
                 cashu_escrow_locked: None,
-        cashu_escrow_token: None,
-        cashu_fee_token: None,
+                cashu_escrow_token: None,
+                cashu_fee_token: None,
                 note: None,
                 min_fiat: None,
                 max_fiat: None,
@@ -1032,6 +1049,7 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 payout_proof: None,
                 privacy_mode: idx_u32 == 0,
                 rated: false,
+                my_rating: None,
                 fiat_was_sent: false,
                 is_bond_invoice: None,
                 bond_slashed_at: None,
@@ -1043,6 +1061,9 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 next_trade_index: None,
                 daemon_pubkey: node_config::try_get()
                     .map(|c| c.pubkey)
+                    .unwrap_or_default(),
+                daemon_relays: node_config::try_get()
+                    .map(|c| c.relays)
                     .unwrap_or_default(),
                 expires_at: None,
                 pending_rotation_pubkey: None,
@@ -1518,6 +1539,7 @@ fn create_trade_from_small_order(
         needs_bond_payout: false,
         bond_payout_amount_sats: None,
         bond_payout_accepted: false,
+        bond_payout_completed: false,
         terminal_at: None,
         counterparty_reputation: None,
         payer_declaration_hash: None,
@@ -1536,6 +1558,7 @@ fn create_trade_from_small_order(
         payout_proof: None,
         privacy_mode: my_idx.is_none() || my_idx == Some(0),
         rated: false,
+        my_rating: None,
         fiat_was_sent: false,
         is_bond_invoice: None,
         bond_slashed_at: None,
@@ -1547,6 +1570,9 @@ fn create_trade_from_small_order(
         next_trade_index: None,
         daemon_pubkey: node_config::try_get()
             .map(|c| c.pubkey)
+            .unwrap_or_default(),
+        daemon_relays: node_config::try_get()
+            .map(|c| c.relays)
             .unwrap_or_default(),
         expires_at: None,
         pending_rotation_pubkey: None,
@@ -1593,7 +1619,18 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
         return Err("No daemon relays configured".to_string());
     }
 
+    let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    let message = flow::request_orders(order_ids);
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::Orders,
+    )
+    .await;
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Ok(0);
+    }
 
     let ephemeral_keys = Keys::generate();
     let ephemeral_pk = ephemeral_keys.public_key();
@@ -1614,13 +1651,6 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
     )
     .await?;
 
-    let message = flow::request_orders(order_ids);
-    let pow = super::client::resolve_effective_pow_for_action(
-        &node,
-        daemon_pk,
-        &MostroAction::Orders,
-    )
-    .await;
     if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
@@ -1715,7 +1745,13 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     }
 
     // Daemon relays must be pool members + connected for subscribe/send.
+    let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    let message = flow::request_orders(vec![order_id]);
+    let pow = resolve_effective_pow(&node, daemon_pk).await;
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Ok(0);
+    }
 
     let ephemeral_keys = Keys::generate();
     let ephemeral_pk = ephemeral_keys.public_key();
@@ -1747,8 +1783,6 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
 
     // 2. Send Orders-by-ID (identity proven inside NIP-44 envelope, fresh
     //    ephemeral outer key receives the daemon's reply).
-    let message = flow::request_orders(vec![order_id]);
-    let pow = resolve_effective_pow(&node, daemon_pk).await;
     if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,

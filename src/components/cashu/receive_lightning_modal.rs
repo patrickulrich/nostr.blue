@@ -1,8 +1,11 @@
 use crate::hooks::use_selected_mint;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu::ws as cashu_ws;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, XIcon, ZapIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{Modal, QrCodeSvg};
@@ -19,7 +22,8 @@ enum MintResult {
     Error(String),
 }
 
-/// Attempt to mint tokens from a quote with cancellation check
+/// Attempt to mint tokens from a quote in a detached root-scope task so closing
+/// the modal mid-mint never drops a paid mint call before NIP-60 publication.
 async fn try_mint_tokens(
     mint_url: String,
     quote_id: String,
@@ -32,9 +36,19 @@ async fn try_mint_tokens(
         return MintResult::Cancelled;
     }
 
-    match cashu::mint_tokens_from_quote(mint_url, quote_id).await {
-        Ok(amount) => MintResult::Success(amount),
-        Err(e) => MintResult::Error(e),
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let session_gen = crate::stores::auth_store::session_generation();
+    spawn_forever_catch_unwind("cashu_mint_tokens_from_quote", async move {
+        let outcome = cashu::mint_tokens_from_quote(mint_url, quote_id).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        let _ = tx.send(outcome);
+    });
+    match rx.await {
+        Ok(Ok(amount)) => MintResult::Success(amount),
+        Ok(Err(e)) => MintResult::Error(e),
+        Err(_) => MintResult::Error("Mint task interrupted".to_string()),
     }
 }
 
@@ -76,8 +90,19 @@ async fn poll_mint_quote_http(
                     break;
                 }
 
-                match cashu::mint_tokens_from_quote(mint_url.clone(), quote_id.clone()).await {
-                    Ok(amount) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let session_gen = crate::stores::auth_store::session_generation();
+                let m_mint = mint_url.clone();
+                let m_qid = quote_id.clone();
+                spawn_forever_catch_unwind("cashu_mint_tokens_http_poll", async move {
+                    let outcome = cashu::mint_tokens_from_quote(m_mint, m_qid).await;
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    let _ = tx.send(outcome);
+                });
+                match rx.await {
+                    Ok(Ok(amount)) => {
                         if !*is_polling.read() || quote_info.read().is_none() {
                             break;
                         }
@@ -91,8 +116,14 @@ async fn poll_mint_quote_http(
                             on_close.call(());
                         });
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         error_message.set(Some(format!("Failed to mint tokens: {}", e)));
+                        is_polling.set(false);
+                        mint_status.set(None);
+                        quote_info.set(None);
+                    }
+                    Err(_) => {
+                        error_message.set(Some("Mint task interrupted".to_string()));
                         is_polling.set(false);
                         mint_status.set(None);
                         quote_info.set(None);
@@ -149,6 +180,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut success_message = use_signal(|| Option::<String>::None);
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
+    let toast = consume_toast();
     use_effect(move || {
         if let Some(q) = quote_info.read().as_ref()
             && !*is_polling.read() && success_message.read().is_none() {
@@ -245,7 +277,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                                 break;
                                             }
 
-                                            Some(cashu_ws::QuoteStatus::Pending) => {}
+                                            Some(cashu_ws::QuoteStatus::Unpaid | cashu_ws::QuoteStatus::Pending) => {}
 
                                             Some(cashu_ws::QuoteStatus::Unknown(_)) => {}
 
@@ -363,15 +395,25 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
         is_generating.set(true);
         error_message.set(None);
         success_message.set(None);
-        spawn(async move {
-            match cashu::create_mint_quote(mint, amount_sats, None).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_create_mint_quote", async move {
+            let outcome = cashu::create_mint_quote(mint, amount_sats, None).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(quote) => {
-                    quote_info.set(Some(quote));
-                    is_generating.set(false);
+                    let _ = quote_info.try_write().map(|mut w| *w = Some(quote));
+                    let _ = is_generating.try_write().map(|mut w| *w = false);
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Failed to create invoice: {}", e)));
-                    is_generating.set(false);
+                    let msg = format!("Failed to create invoice: {}", e);
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    let _ = is_generating.try_write().map(|mut w| *w = false);
+                    if !mounted {
+                        toast_api.error(msg, ToastOptions::new().duration(Duration::from_secs(4)));
+                    }
                 }
             }
         });

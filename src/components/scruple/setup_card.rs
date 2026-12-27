@@ -249,7 +249,7 @@ pub fn ScrupleSetupCard() -> Element {
                     "Activate Scruple Wallet"
                 }
                 p { class: "text-sm text-muted-foreground leading-relaxed",
-                    "Dual-layer post-quantum Scruple (℈ / XSL): instant private Spending (SIP-0002 eCash) plus self-custodial Saving (L1 SQIsign keys) backed by one 24-word key."
+                    "Dual-layer post-quantum Scruple (℈ / XSL): instant private Spending (SIP-0002 eCash, audited-in-progress pocket change with a 100 XSL default soft cap) plus self-custodial Saving (L1 SQIsign keys & native xsl1z… multisig vaults) backed by one 24-word key."
                 }
                 div { class: "flex flex-wrap items-center justify-center gap-2.5",
                     button {

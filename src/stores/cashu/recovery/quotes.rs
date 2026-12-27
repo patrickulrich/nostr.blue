@@ -49,10 +49,20 @@ pub(super) fn payment_method_for_unstored_quote(
 pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<RecoveryResult> {
     use crate::stores::cashu_cdk_bridge;
     use cdk::nuts::MintQuoteState;
-    log::info!("Recovering mint quote {} from {}", quote_id, mint_url);
-    let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
+    use cdk_common::database::WalletDatabase;
+    let norm_mint = super::super::utils::normalize_mint_url(mint_url);
+    let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
+        log::debug!(
+            "Skipping recover_mint_quote {} for {} - operation in progress",
+            quote_id,
+            norm_mint
+        );
+        return Ok(RecoveryResult::none());
+    };
+    log::info!("Recovering mint quote {} from {}", quote_id, norm_mint);
+    let wallet = cashu_cdk_bridge::get_wallet(&norm_mint).await.map_err(|e| {
         super::super::errors::CashuWalletError::MintConnection {
-            mint_url: mint_url.to_string(),
+            mint_url: norm_mint.clone(),
             message: e,
         }
     })?;
@@ -119,7 +129,51 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 .iter()
                 .map(|p| u64::from(p.amount))
                 .fold(0u64, |acc, amt| acc.saturating_add(amt));
-            let _ = cashu_cdk_bridge::sync_wallet_state().await;
+            let proof_data: Vec<ProofData> = proofs
+                .iter()
+                .map(super::super::proofs::cdk_proof_to_proof_data)
+                .collect();
+            let unit = wallet.unit.to_string();
+            if !proof_data.is_empty() {
+                match super::super::events::publish_token_event(
+                    &norm_mint,
+                    &unit,
+                    &proof_data,
+                    vec![],
+                    None,
+                )
+                .await
+                {
+                    Ok(event_id) => {
+                        record_recovered_token(&event_id, &norm_mint, &unit, &proof_data);
+                        let _ = super::super::events::create_history_event(
+                            "in",
+                            amount,
+                            vec![event_id],
+                            vec![],
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Recovered {} sats for quote {} but NIP-60 publish failed ({}); leaving for orphan sync",
+                            amount,
+                            quote_id,
+                            e
+                        );
+                    }
+                }
+            }
+            let localstore = super::super::signals::SHARED_LOCALSTORE.peek().clone();
+            if let Some(ls) = localstore {
+                let _ = ls.remove_mint_quote(quote_id).await;
+            }
+            super::super::signals::PENDING_MINT_QUOTES
+                .resolve()
+                .data()
+                .write()
+                .retain(|q| q.quote_id != quote_id);
+            let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
             Ok(RecoveryResult {
                 recovered_amount: amount,
                 message: Some(format!("Minted {} sats from paid quote", amount)),
@@ -130,7 +184,12 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 "Quote {} already issued, checking for unrecorded proofs...",
                 quote_id
             );
-            recover_unrecorded_proofs(mint_url).await
+            super::super::signals::PENDING_MINT_QUOTES
+                .resolve()
+                .data()
+                .write()
+                .retain(|q| q.quote_id != quote_id);
+            recover_unrecorded_proofs_locked(&norm_mint).await
         }
         MintQuoteState::Unpaid => {
             let expiry = quote_state.expiry;
@@ -165,14 +224,23 @@ pub async fn recover_melt_quote_change(
 ) -> CashuResult<RecoveryResult> {
     use crate::stores::cashu_cdk_bridge;
     use cdk::nuts::MeltQuoteState;
+    let norm_mint = super::super::utils::normalize_mint_url(mint_url);
+    let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
+        log::debug!(
+            "Skipping recover_melt_quote_change {} for {} - operation in progress",
+            quote_id,
+            norm_mint
+        );
+        return Ok(RecoveryResult::none());
+    };
     log::info!(
         "Recovering melt quote change {} from {}",
         quote_id,
-        mint_url
+        norm_mint
     );
-    let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
+    let wallet = cashu_cdk_bridge::get_wallet(&norm_mint).await.map_err(|e| {
         super::super::errors::CashuWalletError::MintConnection {
-            mint_url: mint_url.to_string(),
+            mint_url: norm_mint.clone(),
             message: e,
         }
     })?;
@@ -188,7 +256,7 @@ pub async fn recover_melt_quote_change(
                 "Melt quote {} paid, checking for change proofs...",
                 quote_id
             );
-            recover_unrecorded_proofs(mint_url).await
+            recover_unrecorded_proofs_locked(&norm_mint).await
         }
         MeltQuoteState::Pending => {
             log::debug!("Melt quote {} still pending", quote_id);
@@ -259,6 +327,7 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
             }
         }
     }
+    super::counters::release_orphaned_mint_quote_reservations().await;
     if in_flight.is_empty() {
         log::debug!("No in-flight melt requests to recover");
         return Ok(result);
@@ -361,6 +430,33 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 );
                 match recover_melt_change_deduplicated(&wallet, &request).await {
                     Ok(change_amount) => {
+                        // Clean up input proofs that were consumed by this paid melt
+                        // (skipping any proof that somehow remains unspent at CDK).
+                        let current_unspent_secrets: std::collections::HashSet<String> = wallet
+                            .get_unspent_proofs()
+                            .await
+                            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+                            .unwrap_or_default();
+                        let spent_input_secrets: Vec<String> = request
+                            .proofs_used
+                            .iter()
+                            .map(|p| p.secret.clone())
+                            .filter(|s| !current_unspent_secrets.contains(s))
+                            .collect();
+                        if !spent_input_secrets.is_empty() {
+                            move_proofs_to_spent(&spent_input_secrets);
+                            remove_from_pending_at_mint(&spent_input_secrets);
+                        }
+                        let localstore = super::super::signals::SHARED_LOCALSTORE.peek().clone();
+                        if let Some(ls) = localstore {
+                            use cdk_common::database::WalletDatabase;
+                            let _ = ls.remove_melt_quote(&request.quote_id).await;
+                        }
+                        super::super::signals::PENDING_MELT_QUOTES
+                            .resolve()
+                            .data()
+                            .write()
+                            .retain(|q| q.quote_id != request.quote_id);
                         result.change_recovered += change_amount;
                         result.quotes_paid += 1;
                         result.quotes_checked += 1;
@@ -370,6 +466,7 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                             request.quote_id
                         );
                         remove_in_flight_melt_request(&request.transaction_id);
+                        let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&request.mint_url).await;
                     }
                     Err(e) => {
                         result.quotes_checked += 1;
@@ -385,14 +482,17 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                     }
                 }
             }
-            MeltQuoteState::Pending => {
+            MeltQuoteState::Pending | MeltQuoteState::Unknown => {
+                // Never delete in-flight tracking on `Pending` or `Unknown`: the mint
+                // has not confirmed settlement or failure yet.
                 log::info!(
-                    "Melt quote {} still pending, keeping in tracking",
-                    request.quote_id
+                    "Melt quote {} is {:?}, keeping in tracking",
+                    request.quote_id,
+                    quote_status.state
                 );
                 result.quotes_checked += 1;
             }
-            MeltQuoteState::Failed | MeltQuoteState::Unpaid | MeltQuoteState::Unknown => {
+            MeltQuoteState::Failed | MeltQuoteState::Unpaid => {
                 log::info!(
                     "Melt quote {} is {:?}, verifying proof states with mint...",
                     request.quote_id,
@@ -573,11 +673,13 @@ pub(crate) async fn recover_melt_change_deduplicated(
 /// Default margin is 30 seconds.
 pub fn is_quote_about_to_expire(expiry: Option<u64>) -> bool {
     const QUOTE_SAFETY_MARGIN_SECS: u64 = 30;
-    if let Some(exp) = expiry {
-        let now = crate::platform::timestamp::now_secs();
-        now + QUOTE_SAFETY_MARGIN_SECS >= exp
-    } else {
-        false
+    match expiry {
+        // Per NUT-04/NUT-05 and CDK MintQuote/MeltQuote conventions, `0` means no expiry.
+        Some(exp) if exp > 0 => {
+            let now = crate::platform::timestamp::now_secs();
+            now.saturating_add(QUOTE_SAFETY_MARGIN_SECS) >= exp
+        }
+        _ => false,
     }
 }
 
@@ -610,39 +712,10 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
             .await
             .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
             .unwrap_or_default();
+        let mut wallet_minted_sats = 0u64;
         match wallet.mint_unissued_quotes().await {
             Ok(amount) => {
-                let sats = u64::from(amount);
-                if sats > 0 {
-                    log::info!(
-                        "Minted {} sats from pending quotes at {}",
-                        sats,
-                        wallet.mint_url
-                    );
-                    if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
-                        let newly_minted: Vec<super::super::types::ProofData> = post_proofs
-                            .iter()
-                            .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
-                            .map(super::super::proofs::cdk_proof_to_proof_data)
-                            .collect();
-                        if !newly_minted.is_empty()
-                            && let Err(e) = super::super::events::publish_orphaned_proofs_event(
-                                &mint_url_norm,
-                                &newly_minted,
-                                &wallet.unit.to_string(),
-                            )
-                            .await
-                        {
-                            log::warn!(
-                                "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
-                                wallet.mint_url,
-                                e
-                            );
-                        }
-                    }
-                }
-                total_minted_sats += sats;
-                wallets_checked += 1;
+                wallet_minted_sats = wallet_minted_sats.saturating_add(u64::from(amount));
             }
             Err(e) => {
                 log::warn!(
@@ -650,9 +723,97 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
                     wallet.mint_url,
                     e
                 );
-                wallets_checked += 1;
             }
         }
+        // CDK 0.18.8 PR #2814 workaround for native `cdk-redb`:
+        // `cdk-redb`'s `get_unissued_mint_quotes()` only returns rows where
+        // `amount_issued == 0`, skipping NUT-30 on-chain and partially-issued
+        // quotes where `amount_paid > amount_issued` or `!payment_method.is_bolt11()`.
+        let localstore = super::super::signals::SHARED_LOCALSTORE.peek().clone();
+        if let Some(ls) = localstore {
+            use cdk::nuts::MintQuoteState;
+            use cdk_common::database::WalletDatabase;
+            if let Ok(all_quotes) = ls.get_mint_quotes().await {
+                for quote in all_quotes {
+                    if quote.mint_url != wallet.mint_url || quote.unit != wallet.unit {
+                        continue;
+                    }
+                    let needs_supplement = !quote.payment_method.is_bolt11()
+                        || quote.amount_paid > quote.amount_issued;
+                    if !needs_supplement {
+                        continue;
+                    }
+                    match wallet.check_mint_quote_status(&quote.id).await {
+                        Ok(status)
+                            if status.state == MintQuoteState::Paid
+                                || status.amount_paid > status.amount_issued =>
+                        {
+                            match wallet
+                                .mint(&quote.id, cdk::amount::SplitTarget::default(), None)
+                                .await
+                            {
+                                Ok(proofs) => {
+                                    let sats: u64 = proofs
+                                        .iter()
+                                        .map(|p| u64::from(p.amount))
+                                        .fold(0u64, u64::saturating_add);
+                                    wallet_minted_sats = wallet_minted_sats.saturating_add(sats);
+                                }
+                                Err(e) => {
+                                    log::debug!(
+                                        "Supplemental mint for quote {} on {} skipped: {}",
+                                        quote.id,
+                                        wallet.mint_url,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log::debug!(
+                                "Supplemental quote status check failed for {} on {}: {}",
+                                quote.id,
+                                wallet.mint_url,
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if wallet_minted_sats > 0 {
+            log::info!(
+                "Minted {} sats from pending quotes at {}",
+                wallet_minted_sats,
+                wallet.mint_url
+            );
+            if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
+                let newly_minted: Vec<super::super::types::ProofData> = post_proofs
+                    .iter()
+                    .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+                    .map(super::super::proofs::cdk_proof_to_proof_data)
+                    .collect();
+                if !newly_minted.is_empty()
+                    && let Err(e) = super::super::events::publish_orphaned_proofs_event(
+                        &mint_url_norm,
+                        &newly_minted,
+                        &wallet.unit.to_string(),
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
+                        wallet.mint_url,
+                        e
+                    );
+                }
+            }
+            let _ =
+                crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url_norm).await;
+        }
+        total_minted_sats = total_minted_sats.saturating_add(wallet_minted_sats);
+        wallets_checked += 1;
     }
     if total_minted_sats > 0 {
         log::info!(
@@ -709,6 +870,15 @@ mod tests {
             payment_method_for_unstored_quote(Some(&deposit)),
             cdk::nuts::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Onchain)
         );
+    }
+
+    #[test]
+    fn quote_expiry_zero_means_no_expiry() {
+        assert!(!is_quote_about_to_expire(None));
+        assert!(!is_quote_about_to_expire(Some(0)));
+        assert!(is_quote_about_to_expire(Some(1)));
+        let far_future = crate::platform::timestamp::now_secs().saturating_add(3600);
+        assert!(!is_quote_about_to_expire(Some(far_future)));
     }
 }
 

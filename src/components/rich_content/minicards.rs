@@ -166,11 +166,8 @@ pub(super) fn render_wiki_minicard(
 /// Render a product minicard with HoverCard preview
 pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &Event) -> Element {
     let title = product.title.clone();
-    let price_display = if product.price.is_sats() {
-        Some(format!("{}", product.price.amount as u64))
-    } else {
-        None
-    };
+    let price_display = product.price.display();
+    let status = product.listing_status();
     let image_url = product
         .images
         .first()
@@ -191,8 +188,8 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
                 to: dest,
-                class: "flex items-center gap-2 p-2 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
-                div { class: "w-10 h-10 rounded bg-muted shrink-0 overflow-hidden",
+                class: "flex items-center gap-2.5 p-2 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
+                div { class: "w-11 h-11 rounded-lg bg-muted shrink-0 overflow-hidden",
                     if let Some(ref img) = image_url {
                         img {
                             src: "{img}",
@@ -207,10 +204,15 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
                     }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "{title}" }
-                    if let Some(ref price) = price_display {
-                        p { class: "text-xs text-primary font-semibold", "⚡ {price} sats" }
+                    div { class: "flex items-center gap-1.5",
+                        p { class: "font-medium text-sm text-foreground truncate", "{title}" }
+                        if let Some(lbl) = status.badge_label() {
+                            span { class: "px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0",
+                                "{lbl}"
+                            }
+                        }
                     }
+                    p { class: "text-xs text-primary font-semibold tabular-nums", "{price_display}" }
                 }
             }
             div { class: "absolute bottom-1 right-1",
@@ -218,18 +220,16 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-80 p-4 bg-popover border border-border rounded-lg shadow-lg",
+                        class: "w-80 p-4 bg-popover border border-border rounded-xl shadow-lg",
                         if let Some(ref img) = image_url {
                             img {
                                 src: "{img}",
                                 alt: "{title}",
-                                class: "w-full aspect-square object-cover rounded mb-2",
+                                class: "w-full aspect-square object-cover rounded-lg mb-2",
                             }
                         }
-                        h4 { class: "font-bold mb-1", "{title}" }
-                        if let Some(ref price) = price_display {
-                            p { class: "text-lg text-primary font-semibold", "⚡ {price} sats" }
-                        }
+                        h4 { class: "font-bold text-foreground mb-1", "{title}" }
+                        p { class: "text-base text-primary font-semibold tabular-nums", "{price_display}" }
                         if let Some(summary) = &product.summary {
                             p { class: "text-sm text-muted-foreground mt-2 line-clamp-2",
                                 "{summary}"
@@ -909,6 +909,7 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
     let title = collection.title.clone();
     let description = collection.description.clone();
     let product_count = collection.products.len();
+    let image_url = collection.image.clone().filter(|u| is_valid_http_url(u));
     let naddr_owned = naddr.to_string();
     #[cfg(feature = "marketplace")]
     let dest = Route::ShopCollection {
@@ -924,13 +925,22 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
             onclick: move |e: MouseEvent| e.stop_propagation(),
             Link {
                 to: dest,
-                class: "flex items-center gap-2 p-2 border border-border rounded-lg hover:bg-accent/50 transition",
-                div { class: "w-10 h-10 rounded bg-accent/20 shrink-0 flex items-center justify-center",
-                    icons::ShoppingBagIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                class: "flex items-center gap-2.5 p-2 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
+                div { class: "w-10 h-10 rounded-lg bg-muted shrink-0 overflow-hidden flex items-center justify-center",
+                    if let Some(ref img) = image_url {
+                        img {
+                            src: "{img}",
+                            alt: "{title}",
+                            class: "w-full h-full object-cover",
+                            loading: "lazy",
+                        }
+                    } else {
+                        icons::ShoppingBagIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                    }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "🛍️ {title}" }
-                    p { class: "text-xs text-muted-foreground", "{product_count} products" }
+                    p { class: "font-medium text-sm text-foreground truncate", "{title}" }
+                    p { class: "text-xs text-muted-foreground", "Collection · {product_count} products" }
                 }
             }
             div { class: "absolute bottom-1 right-1",
@@ -938,8 +948,8 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-64 p-4 bg-popover border border-border rounded-lg shadow-lg",
-                        h4 { class: "font-bold mb-1", "{title}" }
+                        class: "w-64 p-4 bg-popover border border-border rounded-xl shadow-lg",
+                        h4 { class: "font-bold text-foreground mb-1", "{title}" }
                         p { class: "text-sm text-primary font-medium", "{product_count} products" }
                         if let Some(ref desc) = description {
                             p { class: "text-sm text-muted-foreground mt-1 line-clamp-2",
@@ -956,20 +966,25 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
 /// Render a product review minicard with HoverCard preview
 pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> Element {
     let content = review.content.clone();
-    let rating = review.thumb_rating;
-    let rating_display = if rating >= 0.5 { "👍" } else { "👎" };
-    let quality_str = review.quality_rating.map(|q| format!("{:.0}%", q * 100.0));
-    let value_str = review.value_rating.map(|v| format!("{:.0}%", v * 100.0));
+    let stars = (review.total_score() * 5.0).clamp(0.0, 5.0);
+    let stars_str = format!("{stars:.1}/5");
+    let quality_str = review.quality_rating.map(|q| format!("{:.1}/5", q * 5.0));
+    let value_str = review.value_rating.map(|v| format!("{:.1}/5", v * 5.0));
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { class: "flex items-center gap-2 p-2 border border-border rounded-lg bg-card",
-                div { class: "w-8 h-8 rounded bg-muted shrink-0 flex items-center justify-center",
-                    span { class: "text-lg", "{rating_display}" }
+            div { class: "flex items-center gap-2.5 p-2 border border-border rounded-xl bg-card",
+                div { class: "w-9 h-9 rounded-lg bg-amber-500/12 text-amber-500 shrink-0 flex flex-col items-center justify-center",
+                    icons::StarIcon { class: "w-4 h-4".to_string() }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm", "Product Review" }
+                    div { class: "flex items-center gap-2",
+                        p { class: "font-medium text-sm text-foreground", "Product Review" }
+                        span { class: "text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums",
+                            "{stars_str}"
+                        }
+                    }
                     p { class: "text-xs text-muted-foreground truncate", "{content}" }
                 }
             }
@@ -980,8 +995,8 @@ pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> El
                         side: ContentSide::Top,
                         class: "w-64 p-4 bg-popover border border-border rounded-lg shadow-lg",
                         div { class: "flex items-center gap-2 mb-2",
-                            span { class: "text-2xl", "{rating_display}" }
-                            span { class: "font-bold", "Product Review" }
+                            icons::StarIcon { class: "w-5 h-5 text-amber-500".to_string() }
+                            span { class: "font-bold text-foreground", "Product Review · {stars_str}" }
                         }
                         if !content.is_empty() {
                             p { class: "text-sm text-muted-foreground line-clamp-4",

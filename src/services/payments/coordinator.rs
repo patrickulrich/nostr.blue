@@ -7,6 +7,7 @@
 //! every wallet rail a user has enabled in `/settings/payments`:
 //! - Direct Cashu ecash & P2PK (NUT-11/60/61) when Cashu is enabled & merchant accepts ecash
 //! - Cashu → Lightning melt (with explicit mint fee reserve preview)
+//! - Self-custodial Spark Bitcoin Lightning (`spark`)
 //! - Nostr Wallet Connect (NIP-47 `pay_invoice_verified` with `Ambiguous` safety)
 //! - WebLN browser extension (`pay_webln_preimage`)
 //! - Bring Your Own Lightning (QR / Copy BOLT11 / optional `lightning:` URI handoff)
@@ -24,7 +25,8 @@ use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids};
 #[cfg(feature = "cashu")]
 #[allow(unused_imports)]
 pub use crate::services::payments::rails::cashu::{
-    pick_cashu_mint, preview_cashu_melt, total_cashu_balance_sats, CashuMeltPreview,
+    pay_lightning_melt_with_preview, pick_cashu_mint, preview_cashu_melt,
+    total_cashu_balance_sats, CashuMeltPreview,
 };
 
 /// Description of the target being paid.
@@ -175,6 +177,8 @@ pub fn evaluate_available_rails(target: &PaymentTarget) -> Vec<AvailableRailOpti
             (PaymentAsset::BtcSats, rail_ids::CASHU_LIGHTNING) => {
                 rails::cashu::evaluate_lightning_melt(spec, target)
             }
+            #[cfg(feature = "spark")]
+            (PaymentAsset::BtcSats, rail_ids::SPARK) => rails::spark::evaluate_spark(spec, target),
             (PaymentAsset::BtcSats, rail_ids::NWC) => rails::lightning::evaluate_nwc(spec, target),
             (PaymentAsset::BtcSats, rail_ids::WEBLN) => {
                 rails::lightning::evaluate_webln(spec, target)
@@ -274,6 +278,8 @@ pub async fn pay_via_rail(
         _ => {}
     }
     match rail_id {
+        #[cfg(feature = "spark")]
+        rail_ids::SPARK => rails::spark::pay_spark(target).await,
         rail_ids::NWC => rails::lightning::pay_nwc(target).await,
         rail_ids::WEBLN => rails::lightning::pay_webln(target).await,
         #[cfg(feature = "cashu")]

@@ -75,6 +75,7 @@ fn mobile_header_title(route: &Route) -> &'static str {
         Section::Wallet => "Cashu",
         Section::ScrupleWallet => "Scruple Wallet",
         Section::BchWallet => "Bitcoin Cash",
+        Section::SparkWallet => "Spark Wallet",
         Section::Lists => "Lists",
         Section::Blossom => "Blossom",
         Section::Sites => "Sites",
@@ -220,6 +221,35 @@ pub fn Layout() -> Element {
 
     let header_title = mobile_header_title(&current_route);
 
+    // Measure `#shell-warning-dock` height via ResizeObserver and publish
+    // `--shell-warning-dock-height` onto `:root` so mobile/tablet routes with
+    // custom headers flow below the fixed dock with 0px overlap and zero Rust
+    // re-render churn.
+    use_effect(move || {
+        let _ = document::eval(
+            r#"
+            (function() {
+                if (window.__nbWarningDockObserver) {
+                    window.__nbWarningDockObserver.disconnect();
+                }
+                const root = document.documentElement;
+                const update = () => {
+                    const el = document.getElementById('shell-warning-dock');
+                    const h = el ? Math.ceil(el.getBoundingClientRect().height) : 0;
+                    root.style.setProperty('--shell-warning-dock-height', h + 'px');
+                };
+                update();
+                const el = document.getElementById('shell-warning-dock');
+                if (el && typeof ResizeObserver !== 'undefined') {
+                    const obs = new ResizeObserver(update);
+                    obs.observe(el);
+                    window.__nbWarningDockObserver = obs;
+                }
+            })();
+            "#,
+        );
+    });
+
     rsx! {
         div {
             dir: "{active_locale.text_dir()}",
@@ -337,7 +367,7 @@ pub fn Layout() -> Element {
                     class: if is_full_viewport_page {
                         "w-full flex-1 min-w-0 h-dynamic-screen flex flex-col overflow-hidden pb-mobile-shell sm:pb-safe-player"
                     } else if is_wide_page {
-                        "w-full flex-1 min-w-0 overflow-x-hidden border-e border-border pb-mobile-shell sm:pb-safe-player"
+                        "w-full flex-1 min-w-0 overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player"
                     } else {
                         "w-full max-w-[600px] min-w-0 shrink grow overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player"
                     },
@@ -365,7 +395,9 @@ pub fn Layout() -> Element {
                     // Dock mobile/tablet warnings right below the 52px safe-area header
                     // so they never collide with the Android status bar / camera cutout
                     // or create a double safe-top gap above custom mobile headers.
-                    div { class: "fixed inset-x-0 sm:start-[72px] top-[var(--mobile-shell-header-height)] z-[42] lg:static lg:inset-auto lg:start-auto lg:top-auto lg:z-auto shrink-0 flex flex-col",
+                    div {
+                        id: "shell-warning-dock",
+                        class: "fixed inset-x-0 sm:start-[72px] top-[var(--mobile-shell-header-height)] z-[42] lg:static lg:inset-auto lg:start-auto lg:top-auto lg:z-auto shrink-0 flex flex-col",
                         crate::components::RelayAuthBanner {}
                         {
                             #[cfg(feature = "mostro")]
@@ -536,6 +568,24 @@ pub fn Layout() -> Element {
             if *create_menu_customizer_open.read() {
                 crate::components::PanelErrorBoundary { label: "create menu customizer",
                     crate::components::CreateMenuCustomizerModal { on_close: move |_| *create_menu_customizer_open.write() = false }
+                }
+            }
+            {
+                #[cfg(feature = "marketplace")]
+                {
+                    if *crate::stores::shop_store::CART_DRAWER_OPEN.read() {
+                        rsx! {
+                            crate::components::PanelErrorBoundary { label: "shopping cart",
+                                crate::routes::shop::ShopCartSheet {}
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+                #[cfg(not(feature = "marketplace"))]
+                {
+                    rsx! {}
                 }
             }
             {

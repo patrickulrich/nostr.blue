@@ -15,6 +15,41 @@ use zeroize::Zeroizing;
 /// Standard HD discovery gap limit per chain (receive / change).
 pub const HD_GAP_LIMIT: u32 = 20;
 
+/// Derive a 32-byte child keygen seed for a deterministic multisig HD keypool slot
+/// `(account, index)`.
+///
+/// - When `account == 0 && index == 0`, returns `derive_child_seed(master_seed, 0)` for 100%
+///   backwards compatibility with single-address vaults (`scruple-hd-v1`).
+/// - Otherwise computes `BLAKE3("scruple-ms-hd-v1" || master_seed[64] || account_le || index_le)`.
+pub fn derive_multisig_child_seed(master_seed: &[u8; 64], account: u32, index: u32) -> [u8; 32] {
+    if account == 0 && index == 0 {
+        return derive_child_seed(master_seed, 0);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-ms-hd-v1");
+    hasher.update(master_seed);
+    hasher.update(&account.to_le_bytes());
+    hasher.update(&index.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Deterministically derive a SQIsign Round-3 Level 1 keypair for multisig HD `(account, index)`.
+pub fn derive_multisig_keypair(
+    master_seed: &[u8; 64],
+    account: u32,
+    index: u32,
+) -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
+    let child_seed = Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
+    generate_keypair_from_seed(*child_seed)
+}
+
+/// Deterministically derive ONLY the 83-byte SQIsign Level 1 public key for multisig HD
+/// `(account, index)`, immediately zeroizing the temporary secret key.
+pub fn derive_multisig_pubkey(master_seed: &[u8; 64], account: u32, index: u32) -> [u8; PK_LEN] {
+    let (pk, _sk) = derive_multisig_keypair(master_seed, account, index);
+    pk
+}
+
 /// Cached public metadata for one derived Scruple L1 HD address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedL1Address {
@@ -69,5 +104,34 @@ mod tests {
         let (ver, parsed_hash) = parse_bech32m_for_network(&rx0.address, Network::Mainnet).unwrap();
         assert_eq!(ver, ADDR_VERSION_SQISIGN_L1);
         assert_eq!(parsed_hash, h0);
+    }
+
+    #[test]
+    fn matches_upstream_scruple_golden_hd_vectors() {
+        // Pinned directly against upstream `scruple/src/crypto.rs` golden vectors for `sqisign-rs =0.6.1`.
+        let (pk_seed42, _) = generate_keypair_from_seed([0x42u8; 32]);
+        assert_eq!(
+            hex::encode(pk_seed42),
+            "3efeddff16d4434f6093a6bc1bffae53bdb57bb71c20dfb673dfa2545053b2ecb504853439a680661aa50641441b2559dcf17639ae3574b1d0e77e604dab527a0d3d86bf99c4ed3b51b95ee55613874bb62d08",
+            "generate_keypair_from_seed([0x42; 32]) golden pubkey drifted!"
+        );
+
+        let master = [0x11u8; 64];
+        let (pk_hd0, _) = generate_keypair_from_seed(derive_child_seed(&master, 0));
+        assert_eq!(
+            hex::encode(pk_hd0),
+            "f7510d52ac6a1a6593c2ddc5b898e8207e11aab65b0dc31826530e7a4e4b304b945a16a642d3d07d1189b93f1507ba97eb348f6a70f56e1b286185b002cd96ba04c190b35c17630e76a0923ec4f2bceff52f05",
+            "scruple-hd-v1 index 0 golden pubkey drifted!"
+        );
+
+        // Compatibility invariant: multisig `(account=0, index=0)` MUST equal `scruple-hd-v1(0)`.
+        assert_eq!(derive_multisig_pubkey(&master, 0, 0), pk_hd0);
+
+        let pk_ms12 = derive_multisig_pubkey(&master, 1, 2);
+        assert_eq!(
+            hex::encode(pk_ms12),
+            "32e7d19b4d7edfe05b527f2e53238b3b4d1b664c46e116091e582b888e7261fb9a2e59608205a20a2e6004c1980e1bbce36472d990d0bba299c495a2dca593af1a191777deb15083027f1701aba27baae12d05",
+            "scruple-ms-hd-v1 (account=1, index=2) golden pubkey drifted!"
+        );
     }
 }

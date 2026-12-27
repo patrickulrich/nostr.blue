@@ -62,27 +62,18 @@ pub async fn fetch_health_for_daemons(pubkeys: &[PublicKey], relays: &[String]) 
     if pubkeys.is_empty() {
         return;
     }
-    let Some(client) = nostr_client::get_client() else {
-        return;
-    };
     let filter = Filter::new()
         .kind(Kind::Custom(NOSTR_HEALTH_EVENT_KIND))
         .authors(pubkeys.iter().copied())
         .limit(pubkeys.len().saturating_mul(2).max(10));
-    let targets: Vec<_> = relays
-        .iter()
-        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
-        .map(|url| (url, vec![filter.clone()]))
-        .collect();
-    let target = if targets.is_empty() {
-        nostr_client::FetchTarget::Auto(vec![filter])
-    } else {
-        nostr_client::FetchTarget::Targeted(targets)
-    };
-    if let Ok(events) =
-        nostr_client::fetch_with_client(&client, target, nostr_client::FetchProfile::Fast).await
+    if let Ok(events) = super::client::fetch_from_daemon_relays(
+        relays,
+        vec![filter],
+        nostr_client::FetchProfile::Fast,
+    )
+    .await
     {
-        for ev in events.into_iter() {
+        for ev in events {
             ingest_health_event(&ev);
         }
     }

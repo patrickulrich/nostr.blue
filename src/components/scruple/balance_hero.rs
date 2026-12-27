@@ -32,6 +32,7 @@ pub fn ScrupleBalanceHero(
     let l1_frozen = *store.onchain_frozen_grains().read();
     let chain_height = *store.l1_chain_height().read();
     let proving = *store.proving_in_progress().read();
+    let proving_detail = store.proving_detail().read().clone();
     let active_op = store.active_operation().read().clone();
     let cors_warning = store.cors_warning().read().clone();
     let last_error = store.last_error().read().clone();
@@ -211,7 +212,7 @@ pub fn ScrupleBalanceHero(
                         div { class: "w-3.5 h-3.5 rounded-full border-2 border-teal-500 border-t-transparent animate-spin shrink-0" }
                         span { class: "font-medium",
                             if proving {
-                                "Generating post-quantum STARK proof (usually ~1–3s)…"
+                                "{proving_detail.as_deref().unwrap_or(\"Generating post-quantum STARK proof (usually ~1–3s)…\")}"
                             } else {
                                 "{active_op.as_deref().unwrap_or(\"Working…\")}"
                             }
@@ -344,6 +345,13 @@ pub fn ScrupleBalanceHero(
                                     "{rep.mints_failed.len()} mint(s) unreachable during restore."
                                 }
                             }
+                            if !rep.warnings.is_empty() {
+                                div { class: "pt-1 space-y-0.5 text-[11px] text-amber-700 dark:text-amber-300",
+                                    for w in rep.warnings.iter().take(4) {
+                                        p { "• {w}" }
+                                    }
+                                }
+                            }
                         }
                     }
                     button {
@@ -366,11 +374,14 @@ pub fn ScrupleBalanceHero(
                                 "Browser CORS Blocked Federation / Electrum Request"
                             }
                             p { class: "text-muted-foreground break-words", "{cors_msg}" }
+                            p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                "Configure a Global or Per-Federation HTTPS CORS proxy below (Web WASM only), ask the federation operator to add Access-Control-Allow-Origin headers on their reverse proxy, or use the Desktop / Android FOSS app which connects directly without browser CORS restrictions."
+                            }
                             button {
                                 r#type: "button",
                                 class: "inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-100 font-medium transition cursor-pointer",
                                 onclick: move |_| on_select_settings.call(()),
-                                "Configure CORS Proxy in Settings →"
+                                "Configure CORS Proxy & Retry in Settings →"
                             }
                         }
                     }

@@ -2,9 +2,11 @@
 //!
 //! Functions for sending ecash tokens, including P2PK sends.
 use super::internal::{
-    cleanup_spent_proofs_internal, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
-    is_insufficient_funds_error_string, is_token_spent_error_string, nostr_pubkey_to_cdk_pubkey,
+    build_preserved_non_unspent_tokens, cleanup_spent_proofs_internal, collect_p2pk_signing_keys,
+    create_ephemeral_wallet, get_non_spent_proofs_for_mint, is_insufficient_funds_error_string,
+    is_token_spent_error_string, parse_cashu_p2pk_pubkey, rebind_send_saga_proof_operation,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets, validate_proofs_with_mint,
+    MintNonSpentProofs,
 };
 use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
@@ -151,10 +153,10 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
     let result = super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
-        execute_send_with_retry(&mint_url, amount, all_proofs, None),
+        execute_send_with_retry(&mint_url, amount, all_proofs, None, false),
     )
     .await;
-    let (token_string, keep_proofs, protected_secrets) = match result {
+    let (token_string, keep_proofs, non_unspent_proofs, protected_secrets) = match result {
         Ok(r) => r,
         Err(e) => {
             super::signals::remove_in_flight_send_request(&tx_id);
@@ -165,12 +167,13 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
     // event created inside execute_send_with_retry is accounted for, and never NIP-09
     // delete an event that still holds Reserved/Pending/PendingSpent proofs.
     let event_secrets = snapshot_mint_event_secrets(&mint_url);
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
         &keep_proofs,
-        &all_event_ids,
+        &non_unspent_proofs,
+        &event_secrets,
+        &protected_secrets,
         &Some(pending_event_id.clone()),
     ) {
         super::signals::remove_in_flight_send_request(&tx_id);
@@ -221,7 +224,7 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         {
             log::error!("Failed to create history event: {}", e);
         }
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after send: {}", e);
     }
     Ok(token_string)
@@ -249,7 +252,7 @@ pub async fn send_tokens_p2pk(
         lock_duration_days,
         use_p2bk
     );
-    let cdk_pubkey = nostr_pubkey_to_cdk_pubkey(&recipient_pubkey)?;
+    let cdk_pubkey = parse_cashu_p2pk_pubkey(&recipient_pubkey)?;
     let conditions = match lock_duration_days {
         Some(days) if days > 0 => {
             let lock_secs = days
@@ -270,7 +273,7 @@ pub async fn send_tokens_p2pk(
                 .map(|sk| sk.public_key())
                 .or_else(|| {
                     crate::stores::auth_store::get_pubkey()
-                        .and_then(|pk| nostr_pubkey_to_cdk_pubkey(&pk).ok())
+                        .and_then(|pk| parse_cashu_p2pk_pubkey(&pk).ok())
                 })
                 .ok_or_else(|| {
                     "Cannot create time-locked P2PK token without a sender refund key".to_string()
@@ -334,10 +337,16 @@ pub async fn send_tokens_with_conditions(
     let result = super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
-        execute_p2pk_send_via_swap(&mint_url, amount, all_proofs, spending_conditions, use_p2bk),
+        execute_send_with_retry(
+            &mint_url,
+            amount,
+            all_proofs,
+            Some(spending_conditions),
+            use_p2bk,
+        ),
     )
     .await;
-    let (token_string, keep_proofs, protected_secrets) = match result {
+    let (token_string, keep_proofs, non_unspent_proofs, protected_secrets) = match result {
         Ok(r) => r,
         Err(e) => {
             super::signals::remove_in_flight_send_request(&tx_id);
@@ -347,12 +356,13 @@ pub async fn send_tokens_with_conditions(
     // Re-read active event IDs + secrets AFTER retry so any TokenAlreadySpent cleanup
     // event is accounted for and events holding Reserved/Pending proofs are never NIP-09 deleted.
     let event_secrets = snapshot_mint_event_secrets(&mint_url);
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
         &keep_proofs,
-        &all_event_ids,
+        &non_unspent_proofs,
+        &event_secrets,
+        &protected_secrets,
         &Some(pending_event_id.clone()),
     ) {
         super::signals::remove_in_flight_send_request(&tx_id);
@@ -403,7 +413,7 @@ pub async fn send_tokens_with_conditions(
         {
             log::error!("Failed to create history event: {}", e);
         }
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!(
             "Failed to sync WalletRepository state after P2PK send: {}",
             e
@@ -416,45 +426,59 @@ pub async fn send_tokens_with_conditions(
     );
     Ok(token_string)
 }
-/// Get the wallet's P2PK public key for receiving locked tokens
+/// Get the wallet's P2PK public key for receiving locked tokens.
 ///
-/// Returns the hex-encoded public key derived from the wallet's private key.
+/// Standardized on NIP-61's canonical `"02" + x_only` 66-char compressed pubkey
+/// format (`get_nutzap_p2pk_pubkey()`).
 pub fn get_wallet_pubkey() -> Result<String, String> {
-    let wallet_state = WALLET_STATE.read();
-    let state = wallet_state.as_ref().ok_or("Wallet not initialized")?;
-    let privkey = state
-        .privkey
-        .as_ref()
-        .ok_or("Wallet private key not available")?;
-    let secret_key = cdk::nuts::SecretKey::from_hex(privkey)
-        .map_err(|e| format!("Invalid wallet privkey: {}", e))?;
-    let pubkey = secret_key.public_key();
-    Ok(pubkey.to_hex())
+    super::nutzap::get_nutzap_p2pk_pubkey()
 }
-/// Get CDK proofs for a specific mint
+/// Get spendable satoshi CDK proofs for a specific mint
 fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<cdk::nuts::Proof>, String> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut all_proofs = Vec::new();
-    for token in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+    for token in tokens
+        .iter()
+        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit == "sat")
+    {
         for proof in &token.proofs {
-            all_proofs.push(proof_data_to_cdk_proof(proof)?);
+            if proof.state == super::types::ProofState::Unspent {
+                all_proofs.push(proof_data_to_cdk_proof(proof)?);
+            }
         }
     }
     Ok(all_proofs)
 }
-/// Execute send with auto-retry on spent proofs.
-/// Returns `(token_string, all_non_spent_keep_proofs, protected_reserved_or_pending_secrets)`.
+type SendExecutionResult = (
+    String,
+    Vec<cdk::nuts::Proof>,
+    Vec<cdk::types::ProofInfo>,
+    std::collections::HashSet<String>,
+);
+
+/// Execute send (bearer or P2PK/conditional) via CDK's native `Wallet::prepare_send`
+/// with automatic `TokenAlreadySpent` retry and the CDK 0.18.8 PR #2830 send-saga
+/// proof-operation re-binding safeguard.
+///
+/// Returns `(token_string, unspent_keep_proofs, non_unspent_proofs, protected_reserved_or_pending_secrets)`.
 async fn execute_send_with_retry(
     mint_url: &str,
     amount: u64,
     all_proofs: Vec<cdk::nuts::Proof>,
     spending_conditions: Option<cdk::nuts::SpendingConditions>,
-) -> Result<(String, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+    use_p2bk: bool,
+) -> Result<SendExecutionResult, String> {
     use cdk::nuts::CurrencyUnit;
     use cdk::wallet::{SendKind, SendOptions};
     use cdk::Amount;
+    let send_kind = if spending_conditions.is_some() {
+        SendKind::OnlineExact
+    } else {
+        SendKind::OnlineTolerance(Amount::from(1))
+    };
+    let p2pk_signing_keys = collect_p2pk_signing_keys().await;
     let result = async {
         let wallet = create_ephemeral_wallet(mint_url, all_proofs.clone()).await?;
         let prepared = wallet
@@ -463,12 +487,15 @@ async fn execute_send_with_retry(
                 SendOptions {
                     conditions: spending_conditions.clone(),
                     include_fee: true,
-                    send_kind: SendKind::OnlineTolerance(Amount::from(1)),
+                    send_kind,
+                    use_p2bk,
+                    p2pk_signing_keys: p2pk_signing_keys.clone(),
                     ..Default::default()
                 },
             )
             .await
             .map_err(|e| e.to_string())?;
+        let operation_id = prepared.operation_id();
         let fee = u64::from(prepared.fee());
         log::info!("Send fee: {} sats", fee);
         let token = prepared.confirm(None).await.map_err(|e| e.to_string())?;
@@ -484,21 +511,28 @@ async fn execute_send_with_retry(
                 .unwrap_or_default(),
             None => Vec::new(),
         };
-        let sent_secrets: std::collections::HashSet<String> = token
+        let sent_proofs = token
             .proofs(&keysets_info)
-            .map_err(|e| format!("Failed to extract sent proofs from token: {e}"))?
+            .map_err(|e| format!("Failed to extract sent proofs from token: {e}"))?;
+        if let Err(e) = rebind_send_saga_proof_operation(operation_id, &sent_proofs).await {
+            log::warn!("Send saga PR #2830 rebind warning: {e}");
+        }
+        let sent_secrets: std::collections::HashSet<String> = sent_proofs
             .into_iter()
             .map(|p| p.secret.to_string())
             .collect();
-        let (all_non_spent, mut protected_secrets) =
-            get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
-        // Sent proofs sit as Pending in localstore until claimed by the recipient;
+        let MintNonSpentProofs {
+            unspent,
+            non_unspent,
+            mut protected_secrets,
+        } = get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
+        // Sent proofs sit as PendingSpent in localstore until claimed by the recipient;
         // exclude them from `keep_proofs` AND from `protected_secrets` so the spent
-        // input event can be superseded cleanly.
+        // input event can be superseded cleanly while other in-flight proofs remain protected.
         for s in &sent_secrets {
             protected_secrets.remove(s);
         }
-        let keep_proofs: Vec<cdk::nuts::Proof> = all_non_spent
+        let keep_proofs: Vec<cdk::nuts::Proof> = unspent
             .into_iter()
             .filter(|p| !sent_secrets.contains(&p.secret.to_string()))
             .collect();
@@ -517,13 +551,21 @@ async fn execute_send_with_retry(
                 expected_change, actual_change, initial_total, amount, fee
             );
         }
-        Ok::<(cdk::nuts::Token, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String>(
-            (token, keep_proofs, protected_secrets),
-        )
+        Ok::<
+            (
+                cdk::nuts::Token,
+                Vec<cdk::nuts::Proof>,
+                Vec<cdk::types::ProofInfo>,
+                std::collections::HashSet<String>,
+            ),
+            String,
+        >((token, keep_proofs, non_unspent, protected_secrets))
     }
         .await;
     match result {
-        Ok((token, proofs, protected)) => Ok((token.to_string(), proofs, protected)),
+        Ok((token, proofs, non_unspent, protected)) => {
+            Ok((token.to_string(), proofs, non_unspent, protected))
+        }
         Err(e) => {
             if is_token_spent_error_string(&e) || is_insufficient_funds_error_string(&e) {
                 log::warn!("Send failed ({}), cleaning up and retrying...", e);
@@ -553,12 +595,15 @@ async fn execute_send_with_retry(
                         SendOptions {
                             conditions: spending_conditions,
                             include_fee: true,
-                            send_kind: SendKind::OnlineTolerance(Amount::from(1)),
+                            send_kind,
+                            use_p2bk,
+                            p2pk_signing_keys,
                             ..Default::default()
                         },
                     )
                     .await
                     .map_err(|e| format!("Retry failed: {}", e))?;
+                let operation_id = prepared.operation_id();
                 let fee = u64::from(prepared.fee());
                 let token = prepared
                     .confirm(None)
@@ -576,18 +621,25 @@ async fn execute_send_with_retry(
                         .unwrap_or_default(),
                     None => Vec::new(),
                 };
-                let sent_secrets: std::collections::HashSet<String> = token
+                let sent_proofs = token
                     .proofs(&keysets_info)
-                    .map_err(|e| format!("Failed to extract sent proofs from retry token: {e}"))?
+                    .map_err(|e| format!("Failed to extract sent proofs from retry token: {e}"))?;
+                if let Err(e) = rebind_send_saga_proof_operation(operation_id, &sent_proofs).await {
+                    log::warn!("Send saga PR #2830 retry rebind warning: {e}");
+                }
+                let sent_secrets: std::collections::HashSet<String> = sent_proofs
                     .into_iter()
                     .map(|p| p.secret.to_string())
                     .collect();
-                let (all_non_spent, mut protected_secrets) =
-                    get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
+                let MintNonSpentProofs {
+                    unspent,
+                    non_unspent,
+                    mut protected_secrets,
+                } = get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
                 for s in &sent_secrets {
                     protected_secrets.remove(s);
                 }
-                let keep_proofs: Vec<cdk::nuts::Proof> = all_non_spent
+                let keep_proofs: Vec<cdk::nuts::Proof> = unspent
                     .into_iter()
                     .filter(|p| !sent_secrets.contains(&p.secret.to_string()))
                     .collect();
@@ -603,197 +655,9 @@ async fn execute_send_with_retry(
                     );
                 }
                 log::info!("Send succeeded after cleanup and retry");
-                Ok((token.to_string(), keep_proofs, protected_secrets))
+                Ok((token.to_string(), keep_proofs, non_unspent, protected_secrets))
             } else {
                 Err(format!("Failed to send: {}", e))
-            }
-        }
-    }
-}
-/// Compute `(swap_change_only, keep_proofs)` after a P2PK `wallet.swap(...)`
-/// against the shared CDK localstore without duplicating `unselected_proofs`.
-fn merge_p2pk_keep_proofs(
-    unselected_proofs: Vec<cdk::nuts::Proof>,
-    post_unspent_proofs: Vec<cdk::nuts::Proof>,
-    pre_swap_secrets: &std::collections::HashSet<String>,
-    send_secrets: &std::collections::HashSet<String>,
-) -> (Vec<cdk::nuts::Proof>, Vec<cdk::nuts::Proof>) {
-    let swap_change: Vec<cdk::nuts::Proof> = post_unspent_proofs
-        .into_iter()
-        .filter(|p| {
-            let s = p.secret.to_string();
-            !pre_swap_secrets.contains(&s) && !send_secrets.contains(&s)
-        })
-        .collect();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut keep_proofs = Vec::with_capacity(unselected_proofs.len() + swap_change.len());
-    for proof in unselected_proofs {
-        if seen.insert(proof.secret.to_string()) {
-            keep_proofs.push(proof);
-        }
-    }
-    for proof in &swap_change {
-        if seen.insert(proof.secret.to_string()) {
-            keep_proofs.push(proof.clone());
-        }
-    }
-    (swap_change, keep_proofs)
-}
-
-/// Execute P2PK send using wallet.swap() directly
-///
-/// This bypasses CDK's prepare_send() which has a bug in proof selection for P2PK.
-/// By using swap() directly with our own proof selection, we avoid the issue where
-/// CDK only looks for bearer proofs when creating P2PK tokens.
-async fn execute_p2pk_send_via_swap(
-    mint_url: &str,
-    amount: u64,
-    all_proofs: Vec<cdk::nuts::Proof>,
-    spending_conditions: cdk::nuts::SpendingConditions,
-    use_p2bk: bool,
-) -> Result<(String, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
-    use cdk::amount::SplitTarget;
-    use cdk::nuts::{CurrencyUnit, Token};
-    use cdk::Amount;
-    let result = async {
-        let (selected_proofs, unselected_proofs, fee_u64) =
-            super::utils::select_cdk_proofs_with_fee(mint_url, all_proofs, amount).await?;
-        let wallet = create_ephemeral_wallet(mint_url, selected_proofs.clone()).await?;
-        let pre_swap_secrets: std::collections::HashSet<String> =
-            get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat)
-                .await
-                .map(|(ps, _)| ps.into_iter().map(|p| p.secret.to_string()).collect())
-                .unwrap_or_default();
-        log::info!(
-            "P2PK send fee: {} sats ({} of {} proofs selected)",
-            fee_u64,
-            selected_proofs.len(),
-            selected_proofs.len() + unselected_proofs.len()
-        );
-        let send_proofs = wallet
-            .swap(
-                Some(Amount::from(amount)),
-                SplitTarget::default(),
-                selected_proofs.clone(),
-                Some(spending_conditions.clone()),
-                true,
-                use_p2bk,
-            )
-            .await
-            .map_err(|e| format!("Swap failed: {}", e))?
-            .ok_or("Swap returned no proofs")?;
-        let send_secrets: std::collections::HashSet<String> =
-            send_proofs.iter().map(|p| p.secret.to_string()).collect();
-        let (post_non_spent_proofs, protected_secrets) =
-            get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
-        let (swap_change_proofs, mut keep_proofs) = merge_p2pk_keep_proofs(
-            unselected_proofs,
-            post_non_spent_proofs.clone(),
-            &pre_swap_secrets,
-            &send_secrets,
-        );
-        // Ensure any Reserved/Pending/PendingSpent proofs in localstore remain retained too.
-        let mut keep_seen: std::collections::HashSet<String> =
-            keep_proofs.iter().map(|p| p.secret.to_string()).collect();
-        for proof in post_non_spent_proofs {
-            let s = proof.secret.to_string();
-            if !send_secrets.contains(&s) && keep_seen.insert(s) {
-                keep_proofs.push(proof);
-            }
-        }
-        let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
-            .parse()
-            .map_err(|e| format!("Invalid mint URL: {}", e))?;
-        let token = Token::new(mint_url_parsed, send_proofs, None, CurrencyUnit::Sat);
-        let initial_selected: u64 = selected_proofs
-            .iter()
-            .map(|p| u64::from(p.amount))
-            .fold(0u64, |acc, amt| acc.saturating_add(amt));
-        let actual_change: u64 = swap_change_proofs
-            .iter()
-            .map(|p| u64::from(p.amount))
-            .fold(0u64, |acc, amt| acc.saturating_add(amt));
-        let expected_change = initial_selected
-            .saturating_sub(amount)
-            .saturating_sub(fee_u64);
-        if actual_change != expected_change {
-            log::warn!(
-                "P2PK change amount mismatch: expected {} sats, got {} sats (selected: {}, sent: {}, fee: {})",
-                expected_change, actual_change, initial_selected, amount, fee_u64
-            );
-        }
-        Ok::<(Token, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String>((
-            token,
-            keep_proofs,
-            protected_secrets,
-        ))
-    }
-        .await;
-    match result {
-        Ok((token, proofs, protected)) => Ok((token.to_string(), proofs, protected)),
-        Err(e) => {
-            if is_token_spent_error_string(&e) || is_insufficient_funds_error_string(&e) {
-                log::warn!("P2PK send failed ({}), cleaning up and retrying...", e);
-                let (cleaned_count, cleaned_amount) =
-                    cleanup_spent_proofs_internal(mint_url).await?;
-                log::info!(
-                    "Cleaned up {} spent proofs worth {} sats, retrying P2PK send",
-                    cleaned_count,
-                    cleaned_amount
-                );
-                let fresh_proofs = get_proofs_for_mint(mint_url)?;
-                let (selected_fresh, unselected_fresh, _) =
-                    super::utils::select_cdk_proofs_with_fee(mint_url, fresh_proofs, amount)
-                        .await?;
-                let wallet = create_ephemeral_wallet(mint_url, selected_fresh.clone()).await?;
-                let pre_swap_secrets: std::collections::HashSet<String> =
-                    get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat)
-                        .await
-                        .map(|(ps, _)| ps.into_iter().map(|p| p.secret.to_string()).collect())
-                        .unwrap_or_default();
-                let send_proofs = wallet
-                    .swap(
-                        Some(Amount::from(amount)),
-                        SplitTarget::default(),
-                        selected_fresh,
-                        Some(spending_conditions),
-                        true,
-                        use_p2bk,
-                    )
-                    .await
-                    .map_err(|e| format!("Retry swap failed: {}", e))?
-                    .ok_or("Retry swap returned no proofs")?;
-                let send_secrets: std::collections::HashSet<String> =
-                    send_proofs.iter().map(|p| p.secret.to_string()).collect();
-                let (post_non_spent_proofs, protected_secrets) =
-                    get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
-                let (_swap_change, mut keep_proofs) = merge_p2pk_keep_proofs(
-                    unselected_fresh,
-                    post_non_spent_proofs.clone(),
-                    &pre_swap_secrets,
-                    &send_secrets,
-                );
-                let mut keep_seen: std::collections::HashSet<String> =
-                    keep_proofs.iter().map(|p| p.secret.to_string()).collect();
-                for proof in post_non_spent_proofs {
-                    let s = proof.secret.to_string();
-                    if !send_secrets.contains(&s) && keep_seen.insert(s) {
-                        keep_proofs.push(proof);
-                    }
-                }
-                let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
-                    .parse()
-                    .map_err(|e| format!("Invalid mint URL: {}", e))?;
-                let token = Token::new(
-                    mint_url_parsed,
-                    send_proofs,
-                    None,
-                    cdk::nuts::CurrencyUnit::Sat,
-                );
-                log::info!("P2PK send succeeded after cleanup and retry");
-                Ok((token.to_string(), keep_proofs, protected_secrets))
-            } else {
-                Err(format!("Failed to send P2PK: {}", e))
             }
         }
     }
@@ -862,28 +726,34 @@ async fn publish_send_events(
 fn update_local_state_after_send(
     mint_url: &str,
     keep_proofs: &[cdk::nuts::Proof],
-    event_ids_to_delete: &[String],
+    non_unspent_proofs: &[cdk::types::ProofInfo],
+    event_secrets: &[(String, Vec<String>)],
+    protected_secrets: &std::collections::HashSet<String>,
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
-    let tokens_to_add = if let Some(event_id) = new_event_id {
-        if keep_proofs.is_empty() {
-            vec![]
-        } else {
-            let keep_proof_data: Vec<ProofData> =
-                keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
-            let token = TokenData {
-                event_id: event_id.clone(),
-                mint: mint_url.to_string(),
-                unit: "sat".to_string(),
-                proofs: keep_proof_data,
-                created_at: chrono::Utc::now().timestamp() as u64,
-            };
-            vec![token]
-        }
-    } else {
-        vec![]
-    };
-    let new_balance = super::signals::atomic_token_replace(tokens_to_add, event_ids_to_delete)?;
+    let mut tokens_to_add = Vec::new();
+    if let Some(event_id) = new_event_id
+        && !keep_proofs.is_empty()
+    {
+        let keep_proof_data: Vec<ProofData> =
+            keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
+        tokens_to_add.push(TokenData {
+            event_id: event_id.clone(),
+            mint: mint_url.to_string(),
+            unit: "sat".to_string(),
+            proofs: keep_proof_data,
+            created_at: now_secs(),
+        });
+    }
+    tokens_to_add.extend(build_preserved_non_unspent_tokens(
+        mint_url,
+        "sat",
+        event_secrets,
+        non_unspent_proofs,
+        protected_secrets,
+    ));
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let new_balance = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids)?;
     super::proofs::rebuild_proof_event_map();
     log::info!(
         "Local state updated. Balance after send: {} sats",
@@ -1012,41 +882,21 @@ pub fn extract_y_values_from_token(token_str: &str) -> Result<Vec<String>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdk::nuts::{Id, Proof, PublicKey as CdkPublicKey};
-    use cdk::secret::Secret;
-    use cdk::Amount;
-
-    fn test_proof(secret: &str, amount: u64) -> Proof {
-        let pk_bytes = [
-            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
-            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
-            0x5b, 0x16, 0xf8, 0x17, 0x98,
-        ];
-        Proof::new(
-            Amount::from(amount),
-            Id::from_bytes(&[0u8; 8]).unwrap(),
-            Secret::new(secret),
-            CdkPublicKey::from_slice(&pk_bytes).unwrap(),
-        )
-    }
 
     #[test]
-    fn merge_p2pk_keep_proofs_does_not_duplicate_unselected_proofs() {
-        let unselected = vec![test_proof("unselected-1", 50)];
-        let pre_swap_secrets: std::collections::HashSet<String> = ["unselected-1", "selected-1"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let send_secrets: std::collections::HashSet<String> =
-            ["sent-1"].into_iter().map(str::to_string).collect();
-        // Shared CDK localstore returns BOTH pre-existing unselected-1 AND brand-new change-1.
-        let post_unspent = vec![test_proof("unselected-1", 50), test_proof("change-1", 10)];
-        let (swap_change, keep) =
-            merge_p2pk_keep_proofs(unselected, post_unspent, &pre_swap_secrets, &send_secrets);
-        assert_eq!(swap_change.len(), 1);
-        assert_eq!(swap_change[0].secret.to_string(), "change-1");
-        assert_eq!(keep.len(), 2);
-        let total: u64 = keep.iter().map(|p| u64::from(p.amount)).sum();
-        assert_eq!(total, 60, "unselected proof must not be double-counted");
+    fn get_wallet_pubkey_matches_nip61_02_prefix_convention() {
+        let mut odd_sk = None;
+        for _ in 0..64 {
+            let sk = cdk::nuts::SecretKey::generate();
+            if sk.public_key().to_hex().starts_with("03") {
+                odd_sk = Some(sk);
+                break;
+            }
+        }
+        let sk = odd_sk.expect("generated odd-parity key");
+        let x_only = sk.public_key().x_only_public_key();
+        let nip61_pk = format!("02{}", hex::encode(x_only.serialize()));
+        let parsed = parse_cashu_p2pk_pubkey(&nip61_pk).expect("NIP-61 02-prefixed pubkey parses");
+        assert_eq!(parsed.x_only_public_key(), x_only);
     }
 }

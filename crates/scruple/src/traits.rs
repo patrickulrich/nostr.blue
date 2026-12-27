@@ -53,6 +53,18 @@ pub trait ScrupleStorage {
     async fn load_blob(&self, key: &str) -> ScrupleResult<Option<Vec<u8>>>;
     async fn save_blob(&self, key: &str, data: &[u8]) -> ScrupleResult<()>;
     async fn delete_blob(&self, key: &str) -> ScrupleResult<()>;
+
+    /// Optional backup blob reader (`.enc.bak` on Native, backup key in IndexedDB on Web)
+    /// used when primary `load_blob` fails I/O, truncation, or AEAD authentication.
+    async fn load_backup_blob(&self, _key: &str) -> ScrupleResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Repair the primary blob after recovering cleanly from backup WITHOUT rotating the
+    /// corrupted primary over the known-good backup.
+    async fn repair_primary_blob(&self, key: &str, data: &[u8]) -> ScrupleResult<()> {
+        self.save_blob(key, data).await
+    }
 }
 
 /// Wall-clock Unix timestamp provider (backed by `platform::timestamp::now_secs()`).

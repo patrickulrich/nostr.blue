@@ -8,6 +8,7 @@
 //!
 //! Registered in `src/stores/account_reset.rs` (`CLEARED_AT_LOGOUT`).
 
+use crate::services::payments::rails::lightning_dispatch;
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nwc_store;
 use crate::utils::audio::v4v_payment::{self, BoostContext, RecipientPaymentOutcome};
@@ -167,6 +168,12 @@ pub async fn tick_audible_stream(
     let Some(ref value_block) = track.value_block else {
         return;
     };
+    let has_v4v_rail = nwc_store::is_connected()
+        || (value_block
+            .recipients
+            .iter()
+            .any(|r| r.recipient_type.trim().eq_ignore_ascii_case("lnaddress"))
+            && lightning_dispatch::has_any_ready_instant_rail(false));
     if !should_accrue_stream_tick(
         enabled,
         is_playing,
@@ -176,7 +183,7 @@ pub async fn tick_audible_stream(
         volume,
         has_error,
         !value_block.recipients.is_empty(),
-        nwc_store::is_connected(),
+        has_v4v_rail,
     ) {
         return;
     }
@@ -237,9 +244,12 @@ pub async fn tick_audible_stream(
         }
         // Re-check session generation, opt-in flag, and NWC connection BEFORE every split
         // so logout, account switch, or user disable halts immediately mid-flight.
+        let still_has_rail = nwc_store::is_connected()
+            || !lightning_dispatch::ordered_ready_instant_rails(split.amount_sats, false)
+                .is_empty();
         if !crate::stores::auth_store::session_current(session_gen)
             || !V4V_STREAM.peek().enabled
-            || !nwc_store::is_connected()
+            || !still_has_rail
         {
             return;
         }

@@ -30,6 +30,12 @@ pub enum ParsedScrupleInput {
         amount_grains: Option<u64>,
         memo: Option<String>,
     },
+    /// Hosted ScruplePay checkout page URL (`https://<host>/i/<invoice_id>`).
+    ScruplePayCheckoutUrl {
+        origin: String,
+        invoice_id: String,
+        raw_url: String,
+    },
     /// HTTPS or Tor `.onion` Scruple federation gateway URL.
     MintGatewayUrl { url: String },
 }
@@ -72,12 +78,18 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
         });
     }
 
-    // 5. HTTPS / Tor `.onion` federation gateway URL.
+    // 5. Hosted ScruplePay checkout URL (`https://<host>/i/<invoice_id>`) or federation gateway URL.
     if let Ok(parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Scruple URLs must not contain embedded credentials".to_string());
+        }
         let host = parsed.host_str().unwrap_or("");
         let valid_scheme = parsed.scheme() == "https"
             || (parsed.scheme() == "http" && host.ends_with(".onion"));
         if valid_scheme && !host.is_empty() {
+            if let Some(checkout) = parse_scruplepay_checkout_url(&parsed, trimmed) {
+                return Ok(checkout);
+            }
             return Ok(ParsedScrupleInput::MintGatewayUrl {
                 url: trimmed.trim_end_matches('/').to_string(),
             });
@@ -85,6 +97,35 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
     }
 
     Err("Unrecognized Scruple token, payment URI, L1 address, or federation URL".to_string())
+}
+
+/// Recognize hosted ScruplePay invoice URLs (`https://<host>/i/<invoice_id>`),
+/// returning `None` for root/other paths so mint gateway URLs continue to route cleanly.
+fn parse_scruplepay_checkout_url(parsed: &url::Url, raw: &str) -> Option<ParsedScrupleInput> {
+    let mut segs = parsed.path_segments()?.filter(|s| !s.is_empty());
+    let first = segs.next()?;
+    let inv_id = segs.next()?;
+    if first != "i" || segs.next().is_some() {
+        return None;
+    }
+    if inv_id.is_empty()
+        || inv_id.len() > 128
+        || !inv_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Some(ParsedScrupleInput::ScruplePayCheckoutUrl {
+        origin,
+        invoice_id: inv_id.to_string(),
+        raw_url: raw.trim().to_string(),
+    })
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -368,5 +409,46 @@ mod tests {
         )
         .unwrap();
         assert!(parse_scruple_input(&format!("scruple:{testnet}?amount=1")).is_err());
+    }
+
+    #[test]
+    fn parses_scruplepay_hosted_checkout_url_distinct_from_mint_gateway() {
+        match parse_scruple_input("https://pay.yourstore.com/i/inv_8f3a2c9e1d4b07a16e5c").unwrap() {
+            ParsedScrupleInput::ScruplePayCheckoutUrl {
+                origin,
+                invoice_id,
+                raw_url,
+            } => {
+                assert_eq!(origin, "https://pay.yourstore.com");
+                assert_eq!(invoice_id, "inv_8f3a2c9e1d4b07a16e5c");
+                assert_eq!(
+                    raw_url,
+                    "https://pay.yourstore.com/i/inv_8f3a2c9e1d4b07a16e5c"
+                );
+            }
+            other => panic!("expected ScruplePayCheckoutUrl, got {other:?}"),
+        }
+
+        // Trailing slash & custom port still parse as checkout URL.
+        match parse_scruple_input("https://pay.example.org:8443/i/inv-abc_123/").unwrap() {
+            ParsedScrupleInput::ScruplePayCheckoutUrl {
+                origin,
+                invoice_id,
+                ..
+            } => {
+                assert_eq!(origin, "https://pay.example.org:8443");
+                assert_eq!(invoice_id, "inv-abc_123");
+            }
+            other => panic!("expected ScruplePayCheckoutUrl with port, got {other:?}"),
+        }
+
+        // Root federation URL MUST remain MintGatewayUrl.
+        assert!(matches!(
+            parse_scruple_input("https://scruple.grownostr.org/").unwrap(),
+            ParsedScrupleInput::MintGatewayUrl { url } if url == "https://scruple.grownostr.org"
+        ));
+
+        // Embedded credentials MUST be rejected.
+        assert!(parse_scruple_input("https://user:pass@pay.example.com/i/inv_123").is_err());
     }
 }

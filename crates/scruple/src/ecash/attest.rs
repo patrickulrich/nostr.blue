@@ -11,6 +11,7 @@ use scruple_cash_core::{
     MLDSA65_BFT_CONTEXT, TREE_DEPTH,
 };
 
+use crate::ecash::url::canonicalize_guardian_url;
 use crate::error::{ScrupleError, ScrupleResult};
 
 /// Verify a single NIST FIPS-204 ML-DSA-65 guardian signature over `digest`
@@ -74,15 +75,43 @@ pub fn verify_federation_info(info: &FederationInfo) -> ScrupleResult<()> {
             )));
         }
     }
+
+    // Reject active_tree_id appearing inside retired_trees and reject duplicate retired tree IDs.
+    let mut seen_retired = std::collections::BTreeSet::new();
+    for t in &info.trees.retired_trees {
+        if t.tree_id == info.trees.active_tree_id {
+            return Err(ScrupleError::InvalidFederation(format!(
+                "active_tree_id {} also appears in retired_trees",
+                t.tree_id
+            )));
+        }
+        if !seen_retired.insert(t.tree_id) {
+            return Err(ScrupleError::InvalidFederation(format!(
+                "duplicate retired tree_id {} in FederationInfo",
+                t.tree_id
+            )));
+        }
+    }
     Ok(())
 }
 
 /// Deterministic BLAKE3 digest over all security-critical fields of [`FederationInfo`]
 /// used to verify `>= M` multi-guardian quorum agreement on `GET /v1/info` responses.
 pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
+    federation_info_quorum_digest_with_trees(info, true)
+}
+
+/// Deterministic BLAKE3 quorum digest with optional tree-state inclusion (`include_trees = false`
+/// supports mid-tree-rotation quorum fallback while still binding custody, vaults, fees, and limits).
+pub fn federation_info_quorum_digest_with_trees(
+    info: &FederationInfo,
+    include_trees: bool,
+) -> Hash32 {
     let mut h = blake3::Hasher::new();
-    h.update(b"scruple-ecash-info-quorum-v1");
-    h.update(info.network.to_string().as_bytes());
+    h.update(b"scruple-ecash-info-quorum-v2");
+    let net_str = info.network.to_string();
+    h.update(&(net_str.len() as u32).to_le_bytes());
+    h.update(net_str.as_bytes());
     h.update(&info.federation_id);
     h.update(&[info.suite_id]);
     h.update(format!("{:?}", info.status).as_bytes());
@@ -92,7 +121,15 @@ pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
     } else {
         h.update(&[0]);
     }
-    h.update(&info.migration_deadline_unix.unwrap_or(0).to_le_bytes());
+    match info.migration_deadline_unix {
+        Some(dl) => {
+            h.update(&[1]);
+            h.update(&dl.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
 
     h.update(format!("{:?}", info.custody.mode).as_bytes());
     h.update(&info.custody.threshold.to_le_bytes());
@@ -103,20 +140,43 @@ pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
     h.update(&(guardians.len() as u32).to_le_bytes());
     for g in &guardians {
         h.update(&g.guardian_id.to_le_bytes());
-        let norm_url = g.url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let norm_url = canonicalize_guardian_url(&g.url, true, true)
+            .unwrap_or_else(|| g.url.trim().trim_end_matches('/').to_ascii_lowercase());
         h.update(&(norm_url.len() as u32).to_le_bytes());
         h.update(norm_url.as_bytes());
         h.update(&(g.mldsa65_pk.len() as u32).to_le_bytes());
         h.update(&g.mldsa65_pk);
+        h.update(&g.cold_master_pk);
+        h.update(&g.hot_master_pk);
     }
 
-    h.update(&info.trees.active_tree_id.to_le_bytes());
-    let mut retired = info.trees.retired_trees.clone();
-    retired.sort_by_key(|t| t.tree_id);
-    h.update(&(retired.len() as u32).to_le_bytes());
-    for t in &retired {
-        h.update(&t.tree_id.to_le_bytes());
-        h.update(&t.sunset_unix.to_le_bytes());
+    let hash_str_slice = |hasher: &mut blake3::Hasher, list: &[String]| {
+        hasher.update(&(list.len() as u32).to_le_bytes());
+        for s in list {
+            let trimmed = s.trim().to_ascii_lowercase();
+            hasher.update(&(trimmed.len() as u32).to_le_bytes());
+            hasher.update(trimmed.as_bytes());
+        }
+    };
+    hash_str_slice(&mut h, &info.custody.cold_vault_addrs);
+    hash_str_slice(&mut h, &info.custody.hot_pool_addrs);
+    h.update(&info.custody.hot_pool_cap_grains.to_le_bytes());
+    h.update(&info.custody.hot_hourly_rate_limit_grains.to_le_bytes());
+    h.update(&info.custody.hot_daily_rate_limit_grains.to_le_bytes());
+    h.update(&info.custody.hot_refill_threshold_grains.to_le_bytes());
+
+    if include_trees {
+        h.update(&info.trees.active_tree_id.to_le_bytes());
+        let mut retired = info.trees.retired_trees.clone();
+        retired.sort_by_key(|t| t.tree_id);
+        h.update(&(retired.len() as u32).to_le_bytes());
+        for t in &retired {
+            h.update(&t.tree_id.to_le_bytes());
+            h.update(&t.final_root);
+            h.update(&t.leaf_count.to_le_bytes());
+            h.update(&t.retired_at_epoch.to_le_bytes());
+            h.update(&t.sunset_unix.to_le_bytes());
+        }
     }
 
     h.update(&info.fees.swap_fee_grains.to_le_bytes());
@@ -127,7 +187,15 @@ pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
     h.update(&info.limits.min_melt_grains.to_le_bytes());
     h.update(&info.limits.max_melt_grains.to_le_bytes());
     h.update(&(info.limits.max_stark_proof_bytes as u64).to_le_bytes());
-    h.update(&info.limits.max_total_deposits_grains.unwrap_or(0).to_le_bytes());
+    match info.limits.max_total_deposits_grains {
+        Some(cap) => {
+            h.update(&[1]);
+            h.update(&cap.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
 
     h.update(&info.l1_policy.standard_confirmations.to_le_bytes());
     if let Some(fc) = info.l1_policy.fast_confirmations {
@@ -408,9 +476,10 @@ pub fn verify_and_extract_subtree_path(
     min_epoch_id: Option<u64>,
     min_epoch_timestamp: Option<u64>,
 ) -> ScrupleResult<MerklePath> {
-    if (subtree.bucket_height as usize) > TREE_DEPTH {
+    const EXPECTED_BUCKET_HEIGHT: u8 = 10;
+    if subtree.bucket_height != EXPECTED_BUCKET_HEIGHT {
         return Err(ScrupleError::InvalidSubtree(format!(
-            "bucket_height {} > TREE_DEPTH {TREE_DEPTH}",
+            "non-canonical bucket_height {} != expected {EXPECTED_BUCKET_HEIGHT}",
             subtree.bucket_height
         )));
     }

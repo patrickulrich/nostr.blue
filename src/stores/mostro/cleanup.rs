@@ -150,9 +150,7 @@ async fn run_orphan_cleanup_once() {
 
 fn cleanup_expired() -> usize {
     let now = timestamp::now_secs() as i64;
-    // Read persisted `node_config` first, falling back to live `MOSTRO_NODE_INFO`,
-    // so the admin-cancel bond grace window works even right after restart.
-    let bonds_enabled = crate::stores::mostro::node_config::try_get()
+    let default_bonds_enabled = crate::stores::mostro::node_config::try_get()
         .map(|cfg| cfg.bond_enabled)
         .or_else(|| {
             crate::stores::mostro::node_config::MOSTRO_NODE_INFO()
@@ -165,7 +163,13 @@ fn cleanup_expired() -> usize {
     let trades = trade_store::TRADES();
     let expired_ids: Vec<String> = trades
         .iter()
-        .filter(|t| should_expire_terminal_trade(t, now, max_age, bonds_enabled))
+        .filter(|t| {
+            let bonds_enabled = crate::stores::mostro::node_config::resolve_daemon_for_trade(t)
+                .map(|r| r.config.bond_enabled)
+                .unwrap_or(default_bonds_enabled);
+            let in_active_range = trade_store::is_in_active_range_chain(t, &trades);
+            should_expire_terminal_trade(t, now, max_age, bonds_enabled, in_active_range)
+        })
         .map(|t| t.order_id.clone())
         .collect();
 
@@ -182,12 +186,18 @@ fn should_expire_terminal_trade(
     now: i64,
     max_age: Option<u64>,
     bonds_enabled: bool,
+    in_active_range_chain: bool,
 ) -> bool {
     if !t.status.is_terminal() {
         return false;
     }
-    // Never delete a terminal trade with an unclaimed slashed-bond payout!
-    if t.needs_bond_payout && !t.bond_payout_accepted {
+    // Never delete a terminal trade with an unpaid/unclaimed bond payout!
+    if t.has_unpaid_bond_claim(now) {
+        return false;
+    }
+    // Never delete any slice of a range order while a sibling slice is still active
+    // (protects root `MakerRefund` and delayed child-slice slash payout claims).
+    if in_active_range_chain {
         return false;
     }
     // Honor "never expire" (trade_history_expiration_days == 0) consistently
@@ -483,5 +493,39 @@ mod tests {
         assert!(!is_placeholder_maker_id("maker-abc"));
         assert!(!is_placeholder_maker_id("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!is_placeholder_maker_id(""));
+    }
+
+    #[test]
+    fn test_terminal_gc_protects_active_range_chains_and_unpaid_bond_claims() {
+        let mut canceled_slice = build_trade(TradeStatus::Canceled, TradeRole::Maker, 120, true);
+        canceled_slice.cancel_initiator = Some(CancelInitiator::User);
+        // Outside an active range chain, user cancel past 60s expires.
+        assert!(should_expire_terminal_trade(
+            &canceled_slice,
+            NOW,
+            Some(30 * 86_400),
+            true,
+            false
+        ));
+        // Inside an active range chain, it is protected from GC.
+        assert!(!should_expire_terminal_trade(
+            &canceled_slice,
+            NOW,
+            Some(30 * 86_400),
+            true,
+            true
+        ));
+        // Accepted-but-unpaid bond claim (Phase 4.5 retry) is protected until completed.
+        canceled_slice.needs_bond_payout = true;
+        canceled_slice.bond_payout_accepted = true;
+        canceled_slice.bond_payout_completed = false;
+        canceled_slice.bond_payout_deadline = Some(NOW + 3600);
+        assert!(!should_expire_terminal_trade(
+            &canceled_slice,
+            NOW,
+            Some(30 * 86_400),
+            true,
+            false
+        ));
     }
 }

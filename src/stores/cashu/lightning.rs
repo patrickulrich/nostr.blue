@@ -5,9 +5,9 @@ use super::events::{
     publish_quote_event, sign_event_builder_with_signer,
 };
 use super::internal::{
-    cleanup_spent_proofs_internal, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
-    is_token_spent_error_string, remove_melt_quote_from_db, safe_nip09_deletion_event_ids,
-    snapshot_mint_event_secrets,
+    build_preserved_non_unspent_tokens, cleanup_spent_proofs_internal, create_ephemeral_wallet,
+    get_non_spent_proofs_for_mint, is_token_spent_error_string, remove_melt_quote_from_db,
+    safe_nip09_deletion_event_ids, snapshot_mint_event_secrets, MintNonSpentProofs,
 };
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
@@ -237,7 +237,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
             mint: mint_url.clone(),
             unit: "sat".to_string(),
             proofs: proof_data.clone(),
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         });
         register_proofs_in_event_map(&stored_event_id, &proof_data);
     }
@@ -268,7 +268,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .data()
         .write()
         .retain(|q| q.quote_id != quote_id);
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after mint: {}", e);
     }
     log::info!("Mint complete: {} sats", amount_minted);
@@ -300,14 +300,8 @@ pub async fn create_melt_quote(mint_url: String, invoice: String) -> Result<Melt
         .data()
         .write()
         .push(quote_info.clone());
-    match publish_quote_event(&quote.id, &mint_url, 14).await {
-        Ok(event_id) => {
-            log::info!("Melt quote event published: {}", event_id);
-        }
-        Err(e) => {
-            log::warn!("Failed to publish melt quote event: {}", e);
-        }
-    }
+    // NIP-60 defines kind:7374 strictly for MINT quotes; melt quotes are tracked
+    // locally in CDK's localstore and `IN_FLIGHT_MELT_REQUESTS` instead.
     Ok(quote_info)
 }
 /// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25).
@@ -346,14 +340,7 @@ pub async fn create_bolt12_melt_quote(
         .data()
         .write()
         .push(quote_info.clone());
-    match publish_quote_event(&quote.id, &mint_url, 14).await {
-        Ok(event_id) => {
-            log::info!("Melt quote event published: {}", event_id);
-        }
-        Err(e) => {
-            log::warn!("Failed to publish melt quote event: {}", e);
-        }
-    }
+    // NIP-60 defines kind:7374 strictly for MINT quotes (never melt quotes).
     Ok(quote_info)
 }
 /// Check melt quote status
@@ -471,7 +458,7 @@ pub async fn melt_tokens(
         ));
     }
     add_in_flight_melt_request(in_flight.clone());
-    let (finalized, keep_proofs, protected_secrets) = match super::internal::try_operation_or_recover(
+    let (finalized, non_spent) = match super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
         execute_melt_with_retry(&mint_url, &quote_id, all_proofs, amount_needed),
@@ -488,6 +475,18 @@ pub async fn melt_tokens(
             match melt_outcome(&mint_url, &quote_id).await {
                 MeltOutcome::Settled => {
                     *MELT_PROGRESS.write() = Some(MeltProgress::Failed { error: e.clone() });
+                    // Quote confirmed Unpaid/Failed by mint: clean up the melt quote
+                    // and in-flight record exactly once here (never inside
+                    // `execute_melt_with_retry`, which previously deleted the quote
+                    // before this check and caused a false `Unknown` -> `Ambiguous`).
+                    if let Err(cleanup_err) = remove_melt_quote_from_db(&quote_id).await {
+                        log::error!("Failed to remove settled melt quote: {}", cleanup_err);
+                    }
+                    PENDING_MELT_QUOTES
+                        .resolve()
+                        .data()
+                        .write()
+                        .retain(|q| q.quote_id != quote_id);
                     remove_in_flight_melt_request(&tx_id);
                     if let Err(persist_err) = persist_in_flight_melt_requests().await {
                         log::warn!(
@@ -495,6 +494,7 @@ pub async fn melt_tokens(
                             tx_id, persist_err
                         );
                     }
+                    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
                     return Ok(MeltExecutionOutcome::Failed { reason: e });
                 }
                 MeltOutcome::Paid => {
@@ -535,6 +535,7 @@ pub async fn melt_tokens(
                                 tx_id, persist_err
                             );
                         }
+                        let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
                     } else {
                         log::warn!(
                             "Melt {} reported Paid (tx_id={}) but inline reconciliation was incomplete; keeping recovery record for next sync",
@@ -614,13 +615,19 @@ pub async fn melt_tokens(
     // Re-read active event IDs + secrets AFTER retry so any TokenAlreadySpent cleanup
     // event created inside execute_melt_with_retry is accounted for, and never NIP-09
     // delete an event that still holds Reserved/Pending/PendingSpent proofs.
+    let MintNonSpentProofs {
+        unspent: keep_proofs,
+        non_unspent: non_unspent_proofs,
+        protected_secrets,
+    } = non_spent;
     let event_secrets = snapshot_mint_event_secrets(&mint_url);
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_melt(
         &mint_url,
         &keep_proofs,
-        &all_event_ids,
+        &non_unspent_proofs,
+        &event_secrets,
+        &protected_secrets,
         &Some(pending_event_id.clone()),
     )?;
     let (new_event_id, deleted_event_ids) = match publish_melt_events(
@@ -678,7 +685,7 @@ pub async fn melt_tokens(
         .data()
         .write()
         .retain(|q| q.quote_id != quote_id);
-    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after melt: {}", e);
     }
     remove_in_flight_melt_request(&tx_id);
@@ -718,12 +725,18 @@ fn get_proofs_and_events_for_mint(
     }
     Ok((all_proofs, event_ids_to_delete))
 }
-/// Fee breakdown from PreparedMelt for UI display
-#[derive(Clone, Debug)]
+/// Fee breakdown from melt preview for UI display
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeltFeePreview {
+    /// Lightning routing fee reserve requested by the mint (maximum; unused portion is returned as change).
+    pub fee_reserve: u64,
     pub swap_fee: u64,
     pub input_fee: u64,
+    /// Mint-side proof fees (`swap_fee + input_fee`).
     pub total_fee: u64,
+    /// Maximum total fee including Lightning routing reserve (`fee_reserve + swap_fee + input_fee`).
+    pub total_max_fee: u64,
+    /// Maximum total deducted from wallet (`quote_amount + fee_reserve + swap_fee + input_fee`).
     pub total_deducted: u64,
 }
 /// Preview melt fees strictly read-only without mutating CDK `localstore`, reserving
@@ -859,15 +872,18 @@ pub async fn preview_melt_fees(
     };
 
     let total_fee = swap_fee.saturating_add(input_fee);
-    let total_deducted = quote_amount_u64.saturating_add(total_fee);
+    let total_max_fee = fee_reserve_u64.saturating_add(total_fee);
+    let total_deducted = quote_amount_u64.saturating_add(total_max_fee);
     log::info!(
-        "Melt fee preview (read-only): amount={}, swap_fee={}, input_fee={}, total_fee={}",
-        quote_amount_u64, swap_fee, input_fee, total_fee
+        "Melt fee preview (read-only): amount={}, fee_reserve={}, swap_fee={}, input_fee={}, total_max_fee={}",
+        quote_amount_u64, fee_reserve_u64, swap_fee, input_fee, total_max_fee
     );
     Ok(MeltFeePreview {
+        fee_reserve: fee_reserve_u64,
         swap_fee,
         input_fee,
         total_fee,
+        total_max_fee,
         total_deducted,
     })
 }
@@ -911,7 +927,7 @@ async fn execute_melt_with_retry(
     quote_id: &str,
     all_proofs: Vec<cdk::nuts::Proof>,
     amount_needed: u64,
-) -> Result<(FinalizedMelt, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+) -> Result<(FinalizedMelt, MintNonSpentProofs), String> {
     use cdk::nuts::CurrencyUnit;
     let result = async {
         let wallet = create_ephemeral_wallet(mint_url, all_proofs).await?;
@@ -920,17 +936,12 @@ async fn execute_melt_with_retry(
             .await
             .map_err(|e| e.to_string())?;
         let finalized = prepared.confirm().await.map_err(|e| e.to_string())?;
-        let (keep_proofs, protected_secrets) =
-            get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
-        Ok::<(FinalizedMelt, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String>((
-            finalized,
-            keep_proofs,
-            protected_secrets,
-        ))
+        let non_spent = get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
+        Ok::<(FinalizedMelt, MintNonSpentProofs), String>((finalized, non_spent))
     }
     .await;
     match result {
-        Ok((finalized, proofs, protected)) => Ok((finalized, proofs, protected)),
+        Ok((finalized, non_spent)) => Ok((finalized, non_spent)),
         Err(e) => {
             if is_token_spent_error_string(&e) {
                 log::warn!("Some proofs already spent, cleaning up and retrying...");
@@ -959,38 +970,16 @@ async fn execute_melt_with_retry(
                     .await
                     .map_err(|e| format!("Retry failed: {}", e))?;
                 let finalized = retry_prepared.confirm().await.map_err(|e| format!("Retry failed: {}", e))?;
-                let (keep_proofs, protected_secrets) =
-                    get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat)
-                        .await
-                        .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
+                let non_spent = get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat)
+                    .await
+                    .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
                 log::info!("Melt succeeded after cleanup and retry");
-                Ok((finalized, keep_proofs, protected_secrets))
+                Ok((finalized, non_spent))
             } else {
-                *MELT_PROGRESS.write() = Some(MeltProgress::Failed {
-                    error: e.to_string(),
-                });
-                // Only a melt the mint reports as not having happened may be
-                // cleaned up here; the quote and the pending record otherwise
-                // stay for the recovery path.
-                match melt_outcome(mint_url, quote_id).await {
-                    MeltOutcome::Settled => {
-                        if let Err(cleanup_err) = remove_melt_quote_from_db(quote_id).await {
-                            log::error!("Failed to remove melt quote: {}", cleanup_err);
-                        }
-                        PENDING_MELT_QUOTES
-                            .resolve()
-                            .data()
-                            .write()
-                            .retain(|q| q.quote_id != quote_id);
-                        Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
-                    }
-                    MeltOutcome::Paid => Err(format!(
-                        "Failed to melt: {e}. The mint reports the quote paid; the spent proofs will be reconciled and the change recovered on the next sync."
-                    )),
-                    MeltOutcome::Pending | MeltOutcome::Unknown => Err(format!(
-                        "Failed to melt: {e}. The payment may still complete; the quote is kept and will be re-checked against the mint."
-                    )),
-                }
+                // Do NOT call `melt_outcome()` or delete the quote here — the
+                // single authoritative `melt_outcome()` check + quote cleanup
+                // runs in `melt_tokens()` immediately after `try_operation_or_recover`.
+                Err(format!("Failed to melt: {}", e))
             }
         }
     }
@@ -1060,27 +1049,34 @@ async fn publish_melt_events(
 fn update_local_state_after_melt(
     mint_url: &str,
     keep_proofs: &[cdk::nuts::Proof],
-    event_ids_to_delete: &[String],
+    non_unspent_proofs: &[cdk::types::ProofInfo],
+    event_secrets: &[(String, Vec<String>)],
+    protected_secrets: &std::collections::HashSet<String>,
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
-    let tokens_to_add = if let Some(event_id) = new_event_id {
-        if keep_proofs.is_empty() {
-            vec![]
-        } else {
-            let proof_data: Vec<ProofData> =
-                keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
-            vec![TokenData {
-                event_id: event_id.clone(),
-                mint: mint_url.to_string(),
-                unit: "sat".to_string(),
-                proofs: proof_data,
-                created_at: chrono::Utc::now().timestamp() as u64,
-            }]
-        }
-    } else {
-        vec![]
-    };
-    let new_balance = super::signals::atomic_token_replace(tokens_to_add, event_ids_to_delete)?;
+    let mut tokens_to_add = Vec::new();
+    if let Some(event_id) = new_event_id
+        && !keep_proofs.is_empty()
+    {
+        let proof_data: Vec<ProofData> =
+            keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
+        tokens_to_add.push(TokenData {
+            event_id: event_id.clone(),
+            mint: mint_url.to_string(),
+            unit: "sat".to_string(),
+            proofs: proof_data,
+            created_at: crate::platform::timestamp::now_secs(),
+        });
+    }
+    tokens_to_add.extend(build_preserved_non_unspent_tokens(
+        mint_url,
+        "sat",
+        event_secrets,
+        non_unspent_proofs,
+        protected_secrets,
+    ));
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let new_balance = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids)?;
     super::proofs::rebuild_proof_event_map();
     log::info!("Local state updated. New balance: {} sats", new_balance);
     Ok(())

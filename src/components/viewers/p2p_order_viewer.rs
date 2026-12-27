@@ -20,11 +20,12 @@ pub fn P2POrderViewer(naddr: String) -> Element {
     });
     let order_state = order.state();
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "bg-background",
             ViewerHeader {
                 back_to: Some(Route::MostroHome {}),
                 title: "Order Detail".to_string(),
             }
+            div { class: "pt-[var(--shell-warning-dock-height,0px)] lg:pt-0",
             match &*order_state.read() {
                 NostrResourceState::Initializing => rsx! {
                     ApiInitializingState { item_label: "order" }
@@ -50,6 +51,7 @@ pub fn P2POrderViewer(naddr: String) -> Element {
                     OrderDetailBody { order: ord.clone() }
                 },
                 NostrResourceState::AuthRequired => rsx! {},
+            }
             }
         }
     }

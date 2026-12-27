@@ -907,6 +907,7 @@ fn every_rule_fails_on_its_fixture() {
     flagged("ungated scruple URI href", &payment_uris, "other/ungated_payment_uri.rs:4");
     flagged("ungated scash URI href", &payment_uris, "other/ungated_payment_uri.rs:5");
     flagged("ungated bitcoincash URI href", &payment_uris, "other/ungated_payment_uri.rs:6");
+    flagged("ungated spark URI href", &payment_uris, "other/ungated_payment_uri.rs:7");
     let paths: BTreeSet<&str> = payment_uris
         .iter()
         .map(|v| v.split(':').next().unwrap_or(""))
@@ -1546,6 +1547,8 @@ fn android_variant_feature_boundaries() {
         "\"scruple_native\"",
         "\"bch\"",
         "\"bch_native\"",
+        "\"spark\"",
+        "\"spark_native\"",
         "\"direct_digital_payments\"",
         "\"external_payment_uris\"",
     ] {
@@ -1567,6 +1570,8 @@ fn android_variant_feature_boundaries() {
         "\"cashu\"",
         "\"scruple\"",
         "\"bch\"",
+        "\"spark\"",
+        "\"spark_native\"",
         "\"direct_digital_payments\"",
         "\"external_payment_uris\"",
     ] {
@@ -1583,7 +1588,7 @@ fn android_variant_feature_boundaries() {
             "`mobile` (FOSS APK) feature must not enable {forbidden}: {mobile_rhs}"
         );
     }
-    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\""] {
+    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\"", "\"scruple_native\"", "\"bch_native\"", "\"spark_native\""] {
         assert!(
             mobile_rhs.contains(required),
             "`mobile` (FOSS APK) feature must enable {required}: {mobile_rhs}"
@@ -1606,7 +1611,7 @@ fn android_variant_feature_boundaries() {
     let playstore_queries = repo_root.join("android/flavors/playstore/manifest-queries.xml");
     if playstore_queries.is_file() {
         let text = std::fs::read_to_string(&playstore_queries).unwrap();
-        for forbidden in ["cashu", "bitcoin", "lightning", "payto"] {
+        for forbidden in ["cashu", "bitcoin", "lightning", "payto", "spark"] {
             assert!(
                 !text.contains(forbidden),
                 "playstore manifest-queries.xml must not declare `{forbidden}`"
@@ -1850,7 +1855,9 @@ const PAYMENT_URI_SCHEMES: &[&str] = &[
     "payto:",
     "scruple:",
     "scash:",
+    "scruple-ecash:",
     "bitcoincash:",
+    "spark:",
 ];
 
 fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
@@ -1891,7 +1898,7 @@ fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
 }
 
 fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`bitcoincash:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`scruple-ecash:`/`bitcoincash:`/`spark:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         let raw_lines: Vec<&str> = text.lines().collect();
@@ -1921,6 +1928,34 @@ fn no_ungated_external_payment_uri_hrefs() {
         BTreeSet::new(),
         "external payment URI hrefs must be gated behind `#[cfg(feature = \"external_payment_uris\")]`"
     );
+}
+
+#[test]
+fn flags_ungated_scruple_ecash_uri_href_outside_external_payment_uris() {
+    let dir = std::env::temp_dir().join(format!(
+        "nostrblue_hygiene_scruple_ecash_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.rs");
+    std::fs::write(
+        &sample,
+        r#"
+fn bad() {
+    let _ = rsx! { a { href: "scruple-ecash:pay?fed=abcd", "Pay" } };
+}
+#[cfg(feature = "external_payment_uris")]
+fn good() {
+    let _ = rsx! { a { href: "scruple-ecash:pay?fed=abcd", "Pay" } };
+}
+"#,
+    )
+    .unwrap();
+    let found = ungated_external_payment_uri_hrefs(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(found.len(), 1, "expected exactly 1 violation, got {found:?}");
+    assert_eq!(found[0].line, 3);
 }
 
 // ─── rule 16: every ComposerShell route is registered in Route::is_composer ──

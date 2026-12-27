@@ -74,37 +74,41 @@ pub async fn start_background_trade_monitor() {
             return;
         }
         park_monitor_handle(&DISPUTE_MONITOR_HANDLE, dispute_handle, "dispute");
-        dioxus::prelude::spawn(async move {
-            while let Some(event) = dispute_rx.recv().await {
-                if TRADE_MONITOR_GENERATION.load(Ordering::SeqCst) != generation
-                    || !crate::stores::auth_store::session_current(session)
-                {
-                    break;
-                }
-                if super::super::dedup::is_seen(&event.id) {
-                    continue;
-                }
-                if event.verify().is_err() {
-                    continue;
-                }
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "mostro_dispute_monitor",
+            async move {
+                while let Some(event) = dispute_rx.recv().await {
+                    if TRADE_MONITOR_GENERATION.load(Ordering::SeqCst) != generation
+                        || !crate::stores::auth_store::session_current(session)
+                    {
+                        break;
+                    }
+                    if super::super::dedup::is_seen(&event.id) {
+                        continue;
+                    }
+                    if event.verify().is_err() {
+                        continue;
+                    }
 
-                if let Some(dispute) = super::super::dispute_store::parse_dispute_event(&event) {
-                    super::super::dedup::mark_seen(event.id);
-                    log::debug!(
-                        "dispute monitor: upserting dispute {} status {:?}",
-                        dispute.dispute_id,
-                        dispute.status
-                    );
-                    super::super::dispute_store::upsert(dispute);
+                    if let Some(dispute) =
+                        super::super::dispute_store::parse_dispute_event(&event)
+                    {
+                        super::super::dedup::mark_seen(event.id);
+                        log::debug!(
+                            "dispute monitor: upserting dispute {} status {:?}",
+                            dispute.dispute_id,
+                            dispute.status
+                        );
+                        super::super::dispute_store::upsert(dispute);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 }
 
 type MonitorSlot =
     std::sync::Mutex<Option<crate::stores::notification_dispatcher::DispatcherHandle>>;
-static TRADE_MONITOR_HANDLE: MonitorSlot = std::sync::Mutex::new(None);
 static DISPUTE_MONITOR_HANDLE: MonitorSlot = std::sync::Mutex::new(None);
 
 fn park_monitor_handle(
@@ -122,17 +126,10 @@ fn park_monitor_handle(
 }
 
 async fn unregister_monitor_handles_only() {
-    let trade = TRADE_MONITOR_HANDLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
     let dispute = DISPUTE_MONITOR_HANDLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    if let Some(handle) = trade {
-        handle.unregister().await;
-    }
     if let Some(handle) = dispute {
         handle.unregister().await;
     }
@@ -171,8 +168,16 @@ async fn start_background_dispute_monitor(
         }
     };
 
+    let connected = crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+        client,
+        &node_cfg.relays,
+    )
+    .await;
     let filter = dispute_status_filter(daemon_pk);
-    let relay_urls = daemon_relay_urls();
+    let relay_urls: Vec<nostr::types::RelayUrl> = connected
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
     let sub_target = if relay_urls.is_empty() {
         crate::stores::subscription_manager::SubTarget::Auto(filter)
     } else {

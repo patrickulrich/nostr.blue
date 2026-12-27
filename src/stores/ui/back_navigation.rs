@@ -146,6 +146,17 @@ pub fn close_topmost_mobile_overlay() -> bool {
         return true;
     }
 
+    #[cfg(feature = "marketplace")]
+    if *crate::stores::shop_store::CART_DRAWER_OPEN.peek() {
+        crate::stores::shop_store::close_cart_drawer();
+        return true;
+    }
+
+    #[cfg(feature = "mostro")]
+    if crate::stores::mostro::dismiss_topmost_mostro_overlay() {
+        return true;
+    }
+
     let story_open = *STORY_VIEWER_OPEN.peek();
     if story_open {
         *STORY_VIEWER_OPEN.write() = false;

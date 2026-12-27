@@ -306,6 +306,7 @@ class MainActivity : WryActivity() {
             instance = this
         }
         handleNotificationIntent(intent)
+        handleScrupleDeepLinkIntent(intent)
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
     }
@@ -314,6 +315,22 @@ class MainActivity : WryActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleNotificationIntent(intent)
+        handleScrupleDeepLinkIntent(intent)
+    }
+
+    private fun handleScrupleDeepLinkIntent(intent: Intent?) {
+        if (!isFossFlavor()) return
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
+        val scheme = data.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme != "scruple" && scheme != "scash" && scheme != "scruple-ecash") return
+        val route = "/scruplewallet"
+        synchronized(lock) {
+            pendingNotificationRoute = route
+        }
+        try {
+            notifyNotificationRoute(route)
+        } catch (_: UnsatisfiedLinkError) {}
     }
 
     private fun handleNotificationIntent(intent: Intent?) {
@@ -747,7 +764,7 @@ class MainActivity : WryActivity() {
                 }
 
                 val allowedSchemes = if (isFossFlavor()) {
-                    setOf("https", "http", "mailto", "nostr", "bitcoin", "lightning", "cashu", "payto", "scruple", "scash")
+                    setOf("https", "http", "mailto", "nostr", "bitcoin", "lightning", "cashu", "payto", "scruple", "scash", "scruple-ecash")
                 } else {
                     setOf("https", "http", "mailto", "nostr")
                 }

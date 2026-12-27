@@ -52,62 +52,6 @@ pub(crate) fn align_cdk_proof_states<'a>(
         .collect()
 }
 
-/// Select the minimal subset of CDK proofs needed to cover `amount` plus the
-/// mint's exact input fee for the selected proofs.
-///
-/// Returns `(selected_proofs, unselected_proofs, fee_sats)`.
-pub(crate) async fn select_cdk_proofs_with_fee(
-    mint_url: &str,
-    all_proofs: Vec<cdk::nuts::Proof>,
-    amount: u64,
-) -> Result<(Vec<cdk::nuts::Proof>, Vec<cdk::nuts::Proof>, u64), String> {
-    let mut indexed: Vec<(usize, cdk::nuts::Proof)> = all_proofs.into_iter().enumerate().collect();
-    // Largest proofs first minimizes input count (and therefore input fee).
-    indexed.sort_by_key(|(_, p)| std::cmp::Reverse(u64::from(p.amount)));
-
-    let fee_wallet = super::internal::create_ephemeral_wallet(mint_url, vec![]).await?;
-    let mut selected: Vec<cdk::nuts::Proof> = Vec::new();
-    let mut selected_sum: u64 = 0;
-
-    for (pos, (_, proof)) in indexed.iter().enumerate() {
-        selected.push(proof.clone());
-        selected_sum = selected_sum
-            .checked_add(u64::from(proof.amount))
-            .ok_or("Balance overflow while selecting proofs")?;
-        if selected_sum >= amount {
-            let fee = fee_wallet
-                .get_proofs_fee(&selected)
-                .await
-                .map_err(|e| format!("Failed to calculate fee: {}", e))?;
-            let fee_u64 = u64::from(fee.total);
-            let required = amount
-                .checked_add(fee_u64)
-                .ok_or("Amount overflow when adding fee")?;
-            if selected_sum >= required {
-                let unselected: Vec<cdk::nuts::Proof> = indexed
-                    .into_iter()
-                    .skip(pos + 1)
-                    .map(|(_, p)| p)
-                    .collect();
-                return Ok((selected, unselected, fee_u64));
-            }
-        }
-    }
-
-    let fee = fee_wallet
-        .get_proofs_fee(&selected)
-        .await
-        .map_err(|e| format!("Failed to calculate fee: {}", e))?;
-    let fee_u64 = u64::from(fee.total);
-    let required = amount
-        .checked_add(fee_u64)
-        .ok_or("Amount overflow when adding fee")?;
-    Err(format!(
-        "Insufficient funds: need {} + {} fee = {}, have {}",
-        amount, fee_u64, required, selected_sum
-    ))
-}
-
 /// Sanitize a Cashu token string by removing all whitespace
 /// and validating the format prefix.
 ///

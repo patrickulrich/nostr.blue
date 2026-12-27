@@ -1,6 +1,9 @@
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::{self, TransferProgress, TRANSFER_PROGRESS};
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
@@ -26,6 +29,11 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
     let mut fee_estimate = use_signal(|| Option::<u64>::None);
     let mut transfer_result = use_signal(|| Option::<cashu::TransferResult>::None);
     let mut is_estimating = use_signal(|| false);
+    let toast = consume_toast();
+    // Reset stale global transfer progress on modal mount.
+    use_hook(|| {
+        *TRANSFER_PROGRESS.write() = None;
+    });
     let progress = TRANSFER_PROGRESS.read().clone();
     use_effect(move || {
         let current_mints = mints();
@@ -43,7 +51,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                 }
         }
     });
-    let source_balance = cashu::get_mint_balance(&source_mint.read().clone());
+    let source_balance = cashu::get_mint_spendable_balance(&source_mint.read().clone());
     let on_estimate_fees = move |_| {
         if *is_estimating.read() || *is_transferring.read() {
             return;
@@ -106,7 +114,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
             ));
             return;
         }
-        let balance = cashu::get_mint_balance(&source);
+        let balance = cashu::get_mint_spendable_balance(&source);
         let fee = fee_estimate.read().unwrap_or(0);
         let required = amount_sats.saturating_add(fee);
         if balance < required {
@@ -119,17 +127,44 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
         is_transferring.set(true);
         error_message.set(None);
         transfer_result.set(None);
-        spawn(async move {
-            match cashu::transfer_between_mints(source, target, amount_sats).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_transfer_between_mints", async move {
+            let outcome = cashu::transfer_between_mints(source, target, amount_sats).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(result) => {
-                    transfer_result.set(Some(result));
-                    is_transferring.set(false);
-                    amount.set(String::new());
-                    fee_estimate.set(None);
+                    let received = result.amount_received;
+                    let mounted = transfer_result.try_write().map(|mut w| *w = Some(result)).is_ok();
+                    if let Ok(mut w) = is_transferring.try_write() {
+                        *w = false;
+                    }
+                    if let Ok(mut w) = amount.try_write() {
+                        *w = String::new();
+                    }
+                    if let Ok(mut w) = fee_estimate.try_write() {
+                        *w = None;
+                    }
+                    if !mounted {
+                        toast_api.success(
+                            format!("Transfer complete ({received} sats received)"),
+                            ToastOptions::new().duration(Duration::from_secs(4)),
+                        );
+                    }
                 }
                 Err(e) => {
-                    error_message.set(Some(e));
-                    is_transferring.set(false);
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                    if let Ok(mut w) = is_transferring.try_write() {
+                        *w = false;
+                    }
+                    if !mounted {
+                        toast_api.error(
+                            format!("Transfer failed: {e}"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
                 }
             }
         });
@@ -173,7 +208,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                             },
                             for mint_url in mints().iter() {
                                 option { value: mint_url.clone(),
-                                    "{shorten_url(mint_url, 30)} ({cashu::get_mint_balance(mint_url)} sats)"
+                                    "{shorten_url(mint_url, 30)} ({cashu::get_mint_spendable_balance(mint_url)} sats)"
                                 }
                             }
                         }
@@ -214,7 +249,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                             for mint_url in mints().iter() {
                                 if *mint_url != *source_mint.read() {
                                     option { value: mint_url.clone(),
-                                        "{shorten_url(mint_url, 30)} ({cashu::get_mint_balance(mint_url)} sats)"
+                                        "{shorten_url(mint_url, 30)} ({cashu::get_mint_spendable_balance(mint_url)} sats)"
                                     }
                                 }
                             }
@@ -261,7 +296,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                             }
                             if let Ok(amt) = amount.read().parse::<u64>() {
                                 p { class: "text-xs text-muted-foreground mt-1",
-                                    "Total cost: {amt + fee} sats"
+                                    "Total cost: {amt.saturating_add(fee)} sats"
                                 }
                             }
                         }
@@ -323,8 +358,13 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
             if mints().len() >= 2 {
                 div { class: "px-6 py-4 border-t border-border flex gap-3",
                     button {
-                        class: "flex-1 px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition",
-                        onclick: move |_| on_close.call(()),
+                        class: "flex-1 px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
+                        disabled: *is_transferring.read(),
+                        onclick: move |_| {
+                            if !*is_transferring.read() {
+                                on_close.call(());
+                            }
+                        },
                         "Cancel"
                     }
                     button {

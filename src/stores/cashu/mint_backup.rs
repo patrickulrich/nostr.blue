@@ -105,25 +105,68 @@ fn nut27_backup_keys(wallet_seed: &[u8; 64]) -> Result<Keys, String> {
     derive_backup_keys(&nut27_seed(wallet_seed)?)
 }
 
-/// Return the BIP-39 words behind the NUT-27 mint-list backup keys:
-/// - For unified v2 wallets: the user's 12-word Funds Recovery Phrase directly
-///   (standard NUT-27 derivation from `mnemonic.to_seed("")`).
-/// - For legacy v1 wallets: the 24-word BIP-39-mediated phrase derived from the
-///   legacy wallet seed.
-pub async fn backup_mnemonic_words() -> Result<Vec<String>, String> {
-    if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
-        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
-        && let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
-            return Ok(funds_mnemonic
+/// Revealed NUT-27 backup phrase paired with whether it is the account's
+/// master BIP-39 Funding Key (which controls funds across all built-in wallets)
+/// rather than a legacy mint-list-only phrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupPhraseInfo {
+    pub words: Vec<String>,
+    pub is_master_funding_key: bool,
+}
+
+/// Returns `true` only when the account is on schema >= v2 AND a unified
+/// Funding Key mnemonic exists AND the active Cashu wallet seed actually
+/// matches that unified Funding Key (preventing mixed legacy-v1 Cashu + v3
+/// multi-wallet accounts from deriving or displaying the wrong phrase).
+pub fn cashu_uses_unified_funding_key() -> bool {
+    let schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
+    if schema < crate::stores::onboarding::FUNDS_SCHEMA_V2 {
+        return false;
+    }
+    let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() else {
+        return false;
+    };
+    match (
+        super::internal::cached_wallet_seed(),
+        crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic).ok(),
+    ) {
+        (Some(active_seed), Some(unified_seed)) => *active_seed == unified_seed,
+        _ => true,
+    }
+}
+
+/// Return the BIP-39 words behind the NUT-27 mint-list backup keys along with
+/// whether the revealed words are the master BIP-39 Funding Key:
+/// - For unified v2/v3 wallets whose active Cashu seed matches the unified
+///   Funding Key: returns the master Funds Recovery Phrase directly.
+/// - For legacy v1 wallets (including mixed accounts with an unconverted v1
+///   Cashu wallet): returns the 24-word BIP-39-mediated mint-list phrase.
+pub async fn backup_mnemonic_info() -> Result<BackupPhraseInfo, String> {
+    if cashu_uses_unified_funding_key()
+        && let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic()
+    {
+        return Ok(BackupPhraseInfo {
+            words: funds_mnemonic
                 .split_whitespace()
                 .map(str::to_string)
-                .collect());
-        }
+                .collect(),
+            is_master_funding_key: true,
+        });
+    }
     let wallet_seed = super::internal::derive_wallet_seed().await?;
-    Ok(nut27_mnemonic(&wallet_seed)?
-        .words()
-        .map(str::to_string)
-        .collect())
+    Ok(BackupPhraseInfo {
+        words: nut27_mnemonic(&wallet_seed)?
+            .words()
+            .map(str::to_string)
+            .collect(),
+        is_master_funding_key: false,
+    })
+}
+
+/// Return the BIP-39 words behind the NUT-27 mint-list backup keys.
+#[allow(dead_code)]
+pub async fn backup_mnemonic_words() -> Result<Vec<String>, String> {
+    Ok(backup_mnemonic_info().await?.words)
 }
 
 /// Build the signed kind-30078 mint-list backup event (NIP-44
@@ -168,13 +211,11 @@ pub async fn publish_mint_backup() -> Result<String, String> {
     if mints.is_empty() {
         return Err("No mints to back up".to_string());
     }
-    // Unified v2 wallets use direct BIP-39 `funds_mnemonic.to_seed("")` per
-    // standard NUT-27 (eliminating the intermediate 24-word hop); legacy v1
-    // wallets retain BIP-39 mediation for backward compatibility.
+    // Unified v2/v3 wallets whose active Cashu seed matches the unified Funding
+    // Key use direct BIP-39 `funds_mnemonic.to_seed("")` per standard NUT-27;
+    // legacy v1 Cashu wallets retain BIP-39 mediation for backward compatibility.
     let wallet_seed = super::internal::derive_wallet_seed().await?;
-    let use_direct_v2 = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
-        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
-        && crate::stores::onboarding::load_funds_mnemonic().is_some();
+    let use_direct_v2 = cashu_uses_unified_funding_key();
     let seed = if use_direct_v2 {
         wallet_seed
     } else {
@@ -198,9 +239,9 @@ async fn fetch_backup_event(keys: &Keys) -> Result<Option<Event>, String> {
         .author(keys.public_key())
         .kind(Kind::from(KIND_MINT_BACKUP))
         .identifier(MINT_LIST_IDENTIFIER)
-        .limit(1);
+        .limit(10);
     let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await?;
-    Ok(events.into_iter().next())
+    Ok(events.into_iter().max_by_key(|e| e.created_at))
 }
 
 /// Fetch and decrypt the latest NUT-27 mint backup for this wallet's seed.
@@ -220,9 +261,7 @@ pub async fn restore_mint_backup() -> Result<Option<Vec<String>>, String> {
             candidate_keys.push(k);
         }
     };
-    let is_v2 = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
-        >= crate::stores::onboarding::FUNDS_SCHEMA_V2
-        && crate::stores::onboarding::load_funds_mnemonic().is_some();
+    let is_v2 = cashu_uses_unified_funding_key();
     if is_v2
         && let Ok(k) = derive_backup_keys(&wallet_seed) {
             push_unique(k);

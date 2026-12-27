@@ -204,11 +204,19 @@ pub async fn accept_p2p_terms() -> Result<(), String> {
     Ok(())
 }
 
+/// Clear in-memory terms signals only (pure memory — used on Web Vault lock and
+/// `account_reset::reset_account_signals`).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *P2P_TERMS_ACCEPTED.write() = None;
+        *P2P_TERMS_VERSION_ACCEPTED.write() = None;
+    }
+}
+
 /// Reset the local cache and in-memory signals. Used when logging out.
 pub fn reset() {
     let _ = storage::delete(CACHE_KEY_VERSION);
-    *P2P_TERMS_ACCEPTED.write() = None;
-    *P2P_TERMS_VERSION_ACCEPTED.write() = None;
+    clear_memory();
 }
 
 #[cfg(test)]

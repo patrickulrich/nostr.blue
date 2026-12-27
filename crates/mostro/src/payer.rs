@@ -69,15 +69,30 @@ pub fn canonicalize_payer_fields(
 }
 
 /// Canonicalize a free-form / pre-formatted canonical string (NFKC, trimmed,
-/// collapsed whitespace, uppercased). If pipe-separated (`|`), trims each field.
+/// collapsed whitespace, uppercased). When pipe-separated (`|`), routes 3-part
+/// (`METHOD|ACCOUNT|HOLDER`) and 4-part (`COUNTRY|METHOD|ACCOUNT|HOLDER`)
+/// strings through [`canonicalize_payer_fields`] so formatted IBANs, phones,
+/// emails, and sort codes match the buyer's committed hash identically.
 pub fn canonicalize_raw_payer(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Payer details cannot be empty.".to_string());
     }
     if trimmed.contains('|') {
-        let parts: Vec<String> = trimmed
-            .split('|')
+        let raw_parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if raw_parts.len() == 4 {
+            return canonicalize_payer_fields(
+                raw_parts[0],
+                raw_parts[1],
+                raw_parts[2],
+                raw_parts[3],
+            );
+        }
+        if raw_parts.len() == 3 {
+            return canonicalize_payer_fields("", raw_parts[0], raw_parts[1], raw_parts[2]);
+        }
+        let parts: Vec<String> = raw_parts
+            .into_iter()
             .map(normalize_text)
             .filter(|s| !s.is_empty())
             .collect();
@@ -212,5 +227,33 @@ mod tests {
         let fullwidth = canonicalize_payer_fields("EU", "SEPA", "DE89-3704", "Ａｌｉｃｅ").unwrap();
         let ascii = canonicalize_payer_fields("eu", "sepa", "DE89 3704", "alice").unwrap();
         assert_eq!(fullwidth, ascii);
+    }
+
+    #[test]
+    fn raw_payer_matches_structured_fields_with_formatted_iban_and_phone() {
+        let order = Uuid::parse_str("EDE61C96-4C13-4519-BF3A-DCF7F1E9D842").unwrap();
+        let buyer_canon = canonicalize_payer_fields(
+            "eu",
+            "sepa",
+            "DE89 3704-0044 0532 0130 00",
+            "Alice Smith",
+        )
+        .unwrap();
+        let seller_canon =
+            canonicalize_raw_payer("eu | sepa | DE89 3704-0044 0532 0130 00 | Alice   Smith")
+                .unwrap();
+        assert_eq!(buyer_canon, seller_canon);
+        let hash = compute_buyer_payment_hash(order, &buyer_canon, false);
+        assert!(verify_seller_payment_hash(
+            order,
+            &seller_canon,
+            &hash,
+            Some(BuyerMode::Reputation),
+        ));
+
+        // 3-part (no country prefix) also normalizes account identifier identically.
+        let buyer_3 = canonicalize_payer_fields("", "Zelle", "555-123-4567", "Bob Jones").unwrap();
+        let seller_3 = canonicalize_raw_payer("Zelle | 555-123-4567 | Bob Jones").unwrap();
+        assert_eq!(buyer_3, seller_3);
     }
 }

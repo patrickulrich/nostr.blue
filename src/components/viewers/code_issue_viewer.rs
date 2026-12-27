@@ -21,7 +21,8 @@ use crate::services::git_hosting::{
     fetch_comments_by_id, fetch_issue, fetch_repository, publish_comment_by_id,
     publish_label_overlay, update_issue_status_by_id,
 };
-use crate::stores::{auth_store, nostr_client, nwc_store};
+use crate::services::payments::rails::lightning_dispatch;
+use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::format_npub_short;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Bounty, BountyStatus, Issue, IssueStatus, Repository};
@@ -97,7 +98,7 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
 fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> Element {
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let can_write = is_authenticated && has_signer;
-    let nwc_connected = nwc_store::is_connected();
+    let has_instant_wallet = lightning_dispatch::has_any_ready_instant_rail(true);
 
     let issue_id = issue.event_id.clone();
     let issue_pubkey = issue.pubkey.clone();
@@ -675,8 +676,8 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                     button {
                                                         r#type: "button",
                                                         class: "w-full px-3 py-1.5 text-xs bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20 rounded-lg hover:bg-emerald-500/20 transition disabled:opacity-50",
-                                                        disabled: !nwc_connected || claiming_bounty.read().is_some(),
-                                                        title: if !nwc_connected { "Connect an NWC wallet in Settings to pay bounties" } else { "Pay claimer via NWC" },
+                                                        disabled: !has_instant_wallet || claiming_bounty.read().is_some(),
+                                                        title: if !has_instant_wallet { "Configure Spark, NWC, Cashu, or WebLN in Payments Settings to pay bounties" } else { "Pay claimer via your preferred Lightning wallet" },
                                                         onclick: {
                                                             let b_eid = bounty_eid.clone();
                                                             let i_eid = issue_eid.clone();
@@ -727,7 +728,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                 });
                                                             }
                                                         },
-                                                        if !nwc_connected { "Connect NWC Wallet to Release" } else { "Release Payment" }
+                                                        if !has_instant_wallet { "Connect Lightning Wallet to Release" } else { "Release Payment" }
                                                     }
                                                 }
                                                 if is_bounty_owner

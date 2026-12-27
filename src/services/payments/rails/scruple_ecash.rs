@@ -159,21 +159,34 @@ pub async fn pay(
 
         let send_res = if let Some(ref lock_hex) = target.recipient_scruple_lock_pubkey {
             match hex::decode(lock_hex.trim())
-                .map_err(|e| format!("Invalid recipient SQIsign pubkey: {e}"))
+                .map_err(|e| {
+                    nostrblue_scruple::ScrupleError::InvalidArgument(format!(
+                        "Invalid recipient SQIsign pubkey: {e}"
+                    ))
+                })
                 .and_then(|bytes| {
-                    let arr: [u8; nostrblue_scruple::PK_LEN] = bytes
-                        .try_into()
-                        .map_err(|_| "Recipient SQIsign pubkey must be 83 bytes".to_string())?;
+                    let arr: [u8; nostrblue_scruple::PK_LEN] = bytes.try_into().map_err(|_| {
+                        nostrblue_scruple::ScrupleError::InvalidArgument(
+                            "Recipient SQIsign pubkey must be 83 bytes".to_string(),
+                        )
+                    })?;
                     Ok(arr)
                 }) {
                 Ok(pk) => {
-                    scruple::send_ecash_p2pk(explicit_fed, grains, pk, 0, None, "nostr.blue order")
-                        .await
+                    scruple::send_ecash_p2pk_typed(
+                        explicit_fed,
+                        grains,
+                        pk,
+                        0,
+                        None,
+                        "nostr.blue order",
+                    )
+                    .await
                 }
                 Err(e) => Err(e),
             }
         } else {
-            scruple::send_ecash_bearer(explicit_fed, grains, "nostr.blue order").await
+            scruple::send_ecash_bearer_typed(explicit_fed, grains, "nostr.blue order").await
         };
 
         match send_res {
@@ -184,11 +197,66 @@ pub async fn pay(
                 reference: Some(sent.fed_id_hex),
                 fee: Some(AssetAmount::grains(sent.fee_grains)),
             },
-            Err(reason) => CoordinatorPayOutcome::Failed {
-                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
-                before_publish: true,
-                reason,
-            },
+            Err(err) => classify_scruple_send_error(rail_ids::SCRUPLE_ECASH, err),
         }
+    }
+}
+
+/// Map typed `ScrupleError` onto Payment Coordinator Safety Invariant #3 outcomes:
+/// post-WAL transport/timeout/5xx failures MUST yield `CoordinatorPayOutcome::Ambiguous`
+/// so callers never auto-retry a potentially committed swap or L1 broadcast.
+#[cfg(feature = "scruple")]
+pub(crate) fn classify_scruple_send_error(
+    rail_id: &str,
+    err: nostrblue_scruple::ScrupleError,
+) -> CoordinatorPayOutcome {
+    match err {
+        nostrblue_scruple::ScrupleError::OutcomeAmbiguous { detail, .. } => {
+            CoordinatorPayOutcome::Ambiguous {
+                rail_id: rail_id.to_string(),
+                reason: detail,
+            }
+        }
+        other => CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: other.to_string(),
+        },
+    }
+}
+
+#[cfg(all(test, feature = "scruple"))]
+mod tests {
+    use super::*;
+    use nostrblue_scruple::ScrupleError;
+
+    #[test]
+    fn ambiguous_swap_or_broadcast_timeout_maps_to_coordinator_ambiguous() {
+        let amb = classify_scruple_send_error(
+            rail_ids::SCRUPLE_ECASH,
+            ScrupleError::OutcomeAmbiguous {
+                detail: "swap timed out after WAL persist".into(),
+                recovery_ref: Some("req_123".into()),
+            },
+        );
+        assert!(matches!(
+            amb,
+            CoordinatorPayOutcome::Ambiguous { rail_id, .. } if rail_id == rail_ids::SCRUPLE_ECASH
+        ));
+
+        let pre = classify_scruple_send_error(
+            rail_ids::SCRUPLE_ONCHAIN,
+            ScrupleError::InsufficientFunds {
+                available: 1_000,
+                required: 50_000,
+            },
+        );
+        assert!(matches!(
+            pre,
+            CoordinatorPayOutcome::Failed {
+                before_publish: true,
+                ..
+            }
+        ));
     }
 }

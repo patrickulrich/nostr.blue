@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::stores::mostro::creation_ledger::CreationLedgerEntry;
 use crate::stores::mostro::node_config::MostroNodeConfig;
+use crate::stores::mostro::notification_store::MostroNotification;
 use crate::stores::mostro::trade_store::Trade;
 use crate::stores::ui::p2p_settings::MostroSettings;
 use crate::stores::user_prefs::apply::BlobSource;
@@ -63,6 +64,12 @@ pub struct MostroPrefsBlob {
     /// bounded. `#[serde(default)]` for forward compat with older blobs.
     #[serde(default)]
     pub creation_ledger: Vec<CreationLedgerEntry>,
+
+    /// Recent Mostro notifications synced via the unified blob (replacing
+    /// legacy standalone `nostr.blue/p2p/notifications` publishes that caused
+    /// periodic external-signer popups).
+    #[serde(default)]
+    pub notifications: Vec<MostroNotification>,
 }
 
 fn default_version() -> u32 {
@@ -78,21 +85,48 @@ impl Default for MostroPrefsBlob {
             recent_trades: Vec::new(),
             archive_cursor: None,
             creation_ledger: Vec::new(),
+            notifications: Vec::new(),
         }
     }
 }
 
 impl MostroPrefsBlob {
-    /// Bound `recent_trades` to [`MAX_RECENT_TRADES`], returning any
-    /// spillover (trades that should be archived). Also sorts the remaining
-    /// trades by `updated_at` descending.
+    /// Bound `recent_trades` to [`MAX_RECENT_TRADES`] (50) while **always**
+    /// preserving non-terminal trades, trades in active range-order chains, and
+    /// trades with unsettled slashed-bond claims — ensuring high-volume traders
+    /// never evict open disputes or claimable bonds from cloud sync.
     pub fn bound_trades(&mut self) -> Vec<Trade> {
-        self.recent_trades
-            .sort_by_key(|b| std::cmp::Reverse(b.updated_at));
-        if self.recent_trades.len() <= MAX_RECENT_TRADES {
-            return Vec::new();
-        }
-        self.recent_trades.split_off(MAX_RECENT_TRADES)
+        let now = crate::platform::timestamp::now_secs() as i64;
+        self.bound_trades_at(now)
+    }
+
+    /// Pure testable variant of [`Self::bound_trades`] with explicit timestamp.
+    ///
+    /// Always ranks non-terminal, active-range-chain, and unpaid-bond-claim
+    /// trades ahead of terminal history, then bounds total length to
+    /// [`MAX_RECENT_TRADES`] (50) so relay payload size remains strictly capped.
+    pub fn bound_trades_at(&mut self, now_secs: i64) -> Vec<Trade> {
+        let snapshot = self.recent_trades.clone();
+        let (mut priority, mut terminal): (Vec<Trade>, Vec<Trade>) = self
+            .recent_trades
+            .drain(..)
+            .partition(|t| {
+                !t.status.is_terminal()
+                    || t.has_unpaid_bond_claim(now_secs)
+                    || crate::stores::mostro::trade_store::is_in_active_range_chain(t, &snapshot)
+            });
+
+        priority.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        terminal.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        priority.extend(terminal);
+
+        let spillover = if priority.len() > MAX_RECENT_TRADES {
+            priority.split_off(MAX_RECENT_TRADES)
+        } else {
+            Vec::new()
+        };
+        self.recent_trades = priority;
+        spillover
     }
 
     /// Merge `remote` into `local` for trades: union by `order_id`,
@@ -129,6 +163,31 @@ impl MostroPrefsBlob {
                         if merged.my_trade_pubkey.is_none() && existing.my_trade_pubkey.is_some() {
                             merged.my_trade_pubkey = existing.my_trade_pubkey.clone();
                         }
+                        if merged.cashu_escrow_token.is_none()
+                            && existing.cashu_escrow_token.is_some()
+                        {
+                            merged.cashu_escrow_token = existing.cashu_escrow_token.clone();
+                        }
+                        if merged.cashu_fee_token.is_none() && existing.cashu_fee_token.is_some() {
+                            merged.cashu_fee_token = existing.cashu_fee_token.clone();
+                        }
+                        if merged.cashu_mint_url.is_none() && existing.cashu_mint_url.is_some() {
+                            merged.cashu_mint_url = existing.cashu_mint_url.clone();
+                        }
+                        if merged.cashu_pm_signatures.is_empty()
+                            && !existing.cashu_pm_signatures.is_empty()
+                        {
+                            merged.cashu_pm_signatures = existing.cashu_pm_signatures.clone();
+                        }
+                        if merged.payout_proof.is_none() && existing.payout_proof.is_some() {
+                            merged.payout_proof = existing.payout_proof.clone();
+                        }
+                        if merged.daemon_pubkey.is_empty() && !existing.daemon_pubkey.is_empty() {
+                            merged.daemon_pubkey = existing.daemon_pubkey.clone();
+                        }
+                        if merged.daemon_relays.is_empty() && !existing.daemon_relays.is_empty() {
+                            merged.daemon_relays = existing.daemon_relays.clone();
+                        }
                         if merged.scruple_receive_address.is_none()
                             && existing.scruple_receive_address.is_some()
                         {
@@ -138,7 +197,30 @@ impl MostroPrefsBlob {
                         if merged.scruple_txid.is_none() && existing.scruple_txid.is_some() {
                             merged.scruple_txid = existing.scruple_txid.clone();
                         }
+                        if merged.my_rating.is_none() && existing.my_rating.is_some() {
+                            merged.my_rating = existing.my_rating;
+                        }
+                        merged.bond_payout_completed |= existing.bond_payout_completed;
                         by_order.insert(key, merged);
+                    } else {
+                        // Even when local is newer, pull forward any non-empty
+                        // remote fund-safety fields or completed-bond markers.
+                        let mut kept = existing.clone();
+                        if kept.cashu_escrow_token.is_none() && t.cashu_escrow_token.is_some() {
+                            kept.cashu_escrow_token = t.cashu_escrow_token.clone();
+                        }
+                        if kept.cashu_pm_signatures.is_empty() && !t.cashu_pm_signatures.is_empty()
+                        {
+                            kept.cashu_pm_signatures = t.cashu_pm_signatures.clone();
+                        }
+                        if kept.payout_proof.is_none() && t.payout_proof.is_some() {
+                            kept.payout_proof = t.payout_proof.clone();
+                        }
+                        if kept.daemon_relays.is_empty() && !t.daemon_relays.is_empty() {
+                            kept.daemon_relays = t.daemon_relays.clone();
+                        }
+                        kept.bond_payout_completed |= t.bond_payout_completed;
+                        by_order.insert(key, kept);
                     }
                 }
                 None => {
@@ -171,6 +253,9 @@ impl PrefsBlob for MostroPrefsBlob {
         let creation_ledger = crate::stores::mostro::creation_ledger::CREATION_LEDGER
             .read()
             .clone();
+        let notifications = crate::stores::mostro::notification_store::NOTIFICATIONS
+            .read()
+            .clone();
 
         let mut blob = MostroPrefsBlob {
             version: 1,
@@ -179,34 +264,35 @@ impl PrefsBlob for MostroPrefsBlob {
             recent_trades,
             archive_cursor: carry_forward_archive_cursor(),
             creation_ledger,
+            notifications,
         };
-        // Newest-first, capped at the UI-visible `MAX_RECENT_TRADES`. The
-        // spillover is not archived yet (nothing publishes the archive d-tag).
+        // Active, range-chain, and unpaid-bond trades are always retained;
+        // remaining terminal trades cap at `MAX_RECENT_TRADES`.
         let _spillover = blob.bound_trades();
-        debug_assert!(blob.recent_trades.len() <= MAX_RECENT_TRADES);
         blob
     }
 
     /// Apply the Mostro blob to existing per-store GlobalSignals.
     fn apply(&self, source: BlobSource) {
-        // Settings.
-        let settings = self.settings.clone();
-        let _ = crate::platform::storage::set_string(
-            "nostr_blue_p2p_settings",
-            &serde_json::to_string(&settings).unwrap_or_default(),
-        );
-        *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write() = settings;
+        // Settings (writes encrypted per-account cache + sanitized boot cache).
+        crate::stores::ui::p2p_settings::apply_from_blob(self.settings.clone());
 
-        // Node config.
+        // Node config (also seeds `KNOWN_DAEMONS`).
         if let Some(ref cfg) = self.node_config {
-            *crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG.write() = Some(cfg.clone());
+            crate::stores::mostro::node_config::apply_from_blob(cfg.clone());
         }
 
-        // Trades — merge with any existing local trades.
+        // Trades — merge with any existing local trades and atomically sync
+        // `TRADES`, `TRADE_REGISTRY`, `TRADES_LIST_VERSION`, and local cache.
         if !self.recent_trades.is_empty() {
             let local = crate::stores::mostro::trade_store::TRADES.read().clone();
             let merged = MostroPrefsBlob::merge_trades(&local, &self.recent_trades);
-            *crate::stores::mostro::trade_store::TRADES.write() = merged;
+            crate::stores::mostro::trade_store::replace_all_trades(merged);
+        }
+
+        // Notifications — merge without re-marking dirty.
+        if !self.notifications.is_empty() {
+            crate::stores::mostro::notification_store::merge_from_blob(self.notifications.clone());
         }
 
         // Creation ledger — merge remote entries into the local signal (union by
@@ -259,17 +345,19 @@ impl PrefsBlob for MostroPrefsBlob {
         Box::pin(async move { encrypt::decrypt_from_self_mostro(&content) })
     }
 
-    /// Strip sensitive P2P trade history, invoices, and creation ledger before
-    /// writing the plaintext `platform::storage` cache; retain only UI settings,
-    /// node config, and the archive cursor.
+    /// Strip sensitive P2P trade history, invoices, notifications, creation
+    /// ledger, and sensitive payout addresses before writing the plaintext
+    /// `platform::storage` cache; retain only sanitized UI settings, node
+    /// config, and the archive cursor.
     fn sanitized_for_local_cache(&self) -> Self {
         Self {
             version: self.version,
-            settings: self.settings.clone(),
+            settings: self.settings.sanitized_for_plaintext_cache(),
             node_config: self.node_config.clone(),
             recent_trades: Vec::new(),
             archive_cursor: self.archive_cursor.clone(),
             creation_ledger: Vec::new(),
+            notifications: Vec::new(),
         }
     }
 

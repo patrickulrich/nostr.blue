@@ -512,9 +512,9 @@ async fn stream_interaction_counts_since_inner(
         // (`{ author } ∪ zap split pubkeys`), populated lazily from event_cache/DB.
         let mut anchor_recipients_cache: HashMap<String, Vec<nostr::key::PublicKey>> =
             HashMap::new();
-        // Stream-scoped Scruple Tip commitment (`cm`) set so replayed notes across
-        // distinct kind:9322 events never inflate live interaction counters.
-        let mut seen_scruple_commitments: HashSet<[u8; 32]> = HashSet::new();
+        // Stream-scoped Scruple Tip commitment (`cm -> (event_id, attributed)`) map so replayed
+        // notes never inflate live counters and unattributed copies can be superseded (`P1-7`).
+        let mut seen_scruple_commitments: HashMap<[u8; 32], (String, bool)> = HashMap::new();
         // Stream-scoped BCH `(txid, vout)` outpoint set so dual-published `kind:9323` +
         // legacy `kind:9735` `#bch-tip` events never double-count live counters.
         let mut seen_bch_outpoints: HashSet<(String, u32)> = HashSet::new();

@@ -1,0 +1,1182 @@
+//! BFT guardian failover/fanout transport, quorum info/checkstate, roots, subtrees, and sync (`P3-2`).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+use scruple_cash_core::{
+    CheckStateRequest, CheckStateResponse, FederationInfo, Hash32,
+    MerklePath, MerkleRootResponse, MerkleSubtreeResponse, Network,
+    NullifierState, MAX_CHECKSTATE_BATCH,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use super::attest::{
+    federation_info_quorum_digest_with_trees, verify_and_extract_subtree_path,
+    verify_federation_info, verify_merkle_root_response,
+};
+use super::engine::*;
+use super::state::{
+    EcashNoteState,
+    FederationRecord, OutgoingTokenStatus,
+};
+use crate::error::{ScrupleError, ScrupleResult};
+use crate::traits::{
+    ScrupleClock, ScrupleStorage, ScrupleTransport,
+    StarkProverBackend,
+};
+
+impl<T, S, P, C> ScrupleEcashEngine<T, S, P, C>
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    P: StarkProverBackend,
+    C: ScrupleClock,
+{
+
+    pub(crate) fn ordered_guardian_indices(&self, len: usize) -> Vec<usize> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let start = self.guardian_cursor.load(Ordering::Relaxed) % len;
+        (0..len).map(|offset| (start + offset) % len).collect()
+    }
+
+    pub(crate) fn advance_guardian_cursor(&self, len: usize) {
+        if len > 1 {
+            self.guardian_cursor.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn build_request_url(base_url: &str, path: &str, cors_proxy: Option<&str>) -> String {
+        let target = format!("{}{path}", base_url.trim().trim_end_matches('/'));
+        #[cfg(target_arch = "wasm32")]
+        {
+            match cors_proxy.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(proxy) => format!("{}/{}", proxy.trim_end_matches('/'), target),
+                None => target,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = cors_proxy;
+            target
+        }
+    }
+
+    pub(crate) async fn get_json_failover<R: DeserializeOwned>(
+        &self,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        path: &str,
+        privacy: bool,
+    ) -> ScrupleResult<R> {
+        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+        let order = self.ordered_guardian_indices(urls.len());
+        let mut last_err: Option<ScrupleError> = None;
+        for (pos, idx) in order.into_iter().enumerate() {
+            let base = &urls[idx];
+            let url = Self::build_request_url(base, path, eff_proxy);
+            let resp = if privacy {
+                self.transport.privacy_get(&url).await
+            } else {
+                self.transport.get(&url).await
+            };
+            match resp {
+                Ok(r) => match decode_gateway_response(r) {
+                    Ok(v) => {
+                        if pos > 0 {
+                            self.guardian_cursor.store(idx, Ordering::Relaxed);
+                        }
+                        return Ok(v);
+                    }
+                    Err(e) if is_failover_error(&e) => {
+                        self.advance_guardian_cursor(urls.len());
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    self.advance_guardian_cursor(urls.len());
+                    last_err = Some(ScrupleError::from(e));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ScrupleError::Transport("no guardian URLs configured".into())))
+    }
+
+    pub(crate) async fn post_json_failover<Req: Serialize, R: DeserializeOwned>(
+        &self,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        path: &str,
+        body: &Req,
+        privacy: bool,
+    ) -> ScrupleResult<R> {
+        let body_json = serde_json::to_string(body)
+            .map_err(|e| ScrupleError::InvalidArgument(format!("serialize request: {e}")))?;
+        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+        let order = self.ordered_guardian_indices(urls.len());
+        let mut last_err: Option<ScrupleError> = None;
+        for (pos, idx) in order.into_iter().enumerate() {
+            let base = &urls[idx];
+            let url = Self::build_request_url(base, path, eff_proxy);
+            let resp = if privacy {
+                self.transport.privacy_post_json(&url, &body_json).await
+            } else {
+                self.transport.post_json(&url, &body_json).await
+            };
+            match resp {
+                Ok(r) => match decode_gateway_response(r) {
+                    Ok(v) => {
+                        if pos > 0 {
+                            self.guardian_cursor.store(idx, Ordering::Relaxed);
+                        }
+                        return Ok(v);
+                    }
+                    Err(e) if is_failover_error(&e) => {
+                        self.advance_guardian_cursor(urls.len());
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) => {
+                    self.advance_guardian_cursor(urls.len());
+                    last_err = Some(ScrupleError::from(e));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ScrupleError::Transport("no guardian URLs configured".into())))
+    }
+
+    pub(crate) async fn get_json_fanout<R: DeserializeOwned>(
+        &self,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        path: &str,
+        privacy: bool,
+    ) -> Vec<(String, ScrupleResult<R>)> {
+        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+        let futs = urls.iter().map(|base| {
+            let base_owned = base.clone();
+            let url = Self::build_request_url(base, path, eff_proxy);
+            async move {
+                let resp = if privacy {
+                    self.transport.privacy_get(&url).await
+                } else {
+                    self.transport.get(&url).await
+                };
+                let res = match resp {
+                    Ok(r) => decode_gateway_response(r),
+                    Err(e) => Err(ScrupleError::from(e)),
+                };
+                (base_owned, res)
+            }
+        });
+        futures::future::join_all(futs).await
+    }
+
+    pub(crate) async fn post_json_fanout<Req: Serialize, R: DeserializeOwned>(
+        &self,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        path: &str,
+        body: &Req,
+        privacy: bool,
+    ) -> ScrupleResult<Vec<(String, ScrupleResult<R>)>> {
+        let body_json = serde_json::to_string(body)
+            .map_err(|e| ScrupleError::InvalidArgument(format!("serialize request: {e}")))?;
+        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+        let futs = urls.iter().map(|base| {
+            let base_owned = base.clone();
+            let url = Self::build_request_url(base, path, eff_proxy);
+            let payload = body_json.clone();
+            async move {
+                let resp = if privacy {
+                    self.transport.privacy_post_json(&url, &payload).await
+                } else {
+                    self.transport.post_json(&url, &payload).await
+                };
+                let res = match resp {
+                    Ok(r) => decode_gateway_response(r),
+                    Err(e) => Err(ScrupleError::from(e)),
+                };
+                (base_owned, res)
+            }
+        });
+        Ok(futures::future::join_all(futs).await)
+    }
+
+    /// Fetch `GET /v1/info` across all `urls`, requiring `>= M` matching
+    /// `federation_info_quorum_digest` responses in federated mode (`N > 1`).
+    pub(crate) async fn fetch_quorum_federation_info(
+        &self,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        expected_fed_id: Option<&Hash32>,
+    ) -> ScrupleResult<FederationInfo> {
+        if urls.len() <= 1 {
+            let info: FederationInfo = self
+                .get_json_failover(urls, cors_proxy, "/v1/info", false)
+                .await?;
+            if info.network != self.state.network {
+                return Err(ScrupleError::NetworkMismatch {
+                    expected: self.state.network.to_string(),
+                    actual: info.network.to_string(),
+                });
+            }
+            if let Some(exp) = expected_fed_id
+                && info.federation_id != *exp
+            {
+                return Err(ScrupleError::InvalidFederation(
+                    "gateway returned mismatched federation_id".into(),
+                ));
+            }
+            verify_federation_info(&info)?;
+            return Ok(info);
+        }
+
+        let results = self
+            .get_json_fanout::<FederationInfo>(urls, cors_proxy, "/v1/info", false)
+            .await;
+        let mut valid_infos: Vec<FederationInfo> = Vec::new();
+        let mut by_digest: BTreeMap<Hash32, (usize, FederationInfo)> = BTreeMap::new();
+        let mut last_err: Option<ScrupleError> = None;
+
+        for (_url, res) in results {
+            match res {
+                Ok(info) => {
+                    if info.network != self.state.network {
+                        last_err = Some(ScrupleError::NetworkMismatch {
+                            expected: self.state.network.to_string(),
+                            actual: info.network.to_string(),
+                        });
+                        continue;
+                    }
+                    if let Some(exp) = expected_fed_id
+                        && info.federation_id != *exp
+                    {
+                        last_err = Some(ScrupleError::InvalidFederation(
+                            "gateway returned mismatched federation_id".into(),
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = verify_federation_info(&info) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    let digest = federation_info_quorum_digest_with_trees(&info, true);
+                    by_digest
+                        .entry(digest)
+                        .and_modify(|(count, existing)| {
+                            *count += 1;
+                            if info.epoch_id > existing.epoch_id {
+                                *existing = info.clone();
+                            }
+                        })
+                        .or_insert((1, info.clone()));
+                    valid_infos.push(info);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if let Some((_, (count, info))) = by_digest.into_iter().max_by_key(|(_, (c, _))| *c) {
+            let required = if info.custody.guardians_total > 1 {
+                info.custody.threshold as usize
+            } else {
+                1
+            };
+            if count >= required {
+                return Ok(info);
+            }
+            // Mid-tree-rotation fallback: if guardians agree `>= M` on all custody/vault/fee/limit
+            // policy fields while transiently rolling `active_tree_id`, accept the highest
+            // `(active_tree_id, epoch_id)` within that policy quorum.
+            let mut by_policy: BTreeMap<Hash32, (usize, FederationInfo)> = BTreeMap::new();
+            for candidate in valid_infos {
+                let pd = federation_info_quorum_digest_with_trees(&candidate, false);
+                by_policy
+                    .entry(pd)
+                    .and_modify(|(c, best)| {
+                        *c += 1;
+                        if (candidate.trees.active_tree_id, candidate.epoch_id)
+                            > (best.trees.active_tree_id, best.epoch_id)
+                        {
+                            *best = candidate.clone();
+                        }
+                    })
+                    .or_insert((1, candidate));
+            }
+            if let Some((_, (pcount, pinfo))) = by_policy.into_iter().max_by_key(|(_, (c, _))| *c)
+                && pcount >= required
+            {
+                return Ok(pinfo);
+            }
+            return Err(ScrupleError::InvalidAttestation(format!(
+                "/v1/info quorum disagreement: highest matching count {count} < threshold {required}"
+            )));
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ScrupleError::Transport("no guardian returned a valid /v1/info response".into())
+        }))
+    }
+
+    /// Fetch `/v1/merkle/root/{tree_id}` with BFT quorum fanout (`>= N - M + 1` verified responses
+    /// in federated mode) and bounded Epoch-0 bootstrap retries, returning the highest verified
+    /// `(epoch_id, epoch_timestamp)` attestation.
+    pub(crate) async fn fetch_verified_root(
+        &self,
+        info: &FederationInfo,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        tree_id: u32,
+        min_epoch_id: Option<u64>,
+        min_epoch_ts: Option<u64>,
+    ) -> ScrupleResult<MerkleRootResponse> {
+        const MAX_ROOT_ATTEMPTS: usize = 5;
+        let path = format!("/v1/merkle/root/{tree_id}");
+        let min_honest = if info.custody.guardians_total > 1 && urls.len() > 1 {
+            usize::from(
+                info.custody
+                    .guardians_total
+                    .saturating_sub(info.custody.threshold)
+                    .saturating_add(1),
+            )
+            .min(urls.len())
+            .max(1)
+        } else {
+            1
+        };
+
+        let mut last_err: Option<ScrupleError> = None;
+        for _attempt in 0..MAX_ROOT_ATTEMPTS {
+            if urls.len() <= 1 {
+                match self
+                    .get_json_failover::<MerkleRootResponse>(urls, cors_proxy, &path, false)
+                    .await
+                {
+                    Ok(r) => {
+                        match verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts) {
+                            Ok(()) => return Ok(r),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+                continue;
+            }
+
+            let results = self
+                .get_json_fanout::<MerkleRootResponse>(urls, cors_proxy, &path, false)
+                .await;
+            let mut verified: Vec<MerkleRootResponse> = Vec::new();
+            for (_u, res) in results {
+                match res {
+                    Ok(r) => match verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts)
+                    {
+                        Ok(()) => verified.push(r),
+                        Err(e) => last_err = Some(e),
+                    },
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if verified.len() >= min_honest {
+                verified.sort_by_key(|r| (r.epoch_id, r.epoch_timestamp));
+                if let Some(best) = verified.pop() {
+                    // Epoch-0 cold-start probe (`P1-5`): if all guardians are still at epoch 0,
+                    // probe sequentially starting at `idx = 1 % N` so only ONE lazy `AdvanceClock`
+                    // BFT round is triggered rather than flooding all N guardians simultaneously.
+                    if best.epoch_id == 0 && urls.len() > 1 {
+                        let probe_idx = 1 % urls.len();
+                        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+                        let probe_url = Self::build_request_url(&urls[probe_idx], &path, eff_proxy);
+                        if let Ok(resp) = self.transport.get(&probe_url).await
+                            && let Ok(r) = decode_gateway_response::<MerkleRootResponse>(resp)
+                            && verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts)
+                                .is_ok()
+                            && r.epoch_id > 0
+                        {
+                            return Ok(r);
+                        }
+                    }
+                    return Ok(best);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ScrupleError::InvalidAttestation(format!(
+                "failed to reach {min_honest}-guardian verified root quorum for tree {tree_id}"
+            ))
+        }))
+    }
+
+    /// Fetch live federation proof-of-reserves JSON (`GET /v1/reserves`) for wallet inspection.
+    pub async fn get_federation_reserves(&self, fed_id: &Hash32) -> ScrupleResult<serde_json::Value> {
+        let rec = self.federation_rec(fed_id)?;
+        self.get_json_failover(
+            &rec.guardian_urls,
+            rec.cors_proxy_url.as_deref(),
+            "/v1/reserves",
+            false,
+        )
+        .await
+    }
+
+    /// Join a SIP-0002 federation from one or more bootstrap guardian URLs,
+    /// validating `3M > 2N` BFT quorum safety, `federation_id`, network match,
+    /// multi-guardian `/v1/info` agreement, and ML-DSA-65 active Merkle root attestation.
+    pub async fn join_federation(
+        &mut self,
+        bootstrap_urls: &[String],
+        cors_proxy_url: Option<String>,
+    ) -> ScrupleResult<FederationInfo> {
+        let allow_loopback = self.state.network != Network::Mainnet || cfg!(test);
+        let allow_onion = self.allow_onion_http || cfg!(test);
+        let cleaned_bootstrap: Vec<String> = bootstrap_urls
+            .iter()
+            .filter_map(|u| normalize_guardian_url_for(u, allow_onion, allow_loopback))
+            .collect();
+        if cleaned_bootstrap.is_empty() {
+            return Err(ScrupleError::InvalidArgument(
+                "at least one valid HTTPS guardian URL is required".into(),
+            ));
+        }
+        let proxy_clean = match cors_proxy_url
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+        {
+            Some(raw) => Some(self.validate_cors_proxy_url(&raw)?),
+            None => None,
+        };
+
+        let bootstrap_info: FederationInfo = self
+            .get_json_failover(&cleaned_bootstrap, proxy_clean.as_deref(), "/v1/info", false)
+            .await?;
+        if bootstrap_info.network != self.state.network {
+            return Err(ScrupleError::NetworkMismatch {
+                expected: self.state.network.to_string(),
+                actual: bootstrap_info.network.to_string(),
+            });
+        }
+        verify_federation_info(&bootstrap_info)?;
+
+        let urls = resolve_guardian_urls(&bootstrap_info, &cleaned_bootstrap, allow_onion, allow_loopback)?;
+
+        // In federated mode (N > 1), fan out `/v1/info` across all resolved guardians and
+        // require `>= M` matching quorum digests before trusting fees/limits/custody.
+        let mut info = if urls.len() > 1 {
+            self.fetch_quorum_federation_info(
+                &urls,
+                proxy_clean.as_deref(),
+                Some(&bootstrap_info.federation_id),
+            )
+            .await?
+        } else {
+            bootstrap_info
+        };
+
+        let root_resp = self
+            .fetch_verified_root(&info, &urls, proxy_clean.as_deref(), info.trees.active_tree_id, None, None)
+            .await?;
+
+        let fed_key = hex::encode(info.federation_id);
+        let (existing_cap, existing_subtrees, prev_epoch_id, prev_epoch_ts) = self
+            .state
+            .federations
+            .get(&fed_key)
+            .map(|r| {
+                (
+                    Some(r.soft_balance_cap_grains),
+                    r.cached_subtrees.clone(),
+                    r.last_attested_epoch_id,
+                    r.last_attested_epoch_timestamp,
+                )
+            })
+            .unwrap_or((None, BTreeMap::new(), 0, 0));
+
+        if root_resp.epoch_id < prev_epoch_id || root_resp.epoch_timestamp < prev_epoch_ts {
+            return Err(ScrupleError::InvalidAttestation(
+                "attested Merkle root epoch regressed on join".into(),
+            ));
+        }
+
+        info.epoch_id = root_resp.epoch_id;
+        info.epoch_timestamp = root_resp.epoch_timestamp;
+
+        self.state.federations.insert(
+            fed_key,
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: urls,
+                cors_proxy_url: proxy_clean,
+                soft_balance_cap_grains: existing_cap
+                    .unwrap_or(self.state.default_soft_balance_cap_grains),
+                cached_subtrees: existing_subtrees,
+                last_attested_epoch_id: root_resp.epoch_id,
+                last_attested_epoch_timestamp: root_resp.epoch_timestamp,
+            },
+        );
+        self.save().await?;
+        Ok(info)
+    }
+
+    /// Refresh `/v1/info` (with BFT quorum agreement) and ML-DSA-65 attested active Merkle root for `fed_id`.
+    /// Skips encrypted vault persistence when federation metadata and attested epoch are unchanged.
+    pub async fn sync_federation(
+        &mut self,
+        fed_id: &Hash32,
+    ) -> ScrupleResult<(FederationInfo, MerkleRootResponse)> {
+        let rec = self.federation_rec(fed_id)?.clone();
+        let allow_loopback = self.state.network != Network::Mainnet || cfg!(test);
+        let allow_onion = self.allow_onion_http || cfg!(test);
+        let mut info = self
+            .fetch_quorum_federation_info(
+                &rec.guardian_urls,
+                rec.cors_proxy_url.as_deref(),
+                Some(fed_id),
+            )
+            .await?;
+
+        // Refresh canonical guardian URLs when quorum-agreed guardian descriptors update.
+        let updated_urls = resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)
+            .unwrap_or_else(|_| rec.guardian_urls.clone());
+
+        let root_resp = self
+            .fetch_verified_root(
+                &info,
+                &updated_urls,
+                rec.cors_proxy_url.as_deref(),
+                info.trees.active_tree_id,
+                Some(rec.last_attested_epoch_id),
+                Some(rec.last_attested_epoch_timestamp),
+            )
+            .await?;
+
+        info.epoch_id = root_resp.epoch_id;
+        info.epoch_timestamp = root_resp.epoch_timestamp;
+
+        let changed = rec.last_attested_epoch_id != root_resp.epoch_id
+            || rec.last_attested_epoch_timestamp != root_resp.epoch_timestamp
+            || rec.guardian_urls != updated_urls
+            || rec.info.trees.active_tree_id != info.trees.active_tree_id
+            || rec.info.trees.retired_trees.len() != info.trees.retired_trees.len()
+            || rec.info.status != info.status
+            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains;
+
+        let target = self.federation_rec_mut(fed_id)?;
+        target.info = info.clone();
+        target.guardian_urls = updated_urls;
+        target.last_attested_epoch_id = root_resp.epoch_id;
+        target.last_attested_epoch_timestamp = root_resp.epoch_timestamp;
+        if changed {
+            self.save().await?;
+        }
+        Ok((info, root_resp))
+    }
+
+    /// Parallel 1-RTT federation + note-state sync (`P1-5`): overlaps quorum `/v1/info` and
+    /// `/v1/merkle/root` with padded `/v1/checkstate` via `futures::join!`, persisting once
+    /// only if state actually changed.
+    pub async fn sync_federation_and_notes(
+        &mut self,
+        fed_id: &Hash32,
+    ) -> ScrupleResult<(FederationInfo, MerkleRootResponse, usize)> {
+        let rec = self.federation_rec(fed_id)?.clone();
+        let allow_loopback = self.state.network != Network::Mainnet || cfg!(test);
+        let allow_onion = self.allow_onion_http || cfg!(test);
+        let sync_epoch_bucket = Some(rec.last_attested_epoch_id / 64);
+
+        let mut notes_by_tree: BTreeMap<u32, Vec<(usize, Hash32)>> = BTreeMap::new();
+        for (idx, n) in self.state.notes.iter().enumerate() {
+            if n.fed_id == *fed_id && n.state == EcashNoteState::Unspent {
+                notes_by_tree.entry(n.tree_id).or_default().push((idx, n.nullifier()?));
+            }
+        }
+        let mut outgoing_by_tree: BTreeMap<u32, Vec<(usize, Hash32)>> = BTreeMap::new();
+        for (idx, tok) in self.state.outgoing_tokens.iter().enumerate() {
+            if tok.fed_id == *fed_id
+                && tok.status == OutgoingTokenStatus::Unclaimed
+                && let Some(nf_hex) = tok.nullifiers_hex.first()
+                && let Ok(bytes) = hex::decode(nf_hex)
+                && let Ok(nf) = <[u8; 32]>::try_from(bytes)
+            {
+                outgoing_by_tree.entry(tok.tree_id).or_default().push((idx, nf));
+            }
+        }
+
+        let fed_fut = async {
+            let mut info = self
+                .fetch_quorum_federation_info(
+                    &rec.guardian_urls,
+                    rec.cors_proxy_url.as_deref(),
+                    Some(fed_id),
+                )
+                .await?;
+            let updated_urls =
+                resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)
+                    .unwrap_or_else(|_| rec.guardian_urls.clone());
+            let root_resp = self
+                .fetch_verified_root(
+                    &info,
+                    &updated_urls,
+                    rec.cors_proxy_url.as_deref(),
+                    info.trees.active_tree_id,
+                    Some(rec.last_attested_epoch_id),
+                    Some(rec.last_attested_epoch_timestamp),
+                )
+                .await?;
+            info.epoch_id = root_resp.epoch_id;
+            info.epoch_timestamp = root_resp.epoch_timestamp;
+            Ok::<_, ScrupleError>((info, updated_urls, root_resp))
+        };
+
+        let notes_fut = async {
+            let mut note_updates: Vec<(usize, Option<NullifierState>)> = Vec::new();
+            for (tree_id, items) in &notes_by_tree {
+                let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+                let states = self
+                    .checkstate_quorum_agreed(fed_id, *tree_id, &nfs, sync_epoch_bucket)
+                    .await?;
+                for ((note_idx, _), st_opt) in items.iter().zip(states) {
+                    note_updates.push((*note_idx, st_opt));
+                }
+            }
+            let mut outgoing_updates: Vec<(usize, Option<NullifierState>)> = Vec::new();
+            for (tree_id, items) in &outgoing_by_tree {
+                let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+                if let Ok(states) = self
+                    .checkstate_quorum_agreed(fed_id, *tree_id, &nfs, sync_epoch_bucket)
+                    .await
+                {
+                    for ((tok_idx, _), st_opt) in items.iter().zip(states) {
+                        outgoing_updates.push((*tok_idx, st_opt));
+                    }
+                }
+            }
+            Ok::<_, ScrupleError>((note_updates, outgoing_updates))
+        };
+
+        let (fed_res, notes_res) = futures::join!(fed_fut, notes_fut);
+        let (info, updated_urls, root_resp) = fed_res?;
+
+        let mut dirty = rec.last_attested_epoch_id != root_resp.epoch_id
+            || rec.last_attested_epoch_timestamp != root_resp.epoch_timestamp
+            || rec.guardian_urls != updated_urls
+            || rec.info.trees.active_tree_id != info.trees.active_tree_id
+            || rec.info.trees.retired_trees.len() != info.trees.retired_trees.len()
+            || rec.info.status != info.status
+            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains;
+
+        let target = self.federation_rec_mut(fed_id)?;
+        target.info = info.clone();
+        target.guardian_urls = updated_urls;
+        target.last_attested_epoch_id = root_resp.epoch_id;
+        target.last_attested_epoch_timestamp = root_resp.epoch_timestamp;
+
+        let mut marked_spent = 0usize;
+        if let Ok((note_updates, outgoing_updates)) = notes_res {
+            for (note_idx, st_opt) in note_updates {
+                if matches!(st_opt, Some(NullifierState::Spent | NullifierState::Pruned))
+                    && let Some(n) = self.state.notes.get_mut(note_idx)
+                    && n.state == EcashNoteState::Unspent
+                {
+                    n.state = EcashNoteState::Spent;
+                    marked_spent += 1;
+                    dirty = true;
+                }
+            }
+            let mut outgoing_changed = false;
+            for (tok_idx, st_opt) in outgoing_updates {
+                if matches!(st_opt, Some(NullifierState::Spent | NullifierState::Pruned))
+                    && let Some(tok) = self.state.outgoing_tokens.get_mut(tok_idx)
+                    && tok.status == OutgoingTokenStatus::Unclaimed
+                {
+                    tok.status = OutgoingTokenStatus::Claimed;
+                    outgoing_changed = true;
+                    dirty = true;
+                }
+            }
+            if outgoing_changed {
+                self.state.prune_outgoing_tokens();
+            }
+        }
+
+        if dirty {
+            self.save().await?;
+        }
+        Ok((info, root_resp, marked_spent))
+    }
+
+    /// Reconcile local `Unspent` note states via padded multiples-of-32 `/v1/checkstate`.
+    pub async fn sync_note_states(&mut self, fed_id: &Hash32) -> ScrupleResult<usize> {
+        let mut by_tree: BTreeMap<u32, Vec<(usize, Hash32)>> = BTreeMap::new();
+        for (idx, n) in self.state.notes.iter().enumerate() {
+            if n.fed_id == *fed_id && n.state == EcashNoteState::Unspent {
+                by_tree.entry(n.tree_id).or_default().push((idx, n.nullifier()?));
+            }
+        }
+        let sync_epoch_bucket = self
+            .federation_rec(fed_id)
+            .ok()
+            .map(|r| r.last_attested_epoch_id / 64);
+        let mut marked_spent = 0usize;
+        for (tree_id, items) in by_tree {
+            let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+            let states = self
+                .checkstate_quorum_agreed(fed_id, tree_id, &nfs, sync_epoch_bucket)
+                .await?;
+            for ((note_idx, _), st_opt) in items.into_iter().zip(states) {
+                if matches!(st_opt, Some(NullifierState::Spent | NullifierState::Pruned)) {
+                    self.state.notes[note_idx].state = EcashNoteState::Spent;
+                    marked_spent += 1;
+                }
+            }
+        }
+
+        // Also check unclaimed outgoing bearer tokens so redeemed tokens automatically
+        // transition `Unclaimed -> Claimed`.
+        let mut outgoing_by_tree: BTreeMap<u32, Vec<(usize, Hash32)>> = BTreeMap::new();
+        for (idx, tok) in self.state.outgoing_tokens.iter().enumerate() {
+            if tok.fed_id == *fed_id
+                && tok.status == OutgoingTokenStatus::Unclaimed
+                && let Some(nf_hex) = tok.nullifiers_hex.first()
+                && let Ok(bytes) = hex::decode(nf_hex)
+                && let Ok(nf) = <[u8; 32]>::try_from(bytes)
+            {
+                outgoing_by_tree.entry(tok.tree_id).or_default().push((idx, nf));
+            }
+        }
+        let mut outgoing_updated = false;
+        for (tree_id, items) in outgoing_by_tree {
+            let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+            if let Ok(states) = self
+                .checkstate_quorum_agreed(fed_id, tree_id, &nfs, sync_epoch_bucket)
+                .await
+            {
+                for ((tok_idx, _), st_opt) in items.into_iter().zip(states) {
+                    if matches!(st_opt, Some(NullifierState::Spent | NullifierState::Pruned)) {
+                        self.state.outgoing_tokens[tok_idx].status = OutgoingTokenStatus::Claimed;
+                        outgoing_updated = true;
+                    }
+                }
+            }
+        }
+        if outgoing_updated {
+            self.state.prune_outgoing_tokens();
+        }
+
+        if marked_spent > 0 || outgoing_updated {
+            self.save().await?;
+        }
+        Ok(marked_spent)
+    }
+
+    /// Multi-guardian BFT `/v1/checkstate` returning `Some(state)` ONLY when `>= M` distinct
+    /// guardians agree on that exact state (grouping `Spent | Pruned` together as `Spent`),
+    /// and `None` when quorum agreement is not reached (failing closed).
+    ///
+    /// Privacy defense against 2-guardian intersection: generates ONE shared padded decoy set
+    /// per fanout chunk and independently shuffles it per guardian so `Set(G_i) ∩ Set(G_j)`
+    /// equals the entire padded batch instead of isolating real nullifiers.
+    pub(crate) async fn checkstate_quorum_agreed(
+        &self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        real_nullifiers: &[Hash32],
+        deterministic_sync_bucket: Option<u64>,
+    ) -> ScrupleResult<Vec<Option<NullifierState>>> {
+        if real_nullifiers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rec = self.federation_rec(fed_id)?;
+        let max_real = MAX_CHECKSTATE_BATCH - CHECKSTATE_PADDING_MULTIPLE;
+        let mut out = Vec::with_capacity(real_nullifiers.len());
+        let mut offset = 0usize;
+        let mut chunk_idx = 0u32;
+
+        while offset < real_nullifiers.len() {
+            let end = (offset + max_real).min(real_nullifiers.len());
+            let slice = &real_nullifiers[offset..end];
+            let shared_pool = build_shared_checkstate_pool(
+                slice,
+                deterministic_sync_bucket.map(|b| (&*self.master_seed, fed_id, tree_id, b, chunk_idx)),
+            );
+            let padded_len = shared_pool.len();
+
+            if rec.info.custody.guardians_total > 1 && rec.guardian_urls.len() > 1 {
+                let eff_proxy = self.effective_cors_proxy(rec.cors_proxy_url.as_deref());
+                let futs = rec.guardian_urls.iter().map(|base| {
+                    let (padded, real_positions) = shuffle_checkstate_pool(&shared_pool, slice.len());
+                    let url = Self::build_request_url(base, "/v1/checkstate", eff_proxy);
+                    let req = CheckStateRequest {
+                        tree_id,
+                        nullifiers: padded,
+                    };
+                    async move {
+                        let body_json = serde_json::to_string(&req)
+                            .map_err(|e| ScrupleError::InvalidArgument(format!("serialize request: {e}")))?;
+                        let resp = self.transport.privacy_post_json(&url, &body_json).await?;
+                        let parsed: CheckStateResponse = decode_gateway_response(resp)?;
+                        Ok::<_, ScrupleError>((parsed, real_positions))
+                    }
+                });
+                let results = futures::future::join_all(futs).await;
+
+                let mut per_guardian_real: Vec<Vec<NullifierState>> = Vec::new();
+                let mut last_err: Option<ScrupleError> = None;
+                for res in results {
+                    match res {
+                        Ok((r, real_positions)) if r.states.len() == padded_len => {
+                            let aligned: Vec<NullifierState> = real_positions
+                                .into_iter()
+                                .map(|pos| r.states[pos])
+                                .collect();
+                            per_guardian_real.push(aligned);
+                        }
+                        Ok((r, _)) => {
+                            last_err = Some(ScrupleError::InvalidResponse(format!(
+                                "checkstate returned {} states, expected {padded_len}",
+                                r.states.len()
+                            )));
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let threshold = rec.info.custody.threshold as usize;
+                if per_guardian_real.len() < threshold {
+                    return Err(last_err.unwrap_or_else(|| {
+                        ScrupleError::InvalidAttestation(format!(
+                            "checkstate received {} valid guardian responses < threshold {threshold}",
+                            per_guardian_real.len()
+                        ))
+                    }));
+                }
+                for local_i in 0..slice.len() {
+                    let spent_votes = per_guardian_real
+                        .iter()
+                        .filter(|s| matches!(s[local_i], NullifierState::Spent | NullifierState::Pruned))
+                        .count();
+                    let pending_votes = per_guardian_real
+                        .iter()
+                        .filter(|s| matches!(s[local_i], NullifierState::Pending))
+                        .count();
+                    let unspent_votes = per_guardian_real
+                        .iter()
+                        .filter(|s| matches!(s[local_i], NullifierState::Unspent))
+                        .count();
+                    if spent_votes >= threshold {
+                        out.push(Some(NullifierState::Spent));
+                    } else if pending_votes >= threshold {
+                        out.push(Some(NullifierState::Pending));
+                    } else if unspent_votes >= threshold {
+                        out.push(Some(NullifierState::Unspent));
+                    } else {
+                        out.push(None);
+                    }
+                }
+            } else {
+                let (padded, real_positions) = shuffle_checkstate_pool(&shared_pool, slice.len());
+                let req = CheckStateRequest {
+                    tree_id,
+                    nullifiers: padded,
+                };
+                let resp: CheckStateResponse = self
+                    .post_json_failover(
+                        &rec.guardian_urls,
+                        rec.cors_proxy_url.as_deref(),
+                        "/v1/checkstate",
+                        &req,
+                        true,
+                    )
+                    .await?;
+                if resp.states.len() != padded_len {
+                    return Err(ScrupleError::InvalidResponse(format!(
+                        "checkstate returned {} states, expected {padded_len}",
+                        resp.states.len()
+                    )));
+                }
+                for pos in real_positions {
+                    out.push(Some(resp.states[pos]));
+                }
+            }
+            offset = end;
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn checkstate_padded(
+        &self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        real_nullifiers: &[Hash32],
+    ) -> ScrupleResult<Vec<NullifierState>> {
+        let agreed = self
+            .checkstate_quorum_agreed(fed_id, tree_id, real_nullifiers, None)
+            .await?;
+        let mut out = Vec::with_capacity(agreed.len());
+        for st_opt in agreed {
+            match st_opt {
+                Some(st) => out.push(st),
+                None => {
+                    return Err(ScrupleError::InvalidAttestation(
+                        "checkstate failed to reach >= M guardian quorum agreement".into(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch a verified ML-DSA-65 attested root from the first honest guardian in rotated order,
+    /// verifying signatures *inside* the guardian failover loop so a Byzantine Guardian 0 cannot
+    /// DoS root fetching by returning HTTP 200 with invalid signatures.
+    pub(crate) async fn fetch_verified_root_failover(
+        &self,
+        info: &FederationInfo,
+        urls: &[String],
+        cors_proxy: Option<&str>,
+        tree_id: u32,
+        min_epoch_id: Option<u64>,
+        min_epoch_ts: Option<u64>,
+    ) -> ScrupleResult<MerkleRootResponse> {
+        let path = format!("/v1/merkle/root/{tree_id}");
+        let eff_proxy = self.effective_cors_proxy(cors_proxy);
+        let order = self.ordered_guardian_indices(urls.len());
+        let mut last_err: Option<ScrupleError> = None;
+        for (pos, idx) in order.into_iter().enumerate() {
+            let url = Self::build_request_url(&urls[idx], &path, eff_proxy);
+            let resp = match self.transport.get(&url).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.advance_guardian_cursor(urls.len());
+                    last_err = Some(ScrupleError::from(e));
+                    continue;
+                }
+            };
+            let parsed: MerkleRootResponse = match decode_gateway_response(resp) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.advance_guardian_cursor(urls.len());
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            match verify_merkle_root_response(info, &parsed, min_epoch_id, min_epoch_ts) {
+                Ok(()) => {
+                    if pos > 0 {
+                        self.guardian_cursor.store(idx, Ordering::Relaxed);
+                    }
+                    return Ok(parsed);
+                }
+                Err(e) => {
+                    self.advance_guardian_cursor(urls.len());
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ScrupleError::InvalidAttestation(format!(
+                "no guardian returned a valid attested root for tree {tree_id}"
+            ))
+        }))
+    }
+
+    pub(crate) async fn fetch_verified_subtree_path(
+        &mut self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        leaf_index: u32,
+        expected_cm: &Hash32,
+        known_root: Option<&MerkleRootResponse>,
+    ) -> ScrupleResult<(MerklePath, Hash32)> {
+        let fed_key = hex::encode(fed_id);
+        let rec = self.federation_rec(fed_id)?.clone();
+        let bucket_index = leaf_index / SUBTREE_BUCKET_SIZE;
+        let sub_key = FederationRecord::subtree_key(tree_id, bucket_index);
+        let eff_proxy = self.effective_cors_proxy(rec.cors_proxy_url.as_deref()).map(str::to_string);
+        let mut last_err = None;
+
+        for attempt in 0..SUBTREE_SYNC_MAX_ATTEMPTS {
+            let mut root_resp = match known_root {
+                Some(kr) if attempt == 0 && kr.tree_id == tree_id => kr.clone(),
+                _ => {
+                    self.fetch_verified_root_failover(
+                        &rec.info,
+                        &rec.guardian_urls,
+                        rec.cors_proxy_url.as_deref(),
+                        tree_id,
+                        Some(rec.last_attested_epoch_id),
+                        Some(rec.last_attested_epoch_timestamp),
+                    )
+                    .await?
+                }
+            };
+
+            let cached = self
+                .state
+                .federations
+                .get(&fed_key)
+                .and_then(|f| f.cached_subtrees.get(&sub_key))
+                .filter(|s| {
+                    s.anchor_root == root_resp.anchor_root
+                        && s.bucket_height == SUBTREE_BUCKET_HEIGHT
+                })
+                .cloned();
+
+            if let Some(s) = cached {
+                match verify_and_extract_subtree_path(
+                    &rec.info,
+                    &s,
+                    &root_resp,
+                    leaf_index,
+                    expected_cm,
+                    Some(rec.last_attested_epoch_id),
+                    Some(rec.last_attested_epoch_timestamp),
+                ) {
+                    Ok(path) => {
+                        self.record_attested_epoch(
+                            fed_id,
+                            root_resp.epoch_id,
+                            root_resp.epoch_timestamp,
+                        );
+                        return Ok((path, s.anchor_root));
+                    }
+                    Err(err) => {
+                        if let Some(f) = self.state.federations.get_mut(&fed_key) {
+                            f.cached_subtrees.remove(&sub_key);
+                        }
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            // Per-guardian failover verifying subtree leaves and `bucket_height == 10` INSIDE
+            // the guardian loop so a Byzantine Guardian 0 returning HTTP 200 with corrupt leaves
+            // or `bucket_height = 0` immediately fails over to honest Guardians 1..N-1 without
+            // ever poisoning `cached_subtrees`!
+            let path = format!("/v1/merkle/subtree/{tree_id}/{bucket_index}");
+            let order = self.ordered_guardian_indices(rec.guardian_urls.len());
+            for (pos, idx) in order.into_iter().enumerate() {
+                let url = Self::build_request_url(&rec.guardian_urls[idx], &path, eff_proxy.as_deref());
+                let resp = match self.transport.privacy_get(&url).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.advance_guardian_cursor(rec.guardian_urls.len());
+                        last_err = Some(ScrupleError::from(e));
+                        continue;
+                    }
+                };
+                let fresh: MerkleSubtreeResponse = match decode_gateway_response(resp) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.advance_guardian_cursor(rec.guardian_urls.len());
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+                let effective_root = if fresh.anchor_root != root_resp.anchor_root {
+                    match self
+                        .fetch_verified_root_failover(
+                            &rec.info,
+                            &rec.guardian_urls,
+                            rec.cors_proxy_url.as_deref(),
+                            tree_id,
+                            Some(rec.last_attested_epoch_id),
+                            Some(rec.last_attested_epoch_timestamp),
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    }
+                } else {
+                    root_resp.clone()
+                };
+
+                match verify_and_extract_subtree_path(
+                    &rec.info,
+                    &fresh,
+                    &effective_root,
+                    leaf_index,
+                    expected_cm,
+                    Some(rec.last_attested_epoch_id),
+                    Some(rec.last_attested_epoch_timestamp),
+                ) {
+                    Ok(merkle_path) => {
+                        if pos > 0 {
+                            self.guardian_cursor.store(idx, Ordering::Relaxed);
+                        }
+                        self.record_attested_epoch(
+                            fed_id,
+                            effective_root.epoch_id,
+                            effective_root.epoch_timestamp,
+                        );
+                        if fresh.anchor_root == effective_root.anchor_root
+                            && fresh.bucket_height == SUBTREE_BUCKET_HEIGHT
+                        {
+                            self.cache_subtree_bounded(&fed_key, sub_key, fresh.clone());
+                        }
+                        return Ok((merkle_path, fresh.anchor_root));
+                    }
+                    Err(err) => {
+                        // Byzantine guardian returned invalid subtree/bucket_height: advance
+                        // cursor and try the next guardian without caching!
+                        self.advance_guardian_cursor(rec.guardian_urls.len());
+                        last_err = Some(err);
+                    }
+                }
+            }
+            // Refresh root_resp on next outer retry if epoch rolled over mid-fetch.
+            root_resp = self
+                .fetch_verified_root_failover(
+                    &rec.info,
+                    &rec.guardian_urls,
+                    rec.cors_proxy_url.as_deref(),
+                    tree_id,
+                    Some(rec.last_attested_epoch_id),
+                    Some(rec.last_attested_epoch_timestamp),
+                )
+                .await?;
+            let _ = root_resp;
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ScrupleError::InvalidSubtree("failed to synchronize matching Merkle subtree".into())
+        }))
+    }
+
+    pub(crate) fn record_attested_epoch(&mut self, fed_id: &Hash32, epoch_id: u64, epoch_timestamp: u64) {
+        let fed_key = hex::encode(fed_id);
+        if let Some(f) = self.state.federations.get_mut(&fed_key) {
+            if epoch_id > f.last_attested_epoch_id {
+                f.last_attested_epoch_id = epoch_id;
+            }
+            if epoch_timestamp > f.last_attested_epoch_timestamp {
+                f.last_attested_epoch_timestamp = epoch_timestamp;
+            }
+        }
+    }
+
+    pub(crate) fn cache_subtree_bounded(
+        &mut self,
+        fed_key: &str,
+        sub_key: String,
+        subtree: MerkleSubtreeResponse,
+    ) {
+        const MAX_CACHED_SUBTREES_PER_FED: usize = 16;
+        if let Some(f) = self.state.federations.get_mut(fed_key) {
+            if f.cached_subtrees.len() >= MAX_CACHED_SUBTREES_PER_FED
+                && !f.cached_subtrees.contains_key(&sub_key)
+                && let Some(oldest_key) = f.cached_subtrees.keys().next().cloned()
+            {
+                f.cached_subtrees.remove(&oldest_key);
+            }
+            f.cached_subtrees.insert(sub_key, subtree);
+        }
+    }
+}

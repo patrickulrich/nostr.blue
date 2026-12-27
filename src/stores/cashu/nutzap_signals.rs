@@ -20,9 +20,40 @@ pub static NUTZAP_INFO_CACHE: LazyLock<RwLock<LruCache<String, NutzapInfo>>> =
     });
 /// Pending nutzaps awaiting redemption
 pub static PENDING_NUTZAPS: GlobalSignal<Vec<PendingNutzap>> = Signal::global(Vec::new);
-/// Load nutzap auto-redeem setting from localStorage (Dioxus pattern - closure runs once on first access)
+const LEGACY_AUTO_REDEEM_KEY: &str = "nostr_nutzap_auto_redeem";
+const AUTO_REDEEM_KEY_PREFIX: &str = "nostr_nutzap_auto_redeem/";
+
+fn scoped_auto_redeem_key() -> Option<String> {
+    crate::stores::auth_store::get_pubkey()
+        .map(|pk| format!("{AUTO_REDEEM_KEY_PREFIX}{}", pk.trim().to_ascii_lowercase()))
+}
+
+/// Load nutzap auto-redeem setting scoped to the active account (defaults to `true`).
 fn load_nutzap_auto_redeem() -> bool {
-    crate::platform::storage::get("nostr_nutzap_auto_redeem").unwrap_or(true)
+    let Some(key) = scoped_auto_redeem_key() else {
+        return true;
+    };
+    if let Ok(val) = crate::platform::storage::get::<bool>(&key) {
+        return val;
+    }
+    // One-time migration from legacy unscoped key if present for this session.
+    if let Ok(legacy) = crate::platform::storage::get::<bool>(LEGACY_AUTO_REDEEM_KEY) {
+        let _ = crate::platform::storage::set(&key, &legacy);
+        let _ = crate::platform::storage::delete(LEGACY_AUTO_REDEEM_KEY);
+        return legacy;
+    }
+    true
+}
+/// Reload the pubkey-scoped auto-redeem preference into `NUTZAP_AUTO_REDEEM`.
+pub fn reload_nutzap_auto_redeem() {
+    *NUTZAP_AUTO_REDEEM.write() = load_nutzap_auto_redeem();
+}
+/// Update and persist the active account's nutzap auto-redeem preference.
+pub fn set_nutzap_auto_redeem(enabled: bool) -> Result<(), String> {
+    *NUTZAP_AUTO_REDEEM.write() = enabled;
+    let key = scoped_auto_redeem_key()
+        .ok_or_else(|| "Not authenticated — cannot save auto-redeem preference".to_string())?;
+    crate::platform::storage::set(&key, &enabled)
 }
 /// Whether to automatically redeem incoming nutzaps
 pub static NUTZAP_AUTO_REDEEM: GlobalSignal<bool> = Signal::global(load_nutzap_auto_redeem);
@@ -31,8 +62,6 @@ pub static NUTZAP_SUBSCRIPTION_ACTIVE: GlobalSignal<bool> = Signal::global(|| fa
 /// Whether nutzap receiving is enabled (kind:10019 published)
 pub static NUTZAP_ENABLED: GlobalSignal<bool> = Signal::global(|| false);
 /// Clear all nutzap state (for logout/reset)
-/// Note: NUTZAP_AUTO_REDEEM is not reset here - it's persisted to localStorage
-/// and should retain user preference across sessions
 pub fn clear_nutzap_state() {
     *MY_NUTZAP_INFO.write() = None;
     NUTZAP_INFO_CACHE
@@ -42,7 +71,8 @@ pub fn clear_nutzap_state() {
     PENDING_NUTZAPS.write().clear();
     *NUTZAP_SUBSCRIPTION_ACTIVE.write() = false;
     *NUTZAP_ENABLED.write() = false;
-    log::info!("Cleared nutzap state (auto-redeem preference preserved)");
+    *NUTZAP_AUTO_REDEEM.write() = true;
+    log::info!("Cleared nutzap state");
 }
 
 /// Add a nutzap info to the cache (LRU-bounded to [`MAX_NUTZAP_INFO_CACHE`]).

@@ -1,23 +1,22 @@
 //! Mostro trade execution orchestrator
 //!
-//! Top-level "take this order" flow: wires the keys, the node config, the
-//! flow builders, the publish queue, and the trade store together.
-//!
-//! Called from `P2POrderCard::Take` and from the future `/p2p/create` page.
-//!
-//! Returns the `order_id` of the resulting trade so the caller can
-//! navigate to `/p2p/trade/:order_id`.
+//! Top-level "take this order" flow: wires single-flight locking, order/daemon
+//! verification, range bounds validation, invoice validation, trade-key
+//! allocation, `Trade` persistence, and GiftWrap/v2 dispatch.
 
 use mostro_core::prelude::*;
 #[cfg(test)]
 use nostr::nips::nip19::ToBech32;
 #[cfg(test)]
 use nostr::prelude::*;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use super::client::{
     ensure_node_relays_connected, resolve_effective_pow_for_action, send_mostro_message,
 };
+use super::discovery::validate_daemon_relays;
 use super::flow;
 use super::helpers::parse_node_pubkey;
 use super::keys;
@@ -25,7 +24,79 @@ use super::node_config::{self, MostroNodeConfig};
 use super::source_tag::parse_source_tag;
 use super::trade_store::{self, Trade, TradeRole};
 use crate::stores::auth_store;
-use crate::utils::nip69::P2POrder;
+use crate::utils::nip69::{FiatAmount, P2POrder};
+
+/// Process-wide single-flight guard keyed by `order_id` so concurrent clicks
+/// or retries never allocate two trade indices for the same order.
+static IN_FLIGHT_TAKES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_takes() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_TAKES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightTakeGuard {
+    order_id: String,
+}
+
+impl Drop for InFlightTakeGuard {
+    fn drop(&mut self) {
+        let mut set = in_flight_takes().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.order_id);
+    }
+}
+
+fn acquire_in_flight_take(order_id: &str) -> Result<InFlightTakeGuard, String> {
+    let key = order_id.trim().to_ascii_lowercase();
+    let mut set = in_flight_takes().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(key.clone()) {
+        return Err("Already taking this order — please wait a moment.".to_string());
+    }
+    Ok(InFlightTakeGuard { order_id: key })
+}
+
+/// Pure validation helper for range-order take amounts.
+pub(crate) fn validate_range_override(
+    fiat_amount: &FiatAmount,
+    fiat_override: Option<f64>,
+) -> Result<(), String> {
+    if let FiatAmount::Range { min, max } = fiat_amount {
+        let Some(chosen) = fiat_override else {
+            return Err(format!(
+                "Choose a fiat amount between {min:.0} and {max:.0} to take this range order."
+            ));
+        };
+        if !chosen.is_finite() || chosen < *min || chosen > *max {
+            return Err(format!(
+                "Amount must be between {min:.0} and {max:.0} for this range order."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Live progress stages emitted by [`take_order_with_progress`] for the
+/// await-before-close `PreTakeReviewModal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeStage {
+    Validating,
+    ConnectingRelays,
+    MiningPow(u8),
+    Sending,
+    Done,
+}
+
+impl TakeStage {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Validating => "Validating order & reserving trade key…".to_string(),
+            Self::ConnectingRelays => "Connecting to daemon relays…".to_string(),
+            Self::MiningPow(bits) if *bits > 0 => format!("Mining PoW ({bits} bits)…"),
+            Self::MiningPow(_) => "Preparing encrypted request…".to_string(),
+            Self::Sending => "Sending encrypted request to Mostro…".to_string(),
+            Self::Done => "Opening trade workspace…".to_string(),
+        }
+    }
+}
 
 /// What the user provided when they hit "Take".
 #[derive(Clone, Debug)]
@@ -45,51 +116,52 @@ pub struct TakeResult {
 }
 
 /// Top-level entrypoint: take a Mostro order.
-///
-/// Steps:
-/// 1. Resolve the daemon node config (read from cache or NIP-78).
-/// 2. Make sure Mostro keys are initialized.
-/// 3. Allocate a fresh trade key (increments the trade index).
-/// 4. Build the `TakeSell` or `TakeBuy` message.
-/// 5. Persist a new `Trade` record (status = `Pending`).
-/// 6. Wrap + publish the message via `send_mostro_message`.
-/// 7. Return the trade id for navigation.
 pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
-    // 1. Auth + client
+    take_order_with_progress(req, |_| {}).await
+}
+
+/// Take a Mostro order while reporting live execution stages to `on_stage`.
+pub async fn take_order_with_progress<F>(
+    req: TakeRequest,
+    mut on_stage: F,
+) -> Result<TakeResult, String>
+where
+    F: FnMut(TakeStage),
+{
+    on_stage(TakeStage::Validating);
+
+    // 1. Auth + signer + session generation
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
+    let session_gen = auth_store::session_generation();
 
-    // E5: refuse to take a new order while a session restore is in flight.
-    // The restore sync can advance `mostro_trade_index` past the slot we'd
-    // allocate here, leaving the new trade unreachable by key derivation
-    // (the background monitor wouldn't know to derive a key for the index
-    // we used). The window is small but real — typically <5 seconds.
+    // Refuse to take a new order while a session restore is in flight so trade
+    // indices cannot race with restore's `LastTradeIndex` sync.
     if crate::stores::mostro::restore::is_restore_in_progress() {
         return Err(
             "Session restore in progress — please wait a few seconds and try again.".to_string(),
         );
     }
 
-    // Phase 4.1 (M7): hard-error on unparseable order_id instead of
-    // falling back to a random UUID. The previous `unwrap_or_else(|_| Uuid::new_v4())`
-    // silently produced a doomed trade record referencing an order that
-    // doesn't exist on the daemon — the daemon would reject with
-    // `CantDo::NotFound`, but by then the trade-index slot was already
-    // incremented and persisted (line 84), leaking a slot per typo.
-    //
-    // Also validate the buyer invoice BEFORE incrementing the trade index,
-    // so a malformed invoice doesn't waste a slot.
-    if Uuid::parse_str(&req.order.order_id).is_err() {
-        return Err(format!(
+    // Hard-error on unparseable order_id BEFORE acquiring lock or burning an index.
+    let order_uuid = Uuid::parse_str(&req.order.order_id).map_err(|_| {
+        format!(
             "Invalid order id: {:?} — expected a UUID. \
              The order may have been deleted or the relay returned a malformed event.",
             req.order.order_id
-        ));
-    }
+        )
+    })?;
 
-    let node = node_config::try_get()
-        .ok_or_else(|| "Mostro node not configured. Visit /settings/mostro to pick a daemon.".to_string())?;
+    // Single-flight guard per order_id.
+    let _in_flight = acquire_in_flight_take(&req.order.order_id)?;
+
+    // Validate range bounds BEFORE allocating keys.
+    validate_range_override(&req.order.fiat_amount, req.fiat_amount_override)?;
+
+    let node = node_config::try_get().ok_or_else(|| {
+        "Mostro node not configured. Visit /settings/mostro to pick a daemon.".to_string()
+    })?;
 
     // Refuse to silently switch active daemons when an order's `source` tag
     // targets a different Mostro daemon; callers must obtain explicit user
@@ -105,6 +177,18 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         None => node,
     };
 
+    // Verify order author pubkey matches the target Mostro daemon so we never
+    // send a take for daemon A's order to daemon B.
+    if req.order.platform.as_deref() == Some("mostro")
+        && !req.order.pubkey.is_empty()
+        && !req.order.pubkey.eq_ignore_ascii_case(&node.pubkey)
+    {
+        return Err(
+            "This order was published by a different Mostro daemon. Switch to that daemon first."
+                .to_string(),
+        );
+    }
+
     // Pre-flight daemon protocol & maintenance guards BEFORE allocating a trade index.
     if node.is_legacy_v1() {
         return Err(
@@ -119,27 +203,24 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         );
     }
 
-    // Estimate expected sats (fixed-price or range/market with premium) BEFORE
+    // Estimate expected gross sats (fixed-price or range/market with premium) BEFORE
     // validating the buyer's optional invoice and allocating a trade index.
-    // Matches `mostro/src/util.rs:83-90`: positive premium reduces sats (`1 - prem/100`).
     let premium_factor = 1.0 - req.order.premium.unwrap_or(0.0) / 100.0;
     let fiat_for_quote = req.fiat_amount_override.or(match req.order.fiat_amount {
-        crate::utils::nip69::FiatAmount::Fixed(v) if v > 0.0 => Some(v),
+        FiatAmount::Fixed(v) if v > 0.0 => Some(v),
         _ => None,
     });
-    let sats_from_override = req
-        .fiat_amount_override
-        .and_then(|f| {
-            crate::services::btc_price::get_btc_price(&req.order.currency).map(|btc_price| {
-                let raw = (f / btc_price) * 100_000_000.0 * premium_factor;
-                if raw.is_finite() && raw > 0.0 {
-                    Some((raw.round() as u64).min(i64::MAX as u64) as i64)
-                } else {
-                    None
-                }
-            })?
-        });
-    let expected_sats_for_validation: Option<u64> = if let Some(s) = sats_from_override
+    let sats_from_override = req.fiat_amount_override.and_then(|f| {
+        crate::services::btc_price::get_btc_price(&req.order.currency).and_then(|btc_price| {
+            let raw = (f / btc_price) * 100_000_000.0 * premium_factor;
+            if raw.is_finite() && raw > 0.0 {
+                Some((raw.round() as u64).min(i64::MAX as u64) as i64)
+            } else {
+                None
+            }
+        })
+    });
+    let expected_gross_sats: Option<u64> = if let Some(s) = sats_from_override
         && s > 0
     {
         Some(s as u64)
@@ -164,12 +245,35 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     let effective_buyer_invoice = if is_cashu_order {
         None
     } else {
-        req.buyer_invoice.clone()
+        req.buyer_invoice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
-    if let Some(ref inv) = effective_buyer_invoice
-        && let Err(e) = flow::validate_invoice_with_amount(inv, expected_sats_for_validation)
-    {
-        return Err(format!("Invalid buyer invoice: {e}"));
+    if let Some(ref inv) = effective_buyer_invoice {
+        // Only pin exact amount when order sats are fixed; for market/range orders
+        // allow amountless invoices or Lightning Addresses while still checking
+        // network, expiry window, and daemon minimum.
+        let is_fixed_sats_order =
+            req.order.amount_sats > 0 && req.fiat_amount_override.is_none();
+        let expected_for_val = if is_fixed_sats_order {
+            expected_gross_sats
+        } else {
+            None
+        };
+        let now_secs = crate::platform::timestamp::now_secs();
+        if let Err(e) = flow::validate_invoice_for_node_full(
+            inv,
+            expected_for_val,
+            node.fee,
+            &node.lnd_networks,
+            node.invoice_expiration_window,
+            node.min_order_amount,
+            now_secs,
+        ) {
+            return Err(format!("Invalid buyer invoice: {e}"));
+        }
     }
 
     // Currency check: fixed-price orders (amount_sats > 0) do not depend on
@@ -193,6 +297,9 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
             .is_empty()
         {
             let _ = crate::services::payments::yadio::fetch_yadio_rates().await;
+            if auth_store::session_generation() != session_gen {
+                return Err("Account session changed while preparing order.".to_string());
+            }
         }
         if !crate::services::payments::yadio::is_currency_supported(&req.order.currency)
             && !crate::services::payments::yadio::YADIO_RATES
@@ -220,26 +327,12 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         node.pubkey.clone(),
     );
 
-    // 2. Resolve order_id and enforce self-take guard BEFORE allocating a
-    // monotonic trade index so rejected takes never burn an index.
-    let order_uuid = Uuid::parse_str(&req.order.order_id)
-        .map_err(|e| format!("order id UUID parse failed (should be pre-validated): {e}"))?;
-    let stable_id = if Uuid::parse_str(&req.order.order_id).is_ok() {
-        req.order.order_id.clone()
-    } else {
-        req.order.event_id.clone()
-    };
-
-    // Self-take guard: refuse to take an order we created. The daemon does
-    // NOT reject this (it only checks trade-pubkey collision, and we always
-    // rotate to a fresh trade key per take), so without this guard a maker
-    // can take their own order — which corrupts local state (the taker
-    // record collides with the maker record on order_id) and has no possible
-    // benefit. Detected via the local maker trade. (Role-aware upsert now
-    // prevents the clobber even if this is bypassed, but blocking here is
-    // the correct UX.)
-    if trade_store::find_by_order_id(&stable_id)
-        .is_some_and(|t| t.role == TradeRole::Maker)
+    // 2. Enforce self-take guard BEFORE allocating a monotonic trade index.
+    let stable_id = req.order.order_id.clone();
+    if trade_store::find_by_order_id(&stable_id).is_some_and(|t| t.role == TradeRole::Maker)
+        || crate::stores::mostro::creation_ledger::entries_for_order(&stable_id)
+            .iter()
+            .any(|e| e.role == TradeRole::Maker)
     {
         return Err("You can't take your own order.".to_string());
     }
@@ -255,9 +348,6 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
 
     // 4. Build the wire message
     let kind_str = req.order.order_type.as_str();
-
-    // The PaymentRequest's third field is the **fiat amount** for range
-    // orders (partial take), or `None` to let the daemon compute sats.
     let range_fiat_amount = req.fiat_amount_override.map(|f| f.round() as i64);
 
     let (message, sent_action) = match req.order.order_type {
@@ -283,14 +373,14 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     };
     let sent_request_id = message.get_inner_message_kind().request_id;
 
-    // 5. Persist a new trade record
+    // 5. Persist a new trade record (never store daemon pubkey as `maker_pubkey`).
     let role = TradeRole::Taker;
     let fiat_amount_str = req
         .fiat_amount_override
         .map(|f| format!("{f}"))
         .unwrap_or_else(|| match &req.order.fiat_amount {
-            crate::utils::nip69::FiatAmount::Fixed(amt) => format!("{amt}"),
-            crate::utils::nip69::FiatAmount::Range { min, max } => {
+            FiatAmount::Fixed(amt) => format!("{amt}"),
+            FiatAmount::Range { min, max } => {
                 if (min - max).abs() < f64::EPSILON {
                     format!("{min}")
                 } else {
@@ -308,7 +398,7 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     let mut trade = Trade::new_pending(
         stable_id.clone(),
         req.order.order_id.clone(),
-        req.order.pubkey.clone(),
+        req.order.maker_name.clone().unwrap_or_default(),
         role,
         kind_str.to_string(),
         fiat_amount_str,
@@ -318,28 +408,28 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         req.order.payment_methods.clone(),
         trade_index,
     );
-    // Stash the trade pubkey, request_id, and privacy flag on the record.
     trade.my_trade_pubkey = Some(trade_pubkey.clone());
     trade.last_request_id = sent_request_id;
     trade.privacy_mode = is_privacy_trade;
     trade.daemon_pubkey = node.pubkey.clone();
-    trade.cashu_mint_url = req
-        .order
-        .cashu_mint_url
-        .clone()
-        .or_else(|| if is_cashu_order { node.all_cashu_mint_urls().into_iter().next() } else { None });
+    trade.daemon_relays = node.relays.clone();
+    trade.cashu_mint_url = req.order.cashu_mint_url.clone().or_else(|| {
+        if is_cashu_order {
+            node.all_cashu_mint_urls().into_iter().next()
+        } else {
+            None
+        }
+    });
     if matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
         && let Some(ref inv) = effective_buyer_invoice
     {
         trade.my_payout_invoice = Some(inv.clone());
     }
-    if let crate::utils::nip69::FiatAmount::Range { min, max } = &req.order.fiat_amount {
+    if let FiatAmount::Range { min, max } = &req.order.fiat_amount {
         trade.min_fiat = Some(*min);
         trade.max_fiat = Some(*max);
     }
-    let trade = trade;
     trade_store::upsert(trade);
-    // Record in the durable creation ledger (taker side).
     crate::stores::mostro::creation_ledger::append(
         crate::stores::mostro::creation_ledger::CreationLedgerEntry {
             order_id: stable_id.clone(),
@@ -355,14 +445,28 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     );
     let _ = trade_store::publish().await;
 
-    // 6. Ensure relays + wrap + send (in Full Privacy mode, identity == trade_keys!)
+    // 6. Ensure relays + resolve PoW + wrap + send
+    if auth_store::session_generation() != session_gen {
+        return Err("Account session changed before sending request.".to_string());
+    }
     let identity_keys = {
         let k2 = keys::try_get().ok_or_else(|| "Mostro keys vanished mid-flight".to_string())?;
         k2.signing_identity_keys(&trade_keys, is_privacy_trade).clone()
     };
+    on_stage(TakeStage::ConnectingRelays);
     ensure_node_relays_connected().await;
+    if auth_store::session_generation() != session_gen {
+        return Err("Account session changed while connecting relays.".to_string());
+    }
     let node_pubkey = parse_node_pubkey(&node.pubkey)?;
     let pow = resolve_effective_pow_for_action(&node, node_pubkey, &sent_action).await;
+    if auth_store::session_generation() != session_gen {
+        return Err("Account session changed while resolving PoW.".to_string());
+    }
+    on_stage(TakeStage::MiningPow(pow));
+    if pow == 0 {
+        on_stage(TakeStage::Sending);
+    }
     if let Err(e) = send_mostro_message(
         &message,
         &identity_keys,
@@ -373,12 +477,15 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     )
     .await
     {
-        trade_store::remove(&stable_id);
-        crate::stores::mostro::creation_ledger::remove_by_order_id(&stable_id);
-        let _ = trade_store::publish().await;
+        if auth_store::session_generation() == session_gen {
+            trade_store::remove(&stable_id);
+            crate::stores::mostro::creation_ledger::remove_by_order_id(&stable_id);
+            let _ = trade_store::publish().await;
+        }
         return Err(e);
     }
 
+    on_stage(TakeStage::Done);
     Ok(TakeResult {
         order_id: stable_id,
         sent_action,
@@ -394,14 +501,17 @@ pub fn trade_pubkey_npub(trade: &super::trade_store::Trade) -> Option<String> {
         .and_then(|pk| pk.to_bech32().ok())
 }
 
+fn validated_source_relays(raw_relays: &[String], fallback: &[String]) -> Vec<String> {
+    if raw_relays.is_empty() {
+        return fallback.to_vec();
+    }
+    match validate_daemon_relays(raw_relays) {
+        Ok(valid) if !valid.is_empty() => valid,
+        _ => fallback.to_vec(),
+    }
+}
+
 /// Try to auto-configure the node from the order's source tag.
-///
-/// Returns:
-/// - `None` if no source tag or it can't be parsed
-/// - `Some((config, true))` if the source tag specifies a *different* daemon
-///   (caller should confirm the switch — see `check_source_tag_daemon_switch`)
-/// - `Some((config, false))` if the source tag matches the current daemon
-///   (apply silently)
 async fn auto_config_from_source(
     current: &MostroNodeConfig,
     order: &P2POrder,
@@ -415,67 +525,63 @@ async fn auto_config_from_source(
     if is_same {
         return Some((current.clone(), false));
     }
+    let relays = validated_source_relays(&parsed.relays, &current.relays);
     let new_cfg = MostroNodeConfig::new(
         parsed.mostro_pubkey.to_hex(),
-        if parsed.relays.is_empty() {
-            current.relays.clone()
-        } else {
-            parsed.relays
-        },
+        relays,
         Some("auto (source tag)".to_string()),
     )
     .ok()?;
     Some((new_cfg, true))
 }
 
-/// Phase 1.4 (C8) pre-check: determine whether taking `order` would require
-/// switching to a different Mostro daemon (because the order's `source` tag
-/// names a daemon other than the currently-selected one).
-///
-/// Returns:
-/// - `Ok(None)` if no switch is needed (same daemon, or no source tag).
-/// - `Ok(Some(new_cfg))` if the source tag names a DIFFERENT daemon. The
-///   caller MUST show a confirmation prompt before proceeding — silently
-///   switching daemons is a phishing vector (a malicious order with a
-///   crafted source tag could redirect trades to an attacker's daemon).
-/// - `Err(...)` if Mostro is not yet configured.
-///
-/// On user confirmation of a switch, call `node_config::save_config(new_cfg)`
-/// and then `take_order` — `take_order`'s internal `auto_config_from_source`
-/// will see the configs now match and proceed without another prompt.
+/// Pre-check whether taking `order` targets a different Mostro daemon via
+/// either its `source` tag or its NIP-69 publisher `order.pubkey`.
 pub fn check_source_tag_daemon_switch(
     order: &P2POrder,
 ) -> Result<Option<MostroNodeConfig>, String> {
-    let current = node_config::try_get()
-        .ok_or_else(|| "Mostro node not configured. Visit /settings/p2p to pick a daemon.".to_string())?;
-    // Mirror auto_config_from_source's logic synchronously so callers can
-    // decide whether to prompt before any async work begins.
-    let source_str = match order.source.as_deref() {
-        Some(s) => s,
-        None => return Ok(None),
-    };
-    let parsed = match parse_source_tag(source_str) {
-        Some(p) => p,
-        None => return Ok(None),
-    };
-    if parsed
-        .mostro_pubkey
-        .to_hex()
-        .eq_ignore_ascii_case(&current.pubkey)
+    let current = node_config::try_get().ok_or_else(|| {
+        "Mostro node not configured. Visit /settings/mostro to pick a daemon.".to_string()
+    })?;
+    if let Some(source_str) = order.source.as_deref()
+        && let Some(parsed) = parse_source_tag(source_str)
     {
-        return Ok(None);
+        if parsed
+            .mostro_pubkey
+            .to_hex()
+            .eq_ignore_ascii_case(&current.pubkey)
+        {
+            return Ok(None);
+        }
+        let relays = validated_source_relays(&parsed.relays, &current.relays);
+        let new_cfg = MostroNodeConfig::new(
+            parsed.mostro_pubkey.to_hex(),
+            relays,
+            Some("auto (source tag)".to_string()),
+        )
+        .map_err(|e| format!("Failed to build switched config: {e}"))?;
+        return Ok(Some(new_cfg));
     }
-    let new_cfg = MostroNodeConfig::new(
-        parsed.mostro_pubkey.to_hex(),
-        if parsed.relays.is_empty() {
-            current.relays.clone()
-        } else {
-            parsed.relays
-        },
-        Some("auto (source tag)".to_string()),
-    )
-    .map_err(|e| format!("Failed to build switched config: {e}"))?;
-    Ok(Some(new_cfg))
+
+    // Also detect cross-daemon orders in `All Networks` when no `source` tag is present.
+    if order.platform.as_deref() == Some("mostro")
+        && !order.pubkey.is_empty()
+        && !order.pubkey.eq_ignore_ascii_case(&current.pubkey)
+        && parse_node_pubkey(&order.pubkey).is_ok()
+    {
+        let fallback_relays = super::communities::find_by_pubkey(&order.pubkey)
+            .map(|c| c.relays.iter().map(|s| (*s).to_string()).collect())
+            .unwrap_or_else(|| current.relays.clone());
+        let label = order
+            .instance_name
+            .clone()
+            .or_else(|| super::communities::find_by_pubkey(&order.pubkey).map(|c| c.region.to_string()));
+        let new_cfg = MostroNodeConfig::new(order.pubkey.clone(), fallback_relays, label)
+            .map_err(|e| format!("Failed to build switched config: {e}"))?;
+        return Ok(Some(new_cfg));
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -552,10 +658,6 @@ mod tests {
         assert!(trade_pubkey_npub(&trade).is_none());
     }
 
-    /// Phase 4.1 (M7) regression: a malformed order_id (not a UUID) must
-    /// be detected BEFORE incrementing the trade index. Verifies the
-    /// UUID-parse check directly (we can't exercise the full async
-    /// `take_order` without a Dioxus runtime + auth state).
     #[test]
     fn test_malformed_order_id_fails_uuid_parse() {
         let bad_ids = &["not-a-uuid", "", "12345", "abc-def-ghi"];
@@ -565,25 +667,13 @@ mod tests {
                 "expected {id:?} to fail UUID parse"
             );
         }
-        // Sanity: the canonical form parses cleanly.
         assert!(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").is_ok());
     }
 
-    /// Phase 4.1 (M7) regression: a malformed buyer invoice must be
-    /// rejected by `flow::validate_invoice` before `take_order` increments
-    /// the trade index.
     #[test]
     fn test_malformed_invoice_fails_validation() {
-        let bad_invoices = &[
-            "not-an-invoice",
-            "",
-            "lightning:abc",
-            "lnbcxinvalid",
-        ];
+        let bad_invoices = &["not-an-invoice", "", "lightning:abc", "lnbcxinvalid"];
         for inv in bad_invoices {
-            // validate_invoice may accept Lightning Addresses (contains @)
-            // and try to fetch them — restrict the test to clearly-invalid
-            // strings that don't look like either form.
             if !inv.contains('@') {
                 assert!(
                     super::flow::validate_invoice(inv).is_err(),
@@ -591,5 +681,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn single_flight_guard_blocks_duplicate_order_and_releases_on_drop() {
+        let oid = "550e8400-e29b-41d4-a716-446655440099";
+        let g1 = acquire_in_flight_take(oid).expect("first lock succeeds");
+        assert!(acquire_in_flight_take(oid).is_err(), "duplicate must fail");
+        drop(g1);
+        let _g2 = acquire_in_flight_take(oid).expect("released lock can be re-acquired");
+    }
+
+    #[test]
+    fn validate_range_override_enforces_bounds() {
+        let range = FiatAmount::Range {
+            min: 50.0,
+            max: 200.0,
+        };
+        assert!(validate_range_override(&range, None).is_err());
+        assert!(validate_range_override(&range, Some(49.0)).is_err());
+        assert!(validate_range_override(&range, Some(201.0)).is_err());
+        assert!(validate_range_override(&range, Some(f64::NAN)).is_err());
+        assert!(validate_range_override(&range, Some(50.0)).is_ok());
+        assert!(validate_range_override(&range, Some(125.0)).is_ok());
+        assert!(validate_range_override(&range, Some(200.0)).is_ok());
+        assert!(validate_range_override(&FiatAmount::Fixed(100.0), None).is_ok());
     }
 }

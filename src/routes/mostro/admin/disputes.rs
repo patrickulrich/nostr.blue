@@ -32,7 +32,8 @@ pub fn MostroAdminDisputes() -> Element {
     let nav = navigator();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     let mut recovering_inbox = use_signal(|| false);
-    let mut active_filter = use_signal(|| DisputeFilter::All);
+    let mut active_filter = use_signal(|| DisputeFilter::NeedsAttention);
+    let mut filter_user_selected = use_signal(|| false);
 
     // Load persisted solver key + encrypted solver DM/dispute caches unconditionally.
     use_effect(move || {
@@ -174,7 +175,7 @@ pub fn MostroAdminDisputes() -> Element {
 
     if !client_initialized {
         return rsx! {
-            div { class: "min-h-screen bg-background pb-24",
+            div { class: "bg-background",
                 MostroHeader { active_tab: MostroHubTab::Solver }
                 div { class: "max-w-4xl mx-auto px-4 py-6",
                     ClientInitializing {}
@@ -185,7 +186,7 @@ pub fn MostroAdminDisputes() -> Element {
 
     if !admin_keys_loaded {
         return rsx! {
-            div { class: "min-h-screen bg-background pb-24",
+            div { class: "bg-background",
                 MostroHeader { active_tab: MostroHubTab::Solver }
                 div { class: "max-w-3xl mx-auto px-4 py-12",
                     div { class: "p-8 rounded-2xl border border-border bg-card text-center space-y-4",
@@ -236,7 +237,15 @@ pub fn MostroAdminDisputes() -> Element {
     let resolved_count = sorted.iter().filter(|d| is_resolved_status(d.status)).count();
     let total_count = sorted.len();
 
-    let cur_filter = *active_filter.read();
+    let cur_filter = if *filter_user_selected.read() {
+        *active_filter.read()
+    } else if needs_attention_count > 0 {
+        DisputeFilter::NeedsAttention
+    } else if active_count > 0 {
+        DisputeFilter::Active
+    } else {
+        DisputeFilter::All
+    };
     let visible: Vec<_> = sorted
         .into_iter()
         .filter(|d| match cur_filter {
@@ -248,7 +257,7 @@ pub fn MostroAdminDisputes() -> Element {
         .collect();
 
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        div { class: "bg-background",
             MostroHeader { active_tab: MostroHubTab::Solver }
 
             div { class: "max-w-4xl mx-auto px-3 sm:px-4 py-4 space-y-4",
@@ -269,7 +278,10 @@ pub fn MostroAdminDisputes() -> Element {
                                 } else {
                                     "px-3 py-1.5 rounded-full text-xs font-medium bg-card border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer tabular-nums"
                                 },
-                                onclick: move |_| active_filter.set(tab),
+                                onclick: move |_| {
+                                    filter_user_selected.set(true);
+                                    active_filter.set(tab);
+                                },
                                 "{label} ({count})"
                             }
                         }
@@ -334,15 +346,15 @@ pub fn MostroAdminDisputes() -> Element {
                                 let did = d.dispute_id.clone();
                                 let status_cls = match d.status {
                                     dispute_store::DisputeStatus::Initiated =>
-                                        "bg-red-500/10 text-red-500 border-red-500/20",
+                                        "bg-destructive/10 text-destructive border-destructive/25",
                                     dispute_store::DisputeStatus::InProgress =>
-                                        "bg-amber-500/10 text-amber-500 border-amber-500/20",
+                                        "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25",
                                     dispute_store::DisputeStatus::SellerRefunded =>
-                                        "bg-blue-500/10 text-blue-500 border-blue-500/20",
+                                        "bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/25",
                                     dispute_store::DisputeStatus::Settled =>
-                                        "bg-emerald-500/10 text-emerald-500 border-emerald-500/20",
+                                        "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25",
                                     dispute_store::DisputeStatus::Released =>
-                                        "bg-emerald-500/10 text-emerald-500 border-emerald-500/20",
+                                        "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25",
                                     dispute_store::DisputeStatus::CooperativelyCanceled =>
                                         "bg-muted text-muted-foreground border-border",
                                 };
@@ -352,9 +364,15 @@ pub fn MostroAdminDisputes() -> Element {
                                     && solver_dms::dms_for_dispute(&d.dispute_id)
                                         .iter()
                                         .any(|dm| dm.needs_action());
+                                let cached_info = solver_dms::get_solver_dispute_info(&d.dispute_id);
+                                let age_str = crate::utils::format::format_relative_time_or(
+                                    d.created_at.max(0) as u64,
+                                    "just now",
+                                );
                                 rsx! {
                                     button {
                                         key: "{d.dispute_id}",
+                                        r#type: "button",
                                         class: if has_serbero_handoff {
                                             "w-full p-4 bg-card border-2 border-amber-500/50 rounded-2xl hover:bg-accent/60 transition text-left cursor-pointer"
                                         } else {
@@ -378,8 +396,14 @@ pub fn MostroAdminDisputes() -> Element {
                                                 }
                                             }
                                         }
-                                        div { class: "mt-1.5 text-xs text-muted-foreground",
-                                            "Initiator: {d.initiator_label()}"
+                                        div { class: "mt-1.5 flex items-center justify-between gap-2 flex-wrap text-xs text-muted-foreground tabular-nums",
+                                            span {
+                                                "Initiator: {d.initiator_label()}"
+                                                if let Some(ref ci) = cached_info {
+                                                    " · {crate::utils::format::format_sats_with_separator(ci.amount.max(0) as u64)} sats · {ci.payment_method}"
+                                                }
+                                            }
+                                            span { class: "text-[11px]", "{age_str}" }
                                         }
                                     }
                                 }

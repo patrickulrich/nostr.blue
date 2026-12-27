@@ -47,9 +47,11 @@ pub const FUNDS_SCHEMA_V3: u32 = 3;
 const KEY_APP_TERMS_PREFIX: &str = "app_terms_accepted";
 const KEY_FUNDS_MNEMONIC: &str = "funds_mnemonic";
 const KEY_SCRUPLE_MNEMONIC: &str = "scruple_mnemonic";
+const KEY_SPARK_MNEMONIC: &str = "spark_standalone_mnemonic";
 const KEY_LEGACY_P2PK_PRIVKEYS: &str = "legacy_cashu_p2pk_privkeys";
 const KEY_LEGACY_SEEDS: &str = "legacy_cashu_seeds";
 const KEY_LEGACY_BCH_MNEMONICS: &str = "legacy_bch_mnemonics";
+const KEY_LEGACY_SPARK_MNEMONICS: &str = "legacy_spark_mnemonics";
 const KEY_FUNDS_SCHEMA_VERSION: &str = "funds_schema_version";
 const KEY_CONVERSION_STAGE: &str = "cashu_conversion_stage";
 const KEY_UNSWEPT_LEGACY_SECRETS: &str = "cashu_unswept_legacy_secrets";
@@ -247,6 +249,17 @@ pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
             let _ = storage::set(&format!("bch_terms_accepted/{pk_str}"), &true);
         }
     }
+    #[cfg(feature = "spark")]
+    {
+        use crate::stores::spark::SparkWalletStoreStoreExt;
+        crate::stores::spark::SPARK_WALLET
+            .resolve()
+            .terms_accepted()
+            .set(Some(true));
+        if let Some(ref pk_str) = pk {
+            let _ = storage::set(&format!("spark_terms_accepted/{pk_str}"), &true);
+        }
+    }
 }
 
 /// Record app-wide terms acceptance locally and immediately publish the
@@ -333,9 +346,11 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
     }
     let _ = secure_storage::delete_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_SPARK_MNEMONIC, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SEEDS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk)));
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk)));
     let _ = storage::delete(&app_terms_storage_key(Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_FUNDS_SCHEMA_VERSION, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_CONVERSION_STAGE, Some(&pk)));
@@ -394,12 +409,45 @@ pub fn load_standalone_scruple_mnemonic() -> Option<ZeroizeString> {
 }
 
 /// Validate and normalize a 12- or 24-word BIP-39 phrase (verifying checksum).
+/// Tolerant BIP-39 mnemonic normalizer (`P1-6`):
+/// - Explicitly blocks accidental `nsec1...` Nostr private key pastes
+/// - Strips commas, semicolons, newlines, and numbered-list prefixes (`"1."`, `"2)"`, `"3.able"`)
+/// - Lowercases and normalizes whitespace before BIP-39 checksum validation
+pub fn normalize_bip39_mnemonic_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().contains("nsec1") {
+        return Err(
+            "That looks like a Nostr private key (nsec1...), not a 12- or 24-word BIP-39 recovery phrase. Do not paste your nsec here."
+                .to_string(),
+        );
+    }
+    let replaced = trimmed.replace([',', ';'], " ");
+    let mut words: Vec<String> = Vec::new();
+    for tok in replaced.split_whitespace() {
+        let mut s = tok.trim_start_matches('#');
+        let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after_digits = &s[digits_len..];
+            if after_digits.is_empty()
+                || after_digits.chars().all(|c| matches!(c, '.' | ')' | ':' | '-'))
+            {
+                // Standalone list number token like "1.", "2)", "03:"
+                continue;
+            }
+            if after_digits.starts_with(['.', ')', ':', '-']) {
+                s = after_digits.trim_start_matches(['.', ')', ':', '-']);
+            }
+        }
+        let cleaned = s.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if !cleaned.is_empty() {
+            words.push(cleaned.to_ascii_lowercase());
+        }
+    }
+    Ok(words.join(" "))
+}
+
 pub fn validate_funds_mnemonic(words: &str) -> Result<ZeroizeString, String> {
-    let normalized = words
-        .split_whitespace()
-        .map(|w| w.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let normalized = normalize_bip39_mnemonic_input(words)?;
     let count = normalized.split_whitespace().count();
     if count != 12 && count != 24 {
         return Err(format!("Expected 12 or 24 recovery words, got {count}"));
@@ -478,8 +526,9 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
         let old_p2pk = ZeroizeString(derive_cashu_p2pk_privkey_hex(prev)?);
         archive_legacy_cashu_keys(Some(&old_p2pk), Some(&old_seed_hex))?;
         // Preserve any prior Funding Key phrase so a 12-word -> 24-word upgrade
-        // (or cross-device V3 collision) never orphans Bitcoin Cash BIP-44 funds.
+        // (or cross-device V3 collision) never orphans Bitcoin Cash BIP-44 or Spark funds.
         archive_legacy_bch_mnemonic(prev)?;
+        archive_legacy_spark_mnemonic(prev)?;
 
         // Preserve any prior 24-word Scruple phrase into the standalone Scruple slot
         // if that slot is still empty so a cross-device V3 collision cannot orphan Scruple keys.
@@ -716,6 +765,94 @@ pub fn load_legacy_bch_mnemonics() -> Vec<ZeroizeString> {
     try_load_legacy_bch_mnemonics().unwrap_or_default()
 }
 
+/// Persist an optional user-imported standalone 12- or 24-word BIP-39 Spark mnemonic
+/// ("Import Your Own Key") in per-account `secure_storage`.
+pub fn store_standalone_spark_mnemonic(words: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(words)?;
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    secure_storage::set_secret(&scoped_key(KEY_SPARK_MNEMONIC, Some(&pk)), &valid)
+        .map_err(|e| format!("Failed to persist standalone Spark recovery phrase: {e}"))?;
+    Ok(())
+}
+
+/// Load the optional standalone Spark mnemonic, failing closed on storage backend errors.
+pub fn try_load_standalone_spark_mnemonic() -> Result<Option<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(None);
+    };
+    match secure_storage::lookup_secret(&scoped_key(KEY_SPARK_MNEMONIC, Some(&pk))) {
+        secure_storage::SecretLookup::Found(s) => {
+            let trimmed = s.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(ZeroizeString(trimmed)))
+        }
+        secure_storage::SecretLookup::NotFound => Ok(None),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading standalone Spark mnemonic from secure storage: {e}"
+        )),
+    }
+}
+
+/// Load the optional standalone Spark mnemonic for the active account.
+#[cfg_attr(not(feature = "spark"), allow(dead_code))]
+pub fn load_standalone_spark_mnemonic() -> Option<ZeroizeString> {
+    try_load_standalone_spark_mnemonic().ok().flatten()
+}
+
+/// Delete the standalone imported Spark mnemonic for the active account.
+#[cfg_attr(not(feature = "spark"), allow(dead_code))]
+pub fn delete_standalone_spark_mnemonic() -> Result<(), String> {
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    let _ = secure_storage::delete_secret(&scoped_key(KEY_SPARK_MNEMONIC, Some(&pk)));
+    Ok(())
+}
+
+/// Archive a superseded Funding Key BIP-39 phrase in per-account `secure_storage`
+/// (deduplicated, append-only) so 12w -> 24w upgrades never orphan Spark balances.
+pub fn archive_legacy_spark_mnemonic(mnemonic: &str) -> Result<(), String> {
+    let valid = validate_funds_mnemonic(mnemonic)?;
+    let pk = active_pubkey_scope().ok_or("Not authenticated")?;
+    let key = scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk));
+    let mut list: Vec<String> = secure_storage::get_secret(&key)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !list.iter().any(|existing| existing == &*valid) {
+        list.push(valid.0.clone());
+        let json = serde_json::to_string(&list)
+            .map_err(|e| format!("Failed to serialize archived Spark phrases: {e}"))?;
+        secure_storage::set_secret(&key, &json)
+            .map_err(|e| format!("Failed to archive legacy Spark phrase: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Load archived superseded Funding Key phrases for Spark recovery, failing closed on storage error.
+pub fn try_load_legacy_spark_mnemonics() -> Result<Vec<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(Vec::new());
+    };
+    let key = scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk));
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Spark mnemonics: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading legacy Spark mnemonics from secure storage: {e}"
+        )),
+    }
+}
+
+/// Load archived superseded Funding Key phrases for Spark sweeping.
+pub fn load_legacy_spark_mnemonics() -> Vec<ZeroizeString> {
+    try_load_legacy_spark_mnemonics().unwrap_or_default()
+}
+
 // ── Unswept Legacy Proofs Ledger (Zero-Fee Roll-on-Spend Tracking) ─────────
 
 /// Persist a set of proof secrets carried over from a legacy seed on fee-charging
@@ -822,11 +959,23 @@ impl OnboardingDiscovery {
     /// wallet features are enabled) either an existing Funding Key/wallet or an
     /// unverified backup check (fail-closed: never push a duplicate generator).
     pub fn is_fully_set_up(&self) -> bool {
-        #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+        #[cfg(any(
+            feature = "cashu",
+            feature = "mostro",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
         {
             self.follow_count > 0 && !self.funds_key_status.is_confirmed_absent()
         }
-        #[cfg(not(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch")))]
+        #[cfg(not(any(
+            feature = "cashu",
+            feature = "mostro",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        )))]
         {
             self.follow_count > 0
         }

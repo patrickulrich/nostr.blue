@@ -2,11 +2,14 @@
 //! & Interactive Roll-on-Spend / Sweep Conversion Modal.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 use crate::components::icons::KeyIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::migration::{
     self, ConversionReport, LegacyWalletCase, MintSweepEstimate,
 };
@@ -117,6 +120,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
     let mut running = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
     let mut report = use_signal(|| Option::<ConversionReport>::None);
+    let toast = consume_toast();
 
     use_effect(move || {
         if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
@@ -135,6 +139,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    let generated_word_count = if words.is_empty() { 24 } else { words.len() };
 
     let run_upgrade = move |_| {
         if *running.read() {
@@ -144,15 +149,34 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
         running.set(true);
 
         if matches!(case_kind, LegacyWalletCase::PromoteMostroOnly) {
-            spawn(async move {
-                match migration::promote_mostro_mnemonic_to_funds_key().await {
+            let session_gen = crate::stores::auth_store::session_generation();
+            let toast_api = toast;
+            spawn_forever_catch_unwind("cashu_promote_mostro_mnemonic", async move {
+                let outcome = migration::promote_mostro_mnemonic_to_funds_key().await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                match outcome {
                     Ok(()) => {
-                        running.set(false);
-                        on_close.call(());
+                        let mounted = running.try_write().map(|mut w| *w = false).is_ok();
+                        if mounted {
+                            on_close.call(());
+                        } else {
+                            toast_api.success(
+                                "Unified recovery phrase activated".to_string(),
+                                ToastOptions::new().duration(Duration::from_secs(4)),
+                            );
+                        }
                     }
                     Err(e) => {
-                        error.set(Some(e));
-                        running.set(false);
+                        let mounted = error.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                        let _ = running.try_write().map(|mut w| *w = false);
+                        if !mounted {
+                            toast_api.error(
+                                format!("Upgrade failed: {e}"),
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
                     }
                 }
             });
@@ -174,9 +198,10 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
             }
         } else if *mode.read() == "generate" {
             if !*backup_confirmed.read() {
-                error.set(Some(
-                    "Confirm you have written down the 12 recovery words first.".to_string(),
-                ));
+                error.set(Some(format!(
+                    "Confirm you have written down the {} recovery words first.",
+                    generated_word_count
+                )));
                 running.set(false);
                 return;
             }
@@ -186,15 +211,34 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
         };
 
         let opt_in_mints: Vec<String> = sweep_opt_in.read().iter().cloned().collect();
-        spawn(async move {
-            match migration::run_legacy_wallet_conversion(&phrase, opt_in_mints).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_legacy_wallet_conversion", async move {
+            let outcome = migration::run_legacy_wallet_conversion(&phrase, opt_in_mints).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(res) => {
-                    report.set(Some(res));
-                    running.set(false);
+                    let bal = res.new_balance_sats;
+                    let mounted = report.try_write().map(|mut w| *w = Some(res)).is_ok();
+                    let _ = running.try_write().map(|mut w| *w = false);
+                    if !mounted {
+                        toast_api.success(
+                            format!("Wallet upgrade complete ({bal} sats preserved)"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
                 }
                 Err(e) => {
-                    error.set(Some(e));
-                    running.set(false);
+                    let mounted = error.try_write().map(|mut w| *w = Some(e.clone())).is_ok();
+                    let _ = running.try_write().map(|mut w| *w = false);
+                    if !mounted {
+                        toast_api.error(
+                            format!("Wallet upgrade failed: {e}"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
                 }
             }
         });
@@ -211,7 +255,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
             },
             class: "w-full max-w-xl p-6 rounded-2xl space-y-4 max-h-[85vh] overflow-y-auto scrollbar-styled",
             DialogTitle { class: "text-xl font-bold text-foreground",
-                "Upgrade to Unified 12-Word Recovery Phrase"
+                "Upgrade to Unified Recovery Phrase"
             }
             DialogDescription { class: "text-sm text-muted-foreground",
                 "Your legacy Cashu keys are archived safely before cutover so late-arriving NIP-61 nutzaps and previous mint backups remain recoverable."
@@ -278,7 +322,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                                         "flex-1 py-1.5 text-xs font-medium rounded text-muted-foreground"
                                     },
                                     onclick: move |_| mode.set("generate"),
-                                    "Generate 12 Words"
+                                    "Generate {generated_word_count} Words"
                                 }
                                 button {
                                     r#type: "button",
@@ -309,7 +353,7 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                                         checked: *backup_confirmed.read(),
                                         onchange: move |evt| backup_confirmed.set(evt.checked()),
                                     }
-                                    span { "I have written down these 12 recovery words safely." }
+                                    span { "I have written down these {generated_word_count} recovery words safely." }
                                 }
                             } else {
                                 textarea {

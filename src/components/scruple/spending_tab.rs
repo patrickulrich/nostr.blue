@@ -46,6 +46,12 @@ pub fn ScrupleSpendingTab(
     let max_quotes = store.max_quotes().read().clone();
     let outgoing_tokens = store.outgoing_tokens().read().clone();
     let my_tip_pk = store.tip_sqisign_pk().read().clone();
+    let all_tip_pks = store.all_tip_sqisign_pks().read().clone();
+    let owned_tip_pks: Vec<String> = if !all_tip_pks.is_empty() {
+        all_tip_pks
+    } else {
+        my_tip_pk.into_iter().collect()
+    };
 
     let mut sub_tab = use_signal(|| SpendingSubTab::Send);
 
@@ -57,10 +63,14 @@ pub fn ScrupleSpendingTab(
     let mut send_error = use_signal(|| Option::<String>::None);
     let mut send_ready = use_signal(|| Option::<ReadyOutgoingView>::None);
     let mut checkout_banner = use_signal(|| Option::<String>::None);
+    let mut checkout_req_fed = use_signal(|| Option::<(String, Option<String>)>::None);
+    let mut checkout_joining_mint = use_signal(|| false);
+    let mut consolidating_notes = use_signal(|| false);
 
     // Receive state
     let mut rx_input = use_signal(String::new);
     let mut rx_trust_unknown = use_signal(|| false);
+    let mut rx_htlc_preimage = use_signal(String::new);
     let mut rx_busy = use_signal(|| false);
     let mut rx_error = use_signal(|| Option::<String>::None);
     let mut rx_success = use_signal(|| Option::<u64>::None);
@@ -80,6 +90,7 @@ pub fn ScrupleSpendingTab(
                 sub_tab.set(SpendingSubTab::Send);
                 send_ready.set(None);
                 checkout_banner.set(None);
+                checkout_req_fed.set(None);
                 prefill.set(None);
             }
             Some(ScruplePrefillAction::OpenSpendingReceive) => {
@@ -118,10 +129,12 @@ pub fn ScrupleSpendingTab(
                     send_memo.set(m);
                 }
                 let hint = mint_url
+                    .as_ref()
                     .map(|u| format!(" ({u})"))
                     .unwrap_or_default();
+                checkout_req_fed.set(Some((fed_id.clone(), mint_url)));
                 checkout_banner.set(Some(format!(
-                    "ScruplePay checkout request for mint {}{hint}",
+                    "ScruplePay unlocked bearer request for mint {}{hint} (1-note active-tree token)",
                     truncate_mid(&fed_id, 10, 6)
                 )));
                 send_ready.set(None);
@@ -285,8 +298,61 @@ pub fn ScrupleSpendingTab(
                             }
 
                             if let Some(ref banner) = *checkout_banner.read() {
-                                div { class: "rounded-xl border border-teal-500/35 bg-teal-500/10 p-3 text-xs text-teal-800 dark:text-teal-200",
-                                    "{banner}"
+                                {
+                                    let unjoined_mint = checkout_req_fed
+                                        .read()
+                                        .as_ref()
+                                        .and_then(|(fid, url_opt)| {
+                                            let already = feds
+                                                .iter()
+                                                .any(|f| f.federation_id.eq_ignore_ascii_case(fid));
+                                            (!already).then(|| (fid.clone(), url_opt.clone()))
+                                        });
+                                    rsx! {
+                                        div { class: "rounded-xl border border-teal-500/35 bg-teal-500/10 p-3 space-y-2 text-xs text-teal-800 dark:text-teal-200",
+                                            p { "{banner}" }
+                                            if let Some((exp_fid, Some(m_url))) = unjoined_mint {
+                                                div { class: "flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-teal-500/20",
+                                                    span { class: "text-[11px] text-amber-800 dark:text-amber-200",
+                                                        "Mint not joined yet — verify and join before generating bearer token."
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *checkout_joining_mint.read(),
+                                                        class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                                                        onclick: move |_| {
+                                                            let u = m_url.clone();
+                                                            let expected = exp_fid.clone();
+                                                            checkout_joining_mint.set(true);
+                                                            send_error.set(None);
+                                                            spawn(async move {
+                                                                match scruple::join_federation(&u, None).await {
+                                                                    Ok(joined) => {
+                                                                        if !joined.eq_ignore_ascii_case(&expected) {
+                                                                            send_error.set(Some(format!(
+                                                                                "Joined federation ({}) did not match scruple-ecash request ({})",
+                                                                                truncate_mid(&joined, 10, 6),
+                                                                                truncate_mid(&expected, 10, 6)
+                                                                            )));
+                                                                        } else {
+                                                                            send_fed.set(joined);
+                                                                        }
+                                                                    }
+                                                                    Err(e) => send_error.set(Some(e)),
+                                                                }
+                                                                checkout_joining_mint.set(false);
+                                                            });
+                                                        },
+                                                        if *checkout_joining_mint.read() {
+                                                            "Verifying & Joining…"
+                                                        } else {
+                                                            "Verify & Join Federation"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -356,10 +422,41 @@ pub fn ScrupleSpendingTab(
                                         },
                                     }
                                     if let Some(ref fed) = active_fed {
-                                        p { class: "text-[11px] text-muted-foreground tabular-nums",
-                                            "Swap fee: {format_grains_exact(fed.swap_fee_grains)}"
-                                            if active_max_quote.requires_consolidation {
-                                                " · auto-consolidates fragmented notes if needed"
+                                        div { class: "space-y-1.5",
+                                            p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                "Swap fee: {format_grains_exact(fed.swap_fee_grains)} · Max single send (4-note cap): {format_scruple_unit(fed.max_single_send_grains, unit)}"
+                                                if active_max_quote.requires_consolidation {
+                                                    " · auto-consolidates fragmented notes if needed"
+                                                }
+                                            }
+                                            if fed.max_single_send_grains < fed.unspent_grains && fed.unspent_note_count > 1 {
+                                                {
+                                                    let fid_cons = fed.federation_id.clone();
+                                                    rsx! {
+                                                        div { class: "rounded-xl border border-amber-500/35 bg-amber-500/[0.06] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]",
+                                                            span { class: "text-amber-800 dark:text-amber-200",
+                                                                "Notes are fragmented across {fed.unspent_note_count} notes (single-swap max {format_scruple_unit(fed.max_single_send_grains, unit)} of {format_scruple_unit(fed.unspent_grains, unit)})."
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: *consolidating_notes.read() || *send_busy.read(),
+                                                                class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 cursor-pointer shrink-0",
+                                                                onclick: move |_| {
+                                                                    let f = fid_cons.clone();
+                                                                    consolidating_notes.set(true);
+                                                                    send_error.set(None);
+                                                                    spawn(async move {
+                                                                        if let Err(e) = scruple::consolidate_ecash_notes(Some(&f)).await {
+                                                                            send_error.set(Some(e));
+                                                                        }
+                                                                        consolidating_notes.set(false);
+                                                                    });
+                                                                },
+                                                                if *consolidating_notes.read() { "Consolidating…" } else { "Consolidate Notes" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -499,14 +596,30 @@ pub fn ScrupleSpendingTab(
                                         .iter()
                                         .any(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id_hex));
                                     let is_htlc = tok.notes.iter().any(|n| matches!(n.lock, DecodedLock::Htlc { .. }));
-                                    let lock_mismatch = tok.notes.iter().any(|n| match &n.lock {
-                                        DecodedLock::P2pk { receiver_pk_hex, .. } => {
-                                            my_tip_pk.as_deref().is_some_and(|mine| !mine.eq_ignore_ascii_case(receiver_pk_hex))
-                                        }
-                                        _ => false,
+                                    let lock_mismatch = !owned_tip_pks.is_empty()
+                                        && tok.notes.iter().any(|n| match &n.lock {
+                                            DecodedLock::P2pk { receiver_pk_hex, .. } => !owned_tip_pks
+                                                .iter()
+                                                .any(|mine| mine.eq_ignore_ascii_case(receiver_pk_hex)),
+                                            _ => false,
+                                        });
+                                    let htlc_info = tok.notes.first().and_then(|n| match &n.lock {
+                                        DecodedLock::Htlc {
+                                            htlc_digest_hex,
+                                            receiver_pk_hex,
+                                            locktime,
+                                            refund_pk_hex,
+                                            ..
+                                        } => Some((
+                                            htlc_digest_hex.clone(),
+                                            receiver_pk_hex.clone(),
+                                            *locktime,
+                                            refund_pk_hex.clone(),
+                                        )),
+                                        _ => None,
                                     });
                                     let lock_badge = if is_htlc {
-                                        "HTLC-locked eCash (not yet supported)"
+                                        "HTLC Atomic Lock"
                                     } else if tok.notes.iter().any(|n| matches!(n.lock, DecodedLock::P2pk { .. })) {
                                         if lock_mismatch {
                                             "P2PK locked (check key)"
@@ -556,46 +669,164 @@ pub fn ScrupleSpendingTab(
                                                     }
                                                 }
                                             }
+                                            if let Some((ref digest_hex, ref rx_pk, lt, ref ref_pk)) = htlc_info {
+                                                {
+                                                    let now_s = crate::platform::timestamp::now_secs();
+                                                    let expired = lt > 0 && now_s >= lt;
+                                                    let can_claim = owned_tip_pks
+                                                        .iter()
+                                                        .any(|p| p.eq_ignore_ascii_case(rx_pk));
+                                                    let can_refund = owned_tip_pks
+                                                        .iter()
+                                                        .any(|p| p.eq_ignore_ascii_case(ref_pk));
+                                                    let exp_mins = lt.saturating_sub(now_s).div_ceil(60);
+                                                    rsx! {
+                                                        div { class: "rounded-lg border border-teal-500/30 bg-background/70 p-3 space-y-2 text-[11px]",
+                                                            div { class: "flex items-center justify-between gap-2 font-mono text-muted-foreground",
+                                                                span { "Hashlock: {truncate_mid(digest_hex, 12, 8)}" }
+                                                                span {
+                                                                    if lt == 0 {
+                                                                        "No expiry"
+                                                                    } else if expired {
+                                                                        "Expired (refund path open)"
+                                                                    } else {
+                                                                        "Expires in {exp_mins}m"
+                                                                    }
+                                                                }
+                                                            }
+                                                            if can_claim && !expired {
+                                                                div { class: "space-y-1.5",
+                                                                    label { class: "text-foreground font-medium block",
+                                                                        "HTLC Preimage (64-hex, leave blank if generated locally)"
+                                                                    }
+                                                                    input {
+                                                                        r#type: "text",
+                                                                        class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-[11px]",
+                                                                        placeholder: "64-hex preimage…",
+                                                                        value: "{rx_htlc_preimage}",
+                                                                        oninput: move |e| rx_htlc_preimage.set(e.value()),
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        disabled: *rx_busy.read() || (!fed_joined && !*rx_trust_unknown.read()),
+                                                                        class: "w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
+                                                                        onclick: {
+                                                                            let gw = gw_url.clone();
+                                                                            move |_| {
+                                                                                let raw = rx_input.peek().clone();
+                                                                                let pre = rx_htlc_preimage.peek().clone();
+                                                                                let need_join = !fed_joined;
+                                                                                let gw_c = gw.clone();
+                                                                                rx_busy.set(true);
+                                                                                rx_error.set(None);
+                                                                                spawn(async move {
+                                                                                    if need_join
+                                                                                        && let Err(e) = scruple::join_federation(&gw_c, None).await
+                                                                                    {
+                                                                                        rx_error.set(Some(e));
+                                                                                        rx_busy.set(false);
+                                                                                        return;
+                                                                                    }
+                                                                                    let pre_opt = (!pre.trim().is_empty()).then_some(pre.as_str());
+                                                                                    match scruple::claim_htlc_token(&raw, pre_opt).await {
+                                                                                        Ok(note) => {
+                                                                                            rx_success.set(Some(note.amount));
+                                                                                            rx_input.set(String::new());
+                                                                                            rx_htlc_preimage.set(String::new());
+                                                                                            rx_trust_unknown.set(false);
+                                                                                        }
+                                                                                        Err(e) => rx_error.set(Some(e)),
+                                                                                    }
+                                                                                    rx_busy.set(false);
+                                                                                });
+                                                                            }
+                                                                        },
+                                                                        if *rx_busy.read() { "Verifying C8 Gates & Claiming HTLC…" } else { "Claim HTLC to Spending" }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if can_refund && expired {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *rx_busy.read() || (!fed_joined && !*rx_trust_unknown.read()),
+                                                                    class: "w-full py-2 rounded-lg border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold disabled:opacity-50 cursor-pointer",
+                                                                    onclick: {
+                                                                        let gw = gw_url.clone();
+                                                                        move |_| {
+                                                                            let raw = rx_input.peek().clone();
+                                                                            let need_join = !fed_joined;
+                                                                            let gw_c = gw.clone();
+                                                                            rx_busy.set(true);
+                                                                            rx_error.set(None);
+                                                                            spawn(async move {
+                                                                                if need_join
+                                                                                    && let Err(e) = scruple::join_federation(&gw_c, None).await
+                                                                                {
+                                                                                    rx_error.set(Some(e));
+                                                                                    rx_busy.set(false);
+                                                                                    return;
+                                                                                }
+                                                                                match scruple::refund_htlc_token(&raw).await {
+                                                                                    Ok(note) => {
+                                                                                        rx_success.set(Some(note.amount));
+                                                                                        rx_input.set(String::new());
+                                                                                        rx_trust_unknown.set(false);
+                                                                                    }
+                                                                                    Err(e) => rx_error.set(Some(e)),
+                                                                                }
+                                                                                rx_busy.set(false);
+                                                                            });
+                                                                        }
+                                                                    },
+                                                                    if *rx_busy.read() { "Refunding Expired HTLC…" } else { "Refund Expired HTLC" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             if let Some(ref err) = *rx_error.read() {
                                                 p { class: "text-xs text-destructive break-words", "{err}" }
                                             }
-                                            button {
-                                                r#type: "button",
-                                                disabled: *rx_busy.read() || is_htlc || (!fed_joined && !*rx_trust_unknown.read()),
-                                                class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold disabled:opacity-50 transition cursor-pointer",
-                                                onclick: move |_| {
-                                                    let raw = rx_input.peek().clone();
-                                                    let need_join = !fed_joined;
-                                                    let gw = gw_url.clone();
-                                                    rx_busy.set(true);
-                                                    rx_error.set(None);
-                                                    spawn(async move {
-                                                        if need_join
-                                                            && let Err(e) =
-                                                                scruple::join_federation(&gw, None)
-                                                                    .await
-                                                        {
-                                                            rx_error.set(Some(e));
-                                                            rx_busy.set(false);
-                                                            return;
-                                                        }
-                                                        match scruple::receive_ecash_token(&raw).await {
-                                                            Ok(note) => {
-                                                                rx_success.set(Some(note.amount));
-                                                                rx_input.set(String::new());
-                                                                rx_trust_unknown.set(false);
+                                            if !is_htlc {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *rx_busy.read() || (!fed_joined && !*rx_trust_unknown.read()),
+                                                    class: "w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold disabled:opacity-50 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let raw = rx_input.peek().clone();
+                                                        let need_join = !fed_joined;
+                                                        let gw = gw_url.clone();
+                                                        rx_busy.set(true);
+                                                        rx_error.set(None);
+                                                        spawn(async move {
+                                                            if need_join
+                                                                && let Err(e) =
+                                                                    scruple::join_federation(&gw, None)
+                                                                        .await
+                                                            {
+                                                                rx_error.set(Some(e));
+                                                                rx_busy.set(false);
+                                                                return;
                                                             }
-                                                            Err(e) => rx_error.set(Some(e)),
-                                                        }
-                                                        rx_busy.set(false);
-                                                    });
-                                                },
-                                                if *rx_busy.read() {
-                                                    "Proving STARK & Claiming…"
-                                                } else if !fed_joined {
-                                                    "Join Mint & Claim to Spending"
-                                                } else {
-                                                    "Claim to Spending"
+                                                            match scruple::receive_ecash_token(&raw).await {
+                                                                Ok(note) => {
+                                                                    rx_success.set(Some(note.amount));
+                                                                    rx_input.set(String::new());
+                                                                    rx_trust_unknown.set(false);
+                                                                }
+                                                                Err(e) => rx_error.set(Some(e)),
+                                                            }
+                                                            rx_busy.set(false);
+                                                        });
+                                                    },
+                                                    if *rx_busy.read() {
+                                                        "Proving STARK & Claiming…"
+                                                    } else if !fed_joined {
+                                                        "Join Mint & Claim to Spending"
+                                                    } else {
+                                                        "Claim to Spending"
+                                                    }
                                                 }
                                             }
                                         }

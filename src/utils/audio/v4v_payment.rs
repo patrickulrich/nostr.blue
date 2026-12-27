@@ -2,6 +2,7 @@ use crate::platform::http::{
     http_client, read_response_json_bounded, send_with_timeout, validate_outbound_url,
 };
 use crate::services::lnurl;
+use crate::services::payments::rails::lightning_dispatch::{self, InstantLightningOutcome};
 use crate::stores::nwc_store;
 use crate::utils::audio::blip10::{build_blip10_json, build_custom_records, BoostMetadata};
 use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
@@ -304,25 +305,44 @@ pub async fn pay_recipient_via_nwc_verified(
                 Ok(inv) => inv,
                 Err(e) => return RecipientPaymentOutcome::Failed(e),
             };
-            match nwc_store::pay_invoice_verified(invoice).await {
-                nwc_store::NwcPayOutcome::Paid { .. } => {
+            // Route `lnaddress` splits through the user's ranked BTC Lightning rails
+            // (Spark, NWC, Cashu -> Lightning; skip interactive WebLN popups on V4V splits).
+            match lightning_dispatch::pay_bolt11_by_priority(&invoice, split.amount_sats, false).await {
+                InstantLightningOutcome::Paid { rail_label, .. } => {
                     log::info!(
-                        "V4V payment sent: {} sats to {} (lnaddress)",
+                        "V4V payment sent via {rail_label}: {} sats to {} (lnaddress)",
                         split.amount_sats,
                         split.recipient.address
                     );
                     RecipientPaymentOutcome::Paid
                 }
-                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                InstantLightningOutcome::Ambiguous { reason, .. } => {
                     RecipientPaymentOutcome::Uncertain(format!(
                         "Payment to {} unconfirmed: {}",
-                        split.recipient.address, msg
+                        split.recipient.address, reason
                     ))
                 }
-                nwc_store::NwcPayOutcome::Failed(e) => RecipientPaymentOutcome::Failed(e),
+                InstantLightningOutcome::NoReadyRail => RecipientPaymentOutcome::Failed(
+                    "No instant Lightning wallet ready (configure Spark, NWC, or Cashu in Payments Settings)"
+                        .to_string(),
+                ),
+                InstantLightningOutcome::AllFailed(errs) => {
+                    let detail = errs
+                        .into_iter()
+                        .map(|(r, e)| format!("{r}: {e}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    RecipientPaymentOutcome::Failed(detail)
+                }
             }
         }
         "node" => {
+            if !nwc_store::is_connected() {
+                return RecipientPaymentOutcome::Failed(
+                    "Node keysend splits require an NWC wallet connection (Spark & Cashu support Lightning Address splits)"
+                        .to_string(),
+                );
+            }
             let node_pubkey = split.recipient.address.trim();
             if node_pubkey.len() != 66
                 || (!node_pubkey.starts_with("02") && !node_pubkey.starts_with("03"))

@@ -1,16 +1,34 @@
-//! Bond slash picker modal for admin/solver dispute finalization.
+//! Bond slash picker & live finalization audit modal for solver dispute resolution.
 //!
-//! When a solver settles or cancels a dispute, they can optionally direct
-//! the daemon to slash the losing party's anti-abuse bond. This modal
-//! provides a 3-way choice: no slash, slash seller, or slash buyer.
+//! Automatically inspects live [`mostro_core::order_info::OrderInfo`] via
+//! [`nostrblue_mostro::order_info_audit::audit_for_finalization`] right inside
+//! the confirmation dialog, displays satoshi bond stakes per party, and guards
+//! irreversible bond slashing behind an explicit confirmation checkbox.
 
-use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, SpinnerIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
+use crate::utils::format::format_sats_with_separator;
+use dioxus::prelude::*;
+use mostro_core::order_info::OrderInfo;
+use mostro_core::prelude::BondResolution;
+use nostrblue_mostro::order_info_audit::{
+    audit_for_finalization, bond_stake_for_party, human_bond_state, human_hold_invoice_state,
+    human_payout_state, FinalizationAction, WarningLevel,
+};
+
+/// Live background `AdminOrderInfo` state tracked by `MostroAdminDisputeDetail`
+/// for the finalization confirmation dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FinalizationCheckState {
+    Loading,
+    Ready(Box<OrderInfo>),
+    Failed(String),
+}
 
 /// The slash decision chosen by the solver.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BondSlashChoice {
     None,
     SlashSeller,
@@ -19,27 +37,53 @@ pub enum BondSlashChoice {
 }
 
 impl BondSlashChoice {
+    fn to_resolution(self) -> Option<BondResolution> {
+        match self {
+            Self::None => None,
+            Self::SlashSeller => Some(BondResolution {
+                slash_seller: true,
+                slash_buyer: false,
+            }),
+            Self::SlashBuyer => Some(BondResolution {
+                slash_seller: false,
+                slash_buyer: true,
+            }),
+            Self::SlashBoth => Some(BondResolution {
+                slash_seller: true,
+                slash_buyer: true,
+            }),
+        }
+    }
 }
 
 #[derive(Props, Clone, PartialEq)]
 pub struct BondSlashPickerProps {
     pub show: bool,
     pub is_settle: bool,
-    /// Optional live escrow & bond status lines from `Action::AdminOrderInfo`
-    /// surfaced right inside the confirmation modal before finalization.
+    /// Live `AdminOrderInfo` audit check state for this finalization dialog.
     #[props(default)]
-    pub live_summary: Option<Vec<String>>,
+    pub order_check: Option<FinalizationCheckState>,
     pub on_confirm: EventHandler<(bool, bool)>,
     pub on_cancel: EventHandler<()>,
 }
 
-/// Modal that lets the solver choose whether to slash bonds before
-/// finalizing a dispute.
+/// Modal that lets the solver review live daemon/Lightning contradictions and
+/// choose whether to slash bonds before finalizing a dispute.
 #[component]
 pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
     let open = use_signal(|| true);
     let mut choice = use_signal(|| BondSlashChoice::None);
     let mut slash_confirmed = use_signal(|| false);
+
+    // Register with mobile hardware back navigation (unconditional before early return).
+    use_mostro_back_dismiss(
+        props.show,
+        EventHandler::new(move |_| {
+            choice.set(BondSlashChoice::None);
+            slash_confirmed.set(false);
+            props.on_cancel.call(());
+        }),
+    );
 
     // Reset choice & irreversible-slash confirmation whenever the modal opens/closes.
     let show_flag = props.show;
@@ -67,6 +111,11 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
     let requires_confirm = bond_enabled && current_choice != BondSlashChoice::None;
     let can_execute = !requires_confirm || *slash_confirmed.read();
 
+    let fin_action = if props.is_settle {
+        FinalizationAction::Settle
+    } else {
+        FinalizationAction::Cancel
+    };
     let action_label = if props.is_settle { "Settle" } else { "Cancel" };
     let action_gerund = if props.is_settle {
         "settling"
@@ -74,36 +123,147 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
         "canceling"
     };
     let action_cls = if props.is_settle {
-        "bg-green-600 text-white disabled:opacity-50"
+        "bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
     } else {
-        "bg-red-600 text-white disabled:opacity-50"
+        "bg-destructive hover:bg-destructive/90 text-destructive-foreground disabled:opacity-50"
     };
+
+    let live_info: Option<&OrderInfo> = match props.order_check.as_ref() {
+        Some(FinalizationCheckState::Ready(oi)) => Some(oi.as_ref()),
+        _ => None,
+    };
+    let seller_stake_suffix = live_info
+        .and_then(|oi| bond_stake_for_party(oi, true))
+        .map(|(amt, st)| {
+            format!(
+                " ({} sats · {})",
+                format_sats_with_separator(amt.max(0) as u64),
+                human_bond_state(st)
+            )
+        })
+        .unwrap_or_default();
+    let buyer_stake_suffix = live_info
+        .and_then(|oi| bond_stake_for_party(oi, false))
+        .map(|(amt, st)| {
+            format!(
+                " ({} sats · {})",
+                format_sats_with_separator(amt.max(0) as u64),
+                human_bond_state(st)
+            )
+        })
+        .unwrap_or_default();
+
+    let finalization_warnings = live_info.map(|oi| {
+        let res = current_choice.to_resolution();
+        audit_for_finalization(oi, fin_action, res.as_ref())
+    });
 
     rsx! {
         Modal {
             open: open,
-            size: ModalSize::Sm,
-            class: "p-6 mx-4 space-y-4".to_string(),
+            size: ModalSize::Md,
+            class: "p-6 mx-4 space-y-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 choice.set(BondSlashChoice::None);
                 slash_confirmed.set(false);
                 props.on_cancel.call(());
             })),
             DialogTitle { class: "text-lg font-semibold",
-                if bond_enabled { "Bond Resolution" } else { "{action_label} Dispute" }
+                if bond_enabled {
+                    "{action_label} Dispute & Bond Resolution"
+                } else {
+                    "{action_label} Dispute"
+                }
             }
-            if let Some(ref summary) = props.live_summary {
-                if !summary.is_empty() {
-                    div { class: "p-3 rounded-xl bg-muted/50 border border-border/70 space-y-1 text-xs tabular-nums",
-                        p { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
-                            "Live Escrow & Bond Snapshot"
+
+            // Live Mostro OrderInfo Ground-Truth & Contradiction Audit
+            match props.order_check.as_ref() {
+                Some(FinalizationCheckState::Loading) => rsx! {
+                    div { class: "p-3 rounded-xl bg-muted/50 border border-border/70 flex items-center gap-2 text-xs text-muted-foreground",
+                        SpinnerIcon { class: "w-4 h-4 animate-spin shrink-0".to_string() }
+                        span { "Checking live daemon & Lightning escrow state before finalizing…" }
+                    }
+                },
+                Some(FinalizationCheckState::Failed(msg)) => rsx! {
+                    div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        div {
+                            p { class: "font-semibold", "Live escrow check unavailable" }
+                            p { class: "opacity-90", "{msg}" }
                         }
-                        for line in summary {
-                            p { class: "text-foreground", "{line}" }
+                    }
+                },
+                Some(FinalizationCheckState::Ready(oi)) => {
+                    let warnings = finalization_warnings.as_deref().unwrap_or(&[]);
+                    let hold_text = oi
+                        .hold_invoice
+                        .as_ref()
+                        .map(|h| human_hold_invoice_state(h.state))
+                        .unwrap_or("none");
+                    let payout_text = oi
+                        .payout
+                        .as_ref()
+                        .map(|p| human_payout_state(p.state))
+                        .unwrap_or("none");
+                    rsx! {
+                        div { class: "space-y-2",
+                            div { class: "p-3 rounded-xl bg-muted/50 border border-border/70 space-y-1 text-xs tabular-nums",
+                                div { class: "flex items-center justify-between gap-2",
+                                    span { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
+                                        "Live Daemon Check"
+                                    }
+                                    if warnings.is_empty() {
+                                        span { class: "inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300",
+                                            CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Consistent"
+                                        }
+                                    }
+                                }
+                                p { class: "text-foreground",
+                                    "Status: {oi.status} · {format_sats_with_separator(oi.amount.max(0) as u64)} sats ({oi.fiat_amount} {oi.fiat_code})"
+                                }
+                                p { class: "text-muted-foreground",
+                                    if let Some(ref ce) = oi.cashu_escrow {
+                                        if ce.locked_at.is_some() {
+                                            "Cashu escrow: Locked · Payout: {payout_text}"
+                                        } else {
+                                            "Cashu escrow: Unlocked · Payout: {payout_text}"
+                                        }
+                                    } else {
+                                        "Hold invoice: {hold_text} · Payout: {payout_text}"
+                                    }
+                                }
+                            }
+                            for w in warnings.iter() {
+                                {
+                                    let cls = match w.level {
+                                        WarningLevel::Danger => {
+                                            "p-2.5 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive text-xs space-y-0.5"
+                                        }
+                                        WarningLevel::Caution => {
+                                            "p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs space-y-0.5"
+                                        }
+                                        WarningLevel::Note => {
+                                            "p-2.5 rounded-xl border border-border bg-muted/40 text-muted-foreground text-xs space-y-0.5"
+                                        }
+                                    };
+                                    rsx! {
+                                        div { key: "{w.code}", class: "{cls}",
+                                            div { class: "flex items-center gap-1.5 font-semibold",
+                                                AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                span { "{w.headline}" }
+                                            }
+                                            p { class: "opacity-90 leading-snug", "{w.detail}" }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                None => rsx! {},
             }
+
             if bond_enabled {
                 p { class: "text-sm text-muted-foreground",
                     "Choose whether to slash the anti-abuse bonds before {action_gerund} this dispute."
@@ -116,13 +276,13 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
                         slash_confirmed,
                     )}
                     { render_slash_option(
-                        "Slash seller's bond",
+                        &format!("Slash seller's bond{seller_stake_suffix}"),
                         BondSlashChoice::SlashSeller,
                         choice,
                         slash_confirmed,
                     )}
                     { render_slash_option(
-                        "Slash buyer's bond",
+                        &format!("Slash buyer's bond{buyer_stake_suffix}"),
                         BondSlashChoice::SlashBuyer,
                         choice,
                         slash_confirmed,
@@ -145,10 +305,10 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
                 }
             }
             if requires_confirm {
-                label { class: "flex items-start gap-2 p-2.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs text-red-700 dark:text-red-300 cursor-pointer",
+                label { class: "flex items-start gap-2 p-2.5 rounded-xl border border-destructive/35 bg-destructive/10 text-xs text-destructive cursor-pointer",
                     input {
                         r#type: "checkbox",
-                        class: "mt-0.5 accent-red-600",
+                        class: "mt-0.5 accent-destructive",
                         checked: *slash_confirmed.read(),
                         onchange: move |e| slash_confirmed.set(e.checked()),
                     }
@@ -159,7 +319,8 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
             }
             div { class: "flex gap-2 pt-2",
                 button {
-                    class: "flex-1 px-4 py-2 border border-border rounded-lg text-sm",
+                    r#type: "button",
+                    class: "flex-1 px-4 py-2 border border-border rounded-xl text-sm hover:bg-accent transition cursor-pointer",
                     onclick: move |_| {
                         choice.set(BondSlashChoice::None);
                         slash_confirmed.set(false);
@@ -168,7 +329,8 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
                     "Back"
                 }
                 button {
-                    class: "flex-1 px-4 py-2 {action_cls} rounded-lg text-sm font-medium",
+                    r#type: "button",
+                    class: "flex-1 px-4 py-2 {action_cls} rounded-xl text-sm font-semibold transition cursor-pointer disabled:cursor-not-allowed",
                     disabled: !can_execute,
                     onclick: move |_| {
                         let (ss, sb) = if bond_enabled {
@@ -207,6 +369,9 @@ fn render_slash_option(
     let label = label.to_string();
     rsx! {
         button {
+            r#type: "button",
+            role: "radio",
+            aria_checked: "{is_selected}",
             class: "{cls}",
             onclick: move |_| {
                 choice.set(value);
@@ -218,9 +383,7 @@ fn render_slash_option(
 }
 
 /// Show the node's share of the slashed bond (if configured) when a
-/// slash option is selected. Helps the solver understand the economic
-/// implications: the daemon keeps `bond_slash_node_share_pct` of the
-/// slashed amount, and the rest goes to the winning counterparty.
+/// slash option is selected.
 fn render_node_share_info(choice: BondSlashChoice) -> Element {
     if choice == BondSlashChoice::None {
         return rsx! {};

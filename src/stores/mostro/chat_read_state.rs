@@ -13,25 +13,118 @@
 //! `dispute_read_status_service.dart` patterns.
 
 use crate::platform::storage;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 
 const KEY_PREFIX: &str = "mostro/chat_read_state/";
 const READ_INDEX_PREFIX: &str = "mostro/chat_read_state_index";
+const CHAT_UNREAD_CAP: usize = 512;
 
 pub const PEER: &str = "peer";
 pub const DISPUTE: &str = "dispute";
 
 /// Reactive version counter bumped whenever chat messages are saved or a chat
-/// channel is marked read, so sidebar and trade-row unread badges update live.
+/// channel's read watermark advances.
 pub static CHAT_UNREAD_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
-pub fn bump_unread_version() {
-    let next = CHAT_UNREAD_VERSION.peek().wrapping_add(1);
-    *CHAT_UNREAD_VERSION.write() = next;
+/// O(1) per-conversation unread counter keyed by `"{channel}/{id}"`.
+/// Eliminates render-time storage reads & NIP-44 decryptions in Sidebar,
+/// My Trades, Trade Detail tabs, and Notifications.
+pub static CHAT_UNREAD_BY_HISTORY: GlobalEntityStore<String, usize> =
+    Global::new(|| EntityMap::new(CHAT_UNREAD_CAP));
+
+/// O(1) total unread Mostro chat count across all monitored conversations.
+pub static CHAT_TOTAL_UNREAD: GlobalSignal<usize> = Signal::global(|| 0);
+
+pub fn history_unread_key(channel: &str, id: &str) -> String {
+    format!("{channel}/{id}")
 }
 
-pub fn clear_unread_version() {
-    *CHAT_UNREAD_VERSION.write() = 0;
+pub fn bump_unread_version() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        let next = CHAT_UNREAD_VERSION.peek().wrapping_add(1);
+        *CHAT_UNREAD_VERSION.write() = next;
+    }
+}
+
+/// Pure in-memory reset of all chat unread signals (called on logout & Vault lock).
+pub fn clear_memory() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        CHAT_UNREAD_BY_HISTORY.resolve().clear_entries();
+        *CHAT_TOTAL_UNREAD.write() = 0;
+        *CHAT_UNREAD_VERSION.write() = 0;
+    }
+}
+
+fn recompute_total_from_map() {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let total: usize = CHAT_UNREAD_BY_HISTORY
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .sum();
+    if *CHAT_TOTAL_UNREAD.peek() != total {
+        *CHAT_TOTAL_UNREAD.write() = total;
+    }
+}
+
+/// One-time hydration of [`CHAT_UNREAD_BY_HISTORY`] and [`CHAT_TOTAL_UNREAD`]
+/// from encrypted local chat logs at login/startup so all subsequent UI reads
+/// are strictly O(1).
+pub fn hydrate_unread_counts() {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = CHAT_UNREAD_BY_HISTORY.resolve();
+    store.clear_entries();
+    let trades = crate::stores::mostro::trade_store::all_trades();
+    let mut total = 0usize;
+    for trade in &trades {
+        let msgs = super::chat_log::load_chat_messages(&trade.order_id);
+        let peer_last = get_last_read_at(&trade.order_id, PEER).unwrap_or(0);
+        let peer_unread = msgs
+            .iter()
+            .filter(|m| !m.is_me && m.timestamp > peer_last)
+            .count();
+        if peer_unread > 0 {
+            store.insert_entry(history_unread_key(PEER, &trade.order_id), peer_unread);
+            total = total.saturating_add(peer_unread);
+        }
+        if let Some(ref did) = trade.dispute_id {
+            let dmsgs: Vec<super::chat_log::ChatMsg> =
+                super::chat_log::load_dispute_chat_messages(did)
+                    .into_iter()
+                    .map(super::chat_log::DisputeChatMsg::into_chat_msg)
+                    .collect();
+            let disp_last = get_last_read_at(did, DISPUTE).unwrap_or(0);
+            let disp_unread = dmsgs
+                .iter()
+                .filter(|m| !m.is_me && m.timestamp > disp_last)
+                .count();
+            if disp_unread > 0 {
+                store.insert_entry(history_unread_key(DISPUTE, did), disp_unread);
+                total = total.saturating_add(disp_unread);
+            }
+        }
+    }
+    *CHAT_TOTAL_UNREAD.write() = total;
+}
+
+/// Increment the O(1) unread counter for `(order_id, channel)` when a new
+/// incoming message arrives while the user is not viewing that conversation.
+pub fn record_incoming_unread(order_id: &str, channel: &str) {
+    if order_id.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let key = history_unread_key(channel, order_id);
+    let store = CHAT_UNREAD_BY_HISTORY.resolve();
+    let next = store.peek_entry(&key).unwrap_or(0).saturating_add(1);
+    store.insert_entry(key, next);
+    let total = CHAT_TOTAL_UNREAD.peek().saturating_add(1);
+    *CHAT_TOTAL_UNREAD.write() = total;
+    bump_unread_version();
 }
 
 fn active_account_scope() -> Option<String> {
@@ -41,11 +134,22 @@ fn active_account_scope() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_index_key() -> String {
-    match active_account_scope() {
+fn normalized_scope(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(active_account_scope)
+}
+
+fn read_index_key_for(account_pubkey: Option<&str>) -> String {
+    match normalized_scope(account_pubkey) {
         Some(acct) => format!("{READ_INDEX_PREFIX}/{acct}"),
         None => READ_INDEX_PREFIX.to_string(),
     }
+}
+
+fn read_index_key() -> String {
+    read_index_key_for(None)
 }
 
 fn record_read_key(key: &str) {
@@ -66,11 +170,15 @@ fn legacy_storage_key(order_id: &str, channel: &str) -> String {
     format!("{KEY_PREFIX}{channel}/{order_id}")
 }
 
-fn storage_key(order_id: &str, channel: &str) -> String {
-    match active_account_scope() {
+fn storage_key_for(account_pubkey: Option<&str>, order_id: &str, channel: &str) -> String {
+    match normalized_scope(account_pubkey) {
         Some(acct) => format!("{KEY_PREFIX}{acct}/{channel}/{order_id}"),
         None => legacy_storage_key(order_id, channel),
     }
+}
+
+fn storage_key(order_id: &str, channel: &str) -> String {
+    storage_key_for(None, order_id, channel)
 }
 
 /// Get the unix-secs timestamp of the last time the user opened the chat
@@ -87,61 +195,73 @@ pub fn get_last_read_at(order_id: &str, channel: &str) -> Option<i64> {
     None
 }
 
-/// Mark `(order_id, channel)` as read at the current timestamp and notify
-/// reactive unread-count subscribers.
-pub fn mark_read(order_id: &str, channel: &str) {
+/// Mark `(order_id, channel)` as read up to `newest_msg_ts` (or `now`).
+///
+/// Only persists and bumps [`CHAT_UNREAD_VERSION`] when unread count dropped or
+/// `newest_msg_ts > prev_last_read`, preventing redundant `use_effect` loops in
+/// `use_mostro_chat_channel`.
+pub fn mark_read_up_to(order_id: &str, channel: &str, newest_msg_ts: Option<i64>) {
     if order_id.is_empty() {
         return;
     }
-    let now = crate::platform::timestamp::now_secs() as i64;
-    let key = storage_key(order_id, channel);
-    let _ = storage::set(&key, &now);
-    record_read_key(&key);
-    bump_unread_version();
-}
-
-/// Count unread messages: messages in `messages` whose `timestamp` is
-/// strictly greater than `last_read_at` (or all messages if never read).
-/// Excludes messages sent by the local user (`is_me == true`).
-pub fn unread_count(
-    order_id: &str,
-    channel: &str,
-    messages: &[super::chat_log::ChatMsg],
-) -> usize {
-    let _ = *CHAT_UNREAD_VERSION.read();
-    let last_read_at = get_last_read_at(order_id, channel).unwrap_or(0);
-    messages
-        .iter()
-        .filter(|m| !m.is_me && m.timestamp > last_read_at)
-        .count()
-}
-
-/// Total unread count across all known trade + dispute chats.
-///
-/// Subscribes to `CHAT_UNREAD_VERSION` and `TRADES` so sidebar and badge UIs
-/// re-render automatically when messages arrive or chats are opened.
-pub fn total_unread_count() -> usize {
-    let _ = *CHAT_UNREAD_VERSION.read();
-    let trades = crate::stores::mostro::trade_store::all_trades_for_daemon();
-    let mut total = 0usize;
-    for trade in &trades {
-        let msgs = super::chat_log::load_chat_messages(&trade.order_id);
-        total += unread_count(&trade.order_id, PEER, &msgs);
-        if let Some(ref did) = trade.dispute_id {
-            let dmsgs: Vec<super::chat_log::ChatMsg> =
-                super::chat_log::load_dispute_chat_messages(did)
-                    .into_iter()
-                    .map(super::chat_log::DisputeChatMsg::into_chat_msg)
-                    .collect();
-            total += unread_count(did, DISPUTE, &dmsgs);
+    let prev_last_read = get_last_read_at(order_id, channel).unwrap_or(0);
+    let mut cleared_unread = false;
+    if dioxus_core::Runtime::try_current().is_some() {
+        let key = history_unread_key(channel, order_id);
+        let store = CHAT_UNREAD_BY_HISTORY.resolve();
+        if store.peek_entry(&key).unwrap_or(0) > 0 {
+            store.remove_entry(&key);
+            recompute_total_from_map();
+            cleared_unread = true;
         }
     }
-    total
+    let now = crate::platform::timestamp::now_secs() as i64;
+    let target_ts = newest_msg_ts.map_or(now, |ts| ts.max(now));
+    let needs_watermark_bump = cleared_unread
+        || prev_last_read == 0
+        || newest_msg_ts.is_some_and(|ts| ts > prev_last_read);
+    if !needs_watermark_bump {
+        return;
+    }
+    let key = storage_key(order_id, channel);
+    let _ = storage::set(&key, &target_ts);
+    record_read_key(&key);
+    if cleared_unread {
+        bump_unread_version();
+    }
 }
 
-/// Wipe all read state. Used on logout BEFORE `trade_store::clear_all()`.
-pub fn reset_all() {
-    let idx_key = read_index_key();
+/// Mark `(order_id, channel)` as read at the current timestamp.
+#[allow(dead_code)]
+pub fn mark_read(order_id: &str, channel: &str) {
+    mark_read_up_to(order_id, channel, None);
+}
+
+/// O(1) reactive unread count for a single `(order_id, channel)` — zero storage
+/// reads and zero NIP-44 decryptions during render.
+pub fn unread_count_for(order_id: &str, channel: &str) -> usize {
+    if order_id.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+        return 0;
+    }
+    let key = history_unread_key(channel, order_id);
+    CHAT_UNREAD_BY_HISTORY
+        .resolve()
+        .get_tracked(&key)
+        .unwrap_or(0)
+}
+
+/// O(1) total unread count across all monitored Mostro trade & dispute chats.
+pub fn total_unread_count() -> usize {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return 0;
+    }
+    *CHAT_TOTAL_UNREAD.read()
+}
+
+/// Wipe all read state for `account_pubkey` (or active account). Used on logout
+/// BEFORE `trade_store::clear_all_for_account()`.
+pub fn reset_all_for_account(account_pubkey: Option<&str>) {
+    let idx_key = read_index_key_for(account_pubkey);
     if let Ok(json) = storage::get::<String>(&idx_key)
         && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
     {
@@ -152,16 +272,18 @@ pub fn reset_all() {
     let _ = storage::delete(&idx_key);
     let _ = storage::delete(READ_INDEX_PREFIX);
 
-    let trades = crate::stores::mostro::trade_store::TRADES.read().clone();
-    for trade in &trades {
-        let _ = storage::delete(&storage_key(&trade.order_id, PEER));
-        let _ = storage::delete(&legacy_storage_key(&trade.order_id, PEER));
-        if let Some(ref did) = trade.dispute_id {
-            let _ = storage::delete(&storage_key(did, DISPUTE));
-            let _ = storage::delete(&legacy_storage_key(did, DISPUTE));
+    if dioxus_core::Runtime::try_current().is_some() {
+        let trades = crate::stores::mostro::trade_store::TRADES.read().clone();
+        for trade in &trades {
+            let _ = storage::delete(&storage_key_for(account_pubkey, &trade.order_id, PEER));
+            let _ = storage::delete(&legacy_storage_key(&trade.order_id, PEER));
+            if let Some(ref did) = trade.dispute_id {
+                let _ = storage::delete(&storage_key_for(account_pubkey, did, DISPUTE));
+                let _ = storage::delete(&legacy_storage_key(did, DISPUTE));
+            }
         }
+        clear_memory();
     }
-    clear_unread_version();
 }
 
 #[cfg(test)]
@@ -234,5 +356,25 @@ mod tests {
             storage_key("dispute-456", DISPUTE),
             "mostro/chat_read_state/dispute/dispute-456"
         );
+    }
+
+    #[test]
+    fn o1_unread_store_increments_and_clears_without_storage_decrypt() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        clear_memory();
+        assert_eq!(total_unread_count(), 0);
+        assert_eq!(unread_count_for("ord-1", PEER), 0);
+
+        record_incoming_unread("ord-1", PEER);
+        record_incoming_unread("ord-1", PEER);
+        record_incoming_unread("disp-1", DISPUTE);
+        assert_eq!(unread_count_for("ord-1", PEER), 2);
+        assert_eq!(unread_count_for("disp-1", DISPUTE), 1);
+        assert_eq!(total_unread_count(), 3);
+
+        clear_memory();
+        assert_eq!(total_unread_count(), 0);
+        assert_eq!(unread_count_for("ord-1", PEER), 0);
     }
 }

@@ -13,19 +13,58 @@
 
 use crate::stores::mostro::trade_store::{self, Trade, TradeStatus};
 use crate::utils::nip69;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub fn reconcile_order_event(event: &nostr::event::Event) {
+/// Round-robin cursor so large multi-daemon active trade sets are reconciled
+/// fairly across periodic ticks (5 trades per daemon per tick) without
+/// starving orders beyond index 25.
+static RECONCILE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+const RECONCILE_BATCH_PER_DAEMON: usize = 5;
+
+/// NIP-01 parameterized replaceable tie-breaker: newest `created_at` wins;
+/// on identical `created_at`, lexicographically smallest `event.id` wins.
+pub(crate) fn is_newer_replaceable_event(
+    candidate: &nostr::event::Event,
+    existing: &nostr::event::Event,
+) -> bool {
+    candidate.created_at > existing.created_at
+        || (candidate.created_at == existing.created_at && candidate.id < existing.id)
+}
+
+/// Deduplicate a batch of parameterized replaceable events by `(pubkey, d-tag)`
+/// using the exact NIP-01 tie-breaker `(created_at DESC, event.id ASC)`.
+pub(crate) fn dedup_replaceable_events(
+    events: Vec<nostr::event::Event>,
+) -> Vec<nostr::event::Event> {
+    let mut best: HashMap<(String, String), nostr::event::Event> = HashMap::new();
+    for event in events {
+        let Some(d_tag) = event.tags.identifier() else {
+            continue;
+        };
+        let key = (event.pubkey.to_hex(), d_tag.to_string());
+        match best.get(&key) {
+            Some(prev) if !is_newer_replaceable_event(&event, prev) => {}
+            _ => {
+                best.insert(key, event);
+            }
+        }
+    }
+    best.into_values().collect()
+}
+
+pub fn reconcile_order_event(event: &nostr::event::Event) -> bool {
     let order = match nip69::parse_p2p_order(event) {
         Ok(o) => o,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     let Some(mut trade) = trade_store::find_by_order_id(&order.order_id) else {
-        return;
+        return false;
     };
 
     if trade.status.is_terminal() {
-        return;
+        return false;
     }
 
     let expected_daemon = if !trade.daemon_pubkey.trim().is_empty() {
@@ -33,13 +72,13 @@ pub fn reconcile_order_event(event: &nostr::event::Event) {
     } else {
         super::client::configured_daemon_pubkey().map(|pk| pk.to_hex())
     };
-    if !verify_reconciliation_event(event, &trade, expected_daemon.as_deref()) {
+    if !verify_reconciliation_event(event, expected_daemon.as_deref()) {
         log::warn!(
-            "Ignoring untrusted or stale kind-38383 reconciliation event {} for trade {}",
+            "Ignoring untrusted kind-38383 reconciliation event {} for trade {}",
             event.id,
             order.order_id
         );
-        return;
+        return false;
     }
 
     let wire_status = extract_wire_status(event);
@@ -54,19 +93,20 @@ pub fn reconcile_order_event(event: &nostr::event::Event) {
             wire_status,
             new_status,
         );
+        return true;
     }
+    false
 }
 
-/// Clock-skew tolerance (seconds) between local `updated_at` and daemon relay
-/// `created_at` so small NTP drift never blocks legitimate terminal reconciliation.
-const RECONCILE_CLOCK_SKEW_SECS: i64 = 60;
-
-/// Authenticate a public kind-38383 reconciliation event against the trade's
-/// bound daemon pubkey and last-updated timestamp (with 60s clock-skew tolerance)
-/// so spoofed or stale events cannot force an active trade into a terminal state.
+/// Authenticate a public kind-38383 reconciliation event strictly against the
+/// trade's bound daemon pubkey and Schnorr signature.
+///
+/// Intentionally does NOT reject events whose `created_at` precedes local
+/// `trade.updated_at`: local metadata updates (notes, UI view bumps, clock
+/// skew) bump `trade.updated_at` and previously blocked legitimate terminal
+/// reconciliation from daemon snapshots.
 fn verify_reconciliation_event(
     event: &nostr::event::Event,
-    trade: &Trade,
     expected_daemon_hex: Option<&str>,
 ) -> bool {
     let Some(expected) = expected_daemon_hex.filter(|s| !s.is_empty()) else {
@@ -75,103 +115,143 @@ fn verify_reconciliation_event(
     if !event.pubkey.to_hex().eq_ignore_ascii_case(expected) {
         return false;
     }
-    if event.verify().is_err() {
-        return false;
-    }
-    let event_ts = event.created_at.as_secs() as i64;
-    event_ts.saturating_add(RECONCILE_CLOCK_SKEW_SECS) >= trade.updated_at
+    event.verify().is_ok()
 }
 
-/// Targeted `#d` relay reconciliation for active local trades (kind 38383) and
-/// open disputes (kind 38386) on the active daemon's relays.
+/// Targeted `#d` relay reconciliation for active local trades (kind 38383) across
+/// ALL monitored daemons (round-robin 5 trades/daemon/tick) and open disputes
+/// (kind 38386) on the active daemon's relays.
 ///
 /// Called periodically from `MostroBackgroundUpkeep` (~every 5 minutes) to
 /// self-heal trades whose terminal DM or dispute resolution arrived while offline.
 pub async fn reconcile_active_trades_and_disputes_from_relays() {
-    let Some(cfg) = super::node_config::try_get() else {
-        return;
-    };
-    let Ok(daemon_pk) = super::helpers::parse_node_pubkey(&cfg.pubkey) else {
-        return;
-    };
-    let Some(client) = crate::stores::nostr_client::get_client() else {
-        return;
-    };
-    let active_order_ids: Vec<String> = trade_store::active_trades_for_daemon()
-        .into_iter()
-        .filter(|t| uuid::Uuid::parse_str(&t.order_id).is_ok())
-        .map(|t| t.order_id)
-        .take(25)
-        .collect();
-    let open_dispute_ids: Vec<String> = super::dispute_store::filter_for_daemon(&cfg.pubkey)
-        .into_iter()
-        .filter(|d| {
-            matches!(
-                d.status,
-                super::dispute_store::DisputeStatus::Initiated
-                    | super::dispute_store::DisputeStatus::InProgress
-            )
+    let session = crate::stores::auth_store::session_generation();
+    let tick = RECONCILE_CURSOR.fetch_add(1, Ordering::Relaxed);
+
+    // Group active UUID trades by hosting daemon so multi-daemon sessions
+    // reconcile against each trade's actual daemon relays.
+    let mut by_daemon: HashMap<String, (nostr::key::PublicKey, Vec<String>, Vec<String>)> =
+        HashMap::new();
+    for trade in trade_store::active_trades() {
+        if uuid::Uuid::parse_str(&trade.order_id).is_err() {
+            continue;
+        }
+        let Ok(resolved) = super::node_config::resolve_daemon_for_trade(&trade) else {
+            continue;
+        };
+        let entry = by_daemon
+            .entry(resolved.pubkey_hex.clone())
+            .or_insert_with(|| (resolved.pubkey, resolved.config.relays.clone(), Vec::new()));
+        entry.2.push(trade.order_id);
+    }
+
+    let active_cfg = super::node_config::try_get();
+    let active_daemon_pk = active_cfg
+        .as_ref()
+        .and_then(|c| super::helpers::parse_node_pubkey(&c.pubkey).ok());
+    let active_daemon_hex = active_daemon_pk.map(|pk| pk.to_hex());
+    let open_dispute_ids: Vec<String> = active_daemon_hex
+        .as_deref()
+        .map(|pk_hex| {
+            super::dispute_store::filter_for_daemon(pk_hex)
+                .into_iter()
+                .filter(|d| !d.status.is_terminal())
+                .map(|d| d.dispute_id)
+                .take(25)
+                .collect()
         })
-        .map(|d| d.dispute_id)
-        .take(25)
-        .collect();
+        .unwrap_or_default();
 
-    if active_order_ids.is_empty() && open_dispute_ids.is_empty() {
+    if let (Some(dpk), Some(dhex), Some(cfg)) =
+        (active_daemon_pk, active_daemon_hex.as_ref(), active_cfg.as_ref())
+        && !open_dispute_ids.is_empty()
+    {
+        by_daemon
+            .entry(dhex.clone())
+            .or_insert_with(|| (dpk, cfg.relays.clone(), Vec::new()));
+    }
+
+    if by_daemon.is_empty() {
         return;
     }
 
-    let mut filters = Vec::new();
-    if !active_order_ids.is_empty() {
-        filters.push(
-            nostr::filter::Filter::new()
-                .kind(nostr::event::Kind::Custom(nip69::KIND_P2P_ORDER))
-                .author(daemon_pk)
-                .identifiers(active_order_ids.clone())
-                .limit(active_order_ids.len() * 2),
-        );
-    }
-    if !open_dispute_ids.is_empty() {
-        filters.push(
-            nostr::filter::Filter::new()
-                .kind(nostr::event::Kind::Custom(super::dispute_store::DISPUTE_EVENT_KIND))
-                .author(daemon_pk)
-                .identifiers(open_dispute_ids.clone())
-                .limit(open_dispute_ids.len() * 2),
-        );
-    }
+    let mut reconciled_any_trade = false;
+    for (daemon_hex, (daemon_pk, relays, mut order_ids)) in by_daemon {
+        if !crate::stores::auth_store::session_current(session) {
+            return;
+        }
+        order_ids.sort();
+        order_ids.dedup();
+        let batch_order_ids: Vec<String> = if order_ids.len() <= RECONCILE_BATCH_PER_DAEMON {
+            order_ids
+        } else {
+            let start = (tick.saturating_mul(RECONCILE_BATCH_PER_DAEMON)) % order_ids.len();
+            order_ids
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(RECONCILE_BATCH_PER_DAEMON)
+                .cloned()
+                .collect()
+        };
 
-    let relay_urls = super::client::daemon_relay_urls();
-    let target = if relay_urls.is_empty() {
-        crate::stores::nostr_client::FetchTarget::Auto(filters)
-    } else {
-        let targets: Vec<_> = relay_urls
-            .into_iter()
-            .map(|u| (u, filters.clone()))
-            .collect();
-        crate::stores::nostr_client::FetchTarget::Targeted(targets)
-    };
+        let mut filters = Vec::new();
+        if !batch_order_ids.is_empty() {
+            filters.push(
+                nostr::filter::Filter::new()
+                    .kind(nostr::event::Kind::Custom(nip69::KIND_P2P_ORDER))
+                    .author(daemon_pk)
+                    .identifiers(batch_order_ids.clone())
+                    .limit(batch_order_ids.len() * 3),
+            );
+        }
+        if active_daemon_hex.as_deref() == Some(daemon_hex.as_str()) && !open_dispute_ids.is_empty()
+        {
+            filters.push(
+                nostr::filter::Filter::new()
+                    .kind(nostr::event::Kind::Custom(
+                        super::dispute_store::DISPUTE_EVENT_KIND,
+                    ))
+                    .author(daemon_pk)
+                    .identifiers(open_dispute_ids.clone())
+                    .limit(open_dispute_ids.len() * 3),
+            );
+        }
+        if filters.is_empty() {
+            continue;
+        }
 
-    if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
-        &client,
-        target,
-        crate::stores::nostr_client::FetchProfile::Slow,
-    )
-    .await
-    {
-        for event in events {
-            match event.kind.as_u16() {
-                nip69::KIND_P2P_ORDER => {
-                    crate::stores::social::p2p_store::upsert_order_from_event(&event);
-                    reconcile_order_event(&event);
-                }
-                super::dispute_store::DISPUTE_EVENT_KIND => {
-                    if let Some(d) = super::dispute_store::parse_dispute_event(&event) {
-                        super::dispute_store::upsert(d);
+        if let Ok(events) = super::client::fetch_from_daemon_relays(
+            &relays,
+            filters,
+            crate::stores::nostr_client::FetchProfile::Slow,
+        )
+        .await
+        {
+            if !crate::stores::auth_store::session_current(session) {
+                return;
+            }
+            for event in dedup_replaceable_events(events) {
+                match event.kind.as_u16() {
+                    nip69::KIND_P2P_ORDER => {
+                        crate::stores::social::p2p_store::upsert_order_from_event(&event);
+                        if reconcile_order_event(&event) {
+                            reconciled_any_trade = true;
+                        }
                     }
+                    super::dispute_store::DISPUTE_EVENT_KIND => {
+                        if let Some(d) = super::dispute_store::parse_dispute_event(&event) {
+                            super::dispute_store::upsert(d);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+    }
+
+    if reconciled_any_trade && crate::stores::auth_store::session_current(session) {
+        let _ = trade_store::publish().await;
     }
 }
 
@@ -239,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_reconciliation_rejects_wrong_pubkey_and_stale_timestamp() {
+    fn test_verify_reconciliation_authenticates_daemon_and_allows_older_local_updated_at() {
         let daemon = Keys::generate();
         let attacker = Keys::generate();
         let mut trade = default_test_trade(TradeStatus::Active);
@@ -252,44 +332,55 @@ mod tests {
             .unwrap();
         assert!(!verify_reconciliation_event(
             &forged,
-            &trade,
             Some(&trade.daemon_pubkey),
         ));
 
-        // Well past the 60s clock-skew tolerance (1_900 + 60 < 2_000) must be rejected.
-        let stale = EventBuilder::new(Kind::from(38383), "")
-            .custom_created_at(Timestamp::from(1_900))
-            .finalize(&daemon)
-            .unwrap();
-        assert!(!verify_reconciliation_event(
-            &stale,
-            &trade,
-            Some(&trade.daemon_pubkey),
-        ));
-
-        // Within 60s clock-skew tolerance (1_960 + 60 >= 2_000) is accepted.
-        let minor_skew = EventBuilder::new(Kind::from(38383), "")
-            .custom_created_at(Timestamp::from(1_960))
+        // Legitimate daemon snapshot whose created_at predates a local metadata
+        // `updated_at` bump must still be accepted for terminal reconciliation.
+        let earlier_snapshot = EventBuilder::new(Kind::from(38383), "")
+            .custom_created_at(Timestamp::from(1_500))
             .finalize(&daemon)
             .unwrap();
         assert!(verify_reconciliation_event(
-            &minor_skew,
-            &trade,
+            &earlier_snapshot,
             Some(&trade.daemon_pubkey),
         ));
 
-        let valid = EventBuilder::new(Kind::from(38383), "")
+        // Fail closed when expected daemon pubkey is unknown.
+        assert!(!verify_reconciliation_event(&earlier_snapshot, None));
+    }
+
+    #[test]
+    fn test_dedup_replaceable_events_applies_nip01_tiebreaker() {
+        use nostr::event::Tag;
+        let daemon = Keys::generate();
+        let ev_a = EventBuilder::new(Kind::from(38383), "")
             .custom_created_at(Timestamp::from(2_000))
+            .tag(Tag::parse(["d", "ord-tie"]).unwrap())
+            .tag(Tag::parse(["s", "pending"]).unwrap())
             .finalize(&daemon)
             .unwrap();
-        assert!(verify_reconciliation_event(
-            &valid,
-            &trade,
-            Some(&trade.daemon_pubkey),
-        ));
+        let ev_b = EventBuilder::new(Kind::from(38383), "")
+            .custom_created_at(Timestamp::from(2_000))
+            .tag(Tag::parse(["d", "ord-tie"]).unwrap())
+            .tag(Tag::parse(["s", "canceled"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let expected_winner = if ev_a.id < ev_b.id { ev_a.id } else { ev_b.id };
+        let deduped = dedup_replaceable_events(vec![ev_a.clone(), ev_b.clone()]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, expected_winner);
 
-        // Fail closed when expected daemon pubkey is unknown
-        assert!(!verify_reconciliation_event(&valid, &trade, None));
+        // Newer created_at always beats older regardless of ID.
+        let ev_newer = EventBuilder::new(Kind::from(38383), "")
+            .custom_created_at(Timestamp::from(2_001))
+            .tag(Tag::parse(["d", "ord-tie"]).unwrap())
+            .tag(Tag::parse(["s", "success"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let deduped2 = dedup_replaceable_events(vec![ev_a, ev_b, ev_newer.clone()]);
+        assert_eq!(deduped2.len(), 1);
+        assert_eq!(deduped2[0].id, ev_newer.id);
     }
 
     #[test]

@@ -1,11 +1,13 @@
 use crate::stores::cashu;
 use crate::platform::clipboard::copy_to_clipboard;
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::utils::{format::truncate_pubkey, shorten_url};
 use dioxus::prelude::*;
 use dioxus_core::use_drop;
-use nostr::key::PublicKey;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
@@ -29,6 +31,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
     let mut token_claimed = use_signal(|| Option::<bool>::None);
     let watcher_request_id = use_stale_guard();
     let is_mounted = use_hook(|| Rc::new(Cell::new(true)));
+    let toast = consume_toast();
     let is_mounted_cleanup = is_mounted.clone();
     use_drop(move || {
         is_mounted_cleanup.set(false);
@@ -113,15 +116,15 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                 return;
             }
             if is_p2pk {
-                if recipient.is_empty() {
+                if recipient.trim().is_empty() {
                     error_message.set(Some(
                         "Please enter a recipient npub or public key".to_string(),
                     ));
                     return;
                 }
-                if PublicKey::parse(&recipient).is_err() {
+                if cashu::parse_cashu_p2pk_pubkey(&recipient).is_err() {
                     error_message.set(Some(
-                        "Invalid pubkey format. Use npub1... or 64-char hex".to_string(),
+                        "Invalid pubkey format. Use npub1..., 64-char hex, or 66-char P2PK key (02.../03...)".to_string(),
                     ));
                     return;
                 }
@@ -129,7 +132,9 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
             is_sending.set(true);
             error_message.set(None);
             token_result.set(None);
-            spawn(async move {
+            let session_gen = crate::stores::auth_store::session_generation();
+            let toast_api = toast;
+            spawn_forever_catch_unwind("cashu_send_tokens", async move {
                 let mint_for_watch = mint.clone();
                 let result = if is_p2pk {
                     let days = if lock_days == 0 { None } else { Some(lock_days) };
@@ -137,19 +142,40 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                 } else {
                     cashu::send_tokens(mint, amount_sats).await
                 };
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 match result {
                     Ok(token_string) => {
-                        token_result.set(Some(token_string.clone()));
-                        is_sending.set(false);
-                        amount.set(String::new());
-                        recipient_pubkey.set(String::new());
+                        let mounted = token_result
+                            .try_write()
+                            .map(|mut w| *w = Some(token_string.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_sending.try_write() {
+                            *w = false;
+                        }
+                        if let Ok(mut w) = amount.try_write() {
+                            *w = String::new();
+                        }
+                        if let Ok(mut w) = recipient_pubkey.try_write() {
+                            *w = String::new();
+                        }
+                        if !mounted {
+                            toast_api.info(
+                                format!("Created {amount_sats} sat Cashu token — check Wallet Health to reclaim if unshared."),
+                                ToastOptions::new().duration(Duration::from_secs(6)),
+                            );
+                            return;
+                        }
 
                         // Only show "Pending" when claim tracking is active
                         match cashu::extract_y_values_from_token(&token_string) {
                             Ok(y_values) if !y_values.is_empty() => {
                                 // Invalidate any previous watcher and start new one
                                 let current_watcher_id = watcher_request_id.bump();
-                                token_claimed.set(Some(false));
+                                if let Ok(mut w) = token_claimed.try_write() {
+                                    *w = Some(false);
+                                }
                                 cashu::watch_sent_token_claims(
                                     mint_for_watch,
                                     y_values,
@@ -157,8 +183,9 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                         // Only update if this watcher is still the active one
                                         if is_mounted_for_watch.get()
                                             && watcher_request_id.current() == current_watcher_id
+                                            && let Ok(mut w) = token_claimed.try_write()
                                         {
-                                            token_claimed.set(Some(true));
+                                            *w = Some(true);
                                         }
                                     },
                                 );
@@ -167,13 +194,27 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                 // No tracking available - don't show status badge
                                 // Also invalidate any pending watchers
                                 watcher_request_id.bump();
-                                token_claimed.set(None);
+                                if let Ok(mut w) = token_claimed.try_write() {
+                                    *w = None;
+                                }
                             }
                         }
                     }
                     Err(e) => {
-                        error_message.set(Some(format!("Failed to send: {}", e)));
-                        is_sending.set(false);
+                        let msg = format!("Failed to send: {}", e);
+                        let mounted = error_message
+                            .try_write()
+                            .map(|mut w| *w = Some(msg.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_sending.try_write() {
+                            *w = false;
+                        }
+                        if !mounted {
+                            toast_api.error(
+                                msg,
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
                     }
                 }
             });
@@ -270,7 +311,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                         input {
                             class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-sm font-mono",
                             r#type: "text",
-                            placeholder: "npub1... or hex public key",
+                            placeholder: "npub1..., 64-char hex, or 02.../03... P2PK key",
                             value: recipient_pubkey.read().clone(),
                             oninput: move |evt| recipient_pubkey.set(evt.value()),
                         }

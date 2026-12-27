@@ -1,16 +1,23 @@
 //! Product & Variation Matrix Composer (`ShopProductForm` — NIP-99 Kind 30402).
 //!
-//! Supports creating or editing single products AND multi-variation Product
-//! Families (e.g., Size × Color matrix) with Blossom photo upload & reorder,
-//! structured Kind-30406 shipping zone selection, and optional Geohash/location
-//! tagging for "Around Me" & Maps discovery.
+//! Open Markets v2 product composer supporting:
+//! - Single products AND multi-variation Product Families (Size × Color matrix)
+//! - `ComposerMediaTray` + `BlossomLibraryPicker` with photo reorder & NIP-92 `imeta` alt text
+//! - Markdown Write | Preview description editor (`SanitizedMarkdown`)
+//! - Visibility (`on-sale` / `pre-order` / `hidden`), Weight & Dimensions + live
+//!   oversize advisory warnings, per-item v2 shipping adjustments, and Digital Delivery fields
+//! - `NostrPublishOptionsBar` (NIP-36 Content Warning, Relay & Tag Inspectors) +
+//!   Commerce Relay Fanout transparency
 
 use crate::components::composer::{
-    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerTagChips,
-    ComposerWidth, SegmentedOption,
+    ComposerCard, ComposerField, ComposerMediaItem, ComposerMediaTray, ComposerSegmentedControl,
+    ComposerShell, ComposerTagChips, ComposerWidth, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar, SegmentedOption,
 };
-use crate::components::icons::{AlertTriangleIcon, CheckIcon, MapPinIcon, XIcon};
-use crate::components::MediaUploader;
+use crate::components::icons::{
+    AlertTriangleIcon, CheckIcon, EyeIcon, MapPinIcon, RadioIcon, XIcon,
+};
+use crate::components::{BlossomLibraryPicker, SanitizedMarkdown};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
@@ -19,15 +26,24 @@ use crate::stores::shop_store::{
     self, fetch_product_by_naddr, publish_product, publish_product_family, update_product,
     ProductFormData, ProductVariationRow,
 };
-use crate::utils::nip99::{Product, ProductType};
+use crate::utils::nip99::{
+    Product, ProductShippingAdjustments, ProductType, ProductVisibility,
+};
 use dioxus::prelude::*;
+use nostrblue_protocol::nip99_commerce::{
+    normalize_currency_identity, shipping_dimension_warnings, SourcePriceQuote,
+};
 
 const CURRENCY_CHOICES: &[(&str, &str)] = &[
     ("sats", "Sats"),
     ("BTC", "BTC"),
+    #[cfg(feature = "bch")]
     ("BCH", "BCH (Bitcoin Cash)"),
+    #[cfg(feature = "bch")]
     ("bch-sat", "BCH sats (Bitcoin Cash)"),
+    #[cfg(feature = "scruple")]
     ("XSL", "XSL (Scruple)"),
+    #[cfg(feature = "scruple")]
     ("grains", "Grains (Scruple)"),
     ("USD", "USD"),
     ("EUR", "EUR"),
@@ -38,9 +54,21 @@ const CURRENCY_CHOICES: &[(&str, &str)] = &[
     ("BRL", "BRL"),
 ];
 
+const PRODUCT_NOSTR_CAPS: NostrOptionsCaps = NostrOptionsCaps {
+    content_warning: true,
+    protected_event: false,
+    zap_splits: false,
+    zapraiser: false,
+    schedule: false,
+    promote_to_feed: false,
+    relay_inspector: true,
+    tag_inspector: true,
+};
+
 #[derive(Clone)]
 struct Kept {
     d_tag: String,
+    coordinate: String,
     published_at: Option<u64>,
     status: Option<String>,
     product_type: ProductType,
@@ -52,6 +80,7 @@ impl Kept {
     fn new() -> Self {
         Self {
             d_tag: String::new(),
+            coordinate: String::new(),
             published_at: None,
             status: None,
             product_type: ProductType::Simple,
@@ -63,6 +92,7 @@ impl Kept {
     fn of(product: &Product) -> Self {
         Self {
             d_tag: product.d_tag.clone(),
+            coordinate: product.coordinate.clone(),
             published_at: product.published_at.or(Some(product.created_at)),
             status: product.status.clone(),
             product_type: product.product_type,
@@ -74,6 +104,33 @@ impl Kept {
                 .collect(),
         }
     }
+}
+
+fn parse_weight_to_grams(val: &str, unit: &str) -> Option<u64> {
+    let n = val.trim().parse::<f64>().ok()?;
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    let grams = match unit {
+        "kg" => n * 1_000.0,
+        "oz" => n * 28.3495,
+        "lb" => n * 453.592,
+        _ => n,
+    };
+    Some(grams.round() as u64)
+}
+
+fn parse_dims_to_cm(dims: &str, unit: &str) -> Option<(f64, f64, f64)> {
+    let parts: Vec<f64> = dims
+        .split(['x', 'X', '×'])
+        .filter_map(|p| p.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let scale = if unit == "in" { 2.54 } else { 1.0 };
+    Some((parts[0] * scale, parts[1] * scale, parts[2] * scale))
 }
 
 fn generate_variation_rows(
@@ -141,9 +198,13 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let editing = naddr.is_some();
     let mut title = use_signal(String::new);
     let mut description = use_signal(String::new);
+    let mut desc_preview = use_signal(|| false);
     let mut price = use_signal(String::new);
     let mut currency = use_signal(|| "sats".to_string());
-    let mut images = use_signal(Vec::<String>::new);
+    let mut visibility = use_signal(|| ProductVisibility::OnSale);
+    let mut media_items = use_signal(Vec::<ComposerMediaItem>::new);
+    let mut show_blossom_picker = use_signal(|| false);
+
     let mut is_digital = use_signal(|| false);
     let mut stock = use_signal(String::new);
     let mut categories = use_signal(Vec::<String>::new);
@@ -153,6 +214,23 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let mut location = use_signal(String::new);
     let mut geohash = use_signal(String::new);
     let mut locating = use_signal(|| false);
+
+    // Physical weight, dimensions & v2 shipping adjustments
+    let mut weight_value = use_signal(String::new);
+    let mut weight_unit = use_signal(|| "g".to_string());
+    let mut dim_value = use_signal(String::new);
+    let mut dim_unit = use_signal(|| "cm".to_string());
+    let mut weight_allowance_g = use_signal(String::new);
+    let mut handling_amount = use_signal(String::new);
+
+    // Digital delivery fields
+    let mut download_url = use_signal(String::new);
+    let mut license_key = use_signal(String::new);
+    let mut content_hash = use_signal(String::new);
+    let mut file_type = use_signal(String::new);
+
+    // Nostr publish options (NIP-36 Content Warning, Relay/Tag inspector)
+    let nostr_opts = use_signal(NostrOptionsState::default);
 
     // Variation Matrix builder (create mode)
     let mut has_variations = use_signal(|| false);
@@ -169,21 +247,30 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
 
-    // Load seller's Kind-30406 shipping options for checkbox selection.
+    // Load seller's Kind-30406 shipping options (and products when editing for sibling view)
     use_effect(move || {
         spawn(async move {
             let _ = shop_store::fetch_my_shipping_options().await;
+            if editing && shop_store::MY_PRODUCTS.peek().is_empty() {
+                let _ = shop_store::fetch_my_products().await;
+            }
         });
     });
 
-    let content_hash = use_memo(move || {
-        let imgs = images.read().join("\n");
+    let form_hash = use_memo(move || {
+        let imgs = media_items
+            .read()
+            .iter()
+            .map(|m| m.url.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let cats = categories.read().join(",");
         calculate_multi_hash(&[
             &title.read(),
             &description.read(),
             &price.read(),
             &currency.read(),
+            visibility.read().as_str(),
             &imgs,
             &stock.read(),
             &cats,
@@ -191,12 +278,16 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             &condition.read(),
             &location.read(),
             &geohash.read(),
+            &weight_value.read(),
+            &dim_value.read(),
+            &download_url.read(),
             if *is_digital.read() { "digital" } else { "physical" },
         ])
     });
-    let unsaved = use_unsaved_changes(content_hash);
+    let unsaved = use_unsaved_changes(form_hash);
 
     let stale = use_stale_guard();
+    let mut nostr_opts_load = nostr_opts;
     use_effect(use_reactive(&naddr, move |naddr| {
         let Some(naddr) = naddr else { return };
         let stamp = stale.bump();
@@ -213,6 +304,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                     description.set(product.description.clone().unwrap_or_default());
                     price.set(product.price.amount.to_string());
                     currency.set(product.price.currency.clone());
+                    visibility.set(product.visibility);
                     is_digital.set(product.format.is_digital());
                     if let Some(s) = product.stock {
                         stock.set(s.to_string());
@@ -225,14 +317,50 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         .partition(|s| s.starts_with("30406:"));
                     selected_shipping_coords.set(coords);
                     shipping_regions.set(flat.join(", "));
-                    images.set(product.images.iter().map(|i| i.url.clone()).collect());
+                    media_items.set(
+                        product
+                            .images
+                            .iter()
+                            .map(|i| ComposerMediaItem {
+                                url: i.url.clone(),
+                                alt: i.alt.clone().unwrap_or_default(),
+                                is_video: false,
+                            })
+                            .collect(),
+                    );
                     if let Some(c) = product.condition.clone() {
                         condition.set(c);
                     }
                     location.set(product.location.clone().unwrap_or_default());
                     geohash.set(product.geohash.clone().unwrap_or_default());
+                    if let Some((w, ref u)) = product.weight {
+                        weight_value.set(w.to_string());
+                        weight_unit.set(u.clone());
+                    }
+                    if let Some((ref d, ref u)) = product.dimensions {
+                        dim_value.set(d.clone());
+                        dim_unit.set(u.clone());
+                    }
+                    if let Some(ref adj) = product.shipping_adjustments {
+                        if let Some(wa) = adj.weight_allowance_grams {
+                            weight_allowance_g.set(wa.to_string());
+                        }
+                        if let Some(ref h) = adj.handling {
+                            handling_amount.set(format!("{}", h.amount));
+                        }
+                    }
+                    download_url.set(product.download_url.clone().unwrap_or_default());
+                    license_key.set(product.license_key.clone().unwrap_or_default());
+                    content_hash.set(product.content_hash.clone().unwrap_or_default());
+                    file_type.set(product.file_type.clone().unwrap_or_default());
+                    if let Some(ref cw) = product.content_warning {
+                        let mut st = nostr_opts_load.peek().clone();
+                        st.is_sensitive = true;
+                        st.sensitive_reason = cw.clone();
+                        nostr_opts_load.set(st);
+                    }
                     kept.set(Kept::of(&product));
-                    unsaved.mark_saved(*content_hash.read());
+                    unsaved.mark_saved(*form_hash.read());
                 }
                 Ok(None) => load_error.set(Some("Product not found".to_string())),
                 Err(e) => load_error.set(Some(e)),
@@ -249,6 +377,43 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
         && !title.read().trim().is_empty()
         && price_valid;
 
+    // Live dimension/weight advisory hints
+    let dim_warnings = if *is_digital.read() {
+        Vec::new()
+    } else {
+        let wg = parse_weight_to_grams(&weight_value.read(), &weight_unit.read());
+        let dm = parse_dims_to_cm(&dim_value.read(), &dim_unit.read());
+        shipping_dimension_warnings(wg, dm)
+    };
+
+    // Sibling variations when editing a Variable parent or Variation child
+    let sibling_variations: Vec<Product> = if editing {
+        let k = kept.read();
+        let parent_coord = if k.product_type == ProductType::Variable {
+            Some(k.coordinate.clone())
+        } else {
+            k.parent_product.clone()
+        };
+        if let Some(p_coord) = parent_coord {
+            shop_store::MY_PRODUCTS
+                .read()
+                .iter()
+                .filter(|p| {
+                    p.coordinate.eq_ignore_ascii_case(&p_coord)
+                        || p.parent_product
+                            .as_deref()
+                            .is_some_and(|pp| pp.eq_ignore_ascii_case(&p_coord))
+                })
+                .filter(|p| !p.coordinate.eq_ignore_ascii_case(&k.coordinate))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let handle_submit = use_callback(move |_: ()| {
         if *saving.peek() || *loading.peek() || *success.peek() {
             return;
@@ -263,6 +428,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             product_type,
             parent_product,
             specs,
+            ..
         } = kept.read().clone();
 
         let mut shipping_options = selected_shipping_coords.read().clone();
@@ -284,13 +450,65 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             let g = geohash.read().trim().to_ascii_lowercase();
             (!g.is_empty()).then_some(g)
         };
+        let weight_opt = weight_value
+            .read()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| (w, weight_unit.read().clone()));
+        let dims_opt = {
+            let d = dim_value.read().trim().to_string();
+            (!d.is_empty()).then_some((d, dim_unit.read().clone()))
+        };
+        let adj_opt = {
+            let wa = weight_allowance_g.read().trim().parse::<u64>().ok().filter(|&v| v > 0);
+            let cur = currency.read().clone();
+            let h = handling_amount
+                .read()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| SourcePriceQuote {
+                    amount: v,
+                    currency: cur.clone(),
+                    normalized_currency: normalize_currency_identity(&cur),
+                });
+            if wa.is_some() || h.is_some() {
+                Some(ProductShippingAdjustments {
+                    weight_allowance_grams: wa,
+                    handling: h,
+                })
+            } else {
+                None
+            }
+        };
+        let opt_str = |s: &Signal<String>| {
+            let v = s.read().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let cw_opt = {
+            let opts = nostr_opts.read();
+            if opts.is_sensitive {
+                Some(opts.sensitive_reason.trim().to_string())
+            } else {
+                None
+            }
+        };
+
+        let images: Vec<String> = media_items
+            .read()
+            .iter()
+            .map(|m| m.url.clone())
+            .collect();
 
         let form_data = ProductFormData {
             title: title.read().clone(),
             description: description.read().clone(),
             price_amount: price.read().parse().unwrap_or(0.0),
             price_currency: currency.read().clone(),
-            images: images.read().clone(),
+            images,
             categories: categories.read().clone(),
             is_digital: is_digital_val,
             stock: stock.read().parse().ok(),
@@ -308,6 +526,16 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             summary_override: None,
             product_type,
             parent_product,
+            visibility: *visibility.read(),
+            weight: if is_digital_val { None } else { weight_opt },
+            dimensions: if is_digital_val { None } else { dims_opt },
+            shipping_adjustments: if is_digital_val { None } else { adj_opt },
+            download_url: if is_digital_val { opt_str(&download_url) } else { None },
+            license_key: if is_digital_val { opt_str(&license_key) } else { None },
+            content_hash: if is_digital_val { opt_str(&content_hash) } else { None },
+            file_size: None,
+            file_type: if is_digital_val { opt_str(&file_type) } else { None },
+            content_warning: cw_opt,
         };
 
         let rows_for_family = if !editing && *has_variations.read() {
@@ -328,7 +556,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             };
             match saved {
                 Ok(()) => {
-                    unsaved.mark_saved(*content_hash.read());
+                    unsaved.mark_saved(*form_hash.read());
                     success.set(true);
                 }
                 Err(e) => error.set(Some(e)),
@@ -338,8 +566,37 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     });
 
     let my_shipping = shop_store::MY_SHIPPING_OPTIONS.read().clone();
+    let has_policy_table = my_shipping.iter().any(|s| s.policy_table.is_some());
+    let flat_shipping_opts: Vec<_> = my_shipping
+        .iter()
+        .filter(|s| s.policy_table.is_none())
+        .collect();
+    let fanout_enabled = *shop_store::COMMERCE_RELAY_FANOUT.read();
+
+    let preview_tags: Vec<Vec<String>> = {
+        let mut tags = vec![
+            vec!["title".to_string(), title.read().clone()],
+            vec![
+                "price".to_string(),
+                price.read().clone(),
+                currency.read().clone(),
+            ],
+            vec!["visibility".to_string(), visibility.read().as_str().to_string()],
+        ];
+        for c in categories.read().iter() {
+            tags.push(vec!["t".to_string(), c.clone()]);
+        }
+        tags
+    };
 
     rsx! {
+        document::Title {
+            if editing {
+                "Edit Product · Marketplace · nostr.blue"
+            } else {
+                "New Product · Marketplace · nostr.blue"
+            }
+        }
         ComposerShell {
             action: Some(CreateAction::Product),
             title: if editing {
@@ -347,7 +604,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             } else {
                 "New Product".to_string()
             },
-            subtitle: Some("NIP-99 Kind 30402 · Storefront listing & variations".to_string()),
+            subtitle: Some("NIP-99 Kind 30402 · Open Markets v2 listing & variations".to_string()),
             width: ComposerWidth::Standard,
             back_route: Some(Route::ShopMerchant {}),
             submit_label: if editing {
@@ -415,11 +672,19 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                         title.set(String::new());
                                         description.set(String::new());
                                         price.set(String::new());
-                                        images.set(Vec::new());
+                                        media_items.set(Vec::new());
                                         stock.set(String::new());
                                         categories.set(Vec::new());
                                         variation_rows.set(Vec::new());
                                         has_variations.set(false);
+                                        weight_value.set(String::new());
+                                        dim_value.set(String::new());
+                                        weight_allowance_g.set(String::new());
+                                        handling_amount.set(String::new());
+                                        download_url.set(String::new());
+                                        license_key.set(String::new());
+                                        content_hash.set(String::new());
+                                        file_type.set(String::new());
                                         success.set(false);
                                         unsaved.reset();
                                     },
@@ -430,6 +695,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                     }
                 }
             } else {
+                // Core Details Card
                 ComposerCard {
                     title: Some("Product Details".to_string()),
 
@@ -443,16 +709,55 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         }
                     }
 
-                    ComposerField { label: "Description (Markdown supported)".to_string(),
-                        textarea {
-                            class: "w-full h-32 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40 resize-y",
-                            placeholder: "Describe materials, sizing, delivery details...",
-                            value: "{description}",
-                            oninput: move |e| description.set(e.value()),
+                    // Markdown Description with Write | Preview toggle
+                    div { class: "space-y-1.5",
+                        div { class: "flex items-center justify-between gap-2",
+                            label { class: "text-xs font-semibold text-foreground",
+                                "Description (Markdown supported)"
+                            }
+                            div { class: "inline-flex items-center gap-1 p-0.5 rounded-lg bg-muted border border-border/60 text-[11px]",
+                                button {
+                                    r#type: "button",
+                                    class: if !*desc_preview.read() {
+                                        "px-2.5 py-0.5 rounded-md font-semibold bg-background text-foreground cursor-pointer"
+                                    } else {
+                                        "px-2.5 py-0.5 rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
+                                    },
+                                    onclick: move |_| desc_preview.set(false),
+                                    "Write"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if *desc_preview.read() {
+                                        "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-semibold bg-background text-foreground cursor-pointer"
+                                    } else {
+                                        "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
+                                    },
+                                    onclick: move |_| desc_preview.set(true),
+                                    EyeIcon { class: "w-3 h-3" }
+                                    "Preview"
+                                }
+                            }
+                        }
+                        if *desc_preview.read() {
+                            div { class: "min-h-32 p-3.5 rounded-xl border border-border bg-muted/20",
+                                if description.read().trim().is_empty() {
+                                    p { class: "text-xs text-muted-foreground italic", "Nothing to preview yet." }
+                                } else {
+                                    SanitizedMarkdown { content: description.read().clone() }
+                                }
+                            }
+                        } else {
+                            textarea {
+                                class: "w-full h-32 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40 resize-y",
+                                placeholder: "Describe materials, sizing, care instructions, delivery details...",
+                                value: "{description}",
+                                oninput: move |e| description.set(e.value()),
+                            }
                         }
                     }
 
-                    div { class: "grid grid-cols-2 gap-4",
+                    div { class: "grid grid-cols-1 sm:grid-cols-3 gap-3",
                         ComposerField { label: "Base Price".to_string(), required: true,
                             input {
                                 r#type: "number",
@@ -479,57 +784,80 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                 }
                             }
                         }
+                        ComposerField { label: "Listing Visibility".to_string(),
+                            select {
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                value: "{visibility.read().as_str()}",
+                                onchange: move |e| {
+                                    visibility.set(match e.value().as_str() {
+                                        "pre-order" => ProductVisibility::PreOrder,
+                                        "hidden" => ProductVisibility::Hidden,
+                                        _ => ProductVisibility::OnSale,
+                                    });
+                                },
+                                option { value: "on-sale", "On Sale (Public)" }
+                                option { value: "pre-order", "Pre-Order" }
+                                option { value: "hidden", "Unlisted (Hidden)" }
+                            }
+                        }
                     }
                 }
 
-                // Photos Card with Blossom upload & cover promotion
+                // Photos Card with ComposerMediaTray (reorder + NIP-92 alt) + Blossom Library Picker
                 ComposerCard {
                     title: Some("Product Photos".to_string()),
-                    description: Some("Upload photos to Blossom (BUD-01). The first photo is your cover image.".to_string()),
+                    description: Some("Upload to Blossom (BUD-01) or pick from your media library. First photo is your cover image.".to_string()),
 
-                    MediaUploader {
+                    ComposerMediaTray {
+                        items: media_items,
                         accept: "image/*",
-                        on_upload: move |url: String| images.write().push(url),
-                        button_label: if images.read().is_empty() {
+                        allow_multiple: true,
+                        button_label: if media_items.read().is_empty() {
                             "Upload cover photo".to_string()
                         } else {
                             "Add another photo".to_string()
                         },
                     }
 
-                    if !images.read().is_empty() {
-                        div { class: "grid grid-cols-3 gap-2.5 pt-1",
-                            for (idx, img) in images.read().iter().enumerate() {
-                                div {
-                                    key: "img-{idx}",
-                                    class: "relative aspect-square bg-muted rounded-xl overflow-hidden border border-border group",
-                                    img { src: "{img}", class: "w-full h-full object-cover" }
-                                    if idx == 0 {
-                                        span { class: "absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-background/90 text-foreground",
-                                            "Cover"
-                                        }
-                                    } else {
-                                        button {
-                                            r#type: "button",
-                                            class: "absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-background/90 hover:bg-primary hover:text-primary-foreground text-foreground opacity-0 group-hover:opacity-100 transition cursor-pointer",
-                                            onclick: move |_| {
-                                                let mut list = images.write();
-                                                if idx < list.len() {
-                                                    let item = list.remove(idx);
-                                                    list.insert(0, item);
-                                                }
-                                            },
-                                            "Make Cover"
-                                        }
+                    div { class: "pt-1 space-y-2",
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-semibold text-primary hover:underline cursor-pointer",
+                            onclick: move |_| show_blossom_picker.with_mut(|v| *v = !*v),
+                            if *show_blossom_picker.read() {
+                                "Hide Blossom Media Library"
+                            } else {
+                                "Choose from Blossom Media Library"
+                            }
+                        }
+                        if *show_blossom_picker.read() {
+                            BlossomLibraryPicker {
+                                accept: "image/*",
+                                on_select: move |url: String| {
+                                    let already = media_items.peek().iter().any(|m| m.url == url);
+                                    if !already {
+                                        media_items.write().push(ComposerMediaItem::image(url));
                                     }
-                                    button {
-                                        r#type: "button",
-                                        aria_label: "Remove image",
-                                        class: "absolute top-1.5 right-1.5 w-6 h-6 bg-black/70 text-white rounded-full flex items-center justify-center hover:bg-destructive opacity-0 group-hover:opacity-100 transition cursor-pointer",
-                                        onclick: move |_| {
-                                            images.write().remove(idx);
-                                        },
-                                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                                },
+                            }
+                        }
+                    }
+                }
+
+                // Sibling Variations Navigation (Edit Mode)
+                if editing && !sibling_variations.is_empty() {
+                    ComposerCard {
+                        title: Some(format!("Related Product Family ({})", sibling_variations.len())),
+                        description: Some("Switch quickly to edit sibling variants or the parent listing.".to_string()),
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs",
+                            for sib in sibling_variations.iter() {
+                                Link {
+                                    key: "sib-{sib.coordinate}",
+                                    to: Route::ShopProductEdit { naddr: sib.naddr.clone() },
+                                    class: "p-2.5 rounded-xl border border-border bg-background hover:border-primary/50 flex items-center justify-between gap-2 transition",
+                                    span { class: "font-medium text-foreground truncate", "{sib.title}" }
+                                    span { class: "text-[11px] text-primary font-semibold shrink-0",
+                                        if sib.product_type == ProductType::Variable { "Parent →" } else { "Edit →" }
                                     }
                                 }
                             }
@@ -665,7 +993,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                     }
                 }
 
-                // Fulfillment, Shipping Zones, Geohash & Categories
+                // Fulfillment, Weight/Shipping OR Digital Delivery, Location & Categories
                 ComposerCard {
                     title: Some("Fulfillment, Shipping & Location".to_string()),
 
@@ -707,20 +1035,146 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         }
                     }
 
-                    // Structured Kind-30406 shipping zones selector
-                    if !*is_digital.read() {
-                        div { class: "space-y-2",
+                    if *is_digital.read() {
+                        div { class: "space-y-3 pt-2 border-t border-border/60",
+                            p { class: "text-xs font-semibold text-foreground", "Digital Delivery Details (optional)" }
+                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                                ComposerField { label: "Download URL".to_string(),
+                                    input {
+                                        r#type: "url",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs",
+                                        placeholder: "https://...",
+                                        value: "{download_url}",
+                                        oninput: move |e| download_url.set(e.value()),
+                                    }
+                                }
+                                ComposerField { label: "File MIME / Format".to_string(),
+                                    input {
+                                        r#type: "text",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs",
+                                        placeholder: "application/pdf, audio/flac, zip...",
+                                        value: "{file_type}",
+                                        oninput: move |e| file_type.set(e.value()),
+                                    }
+                                }
+                                ComposerField { label: "License Key / Notes".to_string(),
+                                    input {
+                                        r#type: "text",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                        placeholder: "Optional license or redemption info",
+                                        value: "{license_key}",
+                                        oninput: move |e| license_key.set(e.value()),
+                                    }
+                                }
+                                ComposerField { label: "SHA-256 Checksum".to_string(),
+                                    input {
+                                        r#type: "text",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                        placeholder: "Optional file hash for buyer verification",
+                                        value: "{content_hash}",
+                                        oninput: move |e| content_hash.set(e.value()),
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Weight, Dimensions & Open Markets v2 Shipping Adjustments
+                        div { class: "space-y-3 pt-2 border-t border-border/60",
+                            div { class: "flex items-center justify-between gap-2",
+                                span { class: "text-xs font-semibold text-foreground",
+                                    "Package Weight & Dimensions (for automatic shipping quotes)"
+                                }
+                                Link {
+                                    to: Route::ShopShippingPolicy {},
+                                    class: "text-xs font-semibold text-primary hover:underline",
+                                    if has_policy_table { "Edit Policy Table" } else { "+ Shipping Policy Table" }
+                                }
+                            }
+                            div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                                ComposerField { label: "Item Weight".to_string(),
+                                    div { class: "flex gap-1.5",
+                                        input {
+                                            r#type: "number",
+                                            step: "any",
+                                            min: "0",
+                                            class: "flex-1 px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                            placeholder: "e.g., 450",
+                                            value: "{weight_value}",
+                                            oninput: move |e| weight_value.set(e.value()),
+                                        }
+                                        select {
+                                            class: "px-2.5 py-2 bg-background border border-border rounded-xl text-xs",
+                                            value: "{weight_unit}",
+                                            onchange: move |e| weight_unit.set(e.value()),
+                                            option { value: "g", "g" }
+                                            option { value: "kg", "kg" }
+                                            option { value: "oz", "oz" }
+                                            option { value: "lb", "lb" }
+                                        }
+                                    }
+                                }
+                                ComposerField { label: "Dimensions (L×W×H)".to_string(),
+                                    div { class: "flex gap-1.5",
+                                        input {
+                                            r#type: "text",
+                                            class: "flex-1 px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                            placeholder: "e.g., 20x15x5",
+                                            value: "{dim_value}",
+                                            oninput: move |e| dim_value.set(e.value()),
+                                        }
+                                        select {
+                                            class: "px-2.5 py-2 bg-background border border-border rounded-xl text-xs",
+                                            value: "{dim_unit}",
+                                            onchange: move |e| dim_unit.set(e.value()),
+                                            option { value: "cm", "cm" }
+                                            option { value: "in", "in" }
+                                        }
+                                    }
+                                }
+                                ComposerField { label: "Extra Packing Weight (g, optional)".to_string(),
+                                    input {
+                                        r#type: "number",
+                                        min: "0",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                        placeholder: "e.g., 100",
+                                        value: "{weight_allowance_g}",
+                                        oninput: move |e| weight_allowance_g.set(e.value()),
+                                    }
+                                }
+                                ComposerField { label: format!("Per-Item Handling Fee ({}, optional)", currency.read()),
+                                    input {
+                                        r#type: "number",
+                                        step: "any",
+                                        min: "0",
+                                        class: "w-full px-3 py-2 bg-background border border-border rounded-xl text-xs font-mono",
+                                        placeholder: "0",
+                                        value: "{handling_amount}",
+                                        oninput: move |e| handling_amount.set(e.value()),
+                                    }
+                                }
+                            }
+                            if !dim_warnings.is_empty() {
+                                div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-1 text-xs text-amber-700 dark:text-amber-300",
+                                    for w in dim_warnings.iter() {
+                                        p { "{w}" }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Structured Kind-30406 flat shipping zones selector
+                        div { class: "space-y-2 pt-2 border-t border-border/60",
                             div { class: "flex items-center justify-between",
-                                span { class: "text-xs font-semibold text-foreground", "Shipping Zones (Kind 30406)" }
+                                span { class: "text-xs font-semibold text-foreground", "Flat Shipping Zones (Kind 30406)" }
                                 Link {
                                     to: Route::ShopShippingNew {},
                                     class: "text-xs font-semibold text-primary hover:underline",
-                                    "+ New Shipping Zone"
+                                    "+ New Flat Zone"
                                 }
                             }
-                            if !my_shipping.is_empty() {
+                            if !flat_shipping_opts.is_empty() {
                                 div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
-                                    for opt in my_shipping.iter() {
+                                    for opt in flat_shipping_opts.iter() {
                                         {
                                             let coord = opt.coordinate.clone();
                                             let checked = selected_shipping_coords.read().contains(&coord);
@@ -821,6 +1275,40 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         ComposerTagChips {
                             tags: categories,
                             placeholder: "hardware, apparel, coffee, digital, art…".to_string(),
+                        }
+                    }
+                }
+
+                // Nostr Publish Options Bar + Commerce Relay Fanout Toggle
+                ComposerCard {
+                    title: Some("Publishing & Relays".to_string()),
+                    NostrPublishOptionsBar {
+                        state: nostr_opts,
+                        caps: PRODUCT_NOSTR_CAPS,
+                        event_kind: 30402,
+                        preview_tags,
+                    }
+                    div { class: "pt-2 border-t border-border/60 flex items-center justify-between gap-2 text-xs",
+                        div { class: "flex items-center gap-2 text-muted-foreground",
+                            RadioIcon { class: "w-3.5 h-3.5 text-primary shrink-0" }
+                            span {
+                                if fanout_enabled {
+                                    "Fanning out to marketplace discovery relays + your write relays"
+                                } else {
+                                    "Publishing to your write relays only"
+                                }
+                            }
+                        }
+                        label { class: "inline-flex items-center gap-1.5 font-semibold text-foreground cursor-pointer shrink-0",
+                            input {
+                                r#type: "checkbox",
+                                class: "rounded border-border",
+                                checked: fanout_enabled,
+                                onchange: move |evt| {
+                                    *shop_store::COMMERCE_RELAY_FANOUT.write() = evt.checked();
+                                },
+                            }
+                            span { "Discovery Fanout" }
                         }
                     }
                 }

@@ -1,4 +1,8 @@
-//! Mostro opt-in push notification registration and peer wake.
+//! Mostro opt-in outbound peer wake helper.
+//!
+//! Inbound WebPush / UnifiedPush token registration is intentionally deferred
+//! (device-local OS alerts + Android `NotificationRelayService` handle local
+//! alerts). Only opt-in outbound peer wake (`POST /api/notify`) is retained.
 //!
 //! Privacy-by-default:
 //! - Disabled unless the user explicitly configures a push server URL in
@@ -17,8 +21,8 @@ use universal_time::Instant;
 
 use crate::platform::storage;
 
-const PUSH_TOKEN_KEY: &str = "mostro_push_token";
-const PUSH_REGISTERED_TRADE_KEYS: &str = "mostro_push_registered_keys";
+const LEGACY_PUSH_TOKEN_KEY: &str = "mostro_push_token";
+const LEGACY_PUSH_REGISTERED_TRADE_KEYS: &str = "mostro_push_registered_keys";
 const NOTIFY_DEBOUNCE: Duration = Duration::from_secs(10);
 
 fn last_notify() -> &'static Mutex<HashMap<String, Instant>> {
@@ -53,60 +57,6 @@ fn push_server_url() -> Option<String> {
         }
     };
     Some(validated.as_str().trim_end_matches('/').to_string())
-}
-
-pub async fn acquire_push_token() -> Option<String> {
-    let _server = push_server_url()?;
-    if let Ok(Some(token)) = storage::get::<Option<String>>(PUSH_TOKEN_KEY)
-        && !token.is_empty()
-    {
-        return Some(token);
-    }
-    None
-}
-
-/// Register a trade pubkey's push token with the user-configured push server.
-pub async fn register_token(trade_pubkey_hex: &str, mostro_pubkey_hex: &str) {
-    let Some(server_url) = push_server_url() else {
-        return;
-    };
-    let Some(token) = acquire_push_token().await else {
-        return;
-    };
-
-    let platform = platform_name();
-    let url = format!("{server_url}/api/register");
-    let body = serde_json::json!({
-        "trade_pubkey": trade_pubkey_hex,
-        "token": token,
-        "platform": platform,
-        "mostro_pubkey": mostro_pubkey_hex,
-    });
-
-    let client = match crate::platform::http::http_client() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    match crate::platform::http::send_with_timeout(
-        client.post(&url).json(&body),
-        "register Mostro push token",
-    )
-    .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            log::debug!("Push token registered for {trade_pubkey_hex}");
-            mark_registered(trade_pubkey_hex);
-        }
-        Ok(resp) => {
-            log::debug!(
-                "Push registration HTTP {} for {trade_pubkey_hex}",
-                resp.status()
-            );
-        }
-        Err(e) => {
-            log::debug!("Push registration failed (non-fatal): {e}");
-        }
-    }
 }
 
 /// Wake the peer's device after a chat event is accepted by relays.
@@ -146,73 +96,32 @@ pub async fn notify_peer(peer_pubkey_hex: &str) {
     .await;
 }
 
-/// Register push tokens for active trades belonging ONLY to the active daemon (opt-in only).
-pub async fn register_all_active_trades() {
-    if push_server_url().is_none() {
-        return;
-    }
-    let trades = crate::stores::mostro::trade_store::active_trades_for_daemon();
-    let mostro_pk = match crate::stores::mostro::try_get_node_config() {
-        Some(c) => c.pubkey,
-        None => return,
-    };
-
-    for trade in &trades {
-        if let Some(ref tpk) = trade.my_trade_pubkey
-            && !is_registered(tpk)
-        {
-            register_token(tpk, &mostro_pk).await;
-        }
-    }
+/// Clear in-memory outbound peer-wake debounce state (pure memory — called on
+/// logout, account switch, and Web Vault lock).
+pub fn clear_session_state() {
+    last_notify()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
-fn scoped_registered_keys_storage_key() -> String {
-    match crate::stores::auth_store::get_pubkey()
+/// Scrub any legacy persisted push-registration keys for `account_pubkey` and
+/// clear in-memory debounce state.
+pub fn clear_for_account(account_pubkey: Option<&str>) {
+    let resolved = account_pubkey
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-    {
-        Some(pk) => format!("{PUSH_REGISTERED_TRADE_KEYS}_{pk}"),
-        None => PUSH_REGISTERED_TRADE_KEYS.to_string(),
+        .or_else(|| {
+            crate::stores::auth_store::get_pubkey()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(pk) = resolved {
+        let _ = storage::delete(&format!("{LEGACY_PUSH_REGISTERED_TRADE_KEYS}_{pk}"));
     }
-}
-
-/// Clear locally tracked registered push trade keys on logout / account switch.
-pub fn clear_registered_keys() {
-    let scoped = scoped_registered_keys_storage_key();
-    let _ = storage::delete(&scoped);
-    let _ = storage::delete(PUSH_REGISTERED_TRADE_KEYS);
-}
-
-fn platform_name() -> &'static str {
-    #[cfg(feature = "web")]
-    {
-        "web"
-    }
-    #[cfg(all(feature = "mobile_platform", not(feature = "web")))]
-    {
-        "android"
-    }
-    #[cfg(all(not(feature = "web"), not(feature = "mobile_platform")))]
-    {
-        "desktop"
-    }
-}
-
-fn is_registered(trade_pubkey_hex: &str) -> bool {
-    let key = scoped_registered_keys_storage_key();
-    storage::get::<Vec<String>>(&key)
-        .unwrap_or_default()
-        .iter()
-        .any(|k| k == trade_pubkey_hex)
-}
-
-fn mark_registered(trade_pubkey_hex: &str) {
-    let key = scoped_registered_keys_storage_key();
-    let mut keys = storage::get::<Vec<String>>(&key).unwrap_or_default();
-    if !keys.iter().any(|k| k == trade_pubkey_hex) {
-        keys.push(trade_pubkey_hex.to_string());
-        let _ = storage::set(&key, &keys);
-    }
+    let _ = storage::delete(LEGACY_PUSH_REGISTERED_TRADE_KEYS);
+    let _ = storage::delete(LEGACY_PUSH_TOKEN_KEY);
+    clear_session_state();
 }
 
 #[cfg(test)]

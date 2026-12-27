@@ -1,10 +1,10 @@
 //! MerchantCard component — displays merchant trust summary & link to Storefront.
 
-use crate::components::icons::{CheckCircleIcon, ChevronRightAltIcon, StarFilledIcon};
-use crate::components::WotAuthorCue;
+use crate::components::icons::{ChevronRightAltIcon, StarFilledIcon};
+use crate::components::{Nip05Badge, WotAuthorCue};
 use crate::routes::Route;
 use crate::stores::profiles;
-use crate::utils::format::truncate_pubkey;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use nostr::prelude::ToBech32;
 
@@ -21,7 +21,7 @@ pub struct MerchantCardProps {
     pub avg_rating: Option<f32>,
 }
 
-/// Merchant trust & storefront entry card.
+/// Merchant trust & storefront entry card with verified NIP-05 badge and WoT cue.
 #[component]
 pub fn MerchantCard(props: MerchantCardProps) -> Element {
     let profile = profiles::get_profile_tracked(&props.pubkey);
@@ -34,7 +34,7 @@ pub fn MerchantCard(props: MerchantCardProps) -> Element {
                 .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
         })
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| truncate_pubkey(&props.pubkey));
+        .unwrap_or_else(|| format_npub_short(&props.pubkey));
     let picture = profile.as_ref().and_then(|p| p.picture.clone());
     let nip05 = profile.as_ref().and_then(|p| p.nip05.clone());
     let npub = nostr::key::PublicKey::from_hex(&props.pubkey)
@@ -67,9 +67,12 @@ pub fn MerchantCard(props: MerchantCardProps) -> Element {
                         WotAuthorCue { author_pubkey: props.pubkey.clone() }
                     }
                     if let Some(ref n05) = nip05 {
-                        p { class: "text-[11px] text-muted-foreground inline-flex items-center gap-1 truncate",
-                            CheckCircleIcon { class: "w-3 h-3 text-primary shrink-0" }
-                            span { class: "truncate", "{n05}" }
+                        div { class: "text-[11px] text-muted-foreground truncate",
+                            Nip05Badge {
+                                pubkey: props.pubkey.clone(),
+                                nip05: n05.clone(),
+                                show_address: true,
+                            }
                         }
                     }
                     div { class: "flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground",
@@ -77,7 +80,7 @@ pub fn MerchantCard(props: MerchantCardProps) -> Element {
                             span { "{count} listings" }
                         }
                         if let Some(rating) = props.avg_rating {
-                            span { class: "inline-flex items-center gap-1 text-foreground font-medium",
+                            span { class: "inline-flex items-center gap-1 text-foreground font-medium tabular-nums",
                                 StarFilledIcon { class: "w-3.5 h-3.5 text-amber-500" }
                                 "{rating:.1}"
                                 if let Some(reviews) = props.review_count {

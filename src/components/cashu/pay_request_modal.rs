@@ -1,7 +1,10 @@
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use cdk::nuts::{PaymentRequest, TransportType};
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -34,6 +37,7 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
     let mut custom_amount = use_signal(String::new);
     let mut pay_state = use_signal(|| PayState::Input);
     let balance = use_memo(move || WALLET_BALANCES.read().available);
+    let toast = consume_toast();
     let handle_paste = move |_| {
         spawn(async move {
             match crate::platform::clipboard::read_text_from_clipboard().await {
@@ -84,13 +88,37 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
             }
         };
         pay_state.set(PayState::Paying);
-        spawn(async move {
-            match cashu::pay_payment_request(request_str, custom_amt).await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_pay_payment_request", async move {
+            let outcome = cashu::pay_payment_request(request_str, custom_amt).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(amount) => {
-                    pay_state.set(PayState::Success { amount });
+                    let mounted = pay_state
+                        .try_write()
+                        .map(|mut w| *w = PayState::Success { amount })
+                        .is_ok();
+                    if !mounted {
+                        toast_api.success(
+                            format!("Payment request paid ({amount} sats)"),
+                            ToastOptions::new().duration(Duration::from_secs(4)),
+                        );
+                    }
                 }
                 Err(e) => {
-                    pay_state.set(PayState::Error { message: e });
+                    let mounted = pay_state
+                        .try_write()
+                        .map(|mut w| *w = PayState::Error { message: e.clone() })
+                        .is_ok();
+                    if !mounted {
+                        toast_api.error(
+                            format!("Payment request failed: {e}"),
+                            ToastOptions::new().duration(Duration::from_secs(5)),
+                        );
+                    }
                 }
             }
         });
@@ -227,18 +255,52 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
                                 }
                             }
                             {
+                                let unsupported_unit = request
+                                    .unit
+                                    .as_ref()
+                                    .is_some_and(|u| *u != cdk::nuts::CurrencyUnit::Sat);
                                 let pay_amount = if amount_specified {
                                     request_amount
                                 } else {
                                     custom_amount.read().parse::<u64>().unwrap_or(0)
                                 };
-                                let current_balance = balance();
-                                let insufficient_balance = pay_amount > current_balance;
-                                let pay_disabled = pay_amount == 0 || insufficient_balance;
+                                let our_mints = cashu::get_mints();
+                                let compatible_mints: Vec<String> = if !request_mints.is_empty() {
+                                    our_mints
+                                        .into_iter()
+                                        .filter(|m| {
+                                            request_mints
+                                                .iter()
+                                                .any(|am| cashu::mint_matches(m, am))
+                                        })
+                                        .collect()
+                                } else {
+                                    our_mints
+                                };
+                                let no_compatible_mint = compatible_mints.is_empty();
+                                let compatible_balance: u64 = compatible_mints
+                                    .iter()
+                                    .map(|m| cashu::get_mint_unit_spendable_balance(m, "sat"))
+                                    .max()
+                                    .unwrap_or(0);
+                                let insufficient_balance =
+                                    !no_compatible_mint && pay_amount > compatible_balance;
+                                let pay_disabled = unsupported_unit
+                                    || no_compatible_mint
+                                    || pay_amount == 0
+                                    || insufficient_balance;
                                 rsx! {
-                                    if insufficient_balance {
+                                    if unsupported_unit {
+                                        div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
+                                            "Unsupported payment request unit. Only satoshi (sat) requests are supported."
+                                        }
+                                    } else if no_compatible_mint {
                                         div { class: "mb-4 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-yellow-600 dark:text-yellow-400 text-sm",
-                                            "Insufficient balance. You need {pay_amount} sats but only have {current_balance} sats."
+                                            "None of your wallet mints match this payment request's accepted mints."
+                                        }
+                                    } else if insufficient_balance {
+                                        div { class: "mb-4 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-yellow-600 dark:text-yellow-400 text-sm",
+                                            "Insufficient spendable balance on a compatible mint. You need {pay_amount} sats, highest compatible mint has {compatible_balance} sats."
                                         }
                                     }
                                     div { class: "flex gap-3",

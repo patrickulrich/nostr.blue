@@ -71,6 +71,7 @@ fn mostro_prefs_blob_round_trip() {
         recent_trades: vec![],
         archive_cursor: None,
         creation_ledger: vec![],
+        notifications: vec![],
     };
     let json = serde_json::to_string(&blob).expect("serialize");
     let decoded: MostroPrefsBlob = serde_json::from_str(&json).expect("deserialize");
@@ -209,6 +210,69 @@ fn merge_trades_unions_by_order_id() {
     // B should have the remote (newer) updated_at.
     let b = merged.iter().find(|t| t.order_id == "B").unwrap();
     assert_eq!(b.updated_at, 300);
+}
+
+#[cfg(feature = "mostro")]
+#[test]
+fn bound_trades_prioritizes_active_disputes_and_unpaid_bonds_over_newer_terminal_trades() {
+    use crate::stores::mostro::trade_store::TradeStatus;
+    let mut blob = MostroPrefsBlob::default();
+    let mut old_dispute = test_trade("old-dispute", 10);
+    old_dispute.status = TradeStatus::Dispute;
+    let mut old_bond_claim = test_trade("old-bond", 20);
+    old_bond_claim.status = TradeStatus::CanceledByAdmin;
+    old_bond_claim.needs_bond_payout = true;
+    old_bond_claim.bond_payout_accepted = true;
+    old_bond_claim.bond_payout_completed = false;
+    old_bond_claim.bond_payout_deadline = Some(2_000_000_000);
+    blob.recent_trades.push(old_dispute);
+    blob.recent_trades.push(old_bond_claim);
+
+    for i in 100..155i64 {
+        let mut t = test_trade(&format!("done-{i}"), i);
+        t.status = TradeStatus::Success;
+        blob.recent_trades.push(t);
+    }
+
+    let spillover = blob.bound_trades_at(1_700_000_000);
+    assert_eq!(blob.recent_trades.len(), MAX_RECENT_TRADES);
+    assert_eq!(spillover.len(), 7);
+    assert!(
+        blob.recent_trades.iter().any(|t| t.order_id == "old-dispute"),
+        "old open dispute must never be evicted by newer completed trades"
+    );
+    assert!(
+        blob.recent_trades.iter().any(|t| t.order_id == "old-bond"),
+        "unsettled slashed-bond payout claim must never be evicted by newer completed trades"
+    );
+}
+
+#[cfg(feature = "mostro")]
+#[test]
+fn merge_trades_preserves_cashu_escrow_and_payout_proof_when_remote_is_newer() {
+    use crate::stores::mostro::trade_store::PayoutProofRecord;
+    let mut local = test_trade("order-cashu", 100);
+    local.cashu_escrow_token = Some("cashuBlocal-locked-token".to_string());
+    local.cashu_pm_signatures = vec!["sig1".to_string()];
+    local.cashu_mint_url = Some("https://mint.example.com".to_string());
+    local.daemon_relays = vec!["wss://relay.mostro.network".to_string()];
+    local.payout_proof = Some(PayoutProofRecord {
+        payment_request: "lnbc500u1test".to_string(),
+        preimage: "aa".repeat(32),
+        amount: 50_000,
+    });
+    local.bond_payout_completed = true;
+
+    let remote = test_trade("order-cashu", 500);
+    let merged = MostroPrefsBlob::merge_trades(&[local], &[remote]);
+    assert_eq!(merged.len(), 1);
+    let m = &merged[0];
+    assert_eq!(m.cashu_escrow_token.as_deref(), Some("cashuBlocal-locked-token"));
+    assert_eq!(m.cashu_pm_signatures, vec!["sig1".to_string()]);
+    assert_eq!(m.cashu_mint_url.as_deref(), Some("https://mint.example.com"));
+    assert_eq!(m.daemon_relays, vec!["wss://relay.mostro.network".to_string()]);
+    assert!(m.payout_proof.is_some());
+    assert!(m.bond_payout_completed);
 }
 
 // ─── d-tag constants ────────────────────────────────────────────────────

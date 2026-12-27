@@ -17,7 +17,7 @@ use crate::components::icons::{
     FlagIcon, MoreHorizontalIcon, RefreshIcon, SettingsIcon, ShieldIcon, WalletIcon,
 };
 use crate::components::mostro::daemon_health_badge::DaemonHealthBadge;
-use crate::components::{DaemonDiscoveryModal, PopoverBackdrop};
+use crate::components::{DaemonDiscoveryModal, PopoverBackdrop, PublishQueueIndicator};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
 use crate::services::btc_price;
@@ -72,18 +72,59 @@ pub fn MostroHeader(
             .unwrap_or_else(|| truncate_pubkey(&cfg.pubkey))
     });
 
-    // Action-needed trade badge derived from canonical `Trade::next_step`.
+    // Action-needed & chat unread badge math unified across active + background daemons.
     let requires_payer = node_cfg
         .as_ref()
         .and_then(|c| c.payer_declaration_required)
         .unwrap_or(false);
     let now_secs = crate::platform::timestamp::now_secs() as i64;
-    let action_needed_count = trade_store::all_trades_for_daemon()
-        .into_iter()
+    let active_daemon_trades = trade_store::all_trades_for_daemon();
+    let action_needed_count = active_daemon_trades
+        .iter()
         .filter(|t| t.next_step(now_secs, requires_payer).is_user_action())
         .count();
+    let active_daemon_chat_unread: usize = active_daemon_trades
+        .iter()
+        .map(|t| {
+            let peer = crate::stores::mostro::chat_read_state::unread_count_for(
+                &t.order_id,
+                crate::stores::mostro::chat_read_state::PEER,
+            );
+            let disp = t
+                .dispute_id
+                .as_deref()
+                .map(|did| {
+                    crate::stores::mostro::chat_read_state::unread_count_for(
+                        did,
+                        crate::stores::mostro::chat_read_state::DISPUTE,
+                    )
+                })
+                .unwrap_or(0);
+            peer.saturating_add(disp)
+        })
+        .sum();
+    let total_chat_unread = crate::stores::mostro::chat_read_state::total_unread_count();
+    let other_daemon_action_needed = {
+        let active_pk = active_daemon_pk.as_deref().unwrap_or("");
+        trade_store::TRADES
+            .read()
+            .iter()
+            .filter(|t| !t.daemon_pubkey.is_empty() && !t.daemon_pubkey.eq_ignore_ascii_case(active_pk))
+            .any(|t| {
+                let d_req = mostro::node_config::resolve_daemon_for_trade(t)
+                    .ok()
+                    .and_then(|d| d.config.payer_declaration_required)
+                    .unwrap_or(false);
+                t.next_step(now_secs, d_req).is_user_action()
+            })
+    };
+    let other_daemon_trades_dot = other_daemon_action_needed || total_chat_unread > active_daemon_chat_unread;
+    let my_trades_badge = action_needed_count.saturating_add(active_daemon_chat_unread);
 
-    let notif_unread = notification_store::unread_count_for_daemon(active_daemon_pk.as_deref());
+    let notif_unread_active = notification_store::unread_count_for_daemon(active_daemon_pk.as_deref());
+    let notif_unread_all = notification_store::unread_count_for_daemon(None);
+    let other_daemon_notif_dot = notif_unread_all > notif_unread_active;
+    let bell_unread = notif_unread_all.saturating_add(total_chat_unread);
     let has_admin_keys = admin_keys::try_get().is_some();
     let solver_badge_count = if has_admin_keys {
         let open_disputes = active_daemon_pk
@@ -159,7 +200,7 @@ pub fn MostroHeader(
     if let Some(back_route) = back_to {
         let heading = title.unwrap_or_else(|| "Mostro".to_string());
         return rsx! {
-            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top",
+            header { class: "sticky top-0 z-30 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
                 div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2.5",
                     div { class: "flex items-center gap-2 min-w-0",
                         button {
@@ -167,7 +208,11 @@ pub fn MostroHeader(
                             class: "p-1.5 -ml-1 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0",
                             aria_label: "Go back",
                             onclick: move |_| {
-                                let _ = nav.push(back_route.clone());
+                                if nav.can_go_back() {
+                                    nav.go_back();
+                                } else {
+                                    let _ = nav.push(back_route.clone());
+                                }
                             },
                             ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         }
@@ -183,6 +228,9 @@ pub fn MostroHeader(
                         }
                     }
                     div { class: "flex items-center gap-1.5 shrink-0",
+                        div { class: "lg:hidden shrink-0",
+                            PublishQueueIndicator {}
+                        }
                         if let Some(extra) = right_extra {
                             {extra}
                         }
@@ -199,9 +247,9 @@ pub fn MostroHeader(
                             class: "relative p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition",
                             aria_label: "Mostro activity",
                             BellIcon { class: "w-4.5 h-4.5".to_string() }
-                            if notif_unread > 0 {
+                            if bell_unread > 0 {
                                 span { class: "absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-bold flex items-center justify-center tabular-nums",
-                                    if notif_unread > 99 { "99+" } else { "{notif_unread}" }
+                                    if bell_unread > 99 { "99+" } else { "{bell_unread}" }
                                 }
                             }
                         }
@@ -222,9 +270,14 @@ pub fn MostroHeader(
         };
     }
 
-    // Two-row unified Mostro Hub header
+    // Split Mostro Hub header:
+    // - Row 1: strictly 52px sticky bar (z-30, pt-safe-top lg:pt-0) matching
+    //   `--mobile-shell-header-height` so the mobile warning dock docks cleanly below it.
+    // - Row 2: inline scrollable hub tabs flowing directly beneath the shell
+    //   warning dock (`mt-[var(--shell-warning-dock-height,0px)] lg:mt-0`) so
+    //   `RelayAuthBanner` and `MostroUrgentTradeBanner` never overlap navigation.
     rsx! {
-        header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top",
+        header { class: "sticky top-0 z-30 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
             // Row 1: 52px primary bar
             div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2",
                 // Left: mobile drawer avatar + brandmark
@@ -240,8 +293,11 @@ pub fn MostroHeader(
                     }
                 }
 
-                // Right: active daemon switcher + health badge + BTC spot + bell + overflow
+                // Right: publish indicator + active daemon switcher + health badge + BTC spot + bell + overflow
                 div { class: "flex items-center gap-1.5 min-w-0",
+                    div { class: "lg:hidden shrink-0",
+                        PublishQueueIndicator {}
+                    }
                     if let Some(ref label) = daemon_label {
                         button {
                             r#type: "button",
@@ -283,9 +339,9 @@ pub fn MostroHeader(
                         class: "relative p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
                         aria_label: "Mostro activity and notifications",
                         BellIcon { class: "w-4.5 h-4.5".to_string() }
-                        if notif_unread > 0 {
+                        if bell_unread > 0 {
                             span { class: "absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-bold flex items-center justify-center tabular-nums",
-                                if notif_unread > 99 { "99+" } else { "{notif_unread}" }
+                                if bell_unread > 99 { "99+" } else { "{bell_unread}" }
                             }
                         }
                     }
@@ -372,47 +428,59 @@ pub fn MostroHeader(
                     }
                 }
             }
+        }
 
-            // Row 2: Horizontal scrollable primary navigation pills
-            nav {
-                aria_label: "Mostro sections",
-                class: "px-3 sm:px-4 pb-2 flex items-center gap-1.5 overflow-x-auto scrollbar-none",
+        // Row 2: Inline horizontal scrollable primary navigation pills
+        nav {
+            aria_label: "Mostro sections",
+            class: "bg-background border-b border-border/70 px-3 sm:px-4 py-2 flex items-center gap-1.5 overflow-x-auto scrollbar-hide mt-[var(--shell-warning-dock-height,0px)] lg:mt-0",
+            MostroNavPill {
+                to: Route::MostroHome {},
+                active: active_tab == MostroHubTab::OrderBook,
+                label: "Order Book",
+                badge: None,
+                icon: rsx! { ArrowsExchangeIcon { class: "w-3.5 h-3.5".to_string() } },
+            }
+            MostroNavPill {
+                to: Route::MostroMyTrades {},
+                active: active_tab == MostroHubTab::MyTrades,
+                label: "My Trades",
+                badge: (my_trades_badge > 0).then_some(my_trades_badge),
+                dot: other_daemon_trades_dot,
+                dot_title: if other_daemon_trades_dot {
+                    Some("Unread chat or action needed on another monitored daemon")
+                } else {
+                    None
+                },
+                icon: rsx! { CheckCircleIcon { class: "w-3.5 h-3.5".to_string() } },
+            }
+            MostroNavPill {
+                to: Route::MostroNodeInfo {},
+                active: active_tab == MostroHubTab::NodeInfo,
+                label: "Node Info",
+                badge: None,
+                icon: rsx! { ShieldIcon { class: "w-3.5 h-3.5".to_string() } },
+            }
+            MostroNavPill {
+                to: Route::MostroNotifications {},
+                active: active_tab == MostroHubTab::Activity,
+                label: "Activity",
+                badge: (notif_unread_active > 0).then_some(notif_unread_active),
+                dot: other_daemon_notif_dot,
+                dot_title: if other_daemon_notif_dot {
+                    Some("Unread notifications on another monitored daemon")
+                } else {
+                    None
+                },
+                icon: rsx! { BellIcon { class: "w-3.5 h-3.5".to_string() } },
+            }
+            if has_admin_keys {
                 MostroNavPill {
-                    to: Route::MostroHome {},
-                    active: active_tab == MostroHubTab::OrderBook,
-                    label: "Order Book",
-                    badge: None,
-                    icon: rsx! { ArrowsExchangeIcon { class: "w-3.5 h-3.5".to_string() } },
-                }
-                MostroNavPill {
-                    to: Route::MostroMyTrades {},
-                    active: active_tab == MostroHubTab::MyTrades,
-                    label: "My Trades",
-                    badge: (action_needed_count > 0).then_some(action_needed_count),
-                    icon: rsx! { CheckCircleIcon { class: "w-3.5 h-3.5".to_string() } },
-                }
-                MostroNavPill {
-                    to: Route::MostroNodeInfo {},
-                    active: active_tab == MostroHubTab::NodeInfo,
-                    label: "Node Info",
-                    badge: None,
-                    icon: rsx! { ShieldIcon { class: "w-3.5 h-3.5".to_string() } },
-                }
-                MostroNavPill {
-                    to: Route::MostroNotifications {},
-                    active: active_tab == MostroHubTab::Activity,
-                    label: "Activity",
-                    badge: (notif_unread > 0).then_some(notif_unread),
-                    icon: rsx! { BellIcon { class: "w-3.5 h-3.5".to_string() } },
-                }
-                if has_admin_keys {
-                    MostroNavPill {
-                        to: Route::MostroAdminDisputes {},
-                        active: active_tab == MostroHubTab::Solver,
-                        label: "Solver",
-                        badge: (solver_badge_count > 0).then_some(solver_badge_count),
-                        icon: rsx! { FlagIcon { class: "w-3.5 h-3.5".to_string() } },
-                    }
+                    to: Route::MostroAdminDisputes {},
+                    active: active_tab == MostroHubTab::Solver,
+                    label: "Solver",
+                    badge: (solver_badge_count > 0).then_some(solver_badge_count),
+                    icon: rsx! { FlagIcon { class: "w-3.5 h-3.5".to_string() } },
                 }
             }
         }
@@ -437,6 +505,8 @@ fn MostroNavPill(
     active: bool,
     label: &'static str,
     badge: Option<usize>,
+    #[props(default = false)] dot: bool,
+    #[props(default)] dot_title: Option<&'static str>,
     icon: Element,
 ) -> Element {
     let cls = if active {
@@ -451,11 +521,22 @@ fn MostroNavPill(
             if let Some(count) = badge {
                 span {
                     class: if active {
-                        "px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-background/20 text-background tabular-nums"
+                        "px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-background/20 text-background tabular-nums"
                     } else {
-                        "px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-primary/15 text-primary tabular-nums"
+                        "px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-primary/15 text-primary tabular-nums"
                     },
                     "{count}"
+                }
+            }
+            if dot {
+                span {
+                    class: if active {
+                        "w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                    } else {
+                        "w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"
+                    },
+                    title: dot_title.unwrap_or("Activity on another monitored daemon"),
+                    aria_label: dot_title.unwrap_or("Activity on another monitored daemon"),
                 }
             }
         }

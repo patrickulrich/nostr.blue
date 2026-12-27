@@ -298,6 +298,37 @@ pub(super) fn run_post_login_init() {
                         }
                     }
                 }
+                #[cfg(feature = "spark")]
+                {
+                    if !session_current(generation) {
+                        return;
+                    }
+                    use crate::stores::spark::SparkWalletStoreStoreExt;
+                    let auto_load = crate::stores::spark::SPARK_WALLET
+                        .resolve()
+                        .prefs()
+                        .peek()
+                        .auto_load;
+                    let spark_rail_enabled = {
+                        let settings = crate::stores::settings_store::SETTINGS.peek().clone();
+                        settings.payments.enabled
+                            && settings
+                                .payments
+                                .enabled_rails
+                                .iter()
+                                .any(|r| r == nostrblue_protocol::wallet_keys::rail_ids::SPARK)
+                    };
+                    if (auto_load || spark_rail_enabled)
+                        && crate::stores::spark::has_active_spark_key()
+                        && crate::stores::spark::has_effective_api_key()
+                        && crate::stores::spark::check_terms_accepted()
+                    {
+                        log::info!("Auto-loading Spark Bitcoin Lightning wallet...");
+                        if let Err(e) = crate::stores::spark::init_wallet().await {
+                            log::warn!("Failed to auto-load Spark wallet: {e}");
+                        }
+                    }
+                }
             },
         );
         superseded!();
@@ -375,19 +406,14 @@ pub(super) fn run_post_login_init() {
                 crate::stores::mostro::cleanup::run_all_cleanup_loops().await;
             });
 
-            // B2: hydrate persisted Mostro notifications from local cache (for
-            // instant availability on app boot), then refresh from relays in
-            // the background (best-effort cross-device sync).
+            // B2: hydrate persisted Mostro notifications & O(1) chat unread
+            // counters from local encrypted cache on app boot, then refresh
+            // legacy notifications in the background (live sync now rides `MostroPrefsBlob`).
             crate::stores::mostro::notification_store::init_from_cache();
+            crate::stores::mostro::chat_read_state::hydrate_unread_counts();
             dioxus_core::spawn_forever(async move {
                 let _ = crate::stores::mostro::notification_store::refresh_from_relays().await;
             });
-
-            // Phase 10.5: register push tokens for all active trades so the
-            // Mostro push server can wake the user's device when trade events
-            // arrive while the app is closed. Best-effort — silently fails
-            // if the push server is unreachable.
-            crate::services::mostro_push::register_all_active_trades().await;
             superseded!();
         }
 

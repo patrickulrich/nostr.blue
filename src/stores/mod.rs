@@ -88,6 +88,8 @@ pub mod cashu_cdk_bridge;
 pub mod scruple;
 #[cfg(feature = "bch")]
 pub mod bch;
+#[cfg(feature = "spark")]
+pub mod spark;
 pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;

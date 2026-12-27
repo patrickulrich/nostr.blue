@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::onchain::coin_selection::SpendableUtxo;
 use crate::onchain::fees::{FeeHistogramEntry, FeeRatePresets};
-use crate::onchain::tx::OutPoint;
+use crate::onchain::tx::{
+    expected_genesis_hash, validate_compact_target_bits, verify_block_header_hex, OutPoint,
+};
 use crate::traits::ScrupleTransport;
 use crate::{Hash32, L1_DUST_FLOOR_GRAINS, MAINNET_COINBASE_MATURITY, MIN_RELAY_FEE_PER_BYTE};
 
@@ -33,6 +35,17 @@ pub struct ChainTipInfo {
     pub coinbase_maturity: u64,
     pub dust_floor: u64,
     pub min_relay_fee_per_byte: u64,
+    #[serde(default)]
+    pub genesis_hash: Option<String>,
+    #[serde(default)]
+    pub max_batch_size: Option<usize>,
+    #[serde(default)]
+    pub max_subscriptions: Option<usize>,
+    /// True when `/health` returned HTTP 503 or `synced: false` (indexer lagging behind node).
+    #[serde(default)]
+    pub indexer_lagging: bool,
+    #[serde(default)]
+    pub node_height: Option<u64>,
 }
 
 /// Deduplicated L1 transaction history entry across all wallet addresses.
@@ -111,7 +124,7 @@ pub struct VerboseTransaction {
     #[serde(default)]
     pub double_spend_detected: bool,
     #[serde(default)]
-    pub fee: u64,
+    pub fee: Option<u64>,
     #[serde(default)]
     pub fee_per_byte: Option<f64>,
     #[serde(default)]
@@ -152,6 +165,41 @@ pub struct BlockHeaderSummary {
     pub prev_hash: String,
     pub merkle_root: String,
     pub timestamp: u64,
+    #[serde(default)]
+    pub target_bits: Option<u32>,
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    #[serde(default)]
+    pub hex: Option<String>,
+}
+
+impl BlockHeaderSummary {
+    /// Cryptographically validate header integrity (`BLAKE3("scruple-header-v1", hex) == hash`,
+    /// canonical compact `target_bits`, and matching fields when `hex` is provided).
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        if !is_64_hex(self.hash.trim())
+            || !is_64_hex(self.prev_hash.trim())
+            || !is_64_hex(self.merkle_root.trim())
+        {
+            return Err("block header contains non-64-hex hash field".into());
+        }
+        if let Some(ref hex_str) = self.hex {
+            verify_block_header_hex(
+                hex_str,
+                &self.hash,
+                &self.prev_hash,
+                &self.merkle_root,
+                self.timestamp,
+                self.target_bits,
+                self.nonce,
+            )?;
+        } else if let Some(bits) = self.target_bits
+            && !validate_compact_target_bits(bits)
+        {
+            return Err(format!("invalid compact target_bits 0x{bits:08x}"));
+        }
+        Ok(())
+    }
 }
 
 fn parse_hash32_hex(s: &str) -> Option<Hash32> {
@@ -183,6 +231,9 @@ pub fn verify_tx_merkle_inclusion(
     let Some(wt_root) = parse_hash32_hex(&proof.wt_root) else {
         return false;
     };
+    if proof.tx_branch.len() > 32 {
+        return false;
+    }
     let mut cur = blake3_domain(b"scruple-merkle-leaf", &txid);
     for (level_idx, sib_hex) in proof.tx_branch.iter().enumerate() {
         let Some(sib) = parse_hash32_hex(sib_hex) else {
@@ -190,7 +241,7 @@ pub fn verify_tx_merkle_inclusion(
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"scruple-merkle-node");
-        if level_idx < 32 && ((proof.pos >> level_idx) & 1) == 0 {
+        if ((proof.pos >> level_idx) & 1) == 0 {
             hasher.update(&cur);
             hasher.update(&sib);
         } else {
@@ -237,11 +288,17 @@ struct RpcResponse {
 struct ElectrumFeaturesDto {
     network: String,
     #[serde(default)]
+    genesis_hash: Option<String>,
+    #[serde(default)]
     coinbase_maturity: Option<u64>,
     #[serde(default = "default_dust")]
     dust_floor: u64,
     #[serde(default = "default_min_fee")]
     min_relay_fee_per_byte: u64,
+    #[serde(default)]
+    max_batch_size: Option<usize>,
+    #[serde(default)]
+    max_subscriptions: Option<usize>,
 }
 
 fn default_maturity_for_network(network: Network) -> u64 {
@@ -261,6 +318,8 @@ fn default_min_fee() -> u64 {
 #[derive(Debug, Deserialize)]
 struct HealthDto {
     height: Option<u64>,
+    node_height: Option<u64>,
+    synced: Option<bool>,
     tip_hash: Option<String>,
     best_block_hash: Option<String>,
     mempool_txs: Option<u64>,
@@ -518,7 +577,7 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
         Ok(out)
     }
 
-    /// Fetch verified chain tip info & validate `features.network` strictly.
+    /// Fetch verified chain tip info & validate `features.network` and `features.genesis_hash` strictly.
     pub async fn get_chain_info(&self) -> ScrupleResult<ChainTipInfo> {
         let features: ElectrumFeaturesDto = self.call("server.features", json!([])).await?;
         let network = parse_network_strict(&features.network)?;
@@ -530,19 +589,34 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
                 actual: network_name(network).to_string(),
             });
         }
+        let expected_genesis = hex::encode(expected_genesis_hash(network));
+        if let Some(ref server_genesis) = features.genesis_hash {
+            let trimmed = server_genesis.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&expected_genesis) {
+                return Err(ScrupleError::NetworkMismatch {
+                    expected: format!("{} (genesis {expected_genesis})", network_name(network)),
+                    actual: format!("{} (genesis {trimmed})", network_name(network)),
+                });
+            }
+        }
 
         let mut height = 0u64;
+        let mut node_height = None;
+        let mut indexer_lagging = false;
         let mut best_block_hash = None;
         let mut mempool_count = None;
         let health_url = format!("{}/health", self.base_url);
+        // `scruple-electrum` returns valid health JSON on both HTTP 200 and HTTP 503 (when lagging > 10 blocks).
         if let Ok(resp) = self.transport.get(&health_url).await
-            && (200..300).contains(&resp.status)
+            && ((200..300).contains(&resp.status) || resp.status == 503)
             && resp.body.len() <= 65_536
             && let Ok(h) = serde_json::from_slice::<HealthDto>(&resp.body)
         {
             if let Some(ht) = h.height {
                 height = ht;
             }
+            node_height = h.node_height;
+            indexer_lagging = resp.status == 503 || h.synced == Some(false);
             best_block_hash = h.tip_hash.or(h.best_block_hash);
             mempool_count = h.mempool_txs;
         }
@@ -559,6 +633,11 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
             min_relay_fee_per_byte: features
                 .min_relay_fee_per_byte
                 .max(MIN_RELAY_FEE_PER_BYTE),
+            genesis_hash: features.genesis_hash.or(Some(expected_genesis)),
+            max_batch_size: features.max_batch_size,
+            max_subscriptions: features.max_subscriptions,
+            indexer_lagging,
+            node_height,
         })
     }
 
@@ -1144,5 +1223,119 @@ mod tests {
             &valid_proof,
             &"ff".repeat(32)
         ));
+    }
+
+    #[test]
+    fn deserializes_coinbase_tx_and_history_with_null_fee() {
+        let coinbase_tx_json = format!(
+            r#"{{
+                "txid": "{}",
+                "block_hash": "{}",
+                "block_height": 1,
+                "confirmations": 10,
+                "double_spend_detected": false,
+                "fee": null,
+                "fee_per_byte": null,
+                "status": "confirmed",
+                "timestamp": 1796421900,
+                "outputs": [
+                    {{"index": 0, "amount": 100000000, "address": "xsl1p...", "addr_hash": "{}", "addr_version": 1}}
+                ]
+            }}"#,
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+        );
+        let vtx: VerboseTransaction = serde_json::from_str(&coinbase_tx_json).unwrap();
+        assert_eq!(vtx.fee, None);
+        assert_eq!(vtx.outputs.len(), 1);
+    }
+
+    #[test]
+    fn rejects_merkle_branch_deeper_than_32() {
+        let proof = TxMerkleProof {
+            block_height: 100,
+            pos: 0,
+            tx_branch: vec!["aa".repeat(32); 33],
+            wt_root: "bb".repeat(32),
+        };
+        assert!(!verify_tx_merkle_inclusion(
+            &"11".repeat(32),
+            &proof,
+            &"cc".repeat(32),
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_genesis_hash_and_parses_503_health() {
+        struct BadGenesisAnd503Transport {
+            bad_genesis: bool,
+        }
+
+        #[async_trait(?Send)]
+        impl ScrupleTransport for BadGenesisAnd503Transport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/health") {
+                    return Ok(HttpResponse {
+                        status: 503,
+                        body: br#"{"status":"degraded","network":"mainnet","height":500,"node_height":525,"synced":false,"tip_hash":null,"mempool_txs":7}"#.to_vec(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+
+            async fn post_json(&self, _url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                let v: Value = serde_json::from_str(body_json).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let genesis = if self.bad_genesis {
+                    "ff".repeat(32)
+                } else {
+                    hex::encode(expected_genesis_hash(Network::Mainnet))
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "network": "mainnet",
+                            "genesis_hash": genesis,
+                            "coinbase_maturity": 24,
+                            "dust_floor": 5000,
+                            "min_relay_fee_per_byte": 1,
+                            "max_batch_size": 100,
+                            "max_subscriptions": 500
+                        }
+                    }))
+                    .unwrap(),
+                })
+            }
+        }
+
+        let bad_client = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::new(BadGenesisAnd503Transport { bad_genesis: true }),
+        );
+        assert!(matches!(
+            bad_client.get_chain_info().await,
+            Err(ScrupleError::NetworkMismatch { .. })
+        ));
+
+        let lagging_client = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::new(BadGenesisAnd503Transport { bad_genesis: false }),
+        );
+        let tip = lagging_client.get_chain_info().await.unwrap();
+        assert_eq!(tip.height, 500);
+        assert_eq!(tip.node_height, Some(525));
+        assert!(tip.indexer_lagging);
+        assert_eq!(tip.best_block_hash, None);
+        assert_eq!(tip.max_batch_size, Some(100));
+        assert_eq!(tip.max_subscriptions, Some(500));
     }
 }

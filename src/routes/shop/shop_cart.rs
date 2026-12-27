@@ -61,7 +61,11 @@ pub fn ShopCart() -> Element {
     let has_multiple_merchants = merchant_groups.len() > 1;
     rsx! {
         div { class: "min-h-screen pb-mobile-shell",
-            ShopHeader { active_tab: ShopHubTab::Other }
+            ShopHeader {
+                active_tab: ShopHubTab::Other,
+                back_to: Some(Route::ShopHome { query: Default::default() }),
+                compact_title: Some("Shopping Cart".to_string()),
+            }
             div { class: "max-w-3xl mx-auto p-4 space-y-5",
                 div { class: "flex items-center justify-between gap-3",
                     h1 { class: "text-xl font-bold text-foreground", "Shopping Cart" }
@@ -86,7 +90,7 @@ pub fn ShopCart() -> Element {
                             }
                         }
                         Link {
-                            to: Route::ShopHome {},
+                            to: Route::ShopHome { query: Default::default() },
                             class: "inline-flex items-center gap-2 px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-full transition text-sm font-semibold",
                             "Browse Products"
                         }
@@ -122,7 +126,7 @@ pub fn ShopCart() -> Element {
                         }
                         div { class: "text-center",
                             Link {
-                                to: Route::ShopHome {},
+                                to: Route::ShopHome { query: Default::default() },
                                 class: "text-sm text-muted-foreground hover:text-foreground transition",
                                 "Continue Shopping"
                             }

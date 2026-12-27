@@ -8,12 +8,15 @@
 //! Preserves strict `utils::bolt11::validate_invoice` network + amount bounds
 //! verification and NEVER auto-retries on `CoordinatorPayOutcome::Ambiguous`.
 
-use crate::components::icons::{AlertTriangleIcon, BoltIcon, ClockIcon, WalletIcon};
+use crate::components::icons::{
+    AlertTriangleIcon, BoltIcon, ClockIcon, RefreshIcon, ShieldIcon, WalletIcon,
+};
 use crate::components::{CopyButton, QrCodeSvg, WalletRailPicker};
 use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{
     self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget, RailReadiness,
 };
+use crate::utils::format::format_sats_with_separator;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::wallet_keys::rail_ids;
@@ -25,8 +28,6 @@ pub struct HoldInvoicePanelProps {
     pub updated_at: Option<i64>,
     #[props(default = false)]
     pub is_bond: bool,
-    #[props(default = None)]
-    pub bond_payout_deadline: Option<i64>,
     /// Order satoshi amount (if known). Seller hold invoices carry
     /// `order.amount + order.fee`; bond invoices use this notional amount with
     /// daemon `bond_amount_pct` / `bond_base_amount_sats` to sanity-bound the bond.
@@ -35,10 +36,14 @@ pub struct HoldInvoicePanelProps {
     /// Optional range-order upper notional bound in sats for maker bond sanity-capping.
     #[props(default = None)]
     pub max_order_notional_sats: Option<u64>,
+    /// Optional hosting daemon config (resolved via `resolve_daemon_for_trade`) so
+    /// network, fee, and bond checks stay pinned to the trade's daemon.
+    #[props(default = None)]
+    pub daemon_config: Option<crate::stores::mostro::node_config::MostroNodeConfig>,
 }
 
 /// Isolated 1-second leaf component so hold-invoice countdown ticks live
-/// without re-rendering the QR SVG.
+/// without re-rendering the QR SVG, and stops cleanly once expired.
 #[component]
 fn HoldInvoiceCountdown(
     deadline_secs: i64,
@@ -48,8 +53,15 @@ fn HoldInvoiceCountdown(
     let mut now_secs = use_signal(|| crate::platform::timestamp::now_secs() as i64);
     use_future(move || async move {
         loop {
+            if *now_secs.peek() >= deadline_secs {
+                break;
+            }
             crate::platform::timer::sleep(Duration::from_secs(1)).await;
-            now_secs.set(crate::platform::timestamp::now_secs() as i64);
+            let now = crate::platform::timestamp::now_secs() as i64;
+            now_secs.set(now);
+            if now >= deadline_secs {
+                break;
+            }
         }
     });
     let remaining = (deadline_secs - *now_secs.read()).max(0);
@@ -123,14 +135,21 @@ fn validate_hold_invoice(
         .amount_milli_satoshis()
         .filter(|&m| m > 0)
         .ok_or_else(|| "Invoice has no non-zero satoshi amount".to_string())?;
-    let sats = amount_msats.div_ceil(1000);
+    if !amount_msats.is_multiple_of(1000) {
+        return Err(format!(
+            "Invoice carries sub-satoshi amount ({amount_msats} msats); whole satoshis required"
+        ));
+    }
+    let sats = amount_msats / 1000;
     if is_bond {
         // Bound bond invoices against the daemon's advertised formula:
         // `max(bond_amount_pct * notional_sats, bond_base_amount_sats)` + 15% FX/rounding
         // drift tolerance, capped by an absolute safety ceiling.
         if sats > MAX_BOND_INVOICE_ABSOLUTE_SATS {
             return Err(format!(
-                "Bond invoice ({sats} sats) exceeds safety ceiling ({MAX_BOND_INVOICE_ABSOLUTE_SATS} sats)"
+                "Bond invoice ({} sats) exceeds safety ceiling ({} sats)",
+                format_sats_with_separator(sats),
+                format_sats_with_separator(MAX_BOND_INVOICE_ABSOLUTE_SATS),
             ));
         }
         let notional = max_order_notional_sats
@@ -155,7 +174,9 @@ fn validate_hold_invoice(
                 .min(MAX_BOND_INVOICE_ABSOLUTE_SATS);
             if sats > max_bond {
                 return Err(format!(
-                    "Bond invoice ({sats} sats) exceeds expected daemon bond ceiling ({max_bond} sats)"
+                    "Bond invoice ({} sats) exceeds expected daemon bond ceiling ({} sats)",
+                    format_sats_with_separator(sats),
+                    format_sats_with_separator(max_bond),
                 ));
             }
         }
@@ -171,7 +192,10 @@ fn validate_hold_invoice(
         );
         if sats < order_sats || sats > max_expected {
             return Err(format!(
-                "Invoice amount ({sats} sats) outside expected range ({order_sats}..={max_expected} sats)"
+                "Invoice amount ({} sats) outside expected range ({}..={} sats)",
+                format_sats_with_separator(sats),
+                format_sats_with_separator(order_sats),
+                format_sats_with_separator(max_expected),
             ));
         }
     }
@@ -183,6 +207,8 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
     let mut paying = use_signal(|| false);
     let mut pay_error = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
+    let mut htlc_sent_info = use_signal(|| Option::<String>::None);
+    let mut refreshing_nwc = use_signal(|| false);
     let mut selected_rail = use_signal(|| Option::<String>::None);
     #[cfg(feature = "cashu")]
     let mut selected_cashu_mint = use_signal(String::new);
@@ -190,6 +216,16 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
     let mut melt_preview = use_signal(|| Option::<coordinator::CashuMeltPreview>::None);
     #[cfg(feature = "cashu")]
     let mut previewing_melt = use_signal(|| false);
+
+    // Auto-refresh NWC balance once on mount when NWC is connected so the user
+    // never sees a stale insufficient-balance warning.
+    use_effect(move || {
+        if crate::stores::nwc_store::is_connected() {
+            spawn(async move {
+                let _ = crate::stores::nwc_store::refresh_balance().await;
+            });
+        }
+    });
 
     // Reset per-invoice state cleanly when a fresh hold invoice arrives.
     {
@@ -201,6 +237,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 paying.set(false);
                 pay_error.set(None);
                 ambiguous_warning.set(None);
+                htlc_sent_info.set(None);
                 #[cfg(feature = "cashu")]
                 {
                     melt_preview.set(None);
@@ -221,8 +258,19 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         "Pay this hold invoice to lock Bitcoin in Mostro escrow. Funds remain locked until you release or the trade cancels."
     };
 
-    let node_info = crate::stores::mostro::MOSTRO_NODE_INFO.read().clone();
-    let node_cfg = crate::stores::mostro::node_config::try_get();
+    let active_node_info = crate::stores::mostro::MOSTRO_NODE_INFO.read().clone();
+    let active_node_cfg = crate::stores::mostro::node_config::try_get();
+    let use_active_info = props.daemon_config.as_ref().is_none_or(|dc| {
+        active_node_cfg
+            .as_ref()
+            .is_some_and(|ac| ac.pubkey.eq_ignore_ascii_case(&dc.pubkey))
+    });
+    let node_info = if use_active_info {
+        active_node_info
+    } else {
+        None
+    };
+    let node_cfg = props.daemon_config.clone().or(active_node_cfg);
 
     let expiry_window_secs = if props.is_bond {
         node_info
@@ -319,7 +367,8 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 matches!(
                     opt.rail_id.as_str(),
                     rail_ids::NWC | rail_ids::WEBLN | rail_ids::EXTERNAL_QR
-                ) || (cfg!(feature = "cashu") && opt.rail_id == rail_ids::CASHU_LIGHTNING)
+                ) || (cfg!(feature = "spark") && opt.rail_id == rail_ids::SPARK)
+                    || (cfg!(feature = "cashu") && opt.rail_id == rail_ids::CASHU_LIGHTNING)
             })
             .collect();
     if !rail_options
@@ -427,11 +476,32 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             }
             paying.set(true);
             pay_error.set(None);
+            htlc_sent_info.set(None);
             let rail_id = rail_id.clone();
             let target = target_clone.clone();
             let mint = mint_opt.clone();
+            #[cfg(feature = "cashu")]
+            let preview_for_pay = melt_preview
+                .peek()
+                .clone()
+                .filter(|p| mint.as_deref() == Some(p.mint_url.as_str()));
             spawn(async move {
-                match coordinator::pay_via_rail(&rail_id, &target, mint.as_deref()).await {
+                let outcome = {
+                    #[cfg(feature = "cashu")]
+                    if rail_id == rail_ids::CASHU_LIGHTNING
+                        && let Some(prev) = preview_for_pay
+                    {
+                        melt_preview.set(None);
+                        coordinator::pay_lightning_melt_with_preview(&target, &prev).await
+                    } else {
+                        coordinator::pay_via_rail(&rail_id, &target, mint.as_deref()).await
+                    }
+                    #[cfg(not(feature = "cashu"))]
+                    {
+                        coordinator::pay_via_rail(&rail_id, &target, mint.as_deref()).await
+                    }
+                };
+                match outcome {
                     CoordinatorPayOutcome::Paid { fee, .. } => {
                         let desc = match fee {
                             Some(f) if f.minor_units > 0 => format!(
@@ -440,6 +510,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             ),
                             _ => "Hold invoice accepted/locked via connected wallet.".to_string(),
                         };
+                        htlc_sent_info.set(Some(desc.clone()));
                         let toast = consume_toast();
                         toast.success(
                             "Payment sent".to_string(),
@@ -450,6 +521,12 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                     }
                     CoordinatorPayOutcome::Ambiguous { reason, .. } => {
                         // NEVER auto-retry — payment may already be locked in-flight.
+                        if rail_id == rail_ids::NWC {
+                            htlc_sent_info.set(Some(
+                                "HTLC sent — waiting for Mostro lock confirmation; wallets show Hold Invoices as Pending until release/cancel."
+                                    .to_string(),
+                            ));
+                        }
                         ambiguous_warning.set(Some(reason));
                     }
                     CoordinatorPayOutcome::Failed { reason, .. } => {
@@ -473,7 +550,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 }
                 if let Some(sats) = invoice_sats {
                     span { class: "px-2.5 py-1 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 text-xs font-mono font-semibold tabular-nums shrink-0",
-                        "{crate::utils::format::format_sats_with_separator(sats)} sats"
+                        "{format_sats_with_separator(sats)} sats"
                     }
                 }
             }
@@ -490,6 +567,16 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 }
             }
 
+            // Persistent all-rail Hold-Invoice HTLC compatibility advisory
+            div { class: "p-2.5 rounded-xl bg-muted/40 border border-border/70 text-[11px] text-muted-foreground flex items-start gap-2",
+                ShieldIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5".to_string() }
+                p { class: "leading-relaxed",
+                    "Hold invoices lock funds via a Lightning HTLC without settling immediately — your wallet will display this payment as "
+                    strong { class: "text-foreground", "Pending" }
+                    " until the trade releases or cancels. Use an HTLC-compatible wallet (Phoenix, Zeus, Alby/NWC, Breez, or LND/CLN)."
+                }
+            }
+
             // Multi-rail wallet selector (NWC, WebLN, Cashu → Lightning, QR / Copy)
             WalletRailPicker {
                 options: rail_options.clone(),
@@ -502,16 +589,47 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 },
             }
 
+            if effective_rail == rail_ids::NWC && crate::stores::nwc_store::is_connected() {
+                div { class: "flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-muted/30 border border-border/70",
+                    span { class: "text-muted-foreground",
+                        "NWC balance refreshed from wallet before paying."
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 text-primary hover:underline font-medium shrink-0 cursor-pointer disabled:opacity-50",
+                        disabled: *refreshing_nwc.read(),
+                        onclick: move |_| {
+                            if *refreshing_nwc.peek() {
+                                return;
+                            }
+                            refreshing_nwc.set(true);
+                            spawn(async move {
+                                let _ = crate::stores::nwc_store::refresh_balance().await;
+                                refreshing_nwc.set(false);
+                            });
+                        },
+                        RefreshIcon { class: "w-3 h-3".to_string() }
+                        if *refreshing_nwc.read() { "Refreshing…" } else { "Refresh" }
+                    }
+                }
+            }
+
+            if let Some(ref info_msg) = *htlc_sent_info.read() {
+                div { class: "p-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-xs text-emerald-800 dark:text-emerald-300",
+                    "{info_msg}"
+                }
+            }
+
             // Ambiguous payment lock-out banner (no auto-retry!)
             if let Some(ref amb) = *ambiguous_warning.read() {
                 div { class: "p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 space-y-1",
                     div { class: "flex items-center gap-1.5 font-semibold",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
-                        span { "Payment Status Pending Confirmation — Do Not Retry Yet" }
+                        span { "HTLC Pending Confirmation — Do Not Retry Yet" }
                     }
                     p { "{amb}" }
                     p { class: "text-[11px] opacity-90",
-                        "Check your wallet and tap Sync State above to see whether the daemon received the lock before trying another payment method."
+                        "Hold invoices stay Pending in wallets until released or canceled. Tap Sync above to confirm whether Mostro locked the escrow before trying another rail."
                     }
                 }
             }
@@ -537,48 +655,71 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                         }
                     }
 
-                    div { class: "flex gap-2 w-full",
-                        {
-                            #[cfg(feature = "external_payment_uris")]
+                    if invoice_problem.is_none() {
+                        div { class: "flex gap-2 w-full",
                             {
-                                let invoice_clone = props.invoice.clone();
-                                let has_problem = invoice_problem.is_some();
-                                rsx! {
-                                    button {
-                                        r#type: "button",
-                                        class: "flex-1 px-3.5 py-2.5 bg-primary text-primary-foreground hover:bg-primary/90 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
-                                        disabled: has_problem || has_ambiguous,
-                                        onclick: move |_| {
-                                            if has_problem {
-                                                return;
-                                            }
-                                            let inv = invoice_clone.clone();
-                                            spawn(async move {
-                                                let _ = crate::platform::lightning::open_lightning_invoice(&inv).await;
-                                            });
-                                        },
-                                        "Open in Lightning Wallet"
+                                #[cfg(feature = "external_payment_uris")]
+                                {
+                                    let invoice_clone = props.invoice.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "flex-1 px-3.5 py-2.5 bg-primary text-primary-foreground hover:bg-primary/90 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                                            disabled: has_ambiguous,
+                                            onclick: move |_| {
+                                                let inv = invoice_clone.clone();
+                                                spawn(async move {
+                                                    let _ = crate::platform::lightning::open_lightning_invoice(&inv).await;
+                                                });
+                                            },
+                                            "Open in Lightning Wallet"
+                                        }
                                     }
                                 }
+                                #[cfg(not(feature = "external_payment_uris"))]
+                                {
+                                    rsx! {}
+                                }
                             }
-                            #[cfg(not(feature = "external_payment_uris"))]
-                            {
-                                rsx! {}
+                            CopyButton {
+                                value: props.invoice.clone(),
+                                class: "flex-1 px-3.5 py-2.5 border border-border bg-background hover:bg-accent rounded-xl text-xs font-semibold transition".to_string(),
                             }
                         }
-                        CopyButton {
-                            value: props.invoice.clone(),
-                            class: "flex-1 px-3.5 py-2.5 border border-border bg-background hover:bg-accent rounded-xl text-xs font-semibold transition".to_string(),
-                        }
-                    }
 
-                    p { class: "text-[11px] font-mono text-muted-foreground text-center break-all select-all",
-                        {props.invoice.chars().take(52).collect::<String>()}
-                        "…"
+                        p { class: "text-[11px] font-mono text-muted-foreground text-center break-all select-all",
+                            {props.invoice.chars().take(52).collect::<String>()}
+                            "…"
+                        }
                     }
                 }
             } else {
                 div { class: "space-y-3 pt-1",
+                    // Spark hold-invoice advisory
+                    {
+                        #[cfg(feature = "spark")]
+                        {
+                            if effective_rail == rail_ids::SPARK {
+                                rsx! {
+                                    div { class: "p-3 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 space-y-1.5",
+                                        div { class: "flex items-center gap-1.5 font-semibold",
+                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                            span { "Spark Hold-Invoice Advisory" }
+                                        }
+                                        p { class: "leading-relaxed",
+                                            "Mostro hold invoices lock funds until trade release or cancellation. Spark Lightning swap operators may time out long-held HTLCs; if a swap times out, sats return to your Spark balance. NWC or a direct node is recommended for extended escrow holds."
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        #[cfg(not(feature = "spark"))]
+                        {
+                            rsx! {}
+                        }
+                    }
                     // Cashu → Lightning melt advisory + mint picker + live fee preview
                     {
                         #[cfg(feature = "cashu")]
@@ -602,7 +743,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                         div { class: "flex items-center justify-between gap-2 text-xs",
                                             label { class: "text-muted-foreground font-medium", "Melt Mint" }
                                             select {
-                                                class: "px-2.5 py-1.5 rounded-xl border border-border bg-background text-xs text-foreground max-w-[220px]",
+                                                class: "px-2.5 py-1.5 rounded-xl border border-border bg-background text-xs text-foreground max-w-[240px]",
                                                 value: "{mint_str}",
                                                 onchange: move |e| {
                                                     selected_cashu_mint.set(e.value());
@@ -610,10 +751,11 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                                 },
                                                 for m in cashu_mints.iter() {
                                                     {
-                                                        let bal = crate::stores::cashu::get_mint_balance(m);
+                                                        let bal = crate::stores::cashu::get_mint_spendable_balance(m);
                                                         let short = m.trim_start_matches("https://").trim_end_matches('/');
+                                                        let bal_fmt = format_sats_with_separator(bal);
                                                         rsx! {
-                                                            option { key: "{m}", value: "{m}", "{short} ({bal} sats)" }
+                                                            option { key: "{m}", value: "{m}", "{short} ({bal_fmt} sats)" }
                                                         }
                                                     }
                                                 }
@@ -625,10 +767,10 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                         if let Some(ref prev) = preview_snap {
                                             div { class: "space-y-0.5 tabular-nums",
                                                 p { class: "font-semibold text-foreground",
-                                                    "Quote: {prev.amount_sats} sats + {prev.fee_reserve_sats} sats max fee reserve"
+                                                    "Quote: {format_sats_with_separator(prev.amount_sats)} sats + {format_sats_with_separator(prev.fee_reserve_sats)} sats max fee reserve"
                                                 }
                                                 p { class: "text-[11px] text-muted-foreground",
-                                                    "Unused fee reserve is returned as change proofs by the mint."
+                                                    "Unused fee reserve is returned as change proofs by the mint. Paying reuses this exact quote."
                                                 }
                                             }
                                         } else {
@@ -678,22 +820,29 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                                 || has_ambiguous,
                             onclick: execute_electronic_payment,
                             if *paying.read() {
-                                "Paying Hold Invoice…"
+                                "Sending HTLC…"
                             } else if let Some(sats) = invoice_sats {
-                                if effective_rail == rail_ids::CASHU_LIGHTNING {
-                                    "Melt Cashu ({sats} sats)"
-                                } else if effective_rail == rail_ids::WEBLN {
-                                    "Pay {sats} sats via WebLN"
-                                } else {
-                                    "Pay {sats} sats via NWC"
+                                {
+                                    let fmt = format_sats_with_separator(sats);
+                                    if effective_rail == rail_ids::CASHU_LIGHTNING {
+                                        format!("Melt Cashu ({fmt} sats)")
+                                    } else if effective_rail == rail_ids::WEBLN {
+                                        format!("Pay {fmt} sats via WebLN")
+                                    } else if effective_rail == rail_ids::SPARK {
+                                        format!("Pay {fmt} sats via Spark")
+                                    } else {
+                                        format!("Pay {fmt} sats via NWC")
+                                    }
                                 }
                             } else {
                                 "Pay Hold Invoice"
                             }
                         }
-                        CopyButton {
-                            value: props.invoice.clone(),
-                            class: "px-3.5 py-2.5 border border-border bg-background hover:bg-accent rounded-xl text-xs font-medium".to_string(),
+                        if invoice_problem.is_none() {
+                            CopyButton {
+                                value: props.invoice.clone(),
+                                class: "px-3.5 py-2.5 border border-border bg-background hover:bg-accent rounded-xl text-xs font-medium".to_string(),
+                            }
                         }
                     }
                 }
@@ -721,5 +870,65 @@ fn format_countdown(secs: i64) -> String {
         format!("{minutes}m {seconds}s")
     } else {
         format!("{seconds}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+    fn make_bolt11(currency: Currency, amount_msats: u64) -> String {
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x19; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let now = std::time::Duration::from_secs(crate::platform::timestamp::now_secs());
+        InvoiceBuilder::new(currency)
+            .description("mostro hold test".into())
+            .payment_hash(Sha256::hash(b"mostro-hold-test"))
+            .payment_secret(PaymentSecret([0x44; 32]))
+            .duration_since_epoch(now)
+            .expiry_time(std::time::Duration::from_secs(900))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(amount_msats)
+            .build_raw()
+            .unwrap()
+            .sign(|msg| Ok::<_, ()>(secp.sign_ecdsa_recoverable(msg, &sk)))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn hold_invoice_rejects_sub_satoshi_msats() {
+        let inv = make_bolt11(Currency::Bitcoin, 10_000_500);
+        let err = validate_hold_invoice(
+            &inv,
+            &[Currency::Bitcoin],
+            false,
+            Some(10_000),
+            None,
+            Some(0.006),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("sub-satoshi"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn hold_invoice_accepts_exact_whole_satoshis() {
+        let inv = make_bolt11(Currency::Bitcoin, 10_030_000);
+        let sats = validate_hold_invoice(
+            &inv,
+            &[Currency::Bitcoin],
+            false,
+            Some(10_000),
+            None,
+            Some(0.006),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sats, 10_030);
     }
 }

@@ -52,6 +52,8 @@ pub mod cashu;
 pub mod scruple;
 #[cfg(feature = "bch")]
 pub mod bch;
+#[cfg(feature = "spark")]
+pub mod spark;
 pub mod scruple_token_card;
 pub use scruple_token_card::ScrupleTokenCard;
 #[cfg(feature = "chess")]
@@ -92,7 +94,13 @@ pub mod load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
 pub mod new_items_notice;
 pub use new_items_notice::NewItemsNotice;
-#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple", feature = "bch"))]
+#[cfg(any(
+    feature = "cashu",
+    feature = "mostro",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_job_runner_sheet;
@@ -250,7 +258,10 @@ pub mod blossom_server_select;
 pub use qr_code::QrCodeSvg;
 pub use pin_board_form::PinBoardForm;
 #[cfg(feature = "marketplace")]
-pub use orders_view::{order_date, use_shop_orders, OrderCard, OrderDetailsModal, OrdersPage, OrderSide};
+pub use orders_view::{
+    flow_kind_badge, order_date, use_shop_orders, OrderDigitalDeliveryCard, OrderInlineChatPanel,
+    OrderListRow, OrderPickupQrCard, OrderSide, OrderTimelineView,
+};
 #[cfg(feature = "marketplace")]
 pub use shop_product_form::ShopProductForm;
 pub use video_composer_form::VideoComposerForm;

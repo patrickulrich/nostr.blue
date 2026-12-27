@@ -1780,18 +1780,41 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 EVENT_MARKET => {
                     if let Ok(market) = nostrblue_protocol::nip99_commerce::parse_event_market_roster(&event) {
                         let naddr_clone = naddr_for_link.clone();
-                        let title = market.title.clone();
+                        let title = if market.title.trim().is_empty() {
+                            format!("Event Market ({})", market.d_tag)
+                        } else {
+                            market.title.clone()
+                        };
                         let location = market.location.clone();
+                        let banner = market
+                            .banner
+                            .clone()
+                            .filter(|u| crate::utils::validation::is_valid_http_url(u));
+                        let vendor_count = market.merchant_pubkeys.len();
                         rsx! {
                             Link {
                                 to: Route::ShopEventDetail { naddr: naddr_clone },
-                                class: "my-2 bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                                class: "my-2 bg-card border border-border rounded-xl p-3 flex items-center gap-3 hover:bg-accent/50 transition",
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
-                                div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
-                                    crate::components::icons::CalendarDaysIcon { class: "w-5 h-5" }
+                                if let Some(ref img) = banner {
+                                    img {
+                                        src: "{img}",
+                                        alt: "{title}",
+                                        class: "w-12 h-12 rounded-lg object-cover shrink-0 bg-muted",
+                                        loading: "lazy",
+                                    }
+                                } else {
+                                    div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                                        crate::components::icons::CalendarDaysIcon { class: "w-5 h-5" }
+                                    }
                                 }
                                 div { class: "flex-1 min-w-0",
-                                    p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Event Market" }
+                                    div { class: "flex items-center gap-2",
+                                        p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Event Market" }
+                                        if vendor_count > 0 {
+                                            span { class: "text-[10px] text-muted-foreground", "{vendor_count} vendors" }
+                                        }
+                                    }
                                     p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
                                     if let Some(ref loc) = location {
                                         p { class: "text-xs text-muted-foreground truncate", "{loc}" }

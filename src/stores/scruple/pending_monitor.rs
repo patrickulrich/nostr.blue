@@ -108,6 +108,9 @@ impl PaidDepositTracker {
 
 /// Classify terminal SIP-0002 owner-auth errors so background monitors stop spinning
 /// and surface clear operator-recovery guidance in the wallet UI.
+///
+/// Strictly classifies ONLY `MintAuthFailed`, `HTTP 401 / code 1007`, and `LegacyUnboundQuote` —
+/// NEVER `HTTP 500 / code 1007` or `HTTP 401 / code 1000` (`P1-1`).
 pub fn classify_mint_claim_failure(err: &ScrupleError) -> Option<(MintClaimFailureKind, String)> {
     match err {
         ScrupleError::MintAuthFailed(_)
@@ -125,24 +128,7 @@ pub fn classify_mint_claim_failure(err: &ScrupleError) -> Option<(MintClaimFailu
             "This legacy deposit quote has no bound owner claim key and cannot be claimed automatically. Contact the mint operator with your quote ID and L1 transaction ID."
                 .to_string(),
         )),
-        other => {
-            let lower = other.to_string().to_ascii_lowercase();
-            if lower.contains("has no bound claim_pubkey") || lower.contains("legacy_unbound") {
-                Some((
-                    MintClaimFailureKind::LegacyUnboundQuote,
-                    "This legacy deposit quote has no bound owner claim key. Contact the mint operator with your quote ID and L1 transaction ID."
-                        .to_string(),
-                ))
-            } else if lower.contains("code 1007") || lower.contains("mint_auth_failed") {
-                Some((
-                    MintClaimFailureKind::MintAuthFailed,
-                    "Deposit owner-key authentication failed (code 1007). Check that you are using the same 24-word Funding Key that created this quote, or contact the mint operator."
-                        .to_string(),
-                ))
-            } else {
-                None
-            }
-        }
+        _ => None,
     }
 }
 
@@ -250,5 +236,20 @@ mod tests {
 
         let transient = ScrupleError::Transport("timeout".into());
         assert!(classify_mint_claim_failure(&transient).is_none());
+
+        // Strict `P1-1`: NEVER classify HTTP 500/code 1007 or HTTP 401/code 1000 as terminal auth block!
+        let err_500_1007 = ScrupleError::Api {
+            status: 500,
+            code: 1007,
+            detail: "internal server error".into(),
+        };
+        assert!(classify_mint_claim_failure(&err_500_1007).is_none());
+
+        let err_401_1000 = ScrupleError::Api {
+            status: 401,
+            code: 1000,
+            detail: "gateway proxy auth".into(),
+        };
+        assert!(classify_mint_claim_failure(&err_401_1000).is_none());
     }
 }

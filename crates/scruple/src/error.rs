@@ -53,6 +53,9 @@ pub enum ScrupleError {
     #[error("cryptographic error: {0}")]
     Crypto(String),
 
+    #[error("HTLC error: {0}")]
+    Htlc(String),
+
     #[error("encrypted storage error: {0}")]
     Storage(String),
 
@@ -74,6 +77,21 @@ pub enum ScrupleError {
 
     #[error("invalid response: {0}")]
     InvalidResponse(String),
+
+    /// Post-WAL network timeout, 5xx, or dropped response where funds are locked in
+    /// `PendingSend` / `PendingOutgoing` and the server may have committed the operation.
+    /// Callers MUST NOT auto-retry (Payment Coordinator Safety Invariant #3).
+    #[error("ambiguous post-submit outcome (do NOT auto-retry): {detail}")]
+    OutcomeAmbiguous {
+        detail: String,
+        recovery_ref: Option<String>,
+    },
+}
+
+impl ScrupleError {
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self, Self::OutcomeAmbiguous { .. })
+    }
 }
 
 impl From<TransportError> for ScrupleError {

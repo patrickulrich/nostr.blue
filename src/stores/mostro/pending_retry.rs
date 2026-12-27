@@ -1,5 +1,5 @@
 //! Stashed order command for 1-click retry after `CantDo::InvalidTradeIndex`
-//! triggers an automatic `LastTradeIndex` sync (`mostrix` parity).
+//! triggers an automatic `LastTradeIndex` sync.
 
 use crate::stores::mostro::take::{take_order, TakeRequest};
 use crate::utils::nip69::P2POrder;
@@ -23,6 +23,7 @@ pub enum PendingRetryIntent {
         payment_method: String,
         buyer_invoice: Option<String>,
         expires_at: Option<i64>,
+        cashu_mint_url: Option<String>,
     },
     TakeOrder {
         order: Box<P2POrder>,
@@ -193,9 +194,36 @@ pub async fn execute_retry() -> Result<String, String> {
             payment_method,
             buyer_invoice,
             expires_at,
+            cashu_mint_url,
         } => {
+            if super::restore::is_restore_in_progress() {
+                return Err(
+                    "Session restore in progress — please wait a few seconds before retrying."
+                        .to_string(),
+                );
+            }
             let node = super::node_config::try_get()
                 .ok_or_else(|| "Mostro node not configured.".to_string())?;
+            if !state.daemon_pubkey.is_empty()
+                && !node.pubkey.eq_ignore_ascii_case(&state.daemon_pubkey)
+            {
+                return Err(
+                    "Active daemon changed since this order was stashed. Switch back or recreate the order."
+                        .to_string(),
+                );
+            }
+            if node.is_legacy_v1() {
+                return Err(
+                    "This daemon only supports legacy protocol v1 (NIP-59). Switch to a protocol v2 daemon."
+                        .to_string(),
+                );
+            }
+            if node.maintenance_mode {
+                return Err(
+                    "This daemon is currently in maintenance mode and is not accepting new orders."
+                        .to_string(),
+                );
+            }
             let node_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
             let (trade_keys, trade_index_used, is_privacy_trade) =
                 super::keys::allocate_next_protocol_trade_keys_with_mode()?;
@@ -210,7 +238,7 @@ pub async fn execute_retry() -> Result<String, String> {
             } else {
                 MostroKind::Sell
             };
-            let order = SmallOrder::new(
+            let mut order = SmallOrder::new(
                 None,
                 Some(mostro_kind),
                 Some(MostroStatus::Pending),
@@ -227,6 +255,7 @@ pub async fn execute_retry() -> Result<String, String> {
                 Some(0),
                 expires_at,
             );
+            order.cashu_mint_url = cashu_mint_url.clone();
             let message = super::flow::new_order(is_privacy_trade, order, trade_index_used);
             let req_id = message.get_inner_message_kind().request_id;
             let placeholder_id = if is_privacy_trade {
@@ -250,7 +279,7 @@ pub async fn execute_retry() -> Result<String, String> {
                 super::trade_store::TradeRole::Maker,
                 format!("{mostro_kind}"),
                 fiat_display,
-                fiat_code,
+                fiat_code.clone(),
                 if sats_amount > 0 { Some(sats_amount) } else { None },
                 premium as f64,
                 methods,
@@ -263,7 +292,20 @@ pub async fn execute_retry() -> Result<String, String> {
             trade.max_fiat = max_amount.map(|v| v as f64);
             trade.expires_at = expires_at;
             trade.daemon_pubkey = node.pubkey.clone();
+            trade.daemon_relays = node.relays.clone();
+            trade.cashu_mint_url = cashu_mint_url;
             super::trade_store::upsert(trade);
+            super::creation_ledger::append(super::creation_ledger::CreationLedgerEntry {
+                order_id: placeholder_id.clone(),
+                role: super::trade_store::TradeRole::Maker,
+                kind: format!("{mostro_kind}"),
+                trade_index: Some(trade_index_used),
+                privacy_mode: is_privacy_trade,
+                my_trade_pubkey: Some(trade_keys.public_key().to_hex()),
+                daemon_pubkey: node.pubkey.clone(),
+                created_at: crate::platform::timestamp::now_secs() as i64,
+                confirmed: false,
+            });
 
             super::client::ensure_node_relays_connected().await;
             let pow = super::client::resolve_effective_pow(&node, node_pk).await;
@@ -307,6 +349,7 @@ mod tests {
                 payment_method: "Zelle".to_string(),
                 buyer_invoice: None,
                 expires_at: None,
+                cashu_mint_url: None,
             },
             "aa".repeat(32),
         );

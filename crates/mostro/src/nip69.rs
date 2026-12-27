@@ -328,28 +328,39 @@ pub struct P2POrder {
     pub instance_name: Option<String>,
 }
 impl P2POrder {
-    /// Check if order has expired based on expires_at timestamp
-    pub fn is_expired(&self) -> bool {
+    /// Deterministic check for whether order has expired at `now_secs`.
+    pub fn is_expired_at(&self, now: u64) -> bool {
         if let Some(expires_at) = self.expires_at {
-            now_secs() >= expires_at
+            now >= expires_at
         } else {
             self.status == OrderStatus::Expired
         }
     }
+    /// Check if order has expired based on expires_at timestamp
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(now_secs())
+    }
+    /// Deterministic check for whether order is active and takeable at `now_secs`.
+    pub fn is_active_at(&self, now: u64) -> bool {
+        !self.is_expired_at(now) && self.status.is_active()
+    }
     /// Check if order is still active and can be taken
     pub fn is_active(&self) -> bool {
-        !self.is_expired() && self.status.is_active()
+        self.is_active_at(now_secs())
     }
-    /// Get time remaining until expiration (in seconds).
-    /// Returns `None` once expired so callers display `"Expired"` instead of `"Expires in 0s"`.
-    pub fn time_remaining(&self) -> Option<u64> {
+    /// Deterministic remaining seconds until expiration at `now_secs`.
+    pub fn time_remaining_at(&self, now: u64) -> Option<u64> {
         let expires = self.expires_at?;
-        let now = now_secs();
         if expires > now {
             Some(expires - now)
         } else {
             None
         }
+    }
+    /// Get time remaining until expiration (in seconds).
+    /// Returns `None` once expired so callers display `"Expired"` instead of `"Expires in 0s"`.
+    pub fn time_remaining(&self) -> Option<u64> {
+        self.time_remaining_at(now_secs())
     }
     /// Calculate satoshis at current rate (for premium-based orders).
     /// Matches `mostro/src/util.rs:83-90`: `sats = (fiat / price) * 1e8 * (1 - premium / 100)`.

@@ -55,7 +55,8 @@ pub fn SerberoHandoffBanner() -> Element {
                                 div { class: "flex items-center gap-1.5 shrink-0",
                                     if let Some(did) = dispute_id {
                                         button {
-                                            class: "px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium transition",
+                                            r#type: "button",
+                                            class: "px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium transition cursor-pointer",
                                             onclick: move |_| {
                                                 let _ = nav.push(Route::MostroAdminDisputeDetail {
                                                     dispute_id: did.clone(),
@@ -65,7 +66,8 @@ pub fn SerberoHandoffBanner() -> Element {
                                         }
                                     }
                                     button {
-                                        class: "px-2 py-1 rounded border border-border text-muted-foreground hover:text-foreground transition",
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 rounded border border-border text-muted-foreground hover:text-foreground transition cursor-pointer",
                                         onclick: move |_| solver_dms::dismiss_handoff(&event_id),
                                         "Dismiss"
                                     }

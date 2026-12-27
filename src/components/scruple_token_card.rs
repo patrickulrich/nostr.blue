@@ -21,6 +21,8 @@ use crate::components::icons::CheckCircleIcon;
 use crate::components::icons::ScrupleIcon;
 #[cfg(feature = "scruple")]
 use crate::routes::Route;
+#[cfg(feature = "scruple")]
+use crate::stores::scruple::ScrupleWalletStoreStoreExt;
 
 const MAX_DECODE_CACHE: usize = 256;
 
@@ -79,7 +81,11 @@ pub fn ScrupleTokenCard(token: String) -> Element {
     #[cfg(feature = "scruple")]
     let mut claim_status = use_signal(|| ClaimStatus::Idle);
     #[cfg(feature = "scruple")]
+    let mut htlc_preimage_input = use_signal(String::new);
+    #[cfg(feature = "scruple")]
     let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+    #[cfg(feature = "scruple")]
+    let _verified_ver = *crate::stores::scruple::VERIFIED_TIP_COMMITMENTS_VERSION.read();
 
     let Some(parsed) = decoded.read().clone() else {
         return rsx! {
@@ -96,23 +102,43 @@ pub fn ScrupleTokenCard(token: String) -> Element {
     let fed_short = short_fed(&parsed.fed_id_hex());
 
     #[cfg(feature = "scruple")]
-    let locked_to_other = {
+    let (locked_to_other, already_redeemed_persisted, fed_joined) = {
         use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
-        let my_pk = SCRUPLE_WALLET.resolve().tip_sqisign_pk().read().clone();
-        is_p2pk
-            && my_pk.as_deref().is_some_and(|mine| {
-                parsed.notes.iter().all(|n| {
-                    n.p2pk_lock
-                        .as_ref()
-                        .is_some_and(|l| !l.receiver_pk_hex().eq_ignore_ascii_case(mine))
+        let store = SCRUPLE_WALLET.resolve();
+        let all_pks = store.all_tip_sqisign_pks().read().clone();
+        let active_pk = store.tip_sqisign_pk().read().clone();
+        let owned_pks: Vec<String> = if !all_pks.is_empty() {
+            all_pks
+        } else {
+            active_pk.into_iter().collect()
+        };
+        let locked_other = is_p2pk
+            && !owned_pks.is_empty()
+            && parsed.notes.iter().all(|n| {
+                n.p2pk_lock.as_ref().is_some_and(|l| {
+                    let rx = l.receiver_pk_hex();
+                    !owned_pks.iter().any(|mine| mine.eq_ignore_ascii_case(&rx))
                 })
-            })
+            });
+        let redeemed_persisted = !parsed.notes.is_empty()
+            && parsed.notes.iter().all(|n| {
+                n.commitment(&parsed.fed_id)
+                    .ok()
+                    .is_some_and(|cm| crate::stores::scruple::is_tip_commitment_claimed(&cm))
+            });
+        let fed_hex = parsed.fed_id_hex();
+        let joined = store
+            .federations()
+            .read()
+            .iter()
+            .any(|f| f.federation_id.eq_ignore_ascii_case(&fed_hex));
+        (locked_other, redeemed_persisted, joined)
     };
     #[cfg(not(feature = "scruple"))]
-    let locked_to_other = false;
+    let (locked_to_other, _already_redeemed_persisted, _fed_joined) = (false, false, true);
 
     let lock_label = if has_htlc {
-        "HTLC-locked eCash (not yet supported)"
+        "HTLC Atomic Lock"
     } else if locked_to_other {
         "Locked to another wallet"
     } else if is_p2pk {
@@ -152,11 +178,110 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                 }
             }
 
+            if has_htlc {
+                {
+                    #[cfg(feature = "scruple")]
+                    {
+                        if let Ok(full_tok) = nostrblue_scruple::ecash::decode_token_offline(&token)
+                            && let Some(nostrblue_scruple::ecash::DecodedLock::Htlc {
+                                htlc_digest_hex,
+                                receiver_pk_hex,
+                                locktime,
+                                refund_pk_hex,
+                                ..
+                            }) = full_tok.notes.first().map(|n| &n.lock)
+                        {
+                            let store = crate::stores::scruple::SCRUPLE_WALLET.resolve();
+                            let owned = store.all_tip_sqisign_pks().read().clone();
+                            let can_claim = owned.iter().any(|p| p.eq_ignore_ascii_case(receiver_pk_hex));
+                            let can_refund = owned.iter().any(|p| p.eq_ignore_ascii_case(refund_pk_hex));
+                            let now_s = crate::platform::timestamp::now_secs();
+                            let expired = *locktime > 0 && now_s >= *locktime;
+                            let tok_claim = token.clone();
+                            let tok_refund = token.clone();
+                            let digest_short = short_fed(htlc_digest_hex);
+                            let exp_mins = locktime.saturating_sub(now_s).div_ceil(60);
+                            rsx! {
+                                div { class: "rounded-lg border border-teal-500/25 bg-muted/30 p-2.5 space-y-2 text-[11px]",
+                                    div { class: "flex items-center justify-between gap-2 font-mono text-muted-foreground",
+                                        span { "Hashlock: {digest_short}" }
+                                        span {
+                                            if *locktime == 0 {
+                                                "No expiry"
+                                            } else if expired {
+                                                "Expired (refundable)"
+                                            } else {
+                                                "Expires in {exp_mins}m"
+                                            }
+                                        }
+                                    }
+                                    if has_signer && can_claim && !expired && matches!(*claim_status.read(), ClaimStatus::Idle | ClaimStatus::Failed(_)) {
+                                        div { class: "flex items-center gap-1.5",
+                                            input {
+                                                r#type: "text",
+                                                class: "flex-1 px-2 py-1 rounded border border-border bg-background font-mono text-[11px]",
+                                                placeholder: "64-hex preimage (blank if stored locally)",
+                                                value: "{htlc_preimage_input}",
+                                                oninput: move |e| htlc_preimage_input.set(e.value()),
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-2.5 py-1 rounded bg-teal-600 hover:bg-teal-700 text-white font-semibold cursor-pointer shrink-0",
+                                                onclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    let raw = tok_claim.clone();
+                                                    let pre = htlc_preimage_input.peek().clone();
+                                                    claim_status.set(ClaimStatus::Claiming);
+                                                    spawn(async move {
+                                                        let pre_opt = (!pre.trim().is_empty()).then_some(pre.as_str());
+                                                        match crate::stores::scruple::claim_htlc_token(&raw, pre_opt).await {
+                                                            Ok(n) => claim_status.set(ClaimStatus::Claimed(n.amount)),
+                                                            Err(err) => claim_status.set(ClaimStatus::Failed(err)),
+                                                        }
+                                                    });
+                                                },
+                                                "Claim HTLC"
+                                            }
+                                        }
+                                    }
+                                    if has_signer && can_refund && expired && matches!(*claim_status.read(), ClaimStatus::Idle | ClaimStatus::Failed(_)) {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 font-semibold cursor-pointer",
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
+                                                let raw = tok_refund.clone();
+                                                claim_status.set(ClaimStatus::Claiming);
+                                                spawn(async move {
+                                                    match crate::stores::scruple::refund_htlc_token(&raw).await {
+                                                        Ok(n) => claim_status.set(ClaimStatus::Claimed(n.amount)),
+                                                        Err(err) => claim_status.set(ClaimStatus::Failed(err)),
+                                                    }
+                                                });
+                                            },
+                                            "Refund Expired HTLC"
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            rsx! {}
+                        }
+                    }
+                    #[cfg(not(feature = "scruple"))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
+
             div { class: "flex flex-wrap items-center gap-2 pt-0.5",
                 {
                     #[cfg(feature = "scruple")]
                     {
                         let tok = token.clone();
+                        let gw_url_opt = (!parsed.gateway_url.trim().is_empty())
+                            .then(|| parsed.gateway_url.trim().to_string());
                         let terms_ok = crate::stores::scruple::check_terms_accepted();
                         match claim_status.read().clone() {
                             ClaimStatus::Claimed(amt) => rsx! {
@@ -175,41 +300,88 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                     "Proving STARK & redeeming…"
                                 }
                             },
+                            _ if already_redeemed_persisted => rsx! {
+                                span { class: "inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400",
+                                    CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "✓ Redeemed"
+                                }
+                            },
                             _ => rsx! {
                                 if has_signer && !has_htlc && !locked_to_other {
                                     if terms_ok {
-                                        button {
-                                            r#type: "button",
-                                            class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
-                                            onclick: move |e: MouseEvent| {
-                                                e.stop_propagation();
-                                                let raw = tok.clone();
-                                                claim_status.set(ClaimStatus::Claiming);
-                                                spawn(async move {
-                                                    if !crate::stores::scruple::is_wallet_ready()
-                                                        && let Err(err) = crate::stores::scruple::init_wallet().await
-                                                    {
-                                                        claim_status.set(ClaimStatus::Failed(err));
-                                                        return;
-                                                    }
-                                                    match crate::stores::scruple::receive_ecash_token(&raw).await {
-                                                        Ok(note) => claim_status.set(ClaimStatus::Claimed(note.amount)),
-                                                        Err(err) => {
-                                                            let low = err.to_ascii_lowercase();
-                                                            if low.contains("already spent")
-                                                                || low.contains("already been claimed")
-                                                                || low.contains("already claimed")
-                                                                || low.contains("4002")
-                                                            {
-                                                                claim_status.set(ClaimStatus::AlreadyClaimed);
-                                                            } else {
-                                                                claim_status.set(ClaimStatus::Failed(err));
+                                        if fed_joined {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                                onclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    let raw = tok.clone();
+                                                    claim_status.set(ClaimStatus::Claiming);
+                                                    spawn(async move {
+                                                        if !crate::stores::scruple::is_wallet_ready()
+                                                            && let Err(err) = crate::stores::scruple::init_wallet().await
+                                                        {
+                                                            claim_status.set(ClaimStatus::Failed(err));
+                                                            return;
+                                                        }
+                                                        match crate::stores::scruple::receive_ecash_token(&raw).await {
+                                                            Ok(note) => claim_status.set(ClaimStatus::Claimed(note.amount)),
+                                                            Err(err) => {
+                                                                let low = err.to_ascii_lowercase();
+                                                                if low.contains("already spent")
+                                                                    || low.contains("already been claimed")
+                                                                    || low.contains("already claimed")
+                                                                    || low.contains("4002")
+                                                                {
+                                                                    claim_status.set(ClaimStatus::AlreadyClaimed);
+                                                                } else {
+                                                                    claim_status.set(ClaimStatus::Failed(err));
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                });
-                                            },
-                                            "Redeem"
+                                                    });
+                                                },
+                                                "Redeem"
+                                            }
+                                        } else if let Some(gw_url) = gw_url_opt {
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer",
+                                                onclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    let raw = tok.clone();
+                                                    let gw = gw_url.clone();
+                                                    claim_status.set(ClaimStatus::Claiming);
+                                                    spawn(async move {
+                                                        if !crate::stores::scruple::is_wallet_ready()
+                                                            && let Err(err) = crate::stores::scruple::init_wallet().await
+                                                        {
+                                                            claim_status.set(ClaimStatus::Failed(err));
+                                                            return;
+                                                        }
+                                                        if let Err(err) = crate::stores::scruple::join_federation(&gw, None).await {
+                                                            claim_status.set(ClaimStatus::Failed(err));
+                                                            return;
+                                                        }
+                                                        match crate::stores::scruple::receive_ecash_token(&raw).await {
+                                                            Ok(note) => claim_status.set(ClaimStatus::Claimed(note.amount)),
+                                                            Err(err) => {
+                                                                let low = err.to_ascii_lowercase();
+                                                                if low.contains("already spent")
+                                                                    || low.contains("already been claimed")
+                                                                    || low.contains("already claimed")
+                                                                    || low.contains("4002")
+                                                                {
+                                                                    claim_status.set(ClaimStatus::AlreadyClaimed);
+                                                                } else {
+                                                                    claim_status.set(ClaimStatus::Failed(err));
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                                "Verify & Join Mint, then Redeem"
+                                            }
                                         }
                                     } else {
                                         Link {

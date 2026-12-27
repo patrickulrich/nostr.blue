@@ -6,8 +6,10 @@ use crate::services::git_hosting::relay_routing::{
     fetch_code_events_fresh, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate,
 };
+use crate::services::payments::rails::lightning_dispatch::{
+    self, InstantLightningOutcome,
+};
 use crate::stores::nostr_client::FetchProfile;
-use crate::stores::nwc_store;
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::utils::nip34::{fold_bounty_events, Bounty, BountyStatus};
 use nostr_sdk::prelude::*;
@@ -230,8 +232,11 @@ pub async fn release_bounty(
     amount_sats: u64,
     repository: Option<&Coordinate>,
 ) -> Result<EventId, String> {
-    if !nwc_store::is_connected() {
-        return Err("NWC wallet not connected. Connect a wallet in Settings first.".to_string());
+    if !lightning_dispatch::has_any_ready_instant_rail(true) {
+        return Err(
+            "No instant Lightning wallet ready. Configure Spark, NWC, Cashu, or WebLN in Payments Settings first."
+                .to_string(),
+        );
     }
 
     let relays = repository
@@ -305,14 +310,25 @@ pub async fn release_bounty(
     )
     .await?;
 
-    // 4. Execute NWC payment
-    match nwc_store::pay_invoice_verified(invoice).await {
-        nwc_store::NwcPayOutcome::Paid { .. } => {}
-        nwc_store::NwcPayOutcome::Ambiguous(msg) => {
-            return Err(format!("Payment status unconfirmed: {msg}"));
+    // 4. Execute payment via user's ranked BTC Lightning rails (Spark / NWC / Cashu / WebLN)
+    match lightning_dispatch::pay_bolt11_by_priority(&invoice, amount_sats, true).await {
+        InstantLightningOutcome::Paid { .. } => {}
+        InstantLightningOutcome::Ambiguous { reason, .. } => {
+            return Err(format!("Payment status unconfirmed: {reason}"));
         }
-        nwc_store::NwcPayOutcome::Failed(e) => {
-            return Err(format!("Payment failed: {e}"));
+        InstantLightningOutcome::NoReadyRail => {
+            return Err(
+                "No instant Lightning wallet ready. Configure Spark, NWC, Cashu, or WebLN in Settings."
+                    .to_string(),
+            );
+        }
+        InstantLightningOutcome::AllFailed(errs) => {
+            let detail = errs
+                .into_iter()
+                .map(|(r, e)| format!("{r}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("Payment failed: {detail}"));
         }
     }
 

@@ -9,7 +9,9 @@
 //!   each encoding a 32-byte BLAKE3 `addr_hash`, plus legacy `xsl1:<64-hex>` / `xsl2:<64-hex>`.
 //! - Payment URI: `scruple:<bech32m_addr>?amount=<xsl>`
 
-use bech32::{Fe32, Hrp};
+use bech32::Fe32;
+#[cfg(test)]
+use bech32::Hrp;
 use serde::{Deserialize, Serialize};
 
 /// ISO-style ticker used in Mostro's `fiat_code` (`varchar(5)`).
@@ -32,7 +34,7 @@ pub const SCRUPLE_PAYMENT_METHODS: &[&str] = &[
     "Scruple L1 (On-Chain)",
     "ScruplePay",
     "Scruple 2-of-3 Multisig (xsl1z)",
-    "Scruple eCash (Testnet)",
+    "Scruple eCash (Mainnet)",
 ];
 
 /// Returns `true` when `code` refers to Scruple (`XSL`, case-insensitive).
@@ -118,7 +120,10 @@ pub struct ScrupleAddress {
 }
 
 impl ScrupleAddress {
-    /// Parse and validate a Scruple address (Bech32m or legacy `xsl1:`/`xsl2:`).
+    /// Parse and validate a checksummed BIP-350 Bech32m Scruple address (`xsl1p...` / `xsl1z...`).
+    ///
+    /// Legacy unchecksummed `xsl1:<64-hex>` and `xsl2:<64-hex>` formats are strictly rejected
+    /// across `nostr.blue` to prevent unchecksummed typo loss of funds.
     pub fn parse(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -126,30 +131,11 @@ impl ScrupleAddress {
         }
         let lower = trimmed.to_ascii_lowercase();
 
-        // Legacy unchecksummed format: `xsl1:<64-hex>` or `xsl2:<64-hex>`.
-        if let Some((prefix, hex_part)) = lower.split_once(':') {
-            let kind = match prefix {
-                "xsl1" => ScrupleAddressKind::SingleKeyV1,
-                "xsl2" => ScrupleAddressKind::MultisigV2,
-                _ => {
-                    return Err(format!(
-                        "Unsupported legacy Scruple address prefix '{prefix}:' (expected xsl1: or xsl2:)."
-                    ));
-                }
-            };
-            let bytes = decode_32byte_hex(hex_part, "legacy Scruple address hash")?;
-            let hrp = Hrp::parse(ScrupleNetwork::Mainnet.hrp())
-                .map_err(|e| format!("Invalid Scruple HRP: {e}"))?;
-            let bech32m = bech32::segwit::encode(hrp, kind.witness_version(), &bytes)
-                .map_err(|e| format!("Failed to encode Bech32m Scruple address: {e}"))?;
-            return Ok(Self {
-                raw: lower.clone(),
-                bech32m,
-                network: ScrupleNetwork::Mainnet,
-                kind,
-                addr_hash_hex: hex_part.to_string(),
-                is_legacy: true,
-            });
+        // Strictly reject legacy unchecksummed `xsl1:<64-hex>` / `xsl2:<64-hex>` addresses.
+        if let Some((prefix, _)) = lower.split_once(':') {
+            return Err(format!(
+                "Legacy unchecksummed '{prefix}:' Scruple addresses are not supported. Use a checksummed Bech32m address (xsl1p... single-sig or xsl1z... multisig)."
+            ));
         }
 
         // Standard BIP-350 Bech32m SegWit-style address (`xsl1p...`, `xsl1z...`, `txsl1...`, `dxsl1...`).
@@ -475,10 +461,9 @@ pub fn extract_scruple_chat_hints(messages: &[&str]) -> ScrupleChatHints {
             {
                 continue;
             }
-            // Bech32m or legacy Scruple address.
+            // Checksummed Bech32m Scruple address (`xsl1p...`, `xsl1z...`, `txsl1...`, `dxsl1...`).
             let lower = tok.to_ascii_lowercase();
             if lower.starts_with("xsl1")
-                || lower.starts_with("xsl2:")
                 || lower.starts_with("txsl1")
                 || lower.starts_with("dxsl1")
             {
@@ -550,18 +535,26 @@ mod tests {
         corrupted.push(if last == 'q' { 'p' } else { 'q' });
         assert!(ScrupleAddress::parse(&corrupted).is_err());
 
-        // Legacy `xsl1:<64-hex>` matches Bech32m `addr_hash_hex` and canonicalizes
-        let legacy_str = format!("xsl1:{}", hex::encode(hash));
-        let legacy = ScrupleAddress::parse(&legacy_str).unwrap();
-        assert!(legacy.is_legacy);
-        assert_eq!(legacy.addr_hash_hex, parsed_v1.addr_hash_hex);
-        assert_eq!(legacy.bech32m, parsed_v1.bech32m);
-
         // Network matching against daemon `lnd_networks`
         assert!(parsed_v1.matches_btc_network(&["mainnet".to_string()]));
         assert!(!parsed_v1.matches_btc_network(&["signet".to_string()]));
         assert!(parsed_v2.matches_btc_network(&["signet".to_string()]));
         assert!(!parsed_v2.matches_btc_network(&["mainnet".to_string()]));
+    }
+
+    #[test]
+    fn rejects_legacy_hex_xsl1_and_xsl2_addresses_strictly() {
+        let hash = [0x42u8; 32];
+        let legacy_v1 = format!("xsl1:{}", hex::encode(hash));
+        let legacy_v2 = format!("xsl2:{}", hex::encode(hash));
+        let err1 = ScrupleAddress::parse(&legacy_v1).unwrap_err();
+        let err2 = ScrupleAddress::parse(&legacy_v2).unwrap_err();
+        assert!(err1.contains("Bech32m"), "expected Bech32m guidance, got {err1}");
+        assert!(err2.contains("Bech32m"), "expected Bech32m guidance, got {err2}");
+
+        // Also ensure chat hint extractor ignores legacy unchecksummed addresses.
+        let hints = extract_scruple_chat_hints(&[&legacy_v1, &legacy_v2]);
+        assert!(hints.addresses.is_empty());
     }
 
     #[test]

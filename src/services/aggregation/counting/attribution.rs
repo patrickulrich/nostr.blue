@@ -319,11 +319,14 @@ fn cached_scruple_tip_config(
 /// Verify a single live-streamed `kind:9322` Scruple Tip event fail-closed
 /// against primed `kind:10022` config, federation commitment verification,
 /// `locktime == 0`, and stream-scoped commitment (`cm`) deduplication.
-/// Returns verified newly-seen grains, or `None`.
+///
+/// Tracks `(event_id, attributed: bool)` per `cm` (`P1-7`) so an attacker's unattributed
+/// live-streamed copy can be superseded by the real sender's `salt`-attributed event without
+/// double-counting grains! Returns verified newly-counted grains, or `None`.
 pub(crate) fn verify_live_scruple_tip(
     event: &Event,
     recipient_pk: &str,
-    seen_commitments: &mut HashSet<[u8; 32]>,
+    seen_commitments: &mut HashMap<[u8; 32], (String, bool)>,
 ) -> Option<u64> {
     let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(event).ok()?;
     let Some(cfg) = cached_scruple_tip_config(recipient_pk) else {
@@ -351,15 +354,29 @@ pub(crate) fn verify_live_scruple_tip(
     if valid_cms.is_empty() {
         return None;
     }
+    let ev_id = event.id.to_hex();
+    let is_attributed = !tally.attributed_event_ids.is_empty();
     let mut new_grains = 0u64;
     let mut saw_new_note = false;
     for note in &parsed.token.notes {
         let Ok(cm) = note.commitment(&parsed.token.fed_id) else {
             continue;
         };
-        if valid_cms.contains(&cm) && seen_commitments.insert(cm) {
-            new_grains = new_grains.saturating_add(note.amount);
-            saw_new_note = true;
+        if !valid_cms.contains(&cm) {
+            continue;
+        }
+        match seen_commitments.get(&cm) {
+            None => {
+                seen_commitments.insert(cm, (ev_id.clone(), is_attributed));
+                new_grains = new_grains.saturating_add(note.amount);
+                saw_new_note = true;
+            }
+            Some((_, prev_attributed)) if !*prev_attributed && is_attributed => {
+                // Upgrade attribution record to the authentic `salt`-attributed event without
+                // double-counting the note's grains!
+                seen_commitments.insert(cm, (ev_id.clone(), true));
+            }
+            Some(_) => {}
         }
     }
     saw_new_note.then_some(new_grains)

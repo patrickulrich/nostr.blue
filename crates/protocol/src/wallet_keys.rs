@@ -30,6 +30,10 @@ pub mod derivation_paths {
 
     /// Bitcoin Cash BIP-44 SLIP-44 coin 145 HD derivation (`0` = receive, `1` = change).
     pub const BCH_BIP44_PATH: &str = "m/44'/145'/0'/{0|1}/{index}";
+
+    /// Spark Bitcoin L2 + Lightning BIP-32 HD derivation (`0'` Identity, `1'` Signing,
+    /// `2'` Deposit, `3'` Static Deposit, `4'` HTLC Preimage; Mainnet account `1'`).
+    pub const SPARK_BIP32_PATH: &str = "m/8797555'/1'/{0'|1'|2'|3'|4'}";
 }
 
 /// Stable string IDs for payment rails persisted in `UserPrefsBlob`.
@@ -40,6 +44,7 @@ pub mod derivation_paths {
 pub mod rail_ids {
     pub const CASHU_DIRECT: &str = "cashu_direct";
     pub const CASHU_LIGHTNING: &str = "cashu_lightning";
+    pub const SPARK: &str = "spark";
     pub const SCRUPLE_ECASH: &str = "scruple_ecash";
     pub const SCRUPLE_ONCHAIN: &str = "scruple_onchain";
     pub const BCH_ONCHAIN: &str = "bch_onchain";
@@ -163,6 +168,18 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         derivation_path: Some(derivation_paths::CASHU_NUT13_SEED_SPEC),
         supports_send: true,
         supports_receive: false,
+    },
+    PaymentRailSpec {
+        id: rail_ids::SPARK,
+        label: "Spark Lightning (Self-Custodial)",
+        short_label: "Spark Lightning",
+        description: "Send and receive instant self-custodial Bitcoin Lightning, hosted Lightning Addresses, and zero-fee Spark transfers.",
+        category: PaymentRailCategory::BuiltInFundingKey,
+        asset: PaymentAssetKind::BtcSats,
+        uses_funding_key: true,
+        derivation_path: Some(derivation_paths::SPARK_BIP32_PATH),
+        supports_send: true,
+        supports_receive: true,
     },
     PaymentRailSpec {
         id: rail_ids::SCRUPLE_ECASH,
@@ -321,6 +338,9 @@ mod tests {
         assert!(any_rail_requires_funding_key(&[
             rail_ids::BCH_ONCHAIN.to_string(),
         ]));
+        assert!(any_rail_requires_funding_key(&[
+            rail_ids::SPARK.to_string(),
+        ]));
     }
 
     #[test]
@@ -347,6 +367,7 @@ mod tests {
 
         assert!(btc_ids.contains(rail_ids::CASHU_DIRECT));
         assert!(btc_ids.contains(rail_ids::CASHU_LIGHTNING));
+        assert!(btc_ids.contains(rail_ids::SPARK));
         assert!(btc_ids.contains(rail_ids::NWC));
         assert!(btc_ids.contains(rail_ids::WEBLN));
         assert!(btc_ids.contains(rail_ids::EXTERNAL_QR));

@@ -127,8 +127,8 @@ pub fn ShopShippingNew() -> Element {
                         }
                         Link {
                             to: Route::ShopMerchant {},
-                            class: "inline-block px-6 py-2.5 rounded-full text-sm font-semibold text-white bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 transition",
-                            "Back to My Shop"
+                            class: "inline-block px-6 py-2.5 rounded-full text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                            "Back to Seller Studio"
                         }
                     }
                 }
@@ -139,7 +139,7 @@ pub fn ShopShippingNew() -> Element {
                     ComposerField { label: "Title".to_string(), required: true,
                         input {
                             r#type: "text",
-                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                             placeholder: "e.g., Standard US Shipping",
                             value: "{title}",
                             oninput: move |e| title.set(e.value()),
@@ -150,7 +150,7 @@ pub fn ShopShippingNew() -> Element {
                         ComposerField { label: "Base Price".to_string(), required: true,
                             input {
                                 r#type: "number",
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 placeholder: "0",
                                 min: "0",
                                 step: "any",
@@ -160,16 +160,20 @@ pub fn ShopShippingNew() -> Element {
                         }
                         ComposerField { label: "Currency".to_string(),
                             select {
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 value: "{currency}",
                                 onchange: move |e| currency.set(e.value()),
                                 option { value: "USD", "USD" }
                                 option { value: "EUR", "EUR" }
                                 option { value: "sats", "Sats" }
-                                option { value: "BCH", "BCH (Bitcoin Cash)" }
-                                option { value: "bch-sat", "BCH sats (Bitcoin Cash)" }
-                                option { value: "XSL", "XSL (Scruple)" }
-                                option { value: "grains", "Grains (Scruple)" }
+                                if cfg!(feature = "bch") {
+                                    option { value: "BCH", "BCH (Bitcoin Cash)" }
+                                    option { value: "bch-sat", "BCH sats (Bitcoin Cash)" }
+                                }
+                                if cfg!(feature = "scruple") {
+                                    option { value: "XSL", "XSL (Scruple)" }
+                                    option { value: "grains", "Grains (Scruple)" }
+                                }
                             }
                         }
                     }
@@ -177,7 +181,7 @@ pub fn ShopShippingNew() -> Element {
                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
                         ComposerField { label: "Service Type".to_string(),
                             select {
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 value: "{service}",
                                 onchange: move |e| service.set(e.value()),
                                 option { value: "standard", "Standard" }
@@ -189,7 +193,7 @@ pub fn ShopShippingNew() -> Element {
                         ComposerField { label: "Carrier (optional)".to_string(),
                             input {
                                 r#type: "text",
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 placeholder: "UPS, USPS, FedEx...",
                                 value: "{carrier}",
                                 oninput: move |e| carrier.set(e.value()),
@@ -207,7 +211,7 @@ pub fn ShopShippingNew() -> Element {
                         helper: Some("Comma-separated ISO country codes (e.g., US, CA).".to_string()),
                         input {
                             r#type: "text",
-                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                             placeholder: "US",
                             value: "{countries}",
                             oninput: move |e| countries.set(e.value()),
@@ -219,7 +223,7 @@ pub fn ShopShippingNew() -> Element {
                         helper: Some("Comma-separated ISO 3166-2 codes (e.g., US-FL, US-NY).".to_string()),
                         input {
                             r#type: "text",
-                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                             placeholder: "US-FL, US-NY",
                             value: "{regions}",
                             oninput: move |e| regions.set(e.value()),
@@ -230,7 +234,7 @@ pub fn ShopShippingNew() -> Element {
                         ComposerField { label: "Location (optional)".to_string(),
                             input {
                                 r#type: "text",
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 placeholder: "123 Main St, Downtown, FL",
                                 value: "{location}",
                                 oninput: move |e| location.set(e.value()),
@@ -239,7 +243,7 @@ pub fn ShopShippingNew() -> Element {
                         ComposerField { label: "Geohash (optional)".to_string(),
                             input {
                                 r#type: "text",
-                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40",
                                 placeholder: "dhwm9c4ws",
                                 value: "{geohash}",
                                 oninput: move |e| geohash.set(e.value()),
@@ -249,7 +253,7 @@ pub fn ShopShippingNew() -> Element {
 
                     ComposerField { label: "Description (optional)".to_string(),
                         textarea {
-                            class: "w-full h-20 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
+                            class: "w-full h-20 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/40 resize-y",
                             placeholder: "e.g., Downtown store pickup",
                             value: "{description}",
                             oninput: move |e| description.set(e.value()),

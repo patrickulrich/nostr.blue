@@ -3,7 +3,7 @@ use crate::components::icons::{
 };
 use crate::stores::cashu;
 use crate::stores::cashu::{
-    normalize_mint_url, MintInfoDisplay, TokenData, WalletTokensStoreStoreExt,
+    normalize_mint_url, MintInfoDisplay, ProofState, TokenData, WalletTokensStoreStoreExt,
 };
 use crate::utils::format_sats_with_separator;
 use dioxus::prelude::*;
@@ -27,12 +27,25 @@ fn MintRow(
     let mut mint_info_loading = use_signal(|| false);
     let mut mint_info_error = use_signal(|| Option::<String>::None);
 
-    let total_balance: u64 = tokens_for_mint
+    let spendable_balance: u64 = tokens_for_mint
+        .iter()
+        .filter(|t| t.unit == "sat")
+        .flat_map(|t| &t.proofs)
+        .filter(|p| p.state == ProofState::Unspent)
+        .map(|p| p.amount)
+        .fold(0u64, u64::saturating_add);
+    let pending_balance: u64 = tokens_for_mint
+        .iter()
+        .filter(|t| t.unit == "sat")
+        .flat_map(|t| &t.proofs)
+        .filter(|p| p.state.is_pending())
+        .map(|p| p.amount)
+        .fold(0u64, u64::saturating_add);
+    let proof_count: usize = tokens_for_mint
         .iter()
         .flat_map(|t| &t.proofs)
-        .map(|p| p.amount)
-        .sum();
-    let proof_count: usize = tokens_for_mint.iter().map(|t| t.proofs.len()).sum();
+        .filter(|p| p.state == ProofState::Unspent)
+        .count();
 
     rsx! {
         div {
@@ -53,7 +66,12 @@ fn MintRow(
                 div { class: "flex items-center gap-3 shrink-0",
                     div { class: "text-right",
                         div { class: "font-bold text-sm text-foreground tabular-nums",
-                            "{format_sats_with_separator(total_balance)} sats"
+                            "{format_sats_with_separator(spendable_balance)} sats"
+                        }
+                        if pending_balance > 0 {
+                            div { class: "text-[11px] text-amber-600 dark:text-amber-400 tabular-nums",
+                                "+{format_sats_with_separator(pending_balance)} pending"
+                            }
                         }
                     }
                     div { class: "text-muted-foreground",
@@ -86,24 +104,58 @@ fn MintRow(
                                 }
                             }
                             div { class: "space-y-1.5",
-                                for (proof_idx, proof) in token.proofs.iter().enumerate() {
-                                    div {
-                                        key: "{proof_idx}",
-                                        class: "bg-muted/40 border border-border/50 rounded-xl p-2.5 text-xs",
-                                        div { class: "flex justify-between items-center",
-                                            div { class: "font-mono text-muted-foreground",
-                                                "Proof #{proof_idx + 1}"
+                                {
+                                    let unit_label = if token.unit == "sat" {
+                                        "sats"
+                                    } else {
+                                        token.unit.as_str()
+                                    };
+                                    rsx! {
+                                        for (proof_idx, proof) in token.proofs.iter().enumerate() {
+                                            div {
+                                                key: "{proof_idx}",
+                                                class: "bg-muted/40 border border-border/50 rounded-xl p-2.5 text-xs",
+                                                div { class: "flex justify-between items-center gap-2",
+                                                    div { class: "font-mono text-muted-foreground flex items-center gap-1.5",
+                                                        span { "Proof #{proof_idx + 1}" }
+                                                        if proof.state != ProofState::Unspent {
+                                                            span { class: "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-sans text-[10px] font-medium",
+                                                                {match proof.state {
+                                                                    ProofState::Unspent => "Unspent",
+                                                                    ProofState::Pending => "Pending",
+                                                                    ProofState::Reserved => "Reserved",
+                                                                    ProofState::PendingSpent => "Pending Spent",
+                                                                    ProofState::Spent => "Spent",
+                                                                }}
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "font-bold text-foreground tabular-nums", "{proof.amount} {unit_label}" }
+                                                }
+                                                div { class: "mt-1 text-muted-foreground truncate font-mono text-[11px]",
+                                                    "ID: {&proof.id}"
+                                                }
                                             }
-                                            div { class: "font-bold text-foreground tabular-nums", "{proof.amount} sats" }
-                                        }
-                                        div { class: "mt-1 text-muted-foreground truncate font-mono text-[11px]",
-                                            "ID: {&proof.id}"
                                         }
                                     }
                                 }
                             }
-                            div { class: "mt-2.5 text-xs text-muted-foreground tabular-nums",
-                                "Total: {token.proofs.iter().map(|p| p.amount).sum::<u64>()} sats · {token.proofs.len()} proofs"
+                            {
+                                let token_total: u64 = token
+                                    .proofs
+                                    .iter()
+                                    .map(|p| p.amount)
+                                    .fold(0u64, u64::saturating_add);
+                                let unit_label = if token.unit == "sat" {
+                                    "sats"
+                                } else {
+                                    token.unit.as_str()
+                                };
+                                rsx! {
+                                    div { class: "mt-2.5 text-xs text-muted-foreground tabular-nums",
+                                        "Total: {token_total} {unit_label} · {token.proofs.len()} proofs"
+                                    }
+                                }
                             }
                         }
                     }
@@ -240,25 +292,32 @@ fn MintRow(
                                         let mint_url = mint_url_clone.clone();
                                         is_cleaning.set(true);
                                         cleanup_message.set(None);
-                                        spawn(async move {
-                                            match cashu::cleanup_spent_proofs(mint_url).await {
+                                        let session_gen = crate::stores::auth_store::session_generation();
+                                        crate::platform::spawn::spawn_forever_catch_unwind("cashu_cleanup_spent_proofs", async move {
+                                            let outcome = cashu::cleanup_spent_proofs(mint_url).await;
+                                            if !crate::stores::auth_store::session_current(session_gen) {
+                                                return;
+                                            }
+                                            match outcome {
                                                 Ok((count, amount)) if count > 0 => {
-                                                    cleanup_message.set(Some(format!(
-                                                        "Cleaned {count} proofs ({amount} sats)"
-                                                    )));
-                                                    is_cleaning.set(false);
+                                                    let _ = cleanup_message.try_write().map(|mut w| {
+                                                        *w = Some(format!(
+                                                            "Cleaned {count} proofs ({amount} sats)"
+                                                        ));
+                                                    });
                                                 }
                                                 Ok(_) => {
-                                                    cleanup_message.set(Some(
-                                                        "No spent proofs found".to_string(),
-                                                    ));
-                                                    is_cleaning.set(false);
+                                                    let _ = cleanup_message.try_write().map(|mut w| {
+                                                        *w = Some("No spent proofs found".to_string());
+                                                    });
                                                 }
                                                 Err(e) => {
-                                                    cleanup_message.set(Some(format!("Error: {e}")));
-                                                    is_cleaning.set(false);
+                                                    let _ = cleanup_message.try_write().map(|mut w| {
+                                                        *w = Some(format!("Error: {e}"));
+                                                    });
                                                 }
                                             }
+                                            let _ = is_cleaning.try_write().map(|mut w| *w = false);
                                         });
                                     }
                                 },
@@ -295,22 +354,27 @@ fn MintRow(
                                                     let mint_url = mint_url_clone.clone();
                                                     is_removing.set(true);
                                                     remove_error.set(None);
-                                                    spawn(async move {
-                                                        match cashu::remove_mint(&mint_url).await {
+                                                    let session_gen = crate::stores::auth_store::session_generation();
+                                                    crate::platform::spawn::spawn_forever_catch_unwind("cashu_remove_mint", async move {
+                                                        let outcome = cashu::remove_mint(&mint_url).await;
+                                                        if !crate::stores::auth_store::session_current(session_gen) {
+                                                            return;
+                                                        }
+                                                        match outcome {
                                                             Ok((count, amount)) => {
                                                                 log::info!(
                                                                     "Removed mint: {} events, {} sats",
                                                                     count,
                                                                     amount
                                                                 );
-                                                                is_removing.set(false);
-                                                                show_confirm.set(false);
-                                                                remove_error.set(None);
+                                                                let _ = is_removing.try_write().map(|mut w| *w = false);
+                                                                let _ = show_confirm.try_write().map(|mut w| *w = false);
+                                                                let _ = remove_error.try_write().map(|mut w| *w = None);
                                                             }
                                                             Err(e) => {
                                                                 log::error!("Failed to remove mint: {}", e);
-                                                                is_removing.set(false);
-                                                                remove_error.set(Some(e.to_string()));
+                                                                let _ = is_removing.try_write().map(|mut w| *w = false);
+                                                                let _ = remove_error.try_write().map(|mut w| *w = Some(e.to_string()));
                                                             }
                                                         }
                                                     });
@@ -358,23 +422,6 @@ fn MintRow(
 pub fn TokenList() -> Element {
     let tokens = cashu::WALLET_TOKENS.resolve();
     let mut expanded_mints = use_signal(std::collections::HashSet::<String>::new);
-    let has_tokens = !tokens.data().read().is_empty();
-    let has_mints = !cashu::get_mints().is_empty();
-
-    if !has_tokens && !has_mints {
-        return rsx! {
-            div { class: "bg-card border border-border/70 rounded-2xl p-8 text-center shadow-xs",
-                div { class: "w-12 h-12 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center mx-auto mb-3",
-                    WalletIcon { class: "w-5 h-5".to_string() }
-                }
-                p { class: "text-sm font-semibold text-foreground", "No tokens yet" }
-                p { class: "text-xs text-muted-foreground mt-1",
-                    "Add a mint or receive ecash tokens to get started."
-                }
-            }
-        };
-    }
-
     let grouped_mints = use_memo(move || {
         let tokens = cashu::WALLET_TOKENS.resolve();
         let data = tokens.data();
@@ -397,12 +444,43 @@ pub fn TokenList() -> Element {
             .map(|(mint_url, tokens_vec)| (mint_url, Rc::new(tokens_vec)))
             .collect();
         sorted_mints.sort_by(|a, b| {
-            let balance_a: u64 = a.1.iter().flat_map(|t| &t.proofs).map(|p| p.amount).sum();
-            let balance_b: u64 = b.1.iter().flat_map(|t| &t.proofs).map(|p| p.amount).sum();
-            balance_b.cmp(&balance_a)
+            let balance_a: u64 = a
+                .1
+                .iter()
+                .filter(|t| t.unit == "sat")
+                .flat_map(|t| &t.proofs)
+                .filter(|p| p.state == ProofState::Unspent)
+                .map(|p| p.amount)
+                .fold(0u64, u64::saturating_add);
+            let balance_b: u64 = b
+                .1
+                .iter()
+                .filter(|t| t.unit == "sat")
+                .flat_map(|t| &t.proofs)
+                .filter(|p| p.state == ProofState::Unspent)
+                .map(|p| p.amount)
+                .fold(0u64, u64::saturating_add);
+            balance_b.cmp(&balance_a).then_with(|| a.0.cmp(&b.0))
         });
         sorted_mints
     });
+
+    let has_tokens = !tokens.data().read().is_empty();
+    let has_mints = !cashu::get_mints().is_empty();
+
+    if !has_tokens && !has_mints {
+        return rsx! {
+            div { class: "bg-card border border-border/70 rounded-2xl p-8 text-center shadow-xs",
+                div { class: "w-12 h-12 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center mx-auto mb-3",
+                    WalletIcon { class: "w-5 h-5".to_string() }
+                }
+                p { class: "text-sm font-semibold text-foreground", "No tokens yet" }
+                p { class: "text-xs text-muted-foreground mt-1",
+                    "Add a mint or receive ecash tokens to get started."
+                }
+            }
+        };
+    }
 
     rsx! {
         div { class: "flex flex-col gap-3",

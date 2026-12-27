@@ -167,6 +167,7 @@ const STUCK_PUBLISHING_THRESHOLD_SECS: i64 = 60;
 /// error, used by the corruption classifier).
 /// Events that MUST NEVER fall back to untargeted public WRITE broadcast:
 /// - NIP-59 gift wraps (`1059`)
+/// - NIP-17 / Mostro v2 direct messages (`14`)
 /// - NIP-04 legacy DMs (`4`)
 /// - Marmot MLS group messages (`445`)
 /// - NIP-37 encrypted drafts (`31234`)
@@ -178,6 +179,7 @@ pub(crate) fn is_never_broadcast_publicly(event: &nostr::event::Event) -> bool {
     matches!(
         event.kind,
         nostr::event::Kind::GiftWrap
+            | nostr::event::Kind::PrivateDirectMessage
             | nostr::event::Kind::EncryptedDirectMessage
             | nostr::event::Kind::Custom(445)
             | nostr::event::Kind::Custom(31234)

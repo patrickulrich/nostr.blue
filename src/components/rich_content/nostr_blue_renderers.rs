@@ -1160,24 +1160,33 @@ fn render_product_card(event: &Event, naddr: &str) -> Element {
     if let Ok(product) = parse_product(event) {
         let title = product.title.clone();
         let image_url = product.images.first().map(|img| img.url.clone());
-        let price_display = format!("{} {}", product.price.amount, product.price.currency,);
+        let price_display = product.price.display();
+        let status = product.listing_status();
         rsx! {
             Link {
                 to: dest,
-                class: "flex items-center gap-3 p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
+                class: "flex items-center gap-3 p-3 bg-card border border-border rounded-xl hover:bg-accent/50 transition",
                 if let Some(img_url) = image_url {
                     img {
                         src: "{img_url}",
+                        alt: "{title}",
                         class: "w-16 h-16 rounded-lg object-cover shrink-0",
                     }
                 } else {
-                    div { class: "w-16 h-16 rounded-lg bg-muted flex items-center justify-center shrink-0",
-                        "🛍️"
+                    div { class: "w-16 h-16 rounded-lg bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
+                        crate::components::icons::ShoppingBagIcon { class: "w-6 h-6" }
                     }
                 }
-                div { class: "flex-1 min-w-0",
-                    div { class: "font-medium text-foreground truncate", "{title}" }
-                    div { class: "text-sm font-medium text-green-600 dark:text-green-400",
+                div { class: "flex-1 min-w-0 space-y-0.5",
+                    div { class: "flex items-center gap-1.5",
+                        div { class: "font-medium text-foreground truncate", "{title}" }
+                        if let Some(lbl) = status.badge_label() {
+                            span { class: "px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0",
+                                "{lbl}"
+                            }
+                        }
+                    }
+                    div { class: "text-sm font-semibold text-primary tabular-nums",
                         "{price_display}"
                     }
                 }
@@ -1187,7 +1196,7 @@ fn render_product_card(event: &Event, naddr: &str) -> Element {
         rsx! {
             Link {
                 to: dest,
-                class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                class: "inline-flex items-center gap-2 px-3 py-2 bg-primary/10 text-primary rounded-lg hover:bg-primary/15 transition text-sm font-medium",
                 "View Product"
             }
         }

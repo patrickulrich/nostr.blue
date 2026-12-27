@@ -64,6 +64,8 @@ pub fn apply_mostro_action_from(
     enum ActionSideEffect {
         AutoCloseByRelease(String),
         AutoCloseByCancel(String),
+        MarkAdminSettled(String),
+        MarkAdminCanceled(String),
         RecordPeerReputation(mostro_core::prelude::Peer),
         MergeOrders(Vec<mostro_core::prelude::SmallOrder>),
     }
@@ -77,14 +79,21 @@ pub fn apply_mostro_action_from(
                 if bpr.order.amount > 0 {
                     trade.bond_payout_amount_sats = Some(bpr.order.amount);
                 }
-                let window_days = dioxus::core::Runtime::try_current()
-                    .and_then(|_| super::super::node_config::try_get())
-                    .map(|n| n.bond_payout_claim_window_days)
-                    .unwrap_or(30);
+                let window_days = super::super::node_config::resolve_daemon_for_trade(trade)
+                    .map(|r| r.config.bond_payout_claim_window_days)
+                    .ok()
+                    .or_else(|| {
+                        dioxus::core::Runtime::try_current()
+                            .and_then(|_| super::super::node_config::try_get())
+                            .map(|n| n.bond_payout_claim_window_days)
+                    })
+                    .filter(|&d| d > 0)
+                    .unwrap_or(15);
                 let deadline = bpr.slashed_at + (window_days as i64 * 86400);
                 trade.bond_payout_deadline = Some(deadline);
                 trade.needs_bond_payout = true;
                 trade.bond_payout_accepted = false;
+                trade.bond_payout_completed = false;
                 let amount_str = if bpr.order.amount > 0 {
                     format!(" ({} sats)", bpr.order.amount)
                 } else {
@@ -92,7 +101,7 @@ pub fn apply_mostro_action_from(
                 };
                 toasts.push(
                     MostroToast::warning("Bond payout claim").body(format!(
-                        "Counterparty's bond was slashed. Submit an invoice to claim your share{amount_str}. Claim window: {}.",
+                        "A bond payout is ready to claim{amount_str}. Submit a Lightning invoice to receive your sats. Claim window: {}.",
                         format_future_deadline(deadline),
                     )).duration(std::time::Duration::from_secs(10)),
                 );
@@ -131,6 +140,13 @@ pub fn apply_mostro_action_from(
                     }
                     if trade.status == S::PaymentFailed {
                         None
+                    } else if matches!(trade.status, S::Settled | S::Success) {
+                        toasts.push(
+                            MostroToast::warning("Replacement payout invoice needed")
+                                .body("Mostro could not pay your previous invoice. Submit a fresh invoice to receive your sats.")
+                                .duration(std::time::Duration::from_secs(10)),
+                        );
+                        Some(S::PaymentFailed)
                     } else {
                         Some(S::WaitingBuyerInvoice)
                     }
@@ -148,6 +164,7 @@ pub fn apply_mostro_action_from(
                     None
                 }
                 _ if trade.status == S::PaymentFailed => None,
+                _ if matches!(trade.status, S::Settled | S::Success) => Some(S::PaymentFailed),
                 _ => Some(S::WaitingBuyerInvoice),
             }
         }
@@ -197,11 +214,19 @@ pub fn apply_mostro_action_from(
         }
         A::PayBondInvoice => {
             if let P::PaymentRequest(maybe_order, bolt11, _) = kind {
-                if let Some(order) = maybe_order
-                    && order.fiat_amount > 0
-                    && trade.fiat_amount.is_empty()
-                {
-                    trade.fiat_amount = order.fiat_amount.to_string();
+                if let Some(order) = maybe_order {
+                    if let Some(real_id) = order.id
+                        && trade.is_placeholder()
+                    {
+                        let real_str = real_id.to_string();
+                        trade.order_id = real_str.clone();
+                        if trade.d_tag.is_empty() {
+                            trade.d_tag = real_str;
+                        }
+                    }
+                    if order.fiat_amount > 0 && trade.fiat_amount.is_empty() {
+                        trade.fiat_amount = order.fiat_amount.to_string();
+                    }
                 }
                 trade.pending_hold_invoice = Some(bolt11.clone());
             }
@@ -451,6 +476,9 @@ pub fn apply_mostro_action_from(
             // within ~60s; `cleanup_expired` honors `cancel_initiator ==
             // Admin` to defer deletion past that window.
             trade.cancel_initiator = Some(super::super::trade_store::CancelInitiator::Admin);
+            if let Some(ref did) = trade.dispute_id {
+                side_effects.push(ActionSideEffect::MarkAdminCanceled(did.clone()));
+            }
             toasts.push(
                 MostroToast::info("Admin canceled")
                     .body("An admin has canceled this order.")
@@ -465,6 +493,9 @@ pub fn apply_mostro_action_from(
         // to `Success` here would make `Success` (terminal) block the
         // subsequent `PaymentFailed` from being applied.
         A::AdminSettled => {
+            if let Some(ref did) = trade.dispute_id {
+                side_effects.push(ActionSideEffect::MarkAdminSettled(did.clone()));
+            }
             toasts.push(
                 MostroToast::info("Admin settled")
                     .body("An admin settled the dispute. Payout is in progress — the trade completes once the buyer's invoice is paid.")
@@ -544,6 +575,7 @@ pub fn apply_mostro_action_from(
                 {
                     trade.pending_hold_invoice = None;
                     trade.is_bond_invoice = None;
+                    trade.needs_bond_invoice = false;
                     trade.counterparty_pubkey = None;
                     republished_to_pending = true;
                     toasts.push(
@@ -652,6 +684,7 @@ pub fn apply_mostro_action_from(
             trade.needs_bond_payout = false;
             trade.needs_bond_invoice = false;
             trade.bond_payout_accepted = true;
+            trade.bond_payout_completed = true;
             toasts.push(
                 MostroToast::info("Bond payout complete")
                     .body("Your bond payout has been processed.")
@@ -779,11 +812,14 @@ pub fn apply_mostro_action_from(
         }
     };
 
+    let allow_payment_failed_recovery = action == A::AddInvoice;
     if let Some(ref new_status) = status
-        && !super::super::trade_store::is_status_transition_allowed_for_role(
+        && !super::super::trade_store::is_status_transition_allowed_for_trade_with_recovery(
             trade.role,
+            &trade.kind,
             &trade.status,
             new_status,
+            allow_payment_failed_recovery,
         )
     {
         log::debug!(
@@ -806,6 +842,12 @@ pub fn apply_mostro_action_from(
                 }
                 ActionSideEffect::AutoCloseByCancel(did) => {
                     super::super::dispute_store::mark_auto_closed_by_cancel(&did);
+                }
+                ActionSideEffect::MarkAdminSettled(did) => {
+                    super::super::dispute_store::mark_admin_settled(&did);
+                }
+                ActionSideEffect::MarkAdminCanceled(did) => {
+                    super::super::dispute_store::mark_admin_canceled(&did);
                 }
                 ActionSideEffect::RecordPeerReputation(peer) => {
                     super::super::ratings::record_peer_reputation(&peer);

@@ -13,6 +13,12 @@
 #![cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
+#[allow(unused_imports)]
+pub use nostrblue_protocol::nip99_commerce::{
+    ListingStatus, OrderChatEntry, OrderFlowKind, OrderMessageKind, OrderTimelineEntry,
+    ProductShippingAdjustments, ProductShippingOptionRef, SellerOrderQueue,
+    ShippingPolicyTable,
+};
 use serde::{Deserialize, Serialize};
 /// Extract product display name from NIP-99 coordinate (30402:pubkey:d-tag)
 ///
@@ -133,6 +139,7 @@ impl ProductVisibility {
             _ => None,
         }
     }
+    #[allow(dead_code)]
     pub fn is_visible(&self) -> bool {
         !matches!(self, ProductVisibility::Hidden)
     }
@@ -472,21 +479,27 @@ impl Default for ProductPrice {
         }
     }
 }
-/// Product image with optional dimensions and sorting order
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Product image with optional dimensions, sorting order, and NIP-92 `imeta` fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProductImage {
     pub url: String,
     pub dimensions: Option<String>,
     pub sort_order: Option<i32>,
+    #[serde(default)]
+    pub alt: Option<String>,
+    #[serde(default)]
+    pub blurhash: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
 }
 /// Product specification (key-value pair)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProductSpec {
     pub key: String,
     pub value: String,
 }
 /// Product parsed from Kind 30402 event
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Product {
     /// Unique product identifier (d-tag)
     pub d_tag: String,
@@ -526,6 +539,15 @@ pub struct Product {
     pub categories: Vec<String>,
     /// Shipping option references (coordinates)
     pub shipping_options: Vec<String>,
+    /// Structured shipping option references preserving optional `extra_cost`.
+    #[serde(default)]
+    pub shipping_option_refs: Vec<ProductShippingOptionRef>,
+    /// Optional per-product weight allowance and handling adjustments (v2 shipping policies).
+    #[serde(default)]
+    pub shipping_adjustments: Option<ProductShippingAdjustments>,
+    /// True if the listing carries duplicate `price` tags or conflicting legacy JSON price fields.
+    #[serde(default)]
+    pub price_evidence_malformed: bool,
     /// Collection references (coordinates)
     pub collections: Vec<String>,
     /// Parent product reference (for variations)
@@ -552,17 +574,47 @@ pub struct Product {
     pub file_type: Option<String>,
     /// Listing status (NIP-99 base spec): "active" or "sold". None when not set.
     pub status: Option<String>,
+    /// Optional NIP-36 content warning reason.
+    #[serde(default)]
+    pub content_warning: Option<String>,
 }
 impl Product {
-    /// Check if product is in stock
-    pub fn is_in_stock(&self) -> bool {
-        self.stock.map(|s| s > 0).unwrap_or(true)
+    /// Canonical Open Markets listing status applying full precedence rules.
+    pub fn listing_status(&self) -> ListingStatus {
+        nostrblue_protocol::nip99_commerce::resolve_listing_status(
+            self.status.as_deref(),
+            Some(self.visibility.as_str()),
+            self.stock,
+            self.product_type == ProductType::Variable,
+        )
     }
-    /// Check if product is visible
+    /// Check if product is in stock (`type=variable` parents hold stock on child variations).
+    pub fn is_in_stock(&self) -> bool {
+        self.product_type == ProductType::Variable || self.stock.map(|s| s > 0).unwrap_or(true)
+    }
+    /// Check if product is visible in public browse feeds.
+    #[allow(dead_code)]
     pub fn is_visible(&self) -> bool {
-        self.visibility.is_visible()
+        self.listing_status().is_browse_visible()
+    }
+    /// Check if product can currently be purchased (direct link or browse).
+    pub fn is_purchasable(&self) -> bool {
+        self.listing_status().is_purchasable() && !self.price_evidence_malformed
+    }
+    /// Normalized product weight in integer grams.
+    pub fn weight_grams(&self) -> Option<u64> {
+        self.weight
+            .as_ref()
+            .and_then(|(val, unit)| nostrblue_protocol::nip99_commerce::weight_to_grams(*val, unit))
+    }
+    /// Normalized product dimensions in centimeters `(L, W, H)`.
+    pub fn dimensions_cm(&self) -> Option<(f64, f64, f64)> {
+        self.dimensions.as_ref().and_then(|(dims, unit)| {
+            nostrblue_protocol::nip99_commerce::parse_dimensions_cm(dims, unit)
+        })
     }
     /// Check if product requires shipping
+    #[allow(dead_code)]
     pub fn requires_shipping(&self) -> bool {
         self.format.is_physical()
     }
@@ -622,8 +674,9 @@ pub struct ProductCollection {
     pub geohash: Option<String>,
     pub shipping_options: Vec<String>,
 }
-/// Shipping Option parsed from Kind 30406 event
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Shipping Option parsed from Kind 30406 event (supports both flat zone options
+/// and weight-banded shipping policy tables).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShippingOption {
     pub d_tag: String,
     pub event_id: String,
@@ -651,10 +704,20 @@ pub struct ShippingOption {
     pub price_per_weight: Option<(f64, String)>,
     pub price_per_volume: Option<(f64, String)>,
     pub price_per_distance: Option<(f64, String)>,
+    /// Optional weight-banded shipping policy table (`kind 30406` v1/v2).
+    #[serde(default)]
+    pub policy_table: Option<ShippingPolicyTable>,
 }
 impl ShippingOption {
+    /// Returns true if this shipping option represents a weight-banded policy table.
+    pub fn is_policy_table(&self) -> bool {
+        self.policy_table.is_some()
+    }
     /// Display price with currency
     pub fn display_price(&self) -> String {
+        if self.policy_table.is_some() {
+            return format!("Weight-banded ({})", self.currency.to_uppercase());
+        }
         if self.base_price <= 0.0 {
             "Free".to_string()
         } else {
@@ -854,7 +917,7 @@ pub struct OrderPaymentOption {
 }
 
 /// Shop Order
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShopOrder {
     pub order_id: String,
     pub buyer_pubkey: String,
@@ -907,9 +970,89 @@ pub struct ShopOrder {
     /// Fulfillment mode (`"shipping"`, `"digital"`, `"pickup"`).
     #[serde(default)]
     pub fulfillment_mode: Option<String>,
+    /// Inline encrypted Kind-16 Type-5 order chat messages.
+    #[serde(default)]
+    pub chat_messages: Vec<OrderChatEntry>,
+    /// Chronological order timeline events.
+    #[serde(default)]
+    pub timeline: Vec<OrderTimelineEntry>,
+    /// Cancellation event ID if this order was causally reopened (`["reopens", id]`).
+    #[serde(default)]
+    pub reopened_from: Option<String>,
+    /// Human-readable Event Market pickup claim code (`XXXX-XXXX-XXXX`).
+    #[serde(default)]
+    pub pickup_claim_code: Option<String>,
+    /// SHA-256 Event Market pickup receipt commitment for QR verification.
+    #[serde(default)]
+    pub pickup_receipt_commitment: Option<String>,
+    /// SHA-256 content hash for digital delivery verification.
+    #[serde(default)]
+    pub digital_content_hash: Option<String>,
+    /// Itemized shipping cost in minor units of `shipping_currency`.
+    #[serde(default)]
+    pub shipping_cost_minor: Option<u64>,
+    /// Currency of `shipping_cost_minor` (e.g. `"USD"`, `"SATS"`, `"BCH"`, `"XSL"`).
+    #[serde(default)]
+    pub shipping_currency: Option<String>,
+    /// Frozen shipping quote JSON snapshot captured at checkout.
+    #[serde(default)]
+    pub shipping_quote_json: Option<String>,
+    /// Timestamp when the merchant explicitly verified/confirmed payment.
+    #[serde(default)]
+    pub payment_verified_at: Option<u64>,
+    /// True if buyer requested a refund / dispute resolution.
+    #[serde(default)]
+    pub refund_requested: bool,
 }
 
 impl ShopOrder {
+    /// Immutable fulfillment flow derived from this order's snapshot.
+    pub fn flow_kind(&self) -> OrderFlowKind {
+        match self.fulfillment_mode.as_deref().map(str::trim) {
+            Some("pickup") => OrderFlowKind::EventPickup,
+            Some("digital") => OrderFlowKind::Digital,
+            Some("shipping") => OrderFlowKind::Shipping,
+            _ if self.event_market_coord.is_some() => OrderFlowKind::EventPickup,
+            _ if self.shipping_address.is_some() || self.shipping_option.is_some() => {
+                OrderFlowKind::Shipping
+            }
+            _ if self.download_url.is_some() || self.license_key.is_some() => {
+                OrderFlowKind::Digital
+            }
+            _ => OrderFlowKind::Unknown,
+        }
+    }
+
+    /// Build triage classification input for Seller Studio queues.
+    pub fn triage_input(&self) -> nostrblue_protocol::nip99_commerce::SellerOrderTriageInput {
+        nostrblue_protocol::nip99_commerce::SellerOrderTriageInput {
+            status: self.status.as_str().to_string(),
+            has_buyer_payment_evidence: self
+                .payment_proof
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+                || self.paid_at.is_some(),
+            is_merchant_paid_confirmed: self.payment_verified_at.is_some()
+                || matches!(self.status, OrderStatus::Confirmed | OrderStatus::Processing)
+                    && self.paid_at.is_some(),
+            refund_requested: self.refund_requested,
+            has_tracking_or_shipped: self.shipped_at.is_some()
+                || matches!(
+                    self.shipping_status,
+                    Some(ShippingStatus::Shipped | ShippingStatus::Delivered)
+                ),
+        }
+    }
+
+    /// Classify this order into its Seller Studio triage queue.
+    pub fn seller_queue(&self) -> SellerOrderQueue {
+        nostrblue_protocol::nip99_commerce::classify_seller_order_queue(&self.triage_input())
+    }
+
+    /// Priority rank (lower = higher urgency) for Seller Studio queue ordering.
+    pub fn seller_priority_rank(&self) -> u8 {
+        nostrblue_protocol::nip99_commerce::seller_order_priority_rank(&self.triage_input())
+    }
     /// Returns `true` when this order is denominated in Scruple (`grains` / `XSL`).
     pub fn is_scruple(&self) -> bool {
         self.amount_grains.is_some()
@@ -1037,7 +1180,15 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     let pubkey = event.pubkey.to_hex();
     let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let price = parse_price_tag(event).ok_or("Missing or invalid 'price' tag")?;
+    let strict_price = nostrblue_protocol::nip99_commerce::parse_signed_product_price_strict(event);
+    let price_evidence_malformed = strict_price.is_err();
+    let price = match strict_price {
+        Ok(sp) => match sp.frequency {
+            Some(freq) => ProductPrice::with_frequency(sp.amount, &sp.currency, &freq),
+            None => ProductPrice::new(sp.amount, &sp.currency),
+        },
+        Err(_) => parse_price_tag(event).ok_or("Missing or invalid 'price' tag")?,
+    };
     let coordinate = format!("{}:{}:{}", KIND_PRODUCT, pubkey, d_tag);
     let naddr = build_naddr(KIND_PRODUCT, &pubkey, &d_tag).unwrap_or_default();
     let (product_type, format) = parse_type_tag(event);
@@ -1046,12 +1197,36 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         .unwrap_or_default();
     let stock = tag_value(event, "stock").and_then(|s| s.parse().ok());
     let summary = tag_value(event, "summary");
-    let images = parse_image_tags(event);
+    let images = nostrblue_protocol::nip99_commerce::parse_product_media_tags(event)
+        .into_iter()
+        .map(|img| ProductImage {
+            url: img.url,
+            dimensions: img.dimensions,
+            sort_order: img.sort_order,
+            alt: img.alt,
+            blurhash: img.blurhash,
+            mime: img.mime,
+        })
+        .collect();
     let specs = parse_spec_tags(event);
     let categories = tag_values(event, "t");
-    // Shipping option references (spec `shipping_option` coords), plus a lenient
-    // fallback to legacy flat `shipping` region tags (display-only).
-    let mut shipping_options = tag_values(event, "shipping_option");
+    // Structured shipping option refs (preserving optional element-2 extra_cost)
+    // plus lenient fallback to legacy flat `shipping` region tags.
+    let shipping_option_refs =
+        nostrblue_protocol::nip99_commerce::parse_product_shipping_option_refs(event);
+    let shipping_adjustments =
+        nostrblue_protocol::nip99_commerce::parse_product_shipping_adjustments(event)
+            .ok()
+            .flatten();
+    let mut shipping_options: Vec<String> = shipping_option_refs
+        .iter()
+        .map(|r| r.coordinate.clone())
+        .collect();
+    for raw in tag_values(event, "shipping_option") {
+        if !shipping_options.contains(&raw) {
+            shipping_options.push(raw);
+        }
+    }
     for region in tag_values(event, "shipping") {
         if !shipping_options.contains(&region) {
             shipping_options.push(region);
@@ -1076,6 +1251,11 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     let file_size = tag_value(event, "size").and_then(|s| s.parse().ok());
     // `type` is the product classification tag (market-spec); MIME lives in `mime`.
     let file_type = tag_value(event, "mime");
+    let content_warning = event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("content-warning"))
+        .map(|t| t.as_slice().get(1).cloned().unwrap_or_default());
     Ok(Product {
         d_tag,
         event_id: event.id.to_hex(),
@@ -1096,6 +1276,9 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         specs,
         categories,
         shipping_options,
+        shipping_option_refs,
+        shipping_adjustments,
+        price_evidence_malformed,
         collections,
         parent_product,
         location,
@@ -1109,6 +1292,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         file_size,
         file_type,
         status: tag_value(event, "status"),
+        content_warning,
     })
 }
 /// Parse a Kind 30405 event into a ProductCollection
@@ -1146,7 +1330,8 @@ pub fn parse_collection(event: &Event) -> Result<ProductCollection, String> {
         shipping_options: tag_values(event, "shipping_option"),
     })
 }
-/// Parse a Kind 30406 event into a ShippingOption
+/// Parse a Kind 30406 event into a ShippingOption (accepting both flat zone
+/// options with top-level `price` and weight-banded policy tables without `price`).
 pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
     if event.kind.as_u16() != KIND_SHIPPING {
         return Err(format!(
@@ -1158,15 +1343,30 @@ pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
     let pubkey = event.pubkey.to_hex();
     let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let (base_price, currency) =
-        parse_shipping_price_tag(event).ok_or("Missing or invalid 'price' tag")?;
-    let countries = tag_list(event, "country");
-    if countries.is_empty() {
-        return Err("Missing required 'country' tag".to_string());
-    }
-    let service = tag_value(event, "service")
-        .and_then(|s| ShippingService::from_str(&s))
-        .ok_or("Missing or invalid 'service' tag")?;
+    let policy_table =
+        nostrblue_protocol::nip99_commerce::parse_shipping_policy_table(event)?;
+
+    let (base_price, currency, countries, service) = if let Some(ref table) = policy_table {
+        let mut c = tag_list(event, "country");
+        if c.is_empty() {
+            c = table.advertised_countries();
+        }
+        let svc = tag_value(event, "service")
+            .and_then(|s| ShippingService::from_str(&s))
+            .unwrap_or(ShippingService::Standard);
+        (0.0, table.currency.clone(), c, svc)
+    } else {
+        let (bp, cur) =
+            parse_shipping_price_tag(event).ok_or("Missing or invalid 'price' tag")?;
+        let c = tag_list(event, "country");
+        if c.is_empty() {
+            return Err("Missing required 'country' tag".to_string());
+        }
+        let svc = tag_value(event, "service")
+            .and_then(|s| ShippingService::from_str(&s))
+            .ok_or("Missing or invalid 'service' tag")?;
+        (bp, cur, c, svc)
+    };
     let coordinate = format!("{}:{}:{}", KIND_SHIPPING, pubkey, d_tag);
     let naddr = build_naddr(KIND_SHIPPING, &pubkey, &d_tag).unwrap_or_default();
     let (duration_min, duration_max, duration_unit) = parse_duration_tag(event);
@@ -1197,6 +1397,7 @@ pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
         price_per_weight: parse_price_unit_tag(event, "price-weight"),
         price_per_volume: parse_price_unit_tag(event, "price-volume"),
         price_per_distance: parse_price_unit_tag(event, "price-distance"),
+        policy_table,
     })
 }
 /// Parse a Kind 31555 event into a ProductReview
@@ -1293,28 +1494,6 @@ fn parse_type_tag(event: &Event) -> (ProductType, ProductFormat) {
             (ProductType::default(), format)
         }
     }
-}
-/// Parse image tags: ["image", url, dimensions?, sort_order?]
-fn parse_image_tags(event: &Event) -> Vec<ProductImage> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("image"))
-        .filter_map(|t| {
-            let slice = t.as_slice();
-            let url = slice.get(1)?.to_string();
-            let dimensions = slice
-                .get(2)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let sort_order = slice.get(3).and_then(|s| s.parse().ok());
-            Some(ProductImage {
-                url,
-                dimensions,
-                sort_order,
-            })
-        })
-        .collect()
 }
 /// Parse spec tags: ["spec", key, value]
 fn parse_spec_tags(event: &Event) -> Vec<ProductSpec> {

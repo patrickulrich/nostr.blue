@@ -398,27 +398,6 @@ fn is_ambiguous_nwc_error(kind: nwc::error::ErrorKind, err_msg: &str) -> bool {
         && (err_msg.contains("[Internal]") || err_msg.contains("[Other]"))
 }
 
-/// Verify an invoice's settlement state via `lookup_invoice` after a caller-side
-/// timeout (e.g. a `select` race that dropped `pay_invoice`).
-#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
-pub async fn verify_invoice_after_timeout(invoice: String, timeout_msg: String) -> NwcPayOutcome {
-    match lookup_invoice(Some(invoice), None).await {
-        Ok(status) => match classify_lookup_status(&status, false) {
-            Some(outcome @ NwcPayOutcome::Paid { .. }) => {
-                spawn_balance_refresh();
-                outcome
-            }
-            Some(outcome) => outcome,
-            None => NwcPayOutcome::Ambiguous(format!(
-                "{timeout_msg} and wallet status could not be confirmed. Check your wallet before retrying to avoid double payment."
-            )),
-        },
-        Err(_) => NwcPayOutcome::Ambiguous(format!(
-            "{timeout_msg} and wallet lookup failed. Check your wallet before retrying to avoid double payment."
-        )),
-    }
-}
-
 /// Pay a lightning invoice via NWC and verify any error against `lookup_invoice`
 /// before deciding whether fallback/retry is safe.
 pub async fn pay_invoice_verified(invoice: String) -> NwcPayOutcome {
@@ -598,7 +577,7 @@ pub async fn lookup_invoice(
 }
 
 /// Generate a Lightning invoice via NWC
-#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "mostro", feature = "marketplace")), allow(dead_code))]
 pub async fn make_invoice(
     amount_msats: u64,
     description: Option<String>,

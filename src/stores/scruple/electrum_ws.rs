@@ -1,28 +1,23 @@
 //! Real-time `scruple-electrum` JSON-RPC 2.0 WebSocket push client (`wss://.../ws`).
 //!
-//! Subscribes to:
-//! - `blockchain.headers.subscribe` (live tip height & confirmation advancement)
-//! - `blockchain.address.subscribe` (BLAKE3 status hashes for active derived L1 addresses)
-//! - `blockchain.dsproof.subscribe` (real-time 0-conf double-spend alerts)
-//!
-//! Cross-platform & proxy-safe:
-//! - **Web WASM** (`feature = "web"`): uses `web_sys::WebSocket` with RAII teardown and
-//!   deferred microtask closure release (zero `Closure::forget()`).
-//! - **Native Desktop & FOSS Android** (`feature = "scruple_native"`): uses
-//!   `tokio-tungstenite` (`rustls-tls-webpki-roots`), automatically tunneling through
-//!   `tokio-socks::tcp::Socks5Stream` (remote hostname resolution = zero DNS leak) when a
-//!   SOCKS5/Tor proxy is active, or falling back cleanly to proxied HTTP polling when an
-//!   HTTP-only proxy is configured (failing closed if the proxy spec is invalid).
-//!
-//! Automatically triggers debounced incremental L1 + pending mint quote reconciliation
-//! whenever a subscribed address status hash changes, with exponential reconnect backoff
-//! (`2s..=60s`) and clean session-generation teardown on logout.
+//! Hardened against `scruple-electrum` rate limits, chain reorgs, and read-loop stalls (`P1-2`):
+//! - Calls `server.features` on connect, pins Mainnet `genesis_hash`, and respects `max_batch_size` / `max_subscriptions`
+//! - Batches subscriptions as JSON-RPC arrays of `<= min(max_batch_size, 98)` spaced 2s apart (>98)
+//! - Prioritizes UTXO-bearing addresses + latest gap-20 receive/change frontier
+//! - Correlates initial RPC `id -> addr_hash` responses to prime `addr_status_cache`
+//! - Tracks `last_tip: Option<(u64, String)>` so equal-height and rollback reorgs trigger sync
+//! - Exposes `subscribe_address_if_live(addr_hash)` for dynamic subscriptions when HD indices advance
+//! - Offloads `sync_incremental` onto a coalescing background worker off the WS read loop!
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
+use nostrblue_scruple::onchain::expected_genesis_hash;
+use nostrblue_scruple::Network;
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use super::init::{recover_ecash_with_block_tracking, sync_signals_from_engines, SCRUPLE_ENGINES};
 use super::operation_gate::try_acquire_operation;
@@ -31,7 +26,13 @@ use super::signals::{
 };
 use crate::stores::auth_store;
 
-const MAX_WS_SUBSCRIBED_ADDRESSES: usize = 100;
+const DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES: usize = 100;
+const WS_MAX_BATCH_LEN: usize = 98;
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+const WS_INTER_BATCH_DELAY_MS: u32 = 2_000;
 #[cfg_attr(
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
@@ -49,6 +50,33 @@ static WS_GENERATION: AtomicU64 = AtomicU64::new(0);
     allow(dead_code)
 )]
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Outbound dynamic `blockchain.address.subscribe` sender for the currently live WS session.
+static LIVE_WS_CMD_TX: LazyLock<Mutex<Option<mpsc::UnboundedSender<String>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Dynamically subscribe a newly allocated L1 address hash on the live WS connection (if active).
+pub fn subscribe_address_if_live(addr_hash_hex: String) {
+    let norm = addr_hash_hex.trim().to_ascii_lowercase();
+    if norm.len() != 64 {
+        return;
+    }
+    if let Ok(guard) = LIVE_WS_CMD_TX.lock()
+        && let Some(ref tx) = *guard
+    {
+        let _ = tx.send(norm);
+    }
+}
+
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn set_live_cmd_tx(tx: Option<mpsc::UnboundedSender<String>>) {
+    if let Ok(mut guard) = LIVE_WS_CMD_TX.lock() {
+        *guard = tx;
+    }
+}
 
 /// Convert an HTTP(S) `scruple-electrum` endpoint URL to its canonical WebSocket `/ws` URL.
 pub fn electrum_http_to_ws_url(http_url: &str) -> Option<String> {
@@ -75,6 +103,7 @@ pub fn electrum_http_to_ws_url(http_url: &str) -> Option<String> {
 /// Stop any active Electrum WebSocket push connection and release resources (called on logout).
 pub fn stop_electrum_ws() {
     WS_GENERATION.fetch_add(1, Ordering::SeqCst);
+    set_live_cmd_tx(None);
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     web_ws::close_active_socket();
     SCRUPLE_WALLET
@@ -87,6 +116,7 @@ pub fn stop_electrum_ws() {
 pub fn start_electrum_ws() {
     let session_gen = auth_store::session_generation();
     let ws_gen = WS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    set_live_cmd_tx(None);
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     web_ws::close_active_socket();
 
@@ -111,8 +141,9 @@ pub fn start_electrum_ws() {
                 continue;
             };
 
-            let addr_hashes = collect_active_addr_hashes().await;
+            let addr_hashes = collect_prioritized_addr_hashes(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES).await;
             let connected_ok = run_ws_session(&ws_url, &addr_hashes, session_gen, ws_gen).await;
+            set_live_cmd_tx(None);
             if !is_generation_live(session_gen, ws_gen) {
                 break;
             }
@@ -130,55 +161,87 @@ fn is_generation_live(session_gen: u64, ws_gen: u64) -> bool {
     auth_store::session_current(session_gen) && WS_GENERATION.load(Ordering::SeqCst) == ws_gen
 }
 
-async fn collect_active_addr_hashes() -> Vec<String> {
+async fn collect_prioritized_addr_hashes(limit: usize) -> Vec<String> {
     let guard = SCRUPLE_ENGINES.lock().await;
     let Some(pair) = guard.as_ref() else {
         return Vec::new();
     };
-    let mut hashes = pair.onchain.active_addr_hashes();
-    if hashes.len() > MAX_WS_SUBSCRIBED_ADDRESSES {
-        let start = hashes.len() - MAX_WS_SUBSCRIBED_ADDRESSES;
-        hashes = hashes.split_off(start);
-    }
-    hashes
+    pair.onchain.prioritized_ws_addr_hashes(limit)
 }
 
 #[cfg_attr(
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
 )]
-fn build_subscribe_payloads(addr_hashes: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(addr_hashes.len() + 2);
-    out.push(
-        json!({
-            "jsonrpc": "2.0",
-            "id": NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
-            "method": "blockchain.headers.subscribe",
-            "params": []
-        })
-        .to_string(),
-    );
-    out.push(
-        json!({
-            "jsonrpc": "2.0",
-            "id": NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
-            "method": "blockchain.dsproof.subscribe",
-            "params": []
-        })
-        .to_string(),
-    );
+fn build_features_payload() -> (u64, String) {
+    let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "server.features",
+        "params": []
+    })
+    .to_string();
+    (id, payload)
+}
+
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn build_single_addr_subscribe_payload(addr_hash: &str) -> (u64, String) {
+    let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "blockchain.address.subscribe",
+        "params": [addr_hash]
+    })
+    .to_string();
+    (id, payload)
+}
+
+/// Build JSON-RPC batch array payloads of `<= min(max_batch_size, 98)` frames so connect never
+/// trips `scruple-electrum`'s `rate_limit_burst = 100` disconnect threshold (`P1-2`).
+/// Populates `pending_addr_sub_ids` with `rpc_id -> addr_hash` to prime `addr_status_cache`.
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn build_subscribe_batches(
+    addr_hashes: &[String],
+    max_batch_size: usize,
+    pending_addr_sub_ids: &mut HashMap<u64, String>,
+) -> Vec<String> {
+    let chunk_cap = max_batch_size.clamp(1, WS_MAX_BATCH_LEN);
+    let mut requests: Vec<Value> = Vec::with_capacity(addr_hashes.len() + 2);
+    requests.push(json!({
+        "jsonrpc": "2.0",
+        "id": NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
+        "method": "blockchain.headers.subscribe",
+        "params": []
+    }));
+    requests.push(json!({
+        "jsonrpc": "2.0",
+        "id": NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
+        "method": "blockchain.dsproof.subscribe",
+        "params": []
+    }));
     for h in addr_hashes {
-        out.push(
-            json!({
-                "jsonrpc": "2.0",
-                "id": NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
-                "method": "blockchain.address.subscribe",
-                "params": [h]
-            })
-            .to_string(),
-        );
+        let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let norm = h.to_ascii_lowercase();
+        pending_addr_sub_ids.insert(id, norm.clone());
+        requests.push(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "blockchain.address.subscribe",
+            "params": [norm]
+        }));
     }
-    out
+    requests
+        .chunks(chunk_cap)
+        .map(|chunk| Value::Array(chunk.to_vec()).to_string())
+        .collect()
 }
 
 #[cfg_attr(
@@ -195,113 +258,272 @@ fn build_ping_payload() -> String {
     .to_string()
 }
 
-/// Action returned by parsing one incoming JSON-RPC notification frame.
+/// Session-scoped WebSocket protocol state (reorg-aware tip tracking + RPC response correlation).
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+#[derive(Default)]
+struct WsSessionState {
+    features_rpc_id: Option<u64>,
+    pending_addr_sub_ids: HashMap<u64, String>,
+    addr_status_cache: HashMap<String, Option<String>>,
+    /// Tracks `(height, hash)` so equal-height reorgs and height rollbacks trigger sync (`P1-2`).
+    last_tip: Option<(u64, String)>,
+    max_batch_size: usize,
+    max_subscriptions: usize,
+}
+
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+impl WsSessionState {
+    fn new(features_rpc_id: u64) -> Self {
+        Self {
+            features_rpc_id: Some(features_rpc_id),
+            pending_addr_sub_ids: HashMap::new(),
+            addr_status_cache: HashMap::new(),
+            last_tip: None,
+            max_batch_size: WS_MAX_BATCH_LEN,
+            max_subscriptions: DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES,
+        }
+    }
+}
+
+/// Action returned by parsing one incoming JSON-RPC object or batch response array.
 #[cfg_attr(
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
 )]
 #[derive(Debug, PartialEq, Eq)]
 enum WsPushAction {
-    None,
-    HeaderTip(u64),
-    TriggerSync { include_pending_mints: bool },
+    FeaturesVerified {
+        max_batch_size: usize,
+        max_subscriptions: usize,
+    },
+    AbortGenesisMismatch(String),
+    HeaderTip {
+        height: u64,
+        hash: String,
+    },
+    AddressChanged(String),
+    TriggerDsProofSync,
 }
 
 #[cfg_attr(
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
 )]
-fn handle_ws_message(text: &str, addr_status_cache: &mut HashMap<String, Option<String>>) -> WsPushAction {
+fn handle_ws_message(text: &str, state: &mut WsSessionState) -> Vec<WsPushAction> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return WsPushAction::None;
+        return Vec::new();
     };
+    let mut actions = Vec::new();
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                handle_single_rpc_value(&item, state, &mut actions);
+            }
+        }
+        other => handle_single_rpc_value(&other, state, &mut actions),
+    }
+    actions
+}
+
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn handle_single_rpc_value(val: &Value, state: &mut WsSessionState, out: &mut Vec<WsPushAction>) {
+    // 1. JSON-RPC response frame (`id` + `result`, no `method`).
+    if val.get("method").is_none() {
+        let Some(id) = val.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        if state.features_rpc_id == Some(id) {
+            state.features_rpc_id = None;
+            if let Some(res) = val.get("result") {
+                if let Some(net) = res.get("network").and_then(Value::as_str)
+                    && !net.trim().eq_ignore_ascii_case("mainnet")
+                    && !net.trim().eq_ignore_ascii_case("main")
+                {
+                    out.push(WsPushAction::AbortGenesisMismatch(format!(
+                        "Electrum WS server network '{net}' != mainnet"
+                    )));
+                    return;
+                }
+                let expected_gen = hex::encode(expected_genesis_hash(Network::Mainnet));
+                if let Some(srv_gen) = res.get("genesis_hash").and_then(Value::as_str) {
+                    let trimmed = srv_gen.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&expected_gen) {
+                        out.push(WsPushAction::AbortGenesisMismatch(format!(
+                            "Electrum WS genesis_hash {trimmed} != expected {expected_gen}"
+                        )));
+                        return;
+                    }
+                }
+                let max_batch = res
+                    .get("max_batch_size")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, WS_MAX_BATCH_LEN))
+                    .unwrap_or(WS_MAX_BATCH_LEN);
+                let max_subs = res
+                    .get("max_subscriptions")
+                    .and_then(Value::as_u64)
+                    .map(|n| (n as usize).clamp(10, 500))
+                    .unwrap_or(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES);
+                state.max_batch_size = max_batch;
+                state.max_subscriptions = max_subs;
+                out.push(WsPushAction::FeaturesVerified {
+                    max_batch_size: max_batch,
+                    max_subscriptions: max_subs,
+                });
+            }
+            return;
+        }
+        // Correlate initial `blockchain.address.subscribe` responses to prime `addr_status_cache`!
+        if let Some(addr_hash) = state.pending_addr_sub_ids.remove(&id) {
+            let initial_status = val
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            state.addr_status_cache.insert(addr_hash, initial_status);
+        }
+        return;
+    }
+
+    // 2. JSON-RPC push notification frame (`method` + `params`).
     let Some(method) = val.get("method").and_then(Value::as_str) else {
-        return WsPushAction::None;
+        return;
     };
     let params = val.get("params");
     match method {
         "blockchain.headers.subscribe" => {
-            let height = params
+            let hdr_obj = params
                 .and_then(Value::as_array)
                 .and_then(|arr| arr.first())
-                .and_then(|obj| obj.get("height"))
-                .and_then(Value::as_u64)
-                .or_else(|| {
-                    params
-                        .and_then(Value::as_object)
-                        .and_then(|obj| obj.get("height"))
-                        .and_then(Value::as_u64)
-                });
-            if let Some(h) = height {
-                WsPushAction::HeaderTip(h)
-            } else {
-                WsPushAction::None
+                .and_then(Value::as_object)
+                .or_else(|| params.and_then(Value::as_object));
+            if let Some(obj) = hdr_obj
+                && let Some(height) = obj.get("height").and_then(Value::as_u64)
+            {
+                let hash = obj
+                    .get("hash")
+                    .or_else(|| obj.get("tip_hash"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let next_tip = (height, hash.clone());
+                if state.last_tip.as_ref() != Some(&next_tip) {
+                    state.last_tip = Some(next_tip);
+                    out.push(WsPushAction::HeaderTip { height, hash });
+                }
             }
         }
         "blockchain.address.subscribe" => {
             let Some(arr) = params.and_then(Value::as_array) else {
-                return WsPushAction::None;
+                return;
             };
             let Some(addr_hash) = arr.first().and_then(Value::as_str) else {
-                return WsPushAction::None;
+                return;
             };
             let new_status = arr.get(1).and_then(Value::as_str).map(str::to_string);
             let key = addr_hash.to_ascii_lowercase();
-            let changed = match addr_status_cache.get(&key) {
+            let changed = match state.addr_status_cache.get(&key) {
                 Some(prev) => prev != &new_status,
                 None => true,
             };
-            addr_status_cache.insert(key, new_status);
+            state.addr_status_cache.insert(key.clone(), new_status);
             if changed {
-                WsPushAction::TriggerSync {
-                    include_pending_mints: true,
+                out.push(WsPushAction::AddressChanged(key));
+            }
+        }
+        "blockchain.dsproof.subscribe" => {
+            out.push(WsPushAction::TriggerDsProofSync);
+        }
+        _ => {}
+    }
+}
+
+/// Coalesced sync request sent from the WS read loop to the off-loop sync worker (`P1-2`).
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+enum WorkerSyncMsg {
+    HeaderTip(u64),
+    AddressChanged(String),
+    DsProofAlert,
+}
+
+/// Spawn a session-scoped coalescing sync worker OFF the WS read loop so full L1/mint syncs
+/// never stall WebSocket ping/pong or drop incoming frames.
+#[cfg_attr(
+    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn spawn_ws_sync_worker(session_gen: u64, ws_gen: u64) -> mpsc::UnboundedSender<WorkerSyncMsg> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<WorkerSyncMsg>();
+    crate::platform::spawn::spawn_forever_catch_unwind("scruple_electrum_ws_worker", async move {
+        while let Some(first) = rx.recv().await {
+            if !is_generation_live(session_gen, ws_gen) {
+                break;
+            }
+            let mut full_sync = false;
+            let mut include_pending_mints = false;
+            let mut changed_addrs: BTreeSet<String> = BTreeSet::new();
+
+            let mut absorb = |msg: WorkerSyncMsg| match msg {
+                WorkerSyncMsg::HeaderTip(h) => {
+                    SCRUPLE_WALLET.resolve().l1_chain_height().set(h);
+                    full_sync = true;
+                    include_pending_mints = true;
                 }
-            } else {
-                WsPushAction::None
-            }
-        }
-        "blockchain.dsproof.subscribe" => WsPushAction::TriggerSync {
-            include_pending_mints: false,
-        },
-        _ => WsPushAction::None,
-    }
-}
+                WorkerSyncMsg::AddressChanged(addr) => {
+                    changed_addrs.insert(addr);
+                    include_pending_mints = true;
+                }
+                WorkerSyncMsg::DsProofAlert => {
+                    full_sync = true;
+                }
+            };
+            absorb(first);
 
-#[cfg_attr(
-    all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
-    allow(dead_code)
-)]
-async fn apply_ws_action(action: WsPushAction) {
-    match action {
-        WsPushAction::None => {}
-        WsPushAction::HeaderTip(height) => {
-            let prev = *SCRUPLE_WALLET.resolve().l1_chain_height().peek();
-            if height > prev {
-                SCRUPLE_WALLET.resolve().l1_chain_height().set(height);
-                // Refresh confirmations/maturity and pending deposits on new blocks.
-                run_incremental_push_sync(true).await;
-            }
-        }
-        WsPushAction::TriggerSync {
-            include_pending_mints,
-        } => {
+            // Brief debounce window to coalesce burst notifications into one sync.
             crate::platform::timer::sleep_ms(WS_SYNC_DEBOUNCE_MS).await;
-            run_incremental_push_sync(include_pending_mints).await;
+            while let Ok(more) = rx.try_recv() {
+                absorb(more);
+            }
+            if !is_generation_live(session_gen, ws_gen) {
+                break;
+            }
+            let changed_vec: Option<Vec<String>> = if full_sync || changed_addrs.is_empty() {
+                None
+            } else {
+                Some(changed_addrs.into_iter().collect())
+            };
+            run_incremental_push_sync(include_pending_mints, changed_vec.as_deref()).await;
         }
-    }
+    });
+    tx
 }
 
 #[cfg_attr(
     all(not(feature = "scruple_native"), not(all(feature = "web", target_arch = "wasm32"))),
     allow(dead_code)
 )]
-async fn run_incremental_push_sync(include_pending_mints: bool) {
+async fn run_incremental_push_sync(
+    include_pending_mints: bool,
+    changed_addr_hashes: Option<&[String]>,
+) {
     let Some(_op) = try_acquire_operation("Updating Scruple balance…") else {
         return;
     };
     let mut guard = SCRUPLE_ENGINES.lock().await;
     if let Some(ref mut pair) = *guard {
-        let _ = pair.onchain.sync().await;
+        let _ = pair.onchain.sync_incremental(changed_addr_hashes).await;
         if include_pending_mints && !pair.ecash.state().pending_mint_quotes.is_empty() {
             let _ = recover_ecash_with_block_tracking(pair, true).await;
         }
@@ -347,7 +569,6 @@ async fn run_ws_session(
                 .resolve()
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::ProxiedHttpPolling);
-            // Stay cleanly on proxied HTTP polling without direct clearnet WS leakage.
             crate::platform::timer::sleep_ms(30_000).await;
             true
         }
@@ -420,7 +641,7 @@ async fn run_ws_session(
 #[cfg(feature = "scruple_native")]
 async fn pump_native_ws<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
-    addr_hashes: &[String],
+    initial_addr_hashes: &[String],
     session_gen: u64,
     ws_gen: u64,
 ) -> bool
@@ -430,13 +651,17 @@ where
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    for payload in build_subscribe_payloads(addr_hashes) {
-        if ws.send(Message::Text(payload.into())).await.is_err() {
-            return false;
-        }
+    let (features_id, features_payload) = build_features_payload();
+    if ws.send(Message::Text(features_payload.into())).await.is_err() {
+        return false;
     }
 
-    let mut addr_status_cache = HashMap::new();
+    let mut state = WsSessionState::new(features_id);
+    let mut subscribed = false;
+    let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+    set_live_cmd_tx(Some(cmd_tx));
+
     let mut last_ping_ms = crate::platform::timestamp::now_millis();
 
     loop {
@@ -445,8 +670,73 @@ where
             return true;
         }
 
-        let next_frame = tokio::select! {
-            msg = ws.next() => msg,
+        tokio::select! {
+            next_frame = ws.next() => {
+                match next_frame {
+                    Some(Ok(Message::Text(txt))) => {
+                        let actions = handle_ws_message(txt.as_str(), &mut state);
+                        let mut abort = false;
+                        for act in actions {
+                            match act {
+                                WsPushAction::AbortGenesisMismatch(reason) => {
+                                    log::warn!("Electrum WS aborted: {reason}");
+                                    abort = true;
+                                }
+                                WsPushAction::FeaturesVerified { max_batch_size, max_subscriptions } => {
+                                    if !subscribed {
+                                        subscribed = true;
+                                        let slice_len = initial_addr_hashes.len().min(max_subscriptions);
+                                        let batches = build_subscribe_batches(
+                                            &initial_addr_hashes[..slice_len],
+                                            max_batch_size,
+                                            &mut state.pending_addr_sub_ids,
+                                        );
+                                        for (idx, batch) in batches.into_iter().enumerate() {
+                                            if idx > 0 {
+                                                crate::platform::timer::sleep_ms(WS_INTER_BATCH_DELAY_MS).await;
+                                            }
+                                            if ws.send(Message::Text(batch.into())).await.is_err() {
+                                                abort = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                WsPushAction::HeaderTip { height, .. } => {
+                                    let _ = worker_tx.send(WorkerSyncMsg::HeaderTip(height));
+                                }
+                                WsPushAction::AddressChanged(addr) => {
+                                    let _ = worker_tx.send(WorkerSyncMsg::AddressChanged(addr));
+                                }
+                                WsPushAction::TriggerDsProofSync => {
+                                    let _ = worker_tx.send(WorkerSyncMsg::DsProofAlert);
+                                }
+                            }
+                        }
+                        if abort {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if ws.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            Some(new_addr_hash) = cmd_rx.recv() => {
+                if subscribed && !state.addr_status_cache.contains_key(&new_addr_hash) {
+                    let (id, payload) = build_single_addr_subscribe_payload(&new_addr_hash);
+                    state.pending_addr_sub_ids.insert(id, new_addr_hash);
+                    if ws.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
             _ = crate::platform::timer::sleep_ms(WS_PING_INTERVAL_MS) => {
                 if !is_generation_live(session_gen, ws_gen) {
                     let _ = ws.close(None).await;
@@ -456,23 +746,7 @@ where
                     break;
                 }
                 last_ping_ms = crate::platform::timestamp::now_millis();
-                continue;
             }
-        };
-
-        match next_frame {
-            Some(Ok(Message::Text(txt))) => {
-                let action = handle_ws_message(txt.as_str(), &mut addr_status_cache);
-                apply_ws_action(action).await;
-            }
-            Some(Ok(Message::Ping(data))) => {
-                if ws.send(Message::Pong(data)).await.is_err() {
-                    break;
-                }
-            }
-            Some(Ok(Message::Close(_))) | None => break,
-            Some(Err(_)) => break,
-            _ => {}
         }
 
         let now_ms = crate::platform::timestamp::now_millis();
@@ -494,7 +768,6 @@ where
 mod web_ws {
     use super::*;
     use std::cell::RefCell;
-    use tokio::sync::mpsc;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast;
     use web_sys::{CloseEvent, ErrorEvent, MessageEvent, WebSocket};
@@ -520,8 +793,6 @@ mod web_ws {
             active.socket.set_onerror(None);
             active.socket.set_onclose(None);
             let _ = active.socket.close();
-            // Drop closures safely on the next microtask so an in-flight JS event handler
-            // cannot free its own wasm function table slot mid-call.
             wasm_bindgen_futures::spawn_local(async move {
                 drop(active);
             });
@@ -530,7 +801,7 @@ mod web_ws {
 
     pub async fn run_web_ws_session(
         ws_url: &str,
-        addr_hashes: &[String],
+        initial_addr_hashes: &[String],
         session_gen: u64,
         ws_gen: u64,
     ) -> bool {
@@ -543,34 +814,32 @@ mod web_ws {
             return false;
         };
 
-        let (tx, mut rx) = mpsc::channel::<Option<String>>(64);
-        let subscribe_payloads = build_subscribe_payloads(addr_hashes);
+        let (features_id, features_payload) = build_features_payload();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
         let ws_open = ws.clone();
         let onopen = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
             SCRUPLE_WALLET
                 .resolve()
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::LiveWebSocket);
-            for payload in &subscribe_payloads {
-                let _ = ws_open.send_with_str(payload);
-            }
+            let _ = ws_open.send_with_str(&features_payload);
         }) as Box<dyn FnMut(web_sys::Event)>);
 
         let tx_msg = tx.clone();
         let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
             if let Some(txt) = ev.data().as_string() {
-                let _ = tx_msg.try_send(Some(txt));
+                let _ = tx_msg.send(Some(txt));
             }
         }) as Box<dyn FnMut(MessageEvent)>);
 
         let tx_err = tx.clone();
         let onerror = Closure::wrap(Box::new(move |_ev: ErrorEvent| {
-            let _ = tx_err.try_send(None);
+            let _ = tx_err.send(None);
         }) as Box<dyn FnMut(ErrorEvent)>);
 
         let tx_close = tx;
         let onclose = Closure::wrap(Box::new(move |_ev: CloseEvent| {
-            let _ = tx_close.try_send(None);
+            let _ = tx_close.send(None);
         }) as Box<dyn FnMut(CloseEvent)>);
 
         ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
@@ -588,8 +857,12 @@ mod web_ws {
             });
         });
 
-        let mut addr_status_cache = HashMap::new();
+        let mut state = WsSessionState::new(features_id);
+        let mut subscribed = false;
         let mut saw_message_or_open = false;
+        let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+        set_live_cmd_tx(Some(cmd_tx));
 
         loop {
             if !is_generation_live(session_gen, ws_gen) {
@@ -598,17 +871,69 @@ mod web_ws {
             }
             use futures::FutureExt;
             let recv_fut = rx.recv().fuse();
+            let cmd_fut = cmd_rx.recv().fuse();
             let ping_fut = crate::platform::timer::sleep_ms(WS_PING_INTERVAL_MS).fuse();
-            futures::pin_mut!(recv_fut, ping_fut);
+            futures::pin_mut!(recv_fut, cmd_fut, ping_fut);
             futures::select! {
                 msg = recv_fut => {
                     match msg {
                         Some(Some(txt)) => {
                             saw_message_or_open = true;
-                            let action = handle_ws_message(&txt, &mut addr_status_cache);
-                            apply_ws_action(action).await;
+                            let actions = handle_ws_message(&txt, &mut state);
+                            let mut abort = false;
+                            for act in actions {
+                                match act {
+                                    WsPushAction::AbortGenesisMismatch(reason) => {
+                                        log::warn!("Electrum Web WS aborted: {reason}");
+                                        abort = true;
+                                    }
+                                    WsPushAction::FeaturesVerified { max_batch_size, max_subscriptions } => {
+                                        if !subscribed {
+                                            subscribed = true;
+                                            let slice_len = initial_addr_hashes.len().min(max_subscriptions);
+                                            let batches = build_subscribe_batches(
+                                                &initial_addr_hashes[..slice_len],
+                                                max_batch_size,
+                                                &mut state.pending_addr_sub_ids,
+                                            );
+                                            for (idx, batch) in batches.into_iter().enumerate() {
+                                                if idx > 0 {
+                                                    crate::platform::timer::sleep_ms(WS_INTER_BATCH_DELAY_MS).await;
+                                                }
+                                                if ws.send_with_str(&batch).is_err() {
+                                                    abort = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    WsPushAction::HeaderTip { height, .. } => {
+                                        let _ = worker_tx.send(WorkerSyncMsg::HeaderTip(height));
+                                    }
+                                    WsPushAction::AddressChanged(addr) => {
+                                        let _ = worker_tx.send(WorkerSyncMsg::AddressChanged(addr));
+                                    }
+                                    WsPushAction::TriggerDsProofSync => {
+                                        let _ = worker_tx.send(WorkerSyncMsg::DsProofAlert);
+                                    }
+                                }
+                            }
+                            if abort {
+                                break;
+                            }
                         }
                         Some(None) | None => break,
+                    }
+                }
+                cmd = cmd_fut => {
+                    if let Some(new_addr_hash) = cmd
+                        && subscribed
+                        && !state.addr_status_cache.contains_key(&new_addr_hash)
+                        && ws.ready_state() == WebSocket::OPEN
+                    {
+                        let (id, payload) = build_single_addr_subscribe_payload(&new_addr_hash);
+                        state.pending_addr_sub_ids.insert(id, new_addr_hash);
+                        let _ = ws.send_with_str(&payload);
                     }
                 }
                 _ = ping_fut => {
@@ -686,42 +1011,76 @@ mod tests {
     }
 
     #[test]
-    fn parses_header_address_and_dsproof_notifications_with_status_diff() {
-        let mut cache = HashMap::new();
+    fn electrum_ws_batches_under_98_and_detects_equal_height_reorg() {
+        // 1. Batching: 150 addresses + 2 core subscriptions = 152 requests -> 2 batches (<= 98 each).
+        let addrs: Vec<String> = (0..150u32).map(|i| format!("{i:064x}")).collect();
+        let mut state = WsSessionState::new(777);
+        let batches = build_subscribe_batches(&addrs, 100, &mut state.pending_addr_sub_ids);
+        assert_eq!(batches.len(), 2);
+        let b0: Vec<Value> = serde_json::from_str(&batches[0]).unwrap();
+        let b1: Vec<Value> = serde_json::from_str(&batches[1]).unwrap();
+        assert_eq!(b0.len(), WS_MAX_BATCH_LEN);
+        assert_eq!(b1.len(), 152 - WS_MAX_BATCH_LEN);
+
+        // 2. Initial RPC batch response primes `addr_status_cache` without triggering sync.
+        let first_addr_id = b0[2]["id"].as_u64().unwrap();
+        let first_addr_hash = b0[2]["params"][0].as_str().unwrap().to_string();
+        let init_resp = json!([{"jsonrpc":"2.0","id":first_addr_id,"result":"status_init"}]).to_string();
+        assert!(handle_ws_message(&init_resp, &mut state).is_empty());
+        assert_eq!(
+            state.addr_status_cache.get(&first_addr_hash),
+            Some(&Some("status_init".to_string()))
+        );
+        // Same status push does not re-trigger sync; updated status does!
+        let same_push = json!({"jsonrpc":"2.0","method":"blockchain.address.subscribe","params":[&first_addr_hash,"status_init"]}).to_string();
+        assert!(handle_ws_message(&same_push, &mut state).is_empty());
+        let diff_push = json!({"jsonrpc":"2.0","method":"blockchain.address.subscribe","params":[&first_addr_hash,"status_new"]}).to_string();
+        assert_eq!(
+            handle_ws_message(&diff_push, &mut state),
+            vec![WsPushAction::AddressChanged(first_addr_hash)]
+        );
+
+        // 3. Equal-height reorg (same height, different hash) AND height rollback MUST emit HeaderTip!
         assert_eq!(
             handle_ws_message(
                 r#"{"jsonrpc":"2.0","method":"blockchain.headers.subscribe","params":[{"height":142810,"hash":"aa"}]}"#,
-                &mut cache
+                &mut state
             ),
-            WsPushAction::HeaderTip(142_810)
+            vec![WsPushAction::HeaderTip { height: 142_810, hash: "aa".into() }]
         );
-        let addr_msg = r#"{"jsonrpc":"2.0","method":"blockchain.address.subscribe","params":["aabb","status1"]}"#;
-        assert_eq!(
-            handle_ws_message(addr_msg, &mut cache),
-            WsPushAction::TriggerSync {
-                include_pending_mints: true
-            }
-        );
-        // Same status hash does not re-trigger sync.
-        assert_eq!(handle_ws_message(addr_msg, &mut cache), WsPushAction::None);
-        // Updated status hash triggers sync immediately.
+        // Identical (height, hash) is suppressed.
+        assert!(handle_ws_message(
+            r#"{"jsonrpc":"2.0","method":"blockchain.headers.subscribe","params":[{"height":142810,"hash":"aa"}]}"#,
+            &mut state
+        ).is_empty());
+        // Equal-height reorg!
         assert_eq!(
             handle_ws_message(
-                r#"{"jsonrpc":"2.0","method":"blockchain.address.subscribe","params":["aabb","status2"]}"#,
-                &mut cache
+                r#"{"jsonrpc":"2.0","method":"blockchain.headers.subscribe","params":[{"height":142810,"hash":"bb"}]}"#,
+                &mut state
             ),
-            WsPushAction::TriggerSync {
-                include_pending_mints: true
-            }
+            vec![WsPushAction::HeaderTip { height: 142_810, hash: "bb".into() }]
         );
+        // Rollback reorg!
         assert_eq!(
             handle_ws_message(
-                r#"{"jsonrpc":"2.0","method":"blockchain.dsproof.subscribe","params":[{}]}"#,
-                &mut cache
+                r#"{"jsonrpc":"2.0","method":"blockchain.headers.subscribe","params":[{"height":142809,"hash":"cc"}]}"#,
+                &mut state
             ),
-            WsPushAction::TriggerSync {
-                include_pending_mints: false
-            }
+            vec![WsPushAction::HeaderTip { height: 142_809, hash: "cc".into() }]
         );
+
+        // 4. Mismatched `server.features` genesis_hash aborts cleanly.
+        let bad_features = json!({
+            "jsonrpc": "2.0",
+            "id": 777,
+            "result": {
+                "network": "mainnet",
+                "genesis_hash": "00".repeat(32)
+            }
+        })
+        .to_string();
+        let res = handle_ws_message(&bad_features, &mut state);
+        assert!(matches!(res.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
     }
 }

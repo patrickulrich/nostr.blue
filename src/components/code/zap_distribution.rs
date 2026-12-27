@@ -9,8 +9,8 @@ use crate::components::code::NostrUserPicker;
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{Modal, UserAvatar};
 use crate::services::payments::lnurl;
+use crate::services::payments::rails::lightning_dispatch::{self, InstantLightningOutcome};
 use crate::stores::nostr_client;
-use crate::stores::nwc_store;
 use crate::stores::profiles::{get_cached_profile_tracked, queue_profile_request};
 use crate::utils::format::format_npub_short;
 use crate::utils::relay::configured_write_relay_urls;
@@ -269,7 +269,7 @@ pub fn ZapDistribution(
     });
 
     let preset_amounts = [100u64, 500, 1000, 5000, 10000, 50000];
-    let nwc_connected = nwc_store::NWC_CLIENT.read().is_some();
+    let has_instant_wallet = lightning_dispatch::has_any_ready_instant_rail(true);
 
     let repo_coord_for_send = repo_coordinate.clone();
     let repo_relays_for_send = repo_relays.clone();
@@ -312,7 +312,7 @@ pub fn ZapDistribution(
         let repo_event_id = repo_event_id.clone();
         let repo_coord = repo_coord_for_send.clone();
         let repo_relays = repo_relays_for_send.clone();
-        let use_nwc = nwc_store::is_connected();
+        let use_instant = lightning_dispatch::has_any_ready_instant_rail(true);
 
         spawn(async move {
             let mut success_count = 0usize;
@@ -372,8 +372,8 @@ pub fn ZapDistribution(
                             }
                             continue;
                         }
-                        if !use_nwc {
-                            // Manual invoice fallback when NWC is not connected
+                        if !use_instant {
+                            // Manual invoice fallback when no instant Lightning rail is ready
                             success_count += 1;
                             let mut list = recipients.write();
                             if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey) {
@@ -382,23 +382,10 @@ pub fn ZapDistribution(
                             }
                             continue;
                         }
-                        let outcome = match select(
-                            Box::pin(nwc_store::pay_invoice_verified(invoice.clone())),
-                            Box::pin(crate::platform::timer::sleep_ms(30_000)),
-                        )
-                        .await
+                        match lightning_dispatch::pay_bolt11_by_priority(&invoice, recip.amount, true)
+                            .await
                         {
-                            Either::Left((outcome, _)) => outcome,
-                            Either::Right(_) => {
-                                nwc_store::verify_invoice_after_timeout(
-                                    invoice,
-                                    "Payment timed out after 30s".to_string(),
-                                )
-                                .await
-                            }
-                        };
-                        match outcome {
-                            nwc_store::NwcPayOutcome::Paid { .. } => {
+                            InstantLightningOutcome::Paid { .. } => {
                                 success_count += 1;
                                 let mut list = recipients.write();
                                 if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
@@ -406,21 +393,35 @@ pub fn ZapDistribution(
                                     r.status = PaymentStatus::Success;
                                 }
                             }
-                            nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                            InstantLightningOutcome::Ambiguous { reason, .. } => {
                                 fail_count += 1;
                                 let mut list = recipients.write();
                                 if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
                                 {
-                                    r.status = PaymentStatus::Timeout(msg);
+                                    r.status = PaymentStatus::Timeout(reason);
                                 }
                                 timed_out_pubkeys.write().insert(recip.pubkey.clone());
                             }
-                            nwc_store::NwcPayOutcome::Failed(e) => {
-                                fail_count += 1;
+                            InstantLightningOutcome::NoReadyRail => {
+                                success_count += 1;
                                 let mut list = recipients.write();
                                 if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
                                 {
-                                    r.status = PaymentStatus::Failed(e);
+                                    r.manual_invoice = Some(invoice);
+                                    r.status = PaymentStatus::InvoiceReady;
+                                }
+                            }
+                            InstantLightningOutcome::AllFailed(errs) => {
+                                fail_count += 1;
+                                let detail = errs
+                                    .into_iter()
+                                    .map(|(r, e)| format!("{r}: {e}"))
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                let mut list = recipients.write();
+                                if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
+                                {
+                                    r.status = PaymentStatus::Failed(detail);
                                 }
                             }
                         }
@@ -435,7 +436,7 @@ pub fn ZapDistribution(
                 }
             }
             is_sending.set(false);
-            if !use_nwc {
+            if !use_instant {
                 if success_count > 0 {
                     toast.success(
                         format!("Generated {success_count} Lightning invoice(s) — copy to pay"),
@@ -487,9 +488,9 @@ pub fn ZapDistribution(
             }
 
             div { class: "p-4 space-y-4",
-                if !nwc_connected {
+                if !has_instant_wallet {
                     div { class: "p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-700 dark:text-amber-400",
-                        "No NWC wallet connected — generating BOLT11 invoices you can copy and pay with any Lightning wallet."
+                        "No instant Lightning wallet active — generating BOLT11 invoices you can copy and pay with any Lightning wallet."
                     }
                 }
 
@@ -643,12 +644,12 @@ pub fn ZapDistribution(
                         disabled: !any_eligible || *is_sending.read() || recipients.read().is_empty(),
                         onclick: handle_send,
                         if *is_sending.read() {
-                            if nwc_connected {
+                            if has_instant_wallet {
                                 "Sending {send_progress}/{send_total}..."
                             } else {
                                 "Preparing {send_progress}/{send_total}..."
                             }
-                        } else if nwc_connected {
+                        } else if has_instant_wallet {
                             "Zap {total_amount} sats"
                         } else {
                             "Generate Invoices ({total_amount} sats)"

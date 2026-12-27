@@ -14,20 +14,18 @@
 //! The trade-detail page re-subscribes for live updates.
 
 use dioxus::prelude::*;
-use nostr::prelude::*;
-use nostr::event::Event as NostrEvent;
 use serde::{Deserialize, Serialize};
 use std::result::Result;
 
 use crate::platform::storage;
 use crate::stores::auth_store;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::stores::nostr_client;
 use nostrblue_mostro::next_step::{
     derive_next_step, CancelActor, NextStep, NextStepInput, TradePhase,
 };
 
-/// NIP-78 d-tag for the trades list event.
+/// NIP-78 d-tag for the legacy standalone trades list event.
+#[cfg(test)]
 pub const TRADES_D_TAG: &str = "nostr.blue/p2p/trades";
 
 
@@ -37,11 +35,20 @@ const LEGACY_CACHE_KEY: &str = "mostro_trades_v1";
 const SCOPED_CACHE_KEY_PREFIX: &str = "mostro_trades_v2_";
 const TRADES_CIPHERTEXT_PREFIX: &str = "nip44:";
 
-fn scoped_cache_key() -> Option<String> {
-    auth_store::get_pubkey()
+fn scoped_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
         .map(|pk| pk.trim().to_ascii_lowercase())
         .filter(|pk| !pk.is_empty())
+        .or_else(|| {
+            auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        })
         .map(|pk| format!("{SCOPED_CACHE_KEY_PREFIX}{pk}"))
+}
+
+fn scoped_cache_key() -> Option<String> {
+    scoped_cache_key_for(None)
 }
 
 /// Bumped only if the on-wire `Trade` schema changes.
@@ -155,6 +162,32 @@ impl TradeStatus {
         }
     }
 
+    /// Kind-aware progress rank reflecting Mostro's real waiting-phase order:
+    /// - On **Buy** orders, seller pays hold invoice (`WaitingSellerToPay` = 1)
+    ///   BEFORE buyer supplies payout invoice (`WaitingBuyerInvoice` = 2).
+    /// - On **Sell** orders, buyer supplies payout invoice (`WaitingBuyerInvoice` = 1)
+    ///   BEFORE seller pays hold invoice (`WaitingSellerToPay` = 2).
+    pub fn progress_rank_for_kind(&self, order_kind: &str) -> u8 {
+        let is_buy = order_kind.eq_ignore_ascii_case("buy");
+        match self {
+            TradeStatus::Pending
+            | TradeStatus::WaitingBond
+            | TradeStatus::WaitingTakerBond
+            | TradeStatus::WaitingMakerBond => 0,
+            TradeStatus::WaitingSellerToPay => if is_buy { 1 } else { 2 },
+            TradeStatus::WaitingBuyerInvoice => if is_buy { 2 } else { 1 },
+            TradeStatus::Active | TradeStatus::Dispute | TradeStatus::CancelPending => 3,
+            TradeStatus::FiatSent => 4,
+            TradeStatus::PaymentFailed => 5,
+            TradeStatus::Settled => 6,
+            TradeStatus::Success => 7,
+            TradeStatus::Canceled
+            | TradeStatus::Expired
+            | TradeStatus::CooperativelyCanceled
+            | TradeStatus::CanceledByAdmin => 8,
+        }
+    }
+
     /// Terminal statuses that block all further transitions.
     pub fn is_terminal(&self) -> bool {
         matches!(
@@ -252,6 +285,11 @@ pub struct Trade {
     /// True once the daemon acknowledged our bond payout invoice (`BondInvoiceAccepted`).
     #[serde(default)]
     pub bond_payout_accepted: bool,
+    /// True once the daemon confirmed final settlement of our slashed-bond payout
+    /// (`BondPayoutCompleted`). Distinct from `bond_payout_accepted` so Phase 4.5
+    /// LND retry exhaustion re-prompts (`AddBondInvoice`) remain monitored.
+    #[serde(default)]
+    pub bond_payout_completed: bool,
     /// Unix timestamp when this trade first entered a terminal status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_at: Option<i64>,
@@ -307,6 +345,9 @@ pub struct Trade {
     /// Whether the local user has already submitted a counterparty rating for this trade.
     #[serde(default)]
     pub rated: bool,
+    /// Star score (1..=5) the local user submitted for the counterparty, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_rating: Option<u8>,
     /// Whether fiat has been marked as sent (for cooperative cancel UX).
     #[serde(default)]
     pub fiat_was_sent: bool,
@@ -349,6 +390,10 @@ pub struct Trade {
     /// Daemon pubkey (hex) that this trade belongs to. Empty for legacy trades.
     #[serde(default)]
     pub daemon_pubkey: String,
+    /// Snapshot of the hosting daemon's relays captured at create/take/restore time
+    /// so multi-daemon routing and switch-back work even for private/custom daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daemon_relays: Vec<String>,
     /// Order expiration timestamp (unix seconds). Populated from the NIP-69
     /// `expires_at` tag or computed from creation + expiration hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,9 +498,20 @@ impl Trade {
             || self.order_id.starts_with("range-child-pending-")
     }
 
+    /// True when this trade still has an active/unsettled slashed-bond payout
+    /// claim within its claim window (including after `BondInvoiceAccepted`
+    /// until `BondPayoutCompleted`, so Phase 4.5 retry re-prompts are never missed).
+    pub fn has_unpaid_bond_claim(&self, now_secs: i64) -> bool {
+        if !self.needs_bond_payout || self.bond_payout_completed {
+            return false;
+        }
+        self.bond_payout_deadline
+            .is_none_or(|dl| now_secs < dl)
+    }
+
     /// True when this trade should remain subscribed & backfilled for incoming
-    /// daemon DMs: all active trades plus terminal trades with unclaimed bond
-    /// payouts, pending counterparty rating, or within the 24h post-terminal
+    /// daemon DMs: all active trades plus terminal trades with unclaimed/unsettled
+    /// bond payouts, pending counterparty rating, or within the 24h post-terminal
     /// grace window (so trailing `BondSlashed`, `AddBondInvoice`,
     /// `BondInvoiceAccepted`, `BondPayoutCompleted`, and `RateReceived` DMs are
     /// never dropped).
@@ -463,7 +519,7 @@ impl Trade {
         if !self.status.is_terminal() {
             return true;
         }
-        if self.needs_bond_payout && !self.bond_payout_accepted {
+        if self.has_unpaid_bond_claim(now_secs) {
             return true;
         }
         if self.status == TradeStatus::Success && !self.rated {
@@ -471,6 +527,18 @@ impl Trade {
         }
         let ref_ts = self.terminal_at.unwrap_or(self.updated_at);
         now_secs.saturating_sub(ref_ts) <= 24 * 3600
+    }
+
+    /// Context-aware monitoring check that also keeps every completed/canceled
+    /// slice of a range order monitored while ANY sibling in its parent/child
+    /// range chain is still non-terminal (so root `MakerRefund` and delayed
+    /// child-slice slash `AddBondInvoice` DMs arriving when the range closes
+    /// are never missed).
+    pub fn needs_monitoring_in_list(&self, all_trades: &[Trade], now_secs: i64) -> bool {
+        if self.needs_monitoring(now_secs) {
+            return true;
+        }
+        is_in_active_range_chain(self, all_trades)
     }
 
     pub fn should_send_next_trade(&self) -> bool {
@@ -525,6 +593,7 @@ impl Trade {
             needs_bond_payout: false,
             bond_payout_amount_sats: None,
             bond_payout_accepted: false,
+            bond_payout_completed: false,
             terminal_at: None,
             counterparty_reputation: None,
             payer_declaration_hash: None,
@@ -543,6 +612,7 @@ impl Trade {
             payout_proof: None,
             privacy_mode: super::keys::is_privacy_mode(),
             rated: false,
+            my_rating: None,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -554,6 +624,9 @@ impl Trade {
             next_trade_index: None,
             daemon_pubkey: super::node_config::try_get()
                 .map(|c| c.pubkey)
+                .unwrap_or_default(),
+            daemon_relays: super::node_config::try_get()
+                .map(|c| c.relays)
                 .unwrap_or_default(),
             expires_at: None,
             pending_rotation_pubkey: None,
@@ -608,6 +681,7 @@ impl Trade {
             needs_bond_payout: false,
             bond_payout_amount_sats: None,
             bond_payout_accepted: false,
+            bond_payout_completed: false,
             terminal_at: None,
             counterparty_reputation: None,
             payer_declaration_hash: None,
@@ -626,6 +700,7 @@ impl Trade {
             payout_proof: None,
             privacy_mode: false,
             rated: false,
+            my_rating: None,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -636,6 +711,7 @@ impl Trade {
             next_trade_pubkey: None,
             next_trade_index: None,
             daemon_pubkey: String::new(),
+            daemon_relays: Vec::new(),
             expires_at: None,
             pending_rotation_pubkey: None,
             pending_rotation_index: None,
@@ -649,24 +725,96 @@ impl Trade {
 
 /// Bump the `updated_at` and set a new status. Returns the mutated clone.
 ///
-/// Enforces monotonicity: terminal statuses block all transitions, and
-/// backward progress-rank changes are silently ignored (returns the
-/// trade unchanged). The `Dispute`, `CancelPending`, `PaymentFailed`,
-/// `CooperativelyCanceled`, and `CanceledByAdmin` statuses are exceptions —
-/// they can be entered from any non-terminal rank because they represent
-/// external events that override normal progression.
+/// Enforces kind- and role-aware monotonicity: terminal statuses block all
+/// transitions (except cooperative-cancel → dispute), and backward progress-rank
+/// changes are silently ignored.
 pub fn apply_status(trade: &Trade, new_status: TradeStatus) -> Trade {
-    if !is_status_transition_allowed_for_role(trade.role, &trade.status, &new_status) {
+    apply_status_with_recovery(trade, new_status, false)
+}
+
+/// Apply a status transition from an authenticated daemon DM.
+///
+/// When `allow_payment_failed_recovery` is `true` (strictly for DM
+/// `Action::AddInvoice`, NEVER for public kind-38383 snapshots), allows
+/// `Settled | Success → PaymentFailed` so a buyer whose payout exhausted
+/// daemon retries (`mostro/src/app/release.rs:514-543`) is never stranded.
+pub fn apply_status_with_recovery(
+    trade: &Trade,
+    new_status: TradeStatus,
+    allow_payment_failed_recovery: bool,
+) -> Trade {
+    if !is_status_transition_allowed_for_trade_with_recovery(
+        trade.role,
+        &trade.kind,
+        &trade.status,
+        &new_status,
+        allow_payment_failed_recovery,
+    ) {
         return trade.clone();
     }
     let mut t = trade.clone();
     let now = crate::platform::timestamp::now_secs() as i64;
     t.status = new_status;
     t.updated_at = now;
-    if new_status.is_terminal() && t.terminal_at.is_none() {
-        t.terminal_at = Some(now);
+    if new_status.is_terminal() {
+        if t.terminal_at.is_none() {
+            t.terminal_at = Some(now);
+        }
+    } else if allow_payment_failed_recovery && new_status == TradeStatus::PaymentFailed {
+        t.terminal_at = None;
     }
     t
+}
+
+/// Kind- and role-aware monotonicity check (with optional post-retry DM
+/// `Action::AddInvoice` `Settled | Success → PaymentFailed` recovery).
+pub fn is_status_transition_allowed_for_trade_with_recovery(
+    role: TradeRole,
+    order_kind: &str,
+    current: &TradeStatus,
+    new_status: &TradeStatus,
+    allow_payment_failed_recovery: bool,
+) -> bool {
+    if allow_payment_failed_recovery
+        && matches!(current, TradeStatus::Settled | TradeStatus::Success)
+        && matches!(new_status, TradeStatus::PaymentFailed)
+    {
+        return true;
+    }
+    if role == TradeRole::Maker
+        && matches!(new_status, TradeStatus::Pending)
+        && matches!(
+            current,
+            TradeStatus::WaitingBond
+                | TradeStatus::WaitingMakerBond
+                | TradeStatus::WaitingTakerBond
+                | TradeStatus::WaitingBuyerInvoice
+                | TradeStatus::WaitingSellerToPay
+        )
+    {
+        return true;
+    }
+    if matches!(current, TradeStatus::CooperativelyCanceled)
+        && matches!(new_status, TradeStatus::Dispute)
+    {
+        return true;
+    }
+    if current.is_terminal() {
+        return false;
+    }
+    if new_status.progress_rank_for_kind(order_kind) < current.progress_rank_for_kind(order_kind)
+        && !matches!(
+            new_status,
+            TradeStatus::Dispute
+                | TradeStatus::CancelPending
+                | TradeStatus::PaymentFailed
+                | TradeStatus::CooperativelyCanceled
+                | TradeStatus::CanceledByAdmin
+        )
+    {
+        return false;
+    }
+    true
 }
 
 /// Role-aware monotonicity check: extends [`is_status_transition_allowed`] with
@@ -898,19 +1046,51 @@ pub fn active_trades_for_daemon() -> Vec<Trade> {
     }).cloned().collect()
 }
 
-/// Return all trades for the active daemon that should stay subscribed/backfilled
-/// (active trades + terminal trades with unclaimed bond payouts, unrated success,
-/// or within the 24h post-terminal grace window).
-pub fn monitored_trades_for_daemon() -> Vec<Trade> {
-    let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
+/// True when `trade` participates in a parent/child range order chain that
+/// still has at least one non-terminal sibling. Pure & cycle-safe.
+pub fn is_in_active_range_chain(trade: &Trade, all_trades: &[Trade]) -> bool {
+    if trade.parent_order_id.is_none() && trade.child_order_id.is_none() {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![trade.order_id.as_str()];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(node) = all_trades.iter().find(|t| t.order_id == id) {
+            if !node.status.is_terminal() {
+                return true;
+            }
+            if let Some(ref p) = node.parent_order_id {
+                stack.push(p.as_str());
+            }
+            if let Some(ref c) = node.child_order_id {
+                stack.push(c.as_str());
+            }
+        }
+        for other in all_trades {
+            if other.parent_order_id.as_deref() == Some(id)
+                || other.child_order_id.as_deref() == Some(id)
+            {
+                stack.push(other.order_id.as_str());
+            }
+        }
+    }
+    false
+}
+
+/// Return all trades across ALL daemons.
+pub fn all_trades() -> Vec<Trade> {
+    TRADES.read().clone()
+}
+
+/// Return all trades across ALL daemons that should remain subscribed/backfilled.
+pub fn monitored_trades_all_daemons() -> Vec<Trade> {
     let now = crate::platform::timestamp::now_secs() as i64;
-    TRADES
-        .read()
-        .iter()
-        .filter(|t| {
-            (t.daemon_pubkey.is_empty() || t.daemon_pubkey == daemon_pk)
-                && t.needs_monitoring(now)
-        })
+    let all = TRADES.read().clone();
+    all.iter()
+        .filter(|t| t.needs_monitoring_in_list(&all, now))
         .cloned()
         .collect()
 }
@@ -1010,17 +1190,37 @@ pub fn remove(order_id: &str) {
     let _ = write_cache(&snapshot);
 }
 
-/// Wipe all trades. Used on logout or "Reset Mostro".
-pub fn clear_all() {
-    if let Some(scoped) = scoped_cache_key() {
-        let _ = storage::delete(&scoped);
+/// Atomically replace the trade list in memory (`TRADES`, `TRADE_REGISTRY`,
+/// `TRADES_LIST_VERSION`) and persist to encrypted local cache.
+///
+/// Always use this (never bare `*TRADES.write() = ...`) so O(1) per-order
+/// `TRADE_REGISTRY` readers and versioned memos stay strictly in sync.
+pub fn replace_all_trades(trades: Vec<Trade>) {
+    if dioxus_core::Runtime::try_current().is_some() {
+        sync_trade_registry(&trades);
+        *TRADES.write() = trades.clone();
     }
-    let _ = storage::delete(LEGACY_CACHE_KEY);
+    let _ = write_cache(&trades);
+}
+
+/// Clear in-memory trade signals only (pure memory — safe on Web Vault lock
+/// and `account_reset::reset_account_signals`).
+pub fn clear_memory() {
     if dioxus_core::Runtime::try_current().is_some() {
         *TRADES.write() = Vec::new();
         TRADE_REGISTRY.resolve().clear_entries();
         *TRADES_LIST_VERSION.write() = 0;
     }
+}
+
+/// Wipe local encrypted cache for `account_pubkey` and clear in-memory signals.
+/// Accepts `account_pubkey` explicitly because logout runs after `clear_auth()`.
+pub fn clear_all_for_account(account_pubkey: Option<&str>) {
+    if let Some(scoped) = scoped_cache_key_for(account_pubkey) {
+        let _ = storage::delete(&scoped);
+    }
+    let _ = storage::delete(LEGACY_CACHE_KEY);
+    clear_memory();
 }
 
 /// C6: insert a placeholder trade for the next slice of a range order.
@@ -1068,14 +1268,15 @@ pub fn insert_range_child_placeholder(
         needs_bond_payout: false,
         bond_payout_amount_sats: None,
         bond_payout_accepted: false,
+        bond_payout_completed: false,
         terminal_at: None,
         counterparty_reputation: None,
         payer_declaration_hash: None,
         payer_declared_by_me: false,
         payer_history: None,
         cashu_escrow_locked: None,
-            cashu_escrow_token: None,
-            cashu_fee_token: None,
+        cashu_escrow_token: None,
+        cashu_fee_token: None,
         note: None,
         min_fiat: parent.min_fiat,
         max_fiat: parent.max_fiat,
@@ -1086,6 +1287,7 @@ pub fn insert_range_child_placeholder(
         payout_proof: None,
         privacy_mode: parent.privacy_mode,
         rated: false,
+        my_rating: None,
         fiat_was_sent: false,
         is_bond_invoice: None,
         bond_slashed_at: None,
@@ -1096,6 +1298,7 @@ pub fn insert_range_child_placeholder(
         next_trade_pubkey: None,
         next_trade_index: None,
         daemon_pubkey: parent.daemon_pubkey.clone(),
+        daemon_relays: parent.daemon_relays.clone(),
         expires_at: None,
         pending_rotation_pubkey: None,
         pending_rotation_index: None,
@@ -1116,131 +1319,6 @@ pub fn insert_range_child_placeholder(
 
 /// Verify a NIP-78 event is a valid trades record owned by the user.
 ///
-/// Phase 1.2 (C4): the event content may be either NIP-44-encrypted (new
-/// format) or plaintext JSON (legacy, pre-upgrade). The
-/// `private_app_data::decrypt_from_self_or_legacy` helper tries decrypt
-/// first, then falls back to plaintext parse. The caller is responsible
-/// for triggering an encrypted re-publish when `looks_encrypted(content)`
-/// returns false (legacy migration path).
-fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<Vec<Trade>> {
-    if event.pubkey != *user_pubkey {
-        return None;
-    }
-    if event.verify().is_err() {
-        return None;
-    }
-    let parsed: Vec<Trade> =
-        crate::stores::private_app_data::decrypt_from_self_or_legacy(&event.content).ok()?;
-    Some(parsed)
-}
-
-/// Refresh from relays (best-effort). On failure, leaves the existing
-/// global state alone (so the user can still see cached data offline).
-///
-/// Phase 1.7 (M11): previously this overwrote ALL local state with whatever
-/// was on relays — including regressing local state to a stale relay copy
-/// (e.g., if the background monitor had applied a newer status update that
-/// hadn't yet propagated to relays). The fix is a per-trade merge:
-/// - For each remote trade, find the matching local trade by `order_id`.
-/// - If the local trade is missing, insert the remote one (subject to
-///   `apply_status` for monotonicity safety).
-/// - If both exist, keep whichever has the newer `updated_at`, BUT route
-///   the remote status through `apply_status` so monotonicity guards
-///   still apply.
-/// - Local trades that aren't in the remote list are preserved (the relay
-///   event may be older than local state).
-pub async fn refresh_from_relays() -> Result<usize, String> {
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    let filter = Filter::new()
-        .author(pubkey)
-        .kind(Kind::from(30078))
-        .identifier(TRADES_D_TAG)
-        .limit(1);
-    nostr_client::ensure_relays_ready(&client).await;
-
-    match nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Ui,
-    )
-    .await
-    {
-        Ok(events) => {
-            let fresh = events.iter().find_map(|e| evaluate_event(e, &pubkey));
-            if let Some(remote_list) = fresh {
-                let count = merge_remote_trades(remote_list);
-                let current = TRADES.read().clone();
-                write_cache(&current)?;
-                Ok(count)
-            } else {
-                Ok(TRADES.read().len())
-            }
-        }
-        Err(e) => {
-            log::warn!("Failed to fetch Mostro trades: {e}");
-            Ok(TRADES.read().len())
-        }
-    }
-}
-
-/// Merge a remote list of trades into the local `TRADES` signal, applying
-/// monotonicity guards and preserving newer local state. Returns the
-/// resulting total count.
-fn merge_remote_trades(remote_list: Vec<Trade>) -> usize {
-    let mut current = TRADES.write();
-    for remote in remote_list {
-        // Match by (order_id, role) — consistent with `upsert`'s role-scoped
-        // primary key. Matching by `order_id` alone would find only the first
-        // of a coexisting maker/taker pair (e.g. from a self-take), leaving
-        // the other record stale.
-        match current
-            .iter()
-            .position(|t| t.order_id == remote.order_id && t.role == remote.role)
-        {
-            Some(idx) => {
-                let local = current[idx].clone();
-                // Keep whichever side is newer. When the remote is newer,
-                // route its status through `apply_status` so we don't
-                // regress (e.g., a stale relay event shouldn't undo a
-                // local Active → FiatSent transition).
-                if remote.updated_at > local.updated_at {
-                    let merged_status = apply_status(&local, remote.status);
-                    let mut merged = remote;
-                    // Preserve local-only fields that the relay event
-                    // might lack (e.g. my_trade_pubkey populated by the
-                    // take flow but not yet re-published).
-                    if merged.my_trade_pubkey.is_none() && local.my_trade_pubkey.is_some() {
-                        merged.my_trade_pubkey = local.my_trade_pubkey.clone();
-                    }
-                    // apply_status may have rejected the regression;
-                    // restore the resulting status + timestamp.
-                    merged.status = merged_status.status;
-                    merged.updated_at = merged_status.updated_at;
-                    current[idx] = merged;
-                }
-                // else: local is newer or equal — keep local as-is.
-            }
-            None => {
-                // Remote trade not present locally — insert it.
-                // Status comes straight from the relay event; no local
-                // state to regress.
-                current.push(remote);
-            }
-        }
-    }
-    let snapshot = current.clone();
-    let count = current.len();
-    drop(current);
-    sync_trade_registry(&snapshot);
-    count
-}
-
 /// Persist the current trade list locally and enqueue a debounced save of the
 /// unified encrypted `MostroPrefsBlob` (`nostr.blue/p2p`).
 ///
@@ -1295,6 +1373,7 @@ pub mod tests {
             needs_bond_payout: false,
             bond_payout_amount_sats: None,
             bond_payout_accepted: false,
+            bond_payout_completed: false,
             terminal_at: None,
             counterparty_reputation: None,
             payer_declaration_hash: None,
@@ -1313,6 +1392,7 @@ pub mod tests {
             payout_proof: None,
             privacy_mode: false,
             rated: false,
+            my_rating: None,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -1323,6 +1403,7 @@ pub mod tests {
             next_trade_pubkey: None,
             next_trade_index: None,
             daemon_pubkey: String::new(),
+            daemon_relays: Vec::new(),
             expires_at: None,
             pending_rotation_pubkey: None,
             pending_rotation_index: None,
@@ -1373,6 +1454,7 @@ pub mod tests {
             needs_bond_payout: false,
             bond_payout_amount_sats: None,
             bond_payout_accepted: false,
+            bond_payout_completed: false,
             terminal_at: None,
             counterparty_reputation: None,
             payer_declaration_hash: None,
@@ -1391,6 +1473,7 @@ pub mod tests {
             payout_proof: None,
             privacy_mode: false,
             rated: false,
+            my_rating: None,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -1401,6 +1484,7 @@ pub mod tests {
             next_trade_pubkey: None,
             next_trade_index: None,
             daemon_pubkey: String::new(),
+            daemon_relays: Vec::new(),
             expires_at: None,
             pending_rotation_pubkey: None,
             pending_rotation_index: None,
@@ -1444,6 +1528,7 @@ pub mod tests {
             needs_bond_payout: false,
             bond_payout_amount_sats: None,
             bond_payout_accepted: false,
+            bond_payout_completed: false,
             terminal_at: None,
             counterparty_reputation: None,
             payer_declaration_hash: None,
@@ -1462,6 +1547,7 @@ pub mod tests {
             payout_proof: None,
             privacy_mode: false,
             rated: false,
+            my_rating: None,
             fiat_was_sent: false,
             is_bond_invoice: None,
             bond_slashed_at: None,
@@ -1472,6 +1558,7 @@ pub mod tests {
             next_trade_pubkey: None,
             next_trade_index: None,
             daemon_pubkey: String::new(),
+            daemon_relays: Vec::new(),
                 expires_at: None,
                 pending_rotation_pubkey: None,
                 pending_rotation_index: None,
@@ -1691,6 +1778,58 @@ pub mod tests {
             TradeRole::Maker,
             &TradeStatus::Active,
             &TradeStatus::Pending
+        ));
+    }
+
+    #[test]
+    fn test_kind_aware_progress_rank_and_post_retry_add_invoice_recovery() {
+        // Sell order: WaitingBuyerInvoice (1) precedes WaitingSellerToPay (2).
+        assert!(is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::WaitingBuyerInvoice,
+            &TradeStatus::WaitingSellerToPay,
+            false,
+        ));
+        assert!(!is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::WaitingSellerToPay,
+            &TradeStatus::WaitingBuyerInvoice,
+            false,
+        ));
+
+        // Buy order: WaitingSellerToPay (1) precedes WaitingBuyerInvoice (2).
+        assert!(is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Maker,
+            "buy",
+            &TradeStatus::WaitingSellerToPay,
+            &TradeStatus::WaitingBuyerInvoice,
+            false,
+        ));
+        assert!(!is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Maker,
+            "buy",
+            &TradeStatus::WaitingBuyerInvoice,
+            &TradeStatus::WaitingSellerToPay,
+            false,
+        ));
+
+        // Post-retry DM Action::AddInvoice allows Settled | Success -> PaymentFailed
+        // ONLY when `allow_payment_failed_recovery == true`.
+        assert!(is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::Success,
+            &TradeStatus::PaymentFailed,
+            true,
+        ));
+        assert!(!is_status_transition_allowed_for_trade_with_recovery(
+            TradeRole::Taker,
+            "sell",
+            &TradeStatus::Success,
+            &TradeStatus::PaymentFailed,
+            false,
         ));
     }
 }

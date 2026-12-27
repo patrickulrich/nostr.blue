@@ -9,8 +9,9 @@ use dioxus::prelude::*;
 
 use crate::components::icons::{QrCodeIcon, RefreshIcon, ScrupleIcon, SettingsIcon};
 use crate::components::scruple::{
-    ScrupleActivityTab, ScrupleBalanceHero, ScrupleHomeTab, ScrupleMoveTab, ScruplePrefillAction,
-    ScrupleQrScanModal, ScrupleSavingTab, ScrupleSettingsTab, ScrupleSetupCard, ScrupleSpendingTab,
+    ScrupleActivityTab, ScrupleBalanceHero, ScrupleHomeTab, ScrupleMoveTab, ScruplePayCheckoutModal,
+    ScruplePrefillAction, ScrupleQrScanModal, ScrupleSavingTab, ScrupleSettingsTab,
+    ScrupleSetupCard, ScrupleSpendingTab,
 };
 use crate::components::PublishQueueIndicator;
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
@@ -74,6 +75,8 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
     let mut init_attempted = use_signal(|| false);
     let mut qr_modal_open = use_signal(|| false);
     let mut prefill_action = use_signal(|| Option::<ScruplePrefillAction>::None);
+    let mut scruplepay_modal_open = use_signal(|| false);
+    let mut scruplepay_target = use_signal(|| Option::<(String, String)>::None);
 
     let store = SCRUPLE_WALLET.resolve();
     let status = store.status().read().clone();
@@ -81,6 +84,11 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
     let unit = store.prefs().read().display_unit;
     let fed_count = store.federations().read().len();
     let transport_mode = *store.electrum_transport_mode().read();
+
+    // Pre-warm the lazy Web Worker WASM STARK prover sidecar when `/scruplewallet` mounts (`P3-1`).
+    use_effect(move || {
+        scruple::prover::warmup();
+    });
 
     // Auto-initialize once authenticated, relays applied, and terms accepted.
     // Reading `FUNDS_SCHEMA_VERSION` and `terms_accepted` INSIDE `use_effect` ensures
@@ -120,6 +128,16 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
     };
 
     let route_prefill = move |action: ScruplePrefillAction| {
+        if let ScruplePrefillAction::OpenScruplePayCheckout {
+            origin,
+            invoice_id,
+            ..
+        } = action
+        {
+            scruplepay_target.set(Some((origin, invoice_id)));
+            scruplepay_modal_open.set(true);
+            return;
+        }
         let dest = match &action {
             ScruplePrefillAction::OpenSpendingSend
             | ScruplePrefillAction::OpenSpendingReceive
@@ -129,6 +147,7 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
             ScruplePrefillAction::OpenMoveDeposit
             | ScruplePrefillAction::OpenMoveWithdraw { .. } => WalletTab::Move,
             ScruplePrefillAction::JoinMintUrl(_) => WalletTab::Settings,
+            ScruplePrefillAction::OpenScruplePayCheckout { .. } => WalletTab::Home,
         };
         prefill_action.set(Some(action));
         switch_tab(dest);
@@ -333,6 +352,16 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
                     open: qr_modal_open,
                     on_close: move |_| qr_modal_open.set(false),
                     on_routed: route_prefill,
+                }
+                if let Some((ref sp_origin, ref sp_inv)) = *scruplepay_target.read() {
+                    ScruplePayCheckoutModal {
+                        open: scruplepay_modal_open,
+                        origin: sp_origin.clone(),
+                        invoice_id: sp_inv.clone(),
+                        on_close: move |_| {
+                            scruplepay_modal_open.set(false);
+                        },
+                    }
                 }
             }
         }

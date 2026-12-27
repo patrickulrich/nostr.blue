@@ -30,7 +30,8 @@ fn chat_now() -> Timestamp {
     Timestamp::now()
 }
 
-/// Decode a chat event from either envelope format.
+/// Decode a chat event from either envelope format using an explicit `now_secs`
+/// clock (deterministic in tests and consistent with `platform::timestamp::now_secs`).
 ///
 /// * kind 14 → `chat::unwrap_chat_message` — verifies outer author is
 ///   `pub(K_sign)`, exactly one `p` tag = `pub(K_conv)`, clock skew, content
@@ -41,11 +42,12 @@ fn chat_now() -> Timestamp {
 ///
 /// Other kinds are rejected (they are not chat events for this channel).
 #[allow(clippy::result_large_err)]
-pub async fn decode_chat_event(
+pub async fn decode_chat_event_at(
     shared: &SharedKey,
     sign_pubkey: &PublicKey,
     allowed_signers: &[PublicKey],
     event: &Event,
+    now_secs: u64,
 ) -> Result<chat::ChatMessage, String> {
     if event.kind == Kind::PrivateDirectMessage {
         let (conv, _) = shared
@@ -56,7 +58,7 @@ pub async fn decode_chat_event(
             sign_pubkey,
             allowed_signers,
             event,
-            chat_now(),
+            Timestamp::from_secs(now_secs),
         )
         .map_err(|e| e.to_string())
     } else if event.kind == Kind::GiftWrap {
@@ -68,6 +70,17 @@ pub async fn decode_chat_event(
     } else {
         Err(format!("not a chat event: kind {}", event.kind.as_u16()))
     }
+}
+
+/// Decode a chat event using the default wall clock.
+#[allow(clippy::result_large_err)]
+pub async fn decode_chat_event(
+    shared: &SharedKey,
+    sign_pubkey: &PublicKey,
+    allowed_signers: &[PublicKey],
+    event: &Event,
+) -> Result<chat::ChatMessage, String> {
+    decode_chat_event_at(shared, sign_pubkey, allowed_signers, event, chat_now().as_secs()).await
 }
 
 /// Read-only legacy kind-1059 Mostro chat unwrapper (removed from

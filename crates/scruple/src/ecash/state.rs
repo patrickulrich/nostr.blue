@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::serde_hex::{hex32, hex32_vec, opt_hex32, opt_hex_bytes};
 use scruple_cash_core::{
-    compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
-    MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network,
-    RecoveryHintEnvelope,
+    compute_commitment, compute_note_id, compute_nullifier, CompactNote, FederationInfo, Hash32,
+    MeltSpeed, MeltState, MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker,
+    Network, RecoveryHintEnvelope,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +115,22 @@ impl FederationRecord {
     }
 }
 
+/// Recently issued mint quote retained in a bounded LRU (64 entries) so subsequent top-up L1
+/// deposits to the same deposit address or oversized auto-split `_ext_` quotes are discovered
+/// automatically during `recover_pending()` (`P1-1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssuedMintQuoteRef {
+    pub quote_id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    #[serde(default)]
+    pub monitor_until_unix: u64,
+    #[serde(default)]
+    pub claim_key_index: Option<u32>,
+    #[serde(default)]
+    pub issued_at: u64,
+}
+
 /// Persisted L1 deposit mint quote awaiting confirmations / claim.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMintQuoteRecord {
@@ -161,6 +177,52 @@ pub struct PendingSendRecord {
     pub is_migration: bool,
     #[serde(default)]
     pub is_consolidation: bool,
+    #[serde(default = "default_send_tx_kind")]
+    pub tx_kind: EcashTxKind,
+}
+
+fn default_send_tx_kind() -> EcashTxKind {
+    EcashTxKind::SendBearer
+}
+
+fn default_melt_speed() -> MeltSpeed {
+    MeltSpeed::Batched
+}
+
+/// Serializable representation of a [`CompactNote`] for write-ahead receive recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCompactNote {
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount: u64,
+    #[serde(with = "hex32")]
+    pub secret: Hash32,
+    #[serde(default, with = "opt_hex_bytes")]
+    pub lock_desc: Option<Vec<u8>>,
+}
+
+impl From<&CompactNote> for PersistedCompactNote {
+    fn from(cn: &CompactNote) -> Self {
+        Self {
+            tree_id: cn.tree_id,
+            leaf_index: cn.leaf_index,
+            amount: cn.amount,
+            secret: cn.secret,
+            lock_desc: cn.lock_desc.clone(),
+        }
+    }
+}
+
+impl PersistedCompactNote {
+    pub fn to_compact_note(&self) -> CompactNote {
+        CompactNote {
+            tree_id: self.tree_id,
+            leaf_index: self.leaf_index,
+            amount: self.amount,
+            secret: self.secret,
+            lock_desc: self.lock_desc.clone(),
+        }
+    }
 }
 
 /// Write-ahead persisted record for an in-flight `receive` swap-on-receipt.
@@ -170,6 +232,10 @@ pub struct PendingReceiveRecord {
     pub hd_counter: u32,
     pub request_id: String,
     pub token_str: String,
+    /// Structured compact notes backup for batched multi-token receives so crashed batches
+    /// remain 100% recoverable even if `token_str` was empty on legacy records.
+    #[serde(default)]
+    pub raw_notes: Vec<PersistedCompactNote>,
     pub fee_grains: u64,
     pub out_amount: u64,
     #[serde(default, with = "hex32_vec")]
@@ -211,6 +277,8 @@ pub struct PendingMeltRecord {
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
     pub submitted: bool,
     pub state: MeltState,
+    #[serde(default = "default_melt_speed")]
+    pub speed: MeltSpeed,
     #[serde(default, with = "opt_hex32")]
     pub l1_txid: Option<Hash32>,
     #[serde(default)]
@@ -275,6 +343,104 @@ impl std::fmt::Debug for OutgoingTokenRecord {
     }
 }
 
+/// Encrypted B12 recovery snapshot for a minted P2PK tip whose `kind:9322` Nostr event
+/// failed to sign or publish (`P1-7`). Persisted strictly inside the encrypted eCash vault
+/// blob (never in plaintext `platform::storage`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredUnsentTipRecord {
+    pub id: String,
+    pub recipient_pubkey: String,
+    pub fed_id: String,
+    pub amount_grains: u64,
+    #[serde(default)]
+    pub comment: String,
+    /// Raw `scashA...` token string (redacted in `Debug` output).
+    pub token: String,
+    #[serde(default)]
+    pub salt_hex: Option<String>,
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub locktime: u64,
+    #[serde(default)]
+    pub anonymous: bool,
+    pub created_at: u64,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub target_event_id: Option<String>,
+    #[serde(default)]
+    pub target_coordinate: Option<String>,
+    #[serde(default)]
+    pub target_kind: Option<u16>,
+}
+
+impl std::fmt::Debug for StoredUnsentTipRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredUnsentTipRecord")
+            .field("id", &self.id)
+            .field("recipient_pubkey", &self.recipient_pubkey)
+            .field("amount_grains", &self.amount_grains)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Persisted HTLC preimage secret record for cross-federation atomic swaps (`SIP-0002 §7.1`, `P2-3`).
+/// Zeroizes `preimage_hex` on drop and redacts it from `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtlcSecretRecord {
+    pub htlc_digest_hex: String,
+    pub preimage_hex: String,
+    #[serde(default)]
+    pub fed_id_hex: Option<String>,
+    pub amount_grains: u64,
+    #[serde(default)]
+    pub locktime: u64,
+    pub created_at: u64,
+}
+
+impl Drop for HtlcSecretRecord {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.preimage_hex.zeroize();
+    }
+}
+
+impl std::fmt::Debug for HtlcSecretRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HtlcSecretRecord")
+            .field("htlc_digest_hex", &self.htlc_digest_hex)
+            .field("fed_id_hex", &self.fed_id_hex)
+            .field("amount_grains", &self.amount_grains)
+            .field("locktime", &self.locktime)
+            .field("preimage_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Encrypted Merchant ScruplePay Store Connector configuration (`P2-2`).
+/// Stored strictly inside the encrypted eCash vault — NEVER in plaintext storage or `GlobalStore`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScruplePayMerchantConnectorRecord {
+    pub base_url: String,
+    pub store_id: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub store_name: Option<String>,
+}
+
+impl std::fmt::Debug for ScruplePayMerchantConnectorRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScruplePayMerchantConnectorRecord")
+            .field("base_url", &self.base_url)
+            .field("store_id", &self.store_id)
+            .field("store_name", &self.store_name)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Bounded replay cache entry for recently completed `receive_token` swaps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedReceiveEntry {
@@ -312,6 +478,9 @@ pub struct EcashWalletState {
     pub notes: Vec<EcashNote>,
     #[serde(default)]
     pub pending_mint_quotes: BTreeMap<String, PendingMintQuoteRecord>,
+    /// Bounded LRU (<= 64) of recently claimed mint quotes watched for supplemental top-ups (`P1-1`).
+    #[serde(default)]
+    pub recent_issued_mint_quotes: BTreeMap<String, IssuedMintQuoteRef>,
     #[serde(default)]
     pub pending_sends: BTreeMap<String, PendingSendRecord>,
     #[serde(default)]
@@ -330,6 +499,15 @@ pub struct EcashWalletState {
     /// Outgoing bearer tokens tracked for status polling, QR re-display, and 1-click reclaim.
     #[serde(default)]
     pub outgoing_tokens: Vec<OutgoingTokenRecord>,
+    /// Encrypted B12 recovery snapshots for minted tips awaiting Nostr relay publish (`P1-7`).
+    #[serde(default)]
+    pub stored_unsent_tips: Vec<StoredUnsentTipRecord>,
+    /// Optional encrypted Merchant ScruplePay Store Connector (`P2-2`; secret `api_key` never leaves vault).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scruplepay_merchant_connector: Option<ScruplePayMerchantConnectorRecord>,
+    /// Persisted cross-federation HTLC preimage records keyed by `htlc_digest_hex` (`P2-3`).
+    #[serde(default)]
+    pub htlc_secrets: BTreeMap<String, HtlcSecretRecord>,
     /// Bounded replay cache (`<= 128` entries) keyed by pending receive key.
     #[serde(default)]
     pub completed_receives: BTreeMap<String, CompletedReceiveEntry>,
@@ -350,6 +528,7 @@ impl EcashWalletState {
             federations: BTreeMap::new(),
             notes: Vec::new(),
             pending_mint_quotes: BTreeMap::new(),
+            recent_issued_mint_quotes: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
             pending_melts: BTreeMap::new(),
             pending_receives: BTreeMap::new(),
@@ -357,6 +536,9 @@ impl EcashWalletState {
             claimed_nullifiers: BTreeSet::new(),
             active_lock_key_index: 0,
             outgoing_tokens: Vec::new(),
+            stored_unsent_tips: Vec::new(),
+            scruplepay_merchant_connector: None,
+            htlc_secrets: BTreeMap::new(),
             completed_receives: BTreeMap::new(),
             tx_history: Vec::new(),
             next_local_seq: 1,
@@ -383,6 +565,30 @@ impl EcashWalletState {
         if self.tx_history.len() > 250 {
             self.tx_history.truncate(250);
         }
+    }
+
+    /// Merge historical Nostr tip activity with 120-second fuzzy deduplication (`P1-6`):
+    /// skips inserting if an entry with identical `(kind, fed_id, amount_grains, counterparty)`
+    /// already exists within `window_secs` (or identical `id` / `reference`).
+    pub fn push_tx_history_fuzzy_dedup(&mut self, record: EcashTxRecord, window_secs: u64) -> bool {
+        let duplicate = self.tx_history.iter().any(|existing| {
+            if existing.id == record.id {
+                return true;
+            }
+            if record.reference.is_some() && existing.reference == record.reference {
+                return true;
+            }
+            existing.kind == record.kind
+                && existing.fed_id_hex.eq_ignore_ascii_case(&record.fed_id_hex)
+                && existing.amount_grains == record.amount_grains
+                && existing.counterparty_pubkey == record.counterparty_pubkey
+                && existing.timestamp.abs_diff(record.timestamp) <= window_secs
+        });
+        if duplicate {
+            return false;
+        }
+        self.push_tx_history_dedup(record);
+        true
     }
 
     /// Keep ALL unclaimed outgoing tokens plus at most 50 most recent resolved tokens.
@@ -413,5 +619,20 @@ impl EcashWalletState {
         entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.completed_at));
         entries.truncate(128);
         self.completed_receives = entries.into_iter().collect();
+    }
+
+    /// Keep at most 64 most recent `recent_issued_mint_quotes` top-up watch entries.
+    pub fn prune_recent_issued_mint_quotes(&mut self) {
+        if self.recent_issued_mint_quotes.len() <= 64 {
+            return;
+        }
+        let mut entries: Vec<(String, IssuedMintQuoteRef)> = self
+            .recent_issued_mint_quotes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.issued_at));
+        entries.truncate(64);
+        self.recent_issued_mint_quotes = entries.into_iter().collect();
     }
 }

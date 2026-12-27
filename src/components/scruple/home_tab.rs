@@ -5,6 +5,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_scruple::ecash::EcashTxKind;
+use nostrblue_scruple::FederationStatus;
 
 use super::{format_scruple_unit, ScrupleInFlightStrip};
 use crate::components::icons::{
@@ -23,8 +24,16 @@ pub fn ScrupleHomeTab(
     let my_cfg = store.my_tip_config().read().clone();
     let prefs = store.prefs().read().clone();
     let pending_tips = store.pending_tips().read().clone();
+    let feds = store.federations().read().clone();
     let ecash_history = store.ecash_history().read().clone();
     let l1_history = store.l1_history().read().clone();
+    let attention_feds: Vec<_> = feds
+        .iter()
+        .filter(|f| {
+            f.status == FederationStatus::Migrating || f.retired_tree_note_count > 0
+        })
+        .cloned()
+        .collect();
 
     let mut scanning_tips = use_signal(|| false);
     let mut scan_notice = use_signal(|| Option::<String>::None);
@@ -106,6 +115,25 @@ pub fn ScrupleHomeTab(
     rsx! {
         div { class: "space-y-4",
             ScrupleInFlightStrip {}
+
+            if !attention_feds.is_empty() {
+                section { class: "rounded-2xl border border-amber-500/40 bg-amber-500/[0.06] p-4 flex flex-wrap items-center justify-between gap-3 text-xs",
+                    div { class: "space-y-0.5 min-w-0",
+                        p { class: "font-semibold text-amber-800 dark:text-amber-200",
+                            "Mint Attention Needed ({attention_feds.len()})"
+                        }
+                        p { class: "text-muted-foreground",
+                            "One or more joined federations are migrating or have retired commitment tree notes that should be upgraded or withdrawn."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer shrink-0",
+                        onclick: move |_| on_open_settings.call(()),
+                        "Review Mints"
+                    }
+                }
+            }
 
             // ── Compact Nostr Tips Status Card ──
             section { class: "rounded-2xl border border-border bg-card p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3",

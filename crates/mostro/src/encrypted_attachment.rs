@@ -21,8 +21,22 @@ use chacha20poly1305::{
 use base64::Engine;
 
 pub const NONCE_SIZE: usize = 12;
-const MAX_FILE_SIZE: usize = 25 * 1024 * 1024;
 const TAG_SIZE: usize = 16; // ChaCha20-Poly1305 auth tag
+
+/// Maximum encrypted chat attachment plaintext size (10 MiB, unified across UI & crypto).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_FILE_SIZE: usize = MAX_ATTACHMENT_BYTES;
+
+/// Maximum encrypted Blossom blob size (`MAX_ATTACHMENT_BYTES + NONCE_SIZE + TAG_SIZE`).
+pub const MAX_ENCRYPTED_BLOB_BYTES: usize = MAX_ATTACHMENT_BYTES + NONCE_SIZE + TAG_SIZE;
+
+/// Safe inline raster image MIME allowlist (strictly excludes `image/svg+xml`).
+pub fn is_safe_inline_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
 
 /// Spec-compatible attachment metadata carried inside the chat text
 /// message as JSON. Matches the format used by the reference CLI, client and
@@ -220,9 +234,6 @@ impl AttachmentMeta {
         }
     }
 }
-
-/// Maximum encrypted chat attachment size (10 MiB, matching Mostro mobile/desktop clients).
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Validated attachment metadata extracted from file bytes before encrypting/uploading.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -586,5 +597,28 @@ mod tests {
         // Valid UTF-8 CSV
         let insp = validate_and_inspect_attachment("log.csv", "text/csv", b"a,b\n1,2\n").unwrap();
         assert_eq!(insp.mime_type, "text/csv");
+    }
+
+    #[test]
+    fn test_attachment_size_cap_and_safe_inline_mime_allowlist() {
+        assert_eq!(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_FILE_SIZE, MAX_ATTACHMENT_BYTES);
+        assert_eq!(MAX_ENCRYPTED_BLOB_BYTES, MAX_ATTACHMENT_BYTES + NONCE_SIZE + TAG_SIZE);
+
+        // Oversized payload (> 10 MiB) must be rejected by both validator and encryptor.
+        let oversized = vec![b'a'; MAX_ATTACHMENT_BYTES + 1];
+        assert!(validate_and_inspect_attachment("big.txt", "text/plain", &oversized).is_err());
+        let key = [0x11u8; 32];
+        assert!(encrypt_attachment(&oversized, &key).is_err());
+
+        // Safe inline raster image MIME allowlist: strictly excludes SVG and non-images.
+        assert!(is_safe_inline_image_mime("image/png"));
+        assert!(is_safe_inline_image_mime("IMAGE/JPEG"));
+        assert!(is_safe_inline_image_mime(" image/webp "));
+        assert!(is_safe_inline_image_mime("image/gif"));
+        assert!(!is_safe_inline_image_mime("image/svg+xml"));
+        assert!(!is_safe_inline_image_mime("image/svg+xml; charset=utf-8"));
+        assert!(!is_safe_inline_image_mime("application/pdf"));
+        assert!(!is_safe_inline_image_mime("text/html"));
     }
 }

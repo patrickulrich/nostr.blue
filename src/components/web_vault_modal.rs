@@ -431,6 +431,8 @@ pub fn WebVaultSettingsCard() -> Element {
             crate::stores::user_prefs::sidecar::stop_subscriptions().await;
             let _ = nostr_client::set_read_only().await;
             nwc_store::disconnect_nwc_async(true).await;
+            #[cfg(feature = "spark")]
+            crate::stores::spark::disconnect_wallet().await;
             #[cfg(feature = "mostro")]
             crate::stores::mostro::client::unregister_monitors().await;
             auth_store::clear_auth();

@@ -191,7 +191,9 @@ pub async fn mint_onchain_deposit(
                 .write()
                 .retain(|q| q.quote_id != quote_id);
         }
-        if let Err(e) = crate::stores::cashu_cdk_bridge::sync_wallet_state().await {
+        if let Err(e) =
+            crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&normalized_mint).await
+        {
             log::warn!("Failed to sync wallet state after on-chain deposit mint: {}", e);
         }
     }
@@ -252,17 +254,24 @@ fn fresh_quote_matches_fee_option(
         })
 }
 
+/// Typed result of a NUT-30 on-chain withdrawal (`withdraw_onchain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnchainWithdrawResult {
+    pub paid: bool,
+    pub outpoint: Option<String>,
+    pub amount_sats: u64,
+    pub fee_paid_sats: u64,
+}
+
 /// Execute an on-chain withdrawal with the selected fee option: persists the
 /// selected quote and melts through the standard melt machinery (sagas,
-/// change recovery, NIP-60 history events all apply). Returns the melt
-/// result tuple `(paid, payment_proof, amount)` — the proof is the on-chain
-/// outpoint for NUT-30.
+/// change recovery, NIP-60 history events all apply).
 pub async fn withdraw_onchain(
     mint_url: &str,
     address: &str,
     amount_sats: u64,
     fee_option: &OnchainFeeOption,
-) -> Result<(bool, Option<String>, u64), String> {
+) -> Result<OnchainWithdrawResult, String> {
     let wallet = create_ephemeral_wallet(mint_url, vec![]).await?;
     let quotes = wallet
         .quote_onchain_melt_options(address, Amount::from(amount_sats), None)
@@ -318,11 +327,21 @@ pub async fn withdraw_onchain(
     let melt_result = melt_tokens(mint_url.to_string(), selected.id.clone()).await;
     match melt_result {
         Ok(super::lightning::MeltExecutionOutcome::Paid { preimage, fee_paid }) => {
-            Ok((true, preimage, fee_paid))
+            Ok(OnchainWithdrawResult {
+                paid: true,
+                outpoint: preimage,
+                amount_sats,
+                fee_paid_sats: fee_paid,
+            })
         }
         Ok(super::lightning::MeltExecutionOutcome::Pending { fee_reserve, .. }) => {
             // Preserve the mirrored quote entry while the melt is still pending.
-            Ok((false, None, fee_reserve))
+            Ok(OnchainWithdrawResult {
+                paid: false,
+                outpoint: None,
+                amount_sats,
+                fee_paid_sats: fee_reserve,
+            })
         }
         Ok(super::lightning::MeltExecutionOutcome::Ambiguous { reason, .. }) => {
             // Preserve the mirrored quote entry so recovery can resolve it; do NOT remove.

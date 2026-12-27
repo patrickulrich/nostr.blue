@@ -21,17 +21,6 @@ pub fn unregister_proofs_from_event_map(proof_secrets: &[String]) {
         map.remove(secret);
     }
 }
-/// Get unique event IDs for a list of proof secrets (for building deletion events)
-pub fn get_event_ids_for_proofs(proof_secrets: &[String]) -> Vec<String> {
-    let map = PROOF_EVENT_MAP.read().unwrap_or_else(|e| e.into_inner());
-    let mut event_ids: Vec<String> = proof_secrets
-        .iter()
-        .filter_map(|secret| map.get(secret).cloned())
-        .collect();
-    event_ids.sort();
-    event_ids.dedup();
-    event_ids
-}
 /// Rebuild the proof-to-event map from WALLET_TOKENS (called on initialization)
 pub fn rebuild_proof_event_map() {
     let new_map = {
@@ -246,7 +235,7 @@ pub fn proof_data_to_cdk_proof(data: &ProofData) -> Result<cdk::nuts::Proof, Str
         p2pk_e,
     })
 }
-/// Convert CDK Proof to ProofData
+/// Convert CDK Proof to ProofData (defaults to `ProofState::Unspent`).
 pub fn cdk_proof_to_proof_data(proof: &cdk::nuts::Proof) -> ProofData {
     let witness = proof
         .witness
@@ -269,4 +258,16 @@ pub fn cdk_proof_to_proof_data(proof: &cdk::nuts::Proof) -> ProofData {
         transaction_id: None,
         state_set_at: None,
     }
+}
+/// Convert CDK `ProofInfo` to `ProofData`, preserving the true `ProofState`.
+pub fn cdk_proof_info_to_proof_data(info: &cdk::types::ProofInfo) -> ProofData {
+    let mut data = cdk_proof_to_proof_data(&info.proof);
+    data.state = match info.state {
+        cdk::nuts::State::Unspent => ProofState::Unspent,
+        cdk::nuts::State::Reserved => ProofState::Reserved,
+        cdk::nuts::State::Pending => ProofState::Pending,
+        cdk::nuts::State::PendingSpent => ProofState::PendingSpent,
+        cdk::nuts::State::Spent => ProofState::Spent,
+    };
+    data
 }

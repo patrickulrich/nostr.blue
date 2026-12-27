@@ -6,7 +6,7 @@
 //! Mounted on the trade detail page (counterparty reputation) and on the
 //! take screen (before committing to a trade).
 
-use crate::components::icons::StarFilledIcon;
+use crate::components::icons::{ShieldIcon, StarFilledIcon};
 use dioxus::prelude::*;
 
 /// Props for the reputation card.
@@ -14,13 +14,18 @@ use dioxus::prelude::*;
 pub struct ReputationCardProps {
     /// Hex master pubkey of the user whose reputation to display.
     pub pubkey_hex: String,
+    /// True while a kind-38384 rating fetch is still in flight.
+    #[props(default = false)]
+    pub loading: bool,
+    /// True when the trade runs in Full Privacy Mode (ephemeral key, no persistent history).
+    #[props(default = false)]
+    pub privacy_mode: bool,
 }
 
 /// A compact reputation card showing stars, rating, and review count.
 ///
 /// Reads from `mostro::ratings::RATINGS` (populated by kind 38384
-/// subscriptions). If no rating is cached, renders a neutral "No
-/// reputation data" message.
+/// subscriptions). Distinguishes loading, Full Privacy, and 0-review states.
 #[component]
 pub fn ReputationCard(props: ReputationCardProps) -> Element {
     let rating = crate::stores::mostro::ratings::get_rating_tracked(&props.pubkey_hex);
@@ -37,10 +42,24 @@ pub fn ReputationCard(props: ReputationCardProps) -> Element {
                 }
             }
         }
+    } else if props.loading {
+        rsx! {
+            div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/40 border border-border/60 rounded-xl",
+                span { class: "inline-block w-3 h-3 border-2 border-muted-foreground/40 border-t-primary rounded-full animate-spin" }
+                span { class: "text-xs text-muted-foreground", "Checking reputation…" }
+            }
+        }
+    } else if props.privacy_mode {
+        rsx! {
+            div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/40 border border-border/60 rounded-xl",
+                ShieldIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
+                span { class: "text-xs text-muted-foreground", "Privacy mode (no public history)" }
+            }
+        }
     } else {
         rsx! {
             div { class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-muted/40 border border-border/60 rounded-xl",
-                span { class: "text-xs text-muted-foreground", "No reputation data yet" }
+                span { class: "text-xs text-muted-foreground", "New trader (0 reviews)" }
             }
         }
     }

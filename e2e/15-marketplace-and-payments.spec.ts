@@ -25,7 +25,9 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
   await expect(page.getByRole('heading', { name: 'Unified 24-Word BIP-39 Funding Key' })).toBeVisible();
   await expect(page.getByText('Secondary Display Currency')).toBeVisible();
 
-  // Derived wallet key paths (Cashu, Mostro, Scruple, Bitcoin Cash) should be visible under the Funding Key portal
+  // Derived wallet key paths (Spark, Cashu, Mostro, Scruple, Bitcoin Cash) should be visible under the Funding Key portal
+  await expect(page.getByText('Spark Bitcoin Lightning', { exact: true })).toBeVisible();
+  await expect(page.getByText(/m\/8797555'\/1'\//)).toBeVisible();
   await expect(page.getByText(/m\/44'\/1237'\/17375'\/0\/0/)).toBeVisible();
   await expect(page.getByText(/scruple-hd-v1/)).toBeVisible();
   await expect(page.getByText(/m\/44'\/145'\/0'/)).toBeVisible();
@@ -316,6 +318,82 @@ test('/scruplewallet boots dual-pocket wallet, toggles units, opens QR scanner, 
   await expect(
     page.getByRole('tablist').getByRole('tab', { name: 'Saving', exact: true }),
   ).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
+
+  expect(fatalErrors).toEqual([]);
+});
+
+test('/marketplace redesign: 6-tab hub, URL facets, product detail, cart sheet, checkout, Seller Studio, shipping policy & Event Market v2', async ({
+  page,
+  relay,
+  fatalErrors,
+}) => {
+  await relay.seed({ scenario: 'base' });
+  const { accounts } = await relay.fixtures();
+
+  // Seed a physical NIP-99 listing with weight and categories for URL facet & checkout verification
+  await relay.seed({
+    note: {
+      author: 'bob',
+      kind: 30402,
+      content: 'Precision **titanium** seed backup kit with tamper-evident seals.',
+      tags: [
+        ['d', 'e2e-titanium-seed-kit'],
+        ['title', 'E2E Titanium Seed Kit'],
+        ['summary', 'Fireproof backup kit for hardware wallets'],
+        ['price', '79.00', 'USD'],
+        ['stock', '12'],
+        ['type', 'simple', 'physical'],
+        ['visibility', 'on-sale'],
+        ['weight', '350', 'g'],
+        ['t', 'hardware'],
+        ['t', 'security'],
+      ],
+    },
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(e2ePath('/welcome'));
+  await signInWithNsec(page, accounts.alice.nsec);
+
+  // 1. Verify 6-tab header & URL-synced browse facets
+  await gotoAndUnlock(page, '/marketplace?cat=hardware&instock=1&sort=price_asc');
+  await expect(page.getByText('E2E Titanium Seed Kit')).toBeVisible({ timeout: 20_000 });
+  for (const tabLabel of ['Discover', 'Merchants', 'Events', 'Collections', 'Orders', 'Seller Studio']) {
+    await expect(page.getByRole('link', { name: new RegExp(tabLabel) }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+  }
+
+  // 2. Open Product Detail (canonical NIP-19 /naddr1... or /marketplace/product/:naddr), verify Ask AI, add to Cart & open modular Checkout
+  await page.getByText('E2E Titanium Seed Kit').first().click();
+  await expect(page).toHaveURL(/(\/marketplace\/product\/|\/naddr1)/, { timeout: 15_000 });
+  await expect(page.getByRole('button', { name: /Ask AI/i })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: /Add to Cart/i }).first().click();
+
+  await gotoAndUnlock(page, '/marketplace/checkout');
+  await expect(page.getByText('E2E Titanium Seed Kit').first()).toBeVisible({ timeout: 15_000 });
+
+  // 3. Unified Orders Workbench
+  await gotoAndUnlock(page, '/marketplace/orders');
+  await expect(page.getByRole('button', { name: /Refresh/i })).toBeVisible({ timeout: 15_000 });
+
+  // 4. Seller Studio: 5-check Readiness, SVG Analytics, Sync Catalog, Shipping Policy Composer & Event Market v2 Composer
+  await gotoAndUnlock(page, '/marketplace/merchant');
+  await expect(page.getByRole('heading', { name: 'Seller Studio', exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(page.getByRole('heading', { name: 'Storefront Analytics', exact: true })).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(page.getByRole('button', { name: /Sync Catalog/i })).toBeVisible({ timeout: 10_000 });
+
+  await gotoAndUnlock(page, '/marketplace/shipping/policy');
+  await expect(page.getByText('Weight-Banded Shipping Policy').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Live Quote Tester').first()).toBeVisible({ timeout: 10_000 });
+
+  await gotoAndUnlock(page, '/marketplace/events/new');
+  await expect(page.getByText('Host an Event Market').first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Vendor Roster (v2)').first()).toBeVisible({ timeout: 10_000 });
 
   expect(fatalErrors).toEqual([]);
 });

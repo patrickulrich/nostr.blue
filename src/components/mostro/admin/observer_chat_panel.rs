@@ -87,7 +87,6 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
         let key_opt = active_key_hex.read().clone();
         let relays = props.relays.clone();
         let signers = allowed_signers.clone();
-        let buyer_pk = props.buyer_pubkey.clone();
         use_effect(use_reactive!(|key_opt| {
             let Some(hex_key) = key_opt else {
                 return;
@@ -97,7 +96,6 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
             };
             let relays = relays.clone();
             let signers = signers.clone();
-            let buyer_pk = buyer_pk.clone();
             loading.set(true);
             error.set(None);
             spawn(async move {
@@ -105,6 +103,12 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                     loading.set(false);
                     return;
                 };
+                if !relays.is_empty() {
+                    crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+                        &client, &relays,
+                    )
+                    .await;
+                }
                 let mut filters = Vec::new();
                 if let Ok(f14) = observer_chat_filter(&shared) {
                     filters.push(f14.limit(200));
@@ -138,16 +142,8 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                             seen_ids.write().insert(ev.id);
                             let sender_hex = chat_msg.sender.to_hex();
                             let (text, attachments) = decode_chat_content(&chat_msg.content);
-                            let role_prefix = if buyer_pk
-                                .as_deref()
-                                .is_some_and(|b| b.eq_ignore_ascii_case(&sender_hex))
-                            {
-                                "[Buyer] "
-                            } else {
-                                "[Seller] "
-                            };
                             decoded_msgs.push(ChatMsg {
-                                content: format!("{role_prefix}{text}"),
+                                content: text,
                                 sender_hex,
                                 is_me: false,
                                 timestamp: chat_msg.created_at.as_secs() as i64,
@@ -182,7 +178,6 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
             .map(|f| f.limit(0));
         let shared_cb = active_shared.clone();
         let signers_cb = allowed_signers.clone();
-        let buyer_pk_cb = props.buyer_pubkey.clone();
         crate::hooks::use_relay_subscription_to(
             live_filter,
             None,
@@ -196,22 +191,13 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                 }
                 let ev = event.clone();
                 let signers = signers_cb.clone();
-                let buyer_pk = buyer_pk_cb.clone();
                 spawn(async move {
                     if let Ok(chat_msg) = decode_observer_chat_event(&shared, &signers, &ev).await {
                         seen_ids.write().insert(ev.id);
                         let sender_hex = chat_msg.sender.to_hex();
                         let (text, attachments) = decode_chat_content(&chat_msg.content);
-                        let role_prefix = if buyer_pk
-                            .as_deref()
-                            .is_some_and(|b| b.eq_ignore_ascii_case(&sender_hex))
-                        {
-                            "[Buyer] "
-                        } else {
-                            "[Seller] "
-                        };
                         let m = ChatMsg {
-                            content: format!("{role_prefix}{text}"),
+                            content: text,
                             sender_hex,
                             is_me: false,
                             timestamp: chat_msg.created_at.as_secs() as i64,
@@ -338,7 +324,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
             }
 
             if let Some(ref err) = *error.read() {
-                p { class: "text-xs text-red-500", "{err}" }
+                p { class: "text-xs text-destructive", "{err}" }
             }
 
             if *loading.read() {
@@ -347,11 +333,15 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
 
             if let Some(sk_hex) = active_hex_snapshot {
                 EncryptedChat {
-                    flavor: ChatFlavor::Trade,
+                    flavor: ChatFlavor::Observer,
                     title_override: Some("Buyer ↔ Seller Trade Chat".to_string()),
                     header_badge: Some("Observer · Read-Only".to_string()),
+                    room_key: Some(format!("observer:{}", props.dispute_id)),
+                    buyer_pubkey: props.buyer_pubkey.clone(),
+                    seller_pubkey: props.seller_pubkey.clone(),
+                    show_composer: false,
                     messages: messages.read().clone(),
-                    locked: true,
+                    locked: false,
                     on_send: EventHandler::new(|_| {}),
                     on_upload_file: EventHandler::new(|_| {}),
                     shared_key_hex: Some(sk_hex),

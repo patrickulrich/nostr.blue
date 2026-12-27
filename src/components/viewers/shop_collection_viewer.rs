@@ -1,14 +1,14 @@
 //! Shop Collection Viewer (NIP-99 Kind 30405) with Mutual-Acknowledgment Verification.
 
 use crate::components::icons::{CheckCircleIcon, ShoppingBagIcon};
-use crate::components::shop::{ProductCard, ProductCardSkeleton};
+use crate::components::shop::{ProductCardSkeleton, ProductGridCardRow};
 use crate::components::{ResilientImage, WotAuthorCue};
-use crate::hooks::use_stale_guard;
+use crate::hooks::{use_stale_guard, use_viewer_event, ViewerEventRef};
 use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
 use crate::stores::{nostr_client, profiles, shop_store};
-use crate::utils::format::truncate_pubkey;
-use crate::utils::nip99::{Product, ProductCollection};
+use crate::utils::format::format_npub_short;
+use crate::utils::nip99::{parse_collection, Product, ProductCollection};
 use dioxus::prelude::*;
 use nostr::prelude::ToBech32;
 use nostrblue_protocol::nip99_commerce::verify_collection_products;
@@ -16,70 +16,74 @@ use std::collections::HashMap;
 
 #[component]
 pub fn ShopCollectionViewer(naddr: String) -> Element {
-    let mut collection = use_signal(|| None::<ProductCollection>);
+    let viewer_res = use_viewer_event(Some(ViewerEventRef::Naddr(naddr.clone())), None);
     let mut products = use_signal(Vec::<Product>::new);
-    let mut loading = use_signal(|| true);
     let mut products_loading = use_signal(|| false);
     let mut show_unverified = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
     let load_guard = use_stale_guard();
 
-    use_effect(use_reactive(&naddr, move |naddr| {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
+    let resolved_collection: Option<ProductCollection> = viewer_res
+        .event
+        .read()
+        .as_ref()
+        .and_then(|ev| parse_collection(ev).ok());
+
+    let col_dep = resolved_collection
+        .as_ref()
+        .map(|c| (c.coordinate.clone(), c.created_at));
+    use_effect(use_reactive(&col_dep, move |dep| {
+        if dep.is_none() || !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
         }
+        let Some(col) = viewer_res
+            .event
+            .peek()
+            .as_ref()
+            .and_then(|ev| parse_collection(ev).ok())
+        else {
+            return;
+        };
         let stamp = load_guard.bump();
-        collection.set(None);
-        products.set(Vec::new());
-        loading.set(true);
-        products_loading.set(false);
-        error.set(None);
-
+        products_loading.set(true);
         spawn(async move {
             crate::services::btc_price::ensure_prices_fresh().await;
-            match shop_store::fetch_collection_by_naddr(&naddr).await {
-                Ok(Some(c)) => {
-                    if load_guard.is_stale(stamp) {
-                        return;
-                    }
-                    let pk = c.pubkey.clone();
-                    collection.set(Some(c.clone()));
-                    loading.set(false);
-                    products_loading.set(true);
-                    let (prod_res, _) = futures::join!(
-                        shop_store::fetch_collection_products(&c),
-                        profiles::fetch_profile(pk)
-                    );
-                    if load_guard.is_stale(stamp) {
-                        return;
-                    }
-                    if let Ok(p) = prod_res {
-                        products.set(p);
-                    }
-                    products_loading.set(false);
-                }
-                Ok(None) => {
-                    if !load_guard.is_stale(stamp) {
-                        error.set(Some("Collection not found".to_string()));
-                        loading.set(false);
-                    }
-                }
-                Err(e) => {
-                    if !load_guard.is_stale(stamp) {
-                        error.set(Some(e));
-                        loading.set(false);
-                    }
-                }
+            let pk = col.pubkey.clone();
+            let (prod_res, _) = futures::join!(
+                shop_store::fetch_collection_products(&col),
+                profiles::fetch_profile(pk)
+            );
+            if load_guard.is_stale(stamp) {
+                return;
             }
+            if let Ok(p) = prod_res {
+                products.set(p);
+            }
+            products_loading.set(false);
         });
     }));
 
+    let is_loading = *viewer_res.loading.read() && resolved_collection.is_none();
+    let error = viewer_res.error.read().clone();
+    let compact_title = resolved_collection
+        .as_ref()
+        .map(|c| c.title.clone())
+        .unwrap_or_else(|| "Collection".to_string());
+    let doc_title = resolved_collection
+        .as_ref()
+        .map(|c| format!("{} · Collections · nostr.blue", c.title))
+        .unwrap_or_else(|| "Collection · Marketplace · nostr.blue".to_string());
+
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
-            ShopHeader { active_tab: ShopHubTab::Collections }
+        document::Title { "{doc_title}" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
+            ShopHeader {
+                active_tab: ShopHubTab::Collections,
+                back_to: Some(Route::ShopCollections {}),
+                compact_title: Some(compact_title),
+            }
 
             div { class: "max-w-6xl mx-auto px-4 py-6 space-y-6",
-                if *loading.read() {
+                if is_loading {
                     div { class: "space-y-4 animate-pulse",
                         div { class: "h-48 rounded-2xl bg-muted/60" }
                         div { class: "grid grid-cols-2 sm:grid-cols-4 gap-4",
@@ -88,24 +92,26 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                             }
                         }
                     }
-                } else if let Some(ref err) = *error.read() {
+                } else if resolved_collection.is_none() {
                     div { class: "rounded-2xl border border-border bg-card p-12 text-center space-y-3",
                         ShoppingBagIcon { class: "w-10 h-10 text-muted-foreground/50 mx-auto" }
-                        p { class: "text-sm font-semibold text-foreground", "{err}" }
+                        p { class: "text-sm font-semibold text-foreground",
+                            {error.unwrap_or_else(|| "Collection not found".to_string())}
+                        }
                         Link {
                             to: Route::ShopCollections {},
                             class: "inline-flex px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground",
                             "All Collections"
                         }
                     }
-                } else if let Some(col) = collection.read().clone() {
+                } else if let Some(col) = resolved_collection {
                     {
                         let prof = profiles::get_profile_tracked(&col.pubkey);
                         let author_name = prof
                             .as_ref()
                             .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| truncate_pubkey(&col.pubkey));
+                            .unwrap_or_else(|| format_npub_short(&col.pubkey));
                         let author_npub = nostr::key::PublicKey::from_hex(&col.pubkey)
                             .ok()
                             .and_then(|pk| pk.to_bech32().ok())
@@ -153,7 +159,7 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                                         h1 { class: "text-xl sm:text-2xl font-bold text-foreground",
                                             "{col.title}"
                                         }
-                                        span { class: "inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                        span { class: "inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 tabular-nums",
                                             CheckCircleIcon { class: "w-3.5 h-3.5" }
                                             "{verified_products.len()} verified items"
                                         }
@@ -187,7 +193,7 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                                 if !verified_products.is_empty() {
                                     div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
                                         for prod in verified_products.iter() {
-                                            ProductCard {
+                                            ProductGridCardRow {
                                                 key: "vc-{prod.naddr}",
                                                 product: prod.clone(),
                                                 show_merchant: true,
@@ -212,7 +218,7 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                                         if *show_unverified.read() {
                                             div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 opacity-85",
                                                 for prod in unverified_products.iter() {
-                                                    ProductCard {
+                                                    ProductGridCardRow {
                                                         key: "uc-{prod.naddr}",
                                                         product: prod.clone(),
                                                         show_merchant: true,

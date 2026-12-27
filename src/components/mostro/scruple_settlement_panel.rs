@@ -9,7 +9,7 @@
 //!   `XSL` disputes so the solver can cryptographically verify grains paid,
 //!   `addr_hash`, confirmations, and DSProof status directly via `scruple-electrum`.
 
-use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ScrupleIcon};
 use crate::components::{CopyButton, QrCodeSvg};
 use crate::stores::mostro::chat_log::ChatMsg;
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
@@ -25,6 +25,7 @@ use nostrblue_services_api::scruple_electrum::{
     self, address_explorer_url, tx_explorer_url, ScruplePaymentVerification,
     ScrupleVerifyConstraints,
 };
+use std::time::Duration;
 
 fn expected_addr_version(kind: ScrupleAddressKind) -> u8 {
     match kind {
@@ -52,7 +53,30 @@ fn collect_excluded_txids(current_order_id: &str) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
-use std::time::Duration;
+
+/// Isolated ticking leaf so "last checked Xs ago" refreshes every 5s without
+/// re-rendering the QR or inputs.
+#[component]
+fn LastCheckedAgo(electrum_url: String, checked_at: u64) -> Element {
+    let mut now_secs = use_signal(crate::platform::timestamp::now_secs);
+    use_future(move || async move {
+        for _ in 0..720u32 {
+            crate::platform::timer::sleep(Duration::from_secs(5)).await;
+            now_secs.set(crate::platform::timestamp::now_secs());
+        }
+    });
+    let age_s = now_secs.read().saturating_sub(checked_at);
+    let age_label = if age_s < 60 {
+        format!("{age_s}s ago")
+    } else {
+        format!("{}m {}s ago", age_s / 60, age_s % 60)
+    };
+    rsx! {
+        p { class: "text-[11px] text-muted-foreground tabular-nums",
+            "Electrum verified via {electrum_url} · last checked {age_label}"
+        }
+    }
+}
 
 /// Live release-guard summary passed from `ScrupleSettlementPanel` to `TradeActionPanel`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,8 +172,12 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
     let mut verification = use_signal(|| Option::<ScruplePaymentVerification>::None);
     let mut last_checked_at = use_signal(|| Option::<u64>::None);
     let mut poll_tick = use_signal(|| 0u32);
+    let poll_guard = crate::hooks::use_stale_guard();
+    let verify_guard = crate::hooks::use_stale_guard();
     #[cfg(feature = "scruple")]
     let mut allocating_addr = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut paying_builtin = use_signal(|| false);
 
     {
         let oid = props.trade.order_id.clone();
@@ -170,12 +198,15 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
         use_effect(use_reactive!(|(oid, default_addr, default_txid)| {
             if *last_order_id.peek() != oid {
                 last_order_id.set(oid);
+                poll_guard.bump();
+                verify_guard.bump();
                 address_input.set(default_addr);
                 txid_input.set(default_txid);
                 checking.set(false);
                 check_error.set(None);
                 verification.set(None);
                 last_checked_at.set(None);
+                poll_tick.set(0);
             }
         }));
     }
@@ -184,7 +215,10 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
         return rsx! {};
     }
 
-    let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
+    let node_cfg = mostro::resolve_daemon_for_trade(&props.trade)
+        .ok()
+        .map(|r| r.config)
+        .or_else(|| MOSTRO_NODE_CONFIG.read().clone());
     let lnd_networks: Vec<String> = node_cfg
         .as_ref()
         .map(|c| c.lnd_networks.clone())
@@ -211,18 +245,34 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
         .map(|m| m.content.as_str())
         .collect();
     let chat_hints = extract_scruple_chat_hints(&msg_refs);
+    // For Buyer auto-adoption of Seller's receive address, inspect ONLY counterparty (`!m.is_me`)
+    // messages so a Buyer's own pasted address never overrides the Seller's settlement address.
+    let counterparty_refs: Vec<&str> = props
+        .peer_messages
+        .iter()
+        .filter(|m| !m.is_me)
+        .map(|m| m.content.as_str())
+        .collect();
+    let counterparty_hints = extract_scruple_chat_hints(&counterparty_refs);
 
     // Effective receive address: Seller uses their input; Buyer auto-adopts Seller's chat address.
     let effective_addr_str = {
         let manual = address_input.read().trim().to_string();
         if !manual.is_empty() {
             manual
-        } else if let Some(first_uri) = chat_hints.uris.last() {
-            first_uri.address.bech32m.clone()
-        } else if let Some(first_addr) = chat_hints.addresses.last() {
-            first_addr.bech32m.clone()
         } else {
-            String::new()
+            let addr_hints = if props.trade.is_seller() {
+                &chat_hints
+            } else {
+                &counterparty_hints
+            };
+            if let Some(first_uri) = addr_hints.uris.last() {
+                first_uri.address.bech32m.clone()
+            } else if let Some(first_addr) = addr_hints.addresses.last() {
+                first_addr.bech32m.clone()
+            } else {
+                String::new()
+            }
         }
     };
     let parsed_addr = if effective_addr_str.is_empty() {
@@ -255,13 +305,21 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
         let order_id_poll = props.trade.order_id.clone();
         use_effect(use_reactive!(|(should_auto_poll, order_id_poll)| {
             let _ = order_id_poll;
+            let stamp = poll_guard.bump();
             if !should_auto_poll {
                 return;
             }
+            // Bounded 20s polling loop (up to 30 minutes / 90 ticks) stopping
+            // immediately if the trade changes, unmounts, or confirms.
             spawn(async move {
-                crate::platform::timer::sleep(Duration::from_secs(20)).await;
-                let next = poll_tick.peek().wrapping_add(1);
-                poll_tick.set(next);
+                for _ in 0..90u32 {
+                    crate::platform::timer::sleep(Duration::from_secs(20)).await;
+                    if poll_guard.is_stale(stamp) {
+                        break;
+                    }
+                    let next = poll_tick.peek().wrapping_add(1);
+                    poll_tick.set(next);
+                }
             });
         }));
     }
@@ -283,6 +341,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
             if expected_grains == 0 || *checking.peek() {
                 return;
             }
+            let stamp = verify_guard.bump();
             let e_url = e_url.clone();
             let valid_tx = txid_opt.and_then(|t| validate_scruple_txid(&t).ok());
             let excluded_txids = collect_excluded_txids(&order_id_for_poll);
@@ -306,6 +365,9 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 .await
                 {
                     Ok(res) => {
+                        if verify_guard.is_stale(stamp) {
+                            return;
+                        }
                         let guard = verification_to_guard(&res, required_confs);
                         verification.set(Some(res));
                         last_checked_at.set(Some(crate::platform::timestamp::now_secs()));
@@ -314,10 +376,14 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                         }
                     }
                     Err(e) => {
-                        check_error.set(Some(e));
+                        if !verify_guard.is_stale(stamp) {
+                            check_error.set(Some(e));
+                        }
                     }
                 }
-                checking.set(false);
+                if !verify_guard.is_stale(stamp) {
+                    checking.set(false);
+                }
             });
         }));
     }
@@ -346,6 +412,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 }
                 mostro::upsert_trade(t);
             }
+            let stamp = verify_guard.bump();
             let excluded_txids = collect_excluded_txids(&oid);
             let e_url = e_url.clone();
             checking.set(true);
@@ -368,6 +435,9 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 .await
                 {
                     Ok(res) => {
+                        if verify_guard.is_stale(stamp) {
+                            return;
+                        }
                         let guard = verification_to_guard(&res, required_confs);
                         verification.set(Some(res));
                         last_checked_at.set(Some(crate::platform::timestamp::now_secs()));
@@ -375,9 +445,15 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                             cb.call(guard);
                         }
                     }
-                    Err(e) => check_error.set(Some(e)),
+                    Err(e) => {
+                        if !verify_guard.is_stale(stamp) {
+                            check_error.set(Some(e));
+                        }
+                    }
                 }
-                checking.set(false);
+                if !verify_guard.is_stale(stamp) {
+                    checking.set(false);
+                }
             });
         }
     };
@@ -404,8 +480,9 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
             // Header
             div { class: "flex items-center justify-between gap-2 flex-wrap",
                 div { class: "flex items-center gap-2",
+                    ScrupleIcon { class: "w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0".to_string() }
                     span { class: "text-sm font-semibold text-teal-700 dark:text-teal-300",
-                        "{SCRUPLE_SYMBOL} Scruple (XSL) On-Chain Settlement"
+                        "Scruple (XSL) On-Chain Settlement"
                     }
                     if expected_grains > 0 {
                         span { class: "px-2 py-0.5 text-[11px] font-semibold rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 tabular-nums",
@@ -434,42 +511,40 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                             label { class: "font-medium text-muted-foreground",
                                 "Your Scruple Receive Address (Bech32m xsl1p… or multisig xsl1z…)"
                             }
-                            if cfg!(feature = "scruple") {
+                            {
+                                #[cfg(feature = "scruple")]
                                 {
-                                    #[cfg(feature = "scruple")]
-                                    {
-                                        let oid = props.trade.order_id.clone();
-                                        rsx! {
-                                            button {
-                                                r#type: "button",
-                                                class: "px-2 py-0.5 rounded border border-border hover:bg-accent text-[11px] font-medium disabled:opacity-50",
-                                                disabled: *allocating_addr.read(),
-                                                onclick: move |_| {
-                                                    let oid = oid.clone();
-                                                    allocating_addr.set(true);
-                                                    check_error.set(None);
-                                                    spawn(async move {
-                                                        match crate::stores::scruple::allocate_receive_address().await {
-                                                            Ok(fresh) => {
-                                                                address_input.set(fresh.clone());
-                                                                if let Some(mut t) = mostro::find_by_order_id(&oid) {
-                                                                    t.scruple_receive_address = Some(fresh);
-                                                                    mostro::upsert_trade(t);
-                                                                }
+                                    let oid = props.trade.order_id.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-2 py-0.5 rounded border border-border hover:bg-accent text-[11px] font-medium disabled:opacity-50",
+                                            disabled: *allocating_addr.read(),
+                                            onclick: move |_| {
+                                                let oid = oid.clone();
+                                                allocating_addr.set(true);
+                                                check_error.set(None);
+                                                spawn(async move {
+                                                    match crate::stores::scruple::allocate_receive_address().await {
+                                                        Ok(fresh) => {
+                                                            address_input.set(fresh.clone());
+                                                            if let Some(mut t) = mostro::find_by_order_id(&oid) {
+                                                                t.scruple_receive_address = Some(fresh);
+                                                                mostro::upsert_trade(t);
                                                             }
-                                                            Err(e) => check_error.set(Some(e)),
                                                         }
-                                                        allocating_addr.set(false);
-                                                    });
-                                                },
-                                                if *allocating_addr.read() { "Generating…" } else { "Fresh Address" }
-                                            }
+                                                        Err(e) => check_error.set(Some(e)),
+                                                    }
+                                                    allocating_addr.set(false);
+                                                });
+                                            },
+                                            if *allocating_addr.read() { "Generating…" } else { "Fresh Address" }
                                         }
                                     }
-                                    #[cfg(not(feature = "scruple"))]
-                                    {
-                                        rsx! {}
-                                    }
+                                }
+                                #[cfg(not(feature = "scruple"))]
+                                {
+                                    rsx! {}
                                 }
                             }
                         }
@@ -499,7 +574,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                                 }
                                             }
                                             if !net_ok {
-                                                span { class: "px-1.5 py-0.5 rounded bg-red-500/15 text-red-600 dark:text-red-400 text-[10px] font-semibold",
+                                                span { class: "px-1.5 py-0.5 rounded bg-destructive/15 text-destructive text-[10px] font-semibold",
                                                     "Network mismatch vs daemon Bitcoin network!"
                                                 }
                                             }
@@ -507,7 +582,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                     }
                                 }
                                 Err(err) => rsx! {
-                                    p { class: "text-red-500 text-[11px]", "{err}" }
+                                    p { class: "text-destructive text-[11px]", "{err}" }
                                 },
                             }
                         }
@@ -576,15 +651,94 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                         "{addr.bech32m}"
                                     }
                                     div { class: "flex items-center gap-2 flex-wrap",
+                                        {
+                                            #[cfg(feature = "scruple")]
+                                            {
+                                                let pay_addr = addr.bech32m.clone();
+                                                let oid_pay = props.trade.order_id.clone();
+                                                let exp_base_pay = explorer_url.clone();
+                                                let exp_disp_pay = expected_xsl_display.clone();
+                                                let on_share_pay = props.on_share_in_chat;
+                                                let on_sent_pay = props.on_mark_fiat_sent;
+                                                let is_active_pay = matches!(props.trade.status, TradeStatus::Active);
+                                                let net_matches = addr.matches_btc_network(&lnd_networks);
+                                                let wallet_ready = crate::stores::scruple::is_wallet_ready();
+                                                rsx! {
+                                                    if wallet_ready && expected_grains >= 5_000 && net_matches {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
+                                                            disabled: props.busy || *paying_builtin.read(),
+                                                            onclick: move |_| {
+                                                                let target = pay_addr.clone();
+                                                                let oid = oid_pay.clone();
+                                                                let exp_base = exp_base_pay.clone();
+                                                                let exp_disp = exp_disp_pay.clone();
+                                                                paying_builtin.set(true);
+                                                                check_error.set(None);
+                                                                spawn(async move {
+                                                                    match crate::stores::scruple::send_l1_with_options(
+                                                                        &target,
+                                                                        expected_grains,
+                                                                        None,
+                                                                        true,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(sent) => {
+                                                                            txid_input.set(sent.txid.clone());
+                                                                            if let Some(mut t) = mostro::find_by_order_id(&oid) {
+                                                                                t.scruple_txid = Some(sent.txid.clone());
+                                                                                mostro::upsert_trade(t);
+                                                                            }
+                                                                            let link = tx_explorer_url(&exp_base, &sent.txid)
+                                                                                .map(|u| format!("\n{u}"))
+                                                                                .unwrap_or_default();
+                                                                            on_share_pay.call(format!(
+                                                                                "Sent {SCRUPLE_SYMBOL} {exp_disp} XSL on Scruple L1.\ntxid:{}{link}",
+                                                                                sent.txid
+                                                                            ));
+                                                                            if is_active_pay {
+                                                                                on_sent_pay.call(());
+                                                                            }
+                                                                        }
+                                                                        Err(e) => check_error.set(Some(e)),
+                                                                    }
+                                                                    paying_builtin.set(false);
+                                                                });
+                                                            },
+                                                            if *paying_builtin.read() {
+                                                                "Signing & Sending XSL…"
+                                                            } else {
+                                                                "Pay Exact XSL from Built-in Scruple Wallet"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            #[cfg(not(feature = "scruple"))]
+                                            {
+                                                rsx! {}
+                                            }
+                                        }
                                         CopyButton {
                                             value: addr.bech32m.clone(),
                                             class: "px-2.5 py-1 border border-border rounded text-xs".to_string(),
                                         }
-                                        if cfg!(feature = "external_payment_uris") {
-                                            a {
-                                                href: "{uri}",
-                                                class: "px-2.5 py-1 rounded bg-teal-600 hover:bg-teal-700 text-white font-medium",
-                                                "Open in Scruple Wallet"
+                                        {
+                                            #[cfg(feature = "external_payment_uris")]
+                                            {
+                                                rsx! {
+                                                    a {
+                                                        href: "{uri}",
+                                                        class: "px-2.5 py-1 rounded bg-teal-600 hover:bg-teal-700 text-white font-medium",
+                                                        "Open in Scruple Wallet"
+                                                    }
+                                                }
+                                            }
+                                            #[cfg(not(feature = "external_payment_uris"))]
+                                            {
+                                                rsx! {}
                                             }
                                         }
                                         if let Some(exp_addr) = address_explorer_url(&explorer_url, &addr.bech32m) {
@@ -680,16 +834,13 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 {render_verification_card(res, expected_grains, required_confs, &explorer_url)}
             }
             if let Some(ref err) = *check_error.read() {
-                p { class: "text-xs text-red-500", "{err}" }
+                p { class: "text-xs text-destructive", "{err}" }
             }
             if let Some(ts) = *last_checked_at.read() {
-                {
-                    let age_s = crate::platform::timestamp::now_secs().saturating_sub(ts);
-                    rsx! {
-                        p { class: "text-[11px] text-muted-foreground",
-                            "Electrum verified via {electrum_url} · last checked {age_s}s ago"
-                        }
-                    }
+                LastCheckedAgo {
+                    key: "{ts}",
+                    electrum_url: electrum_url.clone(),
+                    checked_at: ts,
                 }
             }
         }
@@ -706,7 +857,6 @@ pub fn ScrupleSolverVerifier(
 ) -> Element {
     let mut addr_input = use_signal(|| detected_addresses.last().cloned().unwrap_or_default());
     let mut txid_input = use_signal(|| detected_txids.last().cloned().unwrap_or_default());
-    let mut checking = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
     let mut result = use_signal(|| Option::<ScruplePaymentVerification>::None);
 
@@ -715,11 +865,51 @@ pub fn ScrupleSolverVerifier(
     let required_confs = p2p_settings::scruple_required_confs();
     let expected_grains = xsl_to_grains(expected_xsl).unwrap_or(0);
 
+    // Read-only cancellable Electrum verification probe via Dioxus 0.7 `use_action` (`P3-2`).
+    let mut verify_action = use_action(
+        move |(e_url, parsed, exp_g, tx_opt): (
+            String,
+            ScrupleAddress,
+            u64,
+            Option<String>,
+        )| async move {
+            let constraints = ScrupleVerifyConstraints {
+                expected_addr_version: Some(expected_addr_version(parsed.kind)),
+                min_timestamp_secs: None,
+                excluded_txids: &[],
+                expected_network: Some(expected_network_name(parsed.network)),
+            };
+            scruple_electrum::verify_xsl_payment_strict(
+                &e_url,
+                &parsed.bech32m,
+                &parsed.addr_hash_hex,
+                exp_g,
+                tx_opt.as_deref(),
+                &constraints,
+            )
+            .await
+            .map_err(dioxus::CapturedError::from_display)
+        },
+    );
+    use_effect(move || {
+        let Some(val) = verify_action.value() else {
+            return;
+        };
+        match val {
+            Ok(sig) => {
+                error.set(None);
+                result.set(Some(sig.read().clone()));
+            }
+            Err(e) => error.set(Some(e.to_string())),
+        }
+    });
+
     rsx! {
-        div { class: "p-4 bg-card border border-teal-500/40 rounded-lg space-y-3 text-xs",
+        div { class: "p-4 bg-card border border-teal-500/40 rounded-2xl space-y-3 text-xs",
             div { class: "flex items-center justify-between gap-2 flex-wrap",
-                h3 { class: "text-sm font-semibold text-teal-700 dark:text-teal-300",
-                    "{SCRUPLE_SYMBOL} Solver Scruple On-Chain Verifier"
+                h3 { class: "text-sm font-semibold text-teal-700 dark:text-teal-300 inline-flex items-center gap-1.5",
+                    ScrupleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    "Solver Scruple On-Chain Verifier"
                 }
                 span { class: "font-mono text-muted-foreground",
                     "Expected: {SCRUPLE_SYMBOL} {expected_xsl} XSL ({expected_grains} grains)"
@@ -784,7 +974,7 @@ pub fn ScrupleSolverVerifier(
             button {
                 r#type: "button",
                 class: "px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-medium disabled:opacity-50",
-                disabled: *checking.read() || addr_input.read().trim().is_empty(),
+                disabled: verify_action.pending() || addr_input.read().trim().is_empty(),
                 onclick: move |_| {
                     let parsed = match ScrupleAddress::parse(&addr_input.read()) {
                         Ok(a) => a,
@@ -809,37 +999,14 @@ pub fn ScrupleSolverVerifier(
                         error.set(Some("Expected XSL amount must be greater than 0.".to_string()));
                         return;
                     }
-                    let e_url = electrum_url.clone();
-                    checking.set(true);
                     error.set(None);
-                    spawn(async move {
-                        let constraints = ScrupleVerifyConstraints {
-                            expected_addr_version: Some(expected_addr_version(parsed.kind)),
-                            min_timestamp_secs: None,
-                            excluded_txids: &[],
-                            expected_network: Some(expected_network_name(parsed.network)),
-                        };
-                        match scruple_electrum::verify_xsl_payment_strict(
-                            &e_url,
-                            &parsed.bech32m,
-                            &parsed.addr_hash_hex,
-                            expected_grains,
-                            tx_opt.as_deref(),
-                            &constraints,
-                        )
-                        .await
-                        {
-                            Ok(v) => result.set(Some(v)),
-                            Err(e) => error.set(Some(e)),
-                        }
-                        checking.set(false);
-                    });
+                    verify_action.call((electrum_url.clone(), parsed, expected_grains, tx_opt));
                 },
-                if *checking.read() { "Verifying on Scruple L1…" } else { "Verify On-Chain Payment" }
+                if verify_action.pending() { "Verifying on Scruple L1…" } else { "Verify On-Chain Payment" }
             }
 
             if let Some(ref err) = *error.read() {
-                p { class: "text-red-500", "{err}" }
+                p { class: "text-destructive", "{err}" }
             }
             if let Some(ref v) = *result.read() {
                 {render_verification_card(v, expected_grains, required_confs, &explorer_url)}
@@ -921,7 +1088,7 @@ fn render_verification_card(
             let link = tx_explorer_url(explorer_url, txid);
             let rec_xsl = format_grains_as_xsl(*received_grains);
             rsx! {
-                div { class: "p-3.5 rounded-xl border-2 border-red-600 bg-red-500/15 text-red-700 dark:text-red-300 space-y-1.5 text-xs",
+                div { class: "p-3.5 rounded-xl border-2 border-destructive bg-destructive/15 text-destructive space-y-1.5 text-xs",
                     p { class: "font-bold text-sm inline-flex items-center gap-1.5",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
                         "DOUBLE-SPEND DETECTED — DO NOT RELEASE BTC!"
@@ -1007,7 +1174,7 @@ fn render_verification_card(
             let rec_xsl = format_grains_as_xsl(*received_grains);
             let exp_xsl = format_grains_as_xsl(*exp);
             rsx! {
-                div { class: "p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300 space-y-1 text-xs",
+                div { class: "p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive space-y-1 text-xs",
                     p { class: "font-semibold",
                         "Underpaid ({confirmations} confs): received {SCRUPLE_SYMBOL} {rec_xsl} XSL, expected {SCRUPLE_SYMBOL} {exp_xsl} XSL"
                     }
@@ -1020,7 +1187,7 @@ fn render_verification_card(
         ScruplePaymentVerification::WrongAddress { txid } => {
             let link = tx_explorer_url(explorer_url, txid);
             rsx! {
-                div { class: "p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300 space-y-1 text-xs",
+                div { class: "p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-destructive space-y-1 text-xs",
                     p { class: "font-semibold",
                         "Address Mismatch — this transaction has no output paying the expected Scruple address."
                     }
@@ -1033,7 +1200,7 @@ fn render_verification_card(
         ScruplePaymentVerification::StaleOrReplayed { txid, reason } => {
             let link = tx_explorer_url(explorer_url, txid);
             rsx! {
-                div { class: "p-3 rounded-lg border-2 border-red-500/50 bg-red-500/15 text-red-700 dark:text-red-300 space-y-1 text-xs",
+                div { class: "p-3 rounded-xl border-2 border-destructive/50 bg-destructive/15 text-destructive space-y-1 text-xs",
                     p { class: "font-bold inline-flex items-center gap-1.5",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
                         "Stale or Replayed Transaction Rejected"

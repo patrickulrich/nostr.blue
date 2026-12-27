@@ -1,10 +1,11 @@
 use crate::components::icons::{
     AlertTriangleIcon, ArrowRightLineIcon, BitcoinIcon, BoltIcon, CheckCircleIcon, ClockIcon,
-    MessageCircleIcon,
+    MessageCircleIcon, RefreshIcon, TrashIcon,
 };
 use crate::components::mostro::trade_status_badge::TradeStatusBadge;
+use crate::routes::Route;
 use crate::stores::mostro::{
-    chat_log, chat_read_state,
+    chat_read_state,
     trade_store::{Trade, TradeRole},
 };
 use crate::utils::format::format_sats_with_separator;
@@ -19,6 +20,12 @@ pub struct TradeCardCompactProps {
     pub requires_payer_declaration: bool,
     #[props(default = false)]
     pub show_daemon_badge: bool,
+    /// Show a quick "Relist" link (for terminal maker orders).
+    #[props(default = false)]
+    pub can_relist: bool,
+    /// Optional local terminal-history delete callback (only provided when safe to delete).
+    #[props(default)]
+    pub on_delete: Option<EventHandler<String>>,
     pub on_click: EventHandler<String>,
 }
 
@@ -60,18 +67,11 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
         }
     };
 
-    let unread_chat = {
-        let msgs = chat_log::load_chat_messages(&t.order_id);
-        let mut total = chat_read_state::unread_count(&t.order_id, chat_read_state::PEER, &msgs);
-        if let Some(ref did) = t.dispute_id {
-            let dmsgs: Vec<chat_log::ChatMsg> = chat_log::load_dispute_chat_messages(did)
-                .into_iter()
-                .map(chat_log::DisputeChatMsg::into_chat_msg)
-                .collect();
-            total += chat_read_state::unread_count(did, chat_read_state::DISPUTE, &dmsgs);
-        }
-        total
-    };
+    let unread_chat = chat_read_state::unread_count_for(&t.order_id, chat_read_state::PEER)
+        + t.dispute_id
+            .as_deref()
+            .map(|did| chat_read_state::unread_count_for(did, chat_read_state::DISPUTE))
+            .unwrap_or(0);
 
     let amount_label = if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
         nostrblue_mostro::scruple::format_xsl_display(&t.fiat_amount)
@@ -87,13 +87,19 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
         "border-border hover:border-primary/40"
     };
 
+    let order_id_click = t.order_id.clone();
+    let order_id_key = t.order_id.clone();
+
     rsx! {
-        button {
-            r#type: "button",
-            class: "w-full text-left p-4 bg-card border {card_border} rounded-2xl hover:bg-accent/35 transition space-y-2.5 cursor-pointer",
-            onclick: {
-                let order_id = t.order_id.clone();
-                move |_| (props.on_click)(order_id.clone())
+        div {
+            role: "button",
+            tabindex: "0",
+            class: "w-full text-left p-4 bg-card border {card_border} rounded-2xl hover:bg-accent/35 transition space-y-2.5 cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary/50",
+            onclick: move |_| (props.on_click)(order_id_click.clone()),
+            onkeydown: move |evt| {
+                if matches!(evt.key(), Key::Enter) {
+                    (props.on_click)(order_id_key.clone());
+                }
             },
             // Row 1: Side, Amount, Status & Timestamp
             div { class: "flex items-center justify-between gap-2 flex-wrap",
@@ -127,7 +133,7 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
                 }
             }
 
-            // Row 2: Next-step guidance pill + sats + payment methods
+            // Row 2: Next-step guidance pill + sats + secondary actions (Relist / Local Delete)
             div { class: "flex items-center justify-between gap-2 flex-wrap",
                 div { class: "flex items-center gap-2 flex-wrap",
                     span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border {step_pill_cls}",
@@ -155,15 +161,45 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
                     }
                     if props.show_daemon_badge && !t.daemon_pubkey.is_empty() {
                         span { class: "px-2 py-0.5 rounded-full bg-muted text-[10px] font-mono text-muted-foreground",
-                            "{crate::utils::format::truncate_pubkey(&t.daemon_pubkey)}"
+                            "{crate::utils::format::format_npub_short(&t.daemon_pubkey)}"
                         }
                     }
                 }
-                span { class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground",
-                    if let Some(pm) = t.payment_methods.first() {
-                        span { class: "hidden sm:inline truncate max-w-[140px]", "{pm}" }
+                div { class: "flex items-center gap-2 shrink-0",
+                    if props.can_relist {
+                        Link {
+                            to: Route::MostroCreateOrder { relist: Some(t.order_id.clone()) },
+                            onclick: move |evt: Event<MouseData>| evt.stop_propagation(),
+                            class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground transition",
+                            title: "Create a new order prefilled from this trade",
+                            RefreshIcon { class: "w-3 h-3".to_string() }
+                            "Relist"
+                        }
                     }
-                    ArrowRightLineIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                    if let Some(on_del) = props.on_delete {
+                        {
+                            let del_oid = t.order_id.clone();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    class: "p-1 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                    title: "Remove closed trade from local history",
+                                    "aria-label": "Remove closed trade from local history",
+                                    onclick: move |evt| {
+                                        evt.stop_propagation();
+                                        on_del.call(del_oid.clone());
+                                    },
+                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                        }
+                    }
+                    span { class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground",
+                        if let Some(pm) = t.payment_methods.first() {
+                            span { class: "hidden sm:inline truncate max-w-[140px]", "{pm}" }
+                        }
+                        ArrowRightLineIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                    }
                 }
             }
         }

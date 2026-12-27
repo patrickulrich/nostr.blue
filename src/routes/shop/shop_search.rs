@@ -1,72 +1,145 @@
 //! Marketplace Search (`/marketplace/search?:q`).
 //!
-//! Combines NIP-50 search relays + local catalog fallback with dynamic
-//! facets, Geohash proximity filtering, Web of Trust toggle, and Product Family cards.
+//! Combines 0ms local database FTS (`query_local_fts_products`) with debounced
+//! progressive NIP-50 relay streaming (`stream_search_products`), shared WoT
+//! filtering, Geohash proximity filtering, and Product Family cards.
 
 use super::header::{ShopHeader, ShopHubTab};
 use crate::components::icons::SearchIcon;
-use crate::components::shop::{ProductCard, ProductCardSkeleton};
+use crate::components::shop::{ProductCardSkeleton, ProductGridCardRow};
 use crate::hooks::use_stale_guard;
-use crate::stores::social::wot_store::{self, TrustVerdict};
 use crate::stores::{nostr_client, profiles, shop_store};
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
-
-fn is_wot_trusted(pk: &str) -> bool {
-    if !wot_store::is_wot_active() {
-        return true;
-    }
-    let v = wot_store::get_trust_snapshot(pk).verdict(wot_store::configured_min_score());
-    matches!(
-        v,
-        TrustVerdict::SelfUser
-            | TrustVerdict::DirectFollow { .. }
-            | TrustVerdict::SecondHop { .. }
-            | TrustVerdict::Nip85Trusted { .. }
-    )
-}
+use std::collections::HashMap;
 
 #[component]
 pub fn ShopSearch(q: String) -> Element {
-    let mut query = use_signal(move || q);
+    let initial_q = q.clone();
+    let mut query = use_signal(move || initial_q);
     let mut results = use_signal(Vec::<Product>::new);
     let mut loading = use_signal(|| true);
+    let mut streaming = use_signal(|| false);
     let mut wot_only = use_signal(|| false);
     let mut geohash_filter = use_signal(|| Option::<(String, String)>::None);
     let mut sort_by = use_signal(|| shop_store::ProductSortBy::FreshDiverse);
     let load_guard = use_stale_guard();
 
+    // Sync route query prop when navigating between search terms
+    use_effect(use_reactive(&q, move |next| {
+        if *query.peek() != next {
+            query.set(next);
+        }
+    }));
+
     let active_q = query.read().clone();
     let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
-    use_effect(use_reactive((&client_ready, &active_q), move |(ready, q_str): (bool, String)| {
-        if !ready {
-            return;
-        }
-        let stamp = load_guard.bump();
-        loading.set(true);
-        spawn(async move {
-            spawn(async {
-                crate::services::btc_price::ensure_prices_fresh().await;
-            });
-            let trimmed = q_str.trim().to_string();
-            let fetched = if trimmed.is_empty() {
-                shop_store::fetch_all_products().await
-            } else {
-                shop_store::search_products(&trimmed, 120).await
-            };
-            if load_guard.current() != stamp {
+    use_effect(use_reactive(
+        (&client_ready, &active_q),
+        move |(ready, q_str): (bool, String)| {
+            if !ready {
                 return;
             }
-            if let Ok(list) = fetched {
-                let pks: Vec<String> = list.iter().map(|p| p.pubkey.clone()).take(32).collect();
-                spawn(async move {
-                    let _ = profiles::fetch_profiles_batch(pks).await;
+            let stamp = load_guard.bump();
+            loading.set(true);
+            streaming.set(false);
+            spawn(async move {
+                spawn(async {
+                    crate::services::btc_price::ensure_prices_fresh().await;
                 });
-                results.set(list);
-            }
-            loading.set(false);
-        });
-    }));
+                let trimmed = q_str.trim().to_string();
+                if trimmed.is_empty() {
+                    if let Ok(cached) = shop_store::query_products_db_cache().await
+                        && !cached.is_empty()
+                        && !load_guard.is_stale(stamp)
+                    {
+                        results.set(cached);
+                        loading.set(false);
+                    }
+                    if let Ok(list) = shop_store::fetch_all_products().await
+                        && !load_guard.is_stale(stamp)
+                    {
+                        let pks: Vec<String> =
+                            list.iter().map(|p| p.pubkey.clone()).take(32).collect();
+                        spawn(async move {
+                            let _ = profiles::fetch_profiles_batch(pks).await;
+                        });
+                        results.set(list);
+                    }
+                    if !load_guard.is_stale(stamp) {
+                        loading.set(false);
+                    }
+                    return;
+                }
+
+                // Phase 1: Instant 0ms local FTS paint
+                if let Ok(local_hits) = shop_store::query_local_fts_products(&trimmed, 80).await
+                    && !load_guard.is_stale(stamp)
+                    && !local_hits.is_empty()
+                {
+                    results.set(local_hits);
+                    loading.set(false);
+                }
+
+                // Debounce relay NIP-50 stream to avoid per-keystroke relay spam
+                crate::platform::timer::sleep_ms(280).await;
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+
+                streaming.set(true);
+                let mut merged: HashMap<String, Product> = results
+                    .peek()
+                    .iter()
+                    .map(|p| (p.coordinate.to_ascii_lowercase(), p.clone()))
+                    .collect();
+
+                let stream_res = shop_store::stream_search_products(&trimmed, 120, |prod| {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    let key = prod.coordinate.to_ascii_lowercase();
+                    let replace = merged
+                        .get(&key)
+                        .is_none_or(|cur| prod.created_at >= cur.created_at);
+                    if replace {
+                        merged.insert(key, prod);
+                        let mut snapshot: Vec<Product> = merged.values().cloned().collect();
+                        snapshot.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+                        results.set(snapshot);
+                        loading.set(false);
+                    }
+                })
+                .await;
+
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+
+                if let Ok(final_list) = stream_res {
+                    for prod in final_list {
+                        let key = prod.coordinate.to_ascii_lowercase();
+                        let replace = merged
+                            .get(&key)
+                            .is_none_or(|cur| prod.created_at >= cur.created_at);
+                        if replace {
+                            merged.insert(key, prod);
+                        }
+                    }
+                    let mut final_vec: Vec<Product> = merged.into_values().collect();
+                    final_vec.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+                    let pks: Vec<String> =
+                        final_vec.iter().map(|p| p.pubkey.clone()).take(32).collect();
+                    spawn(async move {
+                        let _ = profiles::fetch_profiles_batch(pks).await;
+                    });
+                    results.set(final_vec);
+                }
+                loading.set(false);
+                streaming.set(false);
+            });
+        },
+    ));
 
     let families = {
         let filter_state = shop_store::ShopFilterState {
@@ -82,14 +155,21 @@ pub fn ShopSearch(q: String) -> Element {
         let mut list = shop_store::filter_products_with_wot(
             &results.read(),
             &filter_state,
-            Some(is_wot_trusted),
+            Some(shop_store::is_wot_trusted),
         );
         shop_store::sort_products(&mut list, *sort_by.read());
         shop_store::group_products_into_families(list)
     };
 
+    let page_title = if query.read().trim().is_empty() {
+        "Search Marketplace · nostr.blue".to_string()
+    } else {
+        format!("Search: {} · Marketplace · nostr.blue", query.read().trim())
+    };
+
     rsx! {
-        div { class: "min-h-screen bg-background pb-24",
+        document::Title { "{page_title}" }
+        div { class: "min-h-screen bg-background pb-mobile-shell sm:pb-safe-player",
             ShopHeader {
                 active_tab: ShopHubTab::Discover,
                 wot_only: Some(*wot_only.read()),
@@ -114,15 +194,22 @@ pub fn ShopSearch(q: String) -> Element {
                 }
 
                 div { class: "flex flex-wrap items-center justify-between gap-2",
-                    h1 { class: "text-lg font-bold text-foreground",
-                        if query.read().trim().is_empty() {
-                            "Browse Marketplace"
-                        } else {
-                            "Results for \"{query.read().trim()}\""
+                    div { class: "flex items-center gap-2",
+                        h1 { class: "text-lg font-bold text-foreground",
+                            if query.read().trim().is_empty() {
+                                "Browse Marketplace"
+                            } else {
+                                "Results for \"{query.read().trim()}\""
+                            }
+                        }
+                        if *streaming.read() {
+                            span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium animate-pulse",
+                                "Searching relays..."
+                            }
                         }
                     }
                     div { class: "flex items-center gap-2",
-                        span { class: "text-xs text-muted-foreground", "{families.len()} listings" }
+                        span { class: "text-xs text-muted-foreground tabular-nums", "{families.len()} listings" }
                         select {
                             class: "px-2.5 py-1 rounded-lg border border-border bg-card text-xs",
                             onchange: move |evt| {
@@ -136,8 +223,8 @@ pub fn ShopSearch(q: String) -> Element {
                             },
                             option { value: "fresh", "Fresh & Diverse" }
                             option { value: "newest", "Newest" }
-                            option { value: "price_low", "Price: Low → High" }
-                            option { value: "price_high", "Price: High → Low" }
+                            option { value: "price_low", "Price: Low to High" }
+                            option { value: "price_high", "Price: High to Low" }
                         }
                     }
                 }
@@ -157,12 +244,13 @@ pub fn ShopSearch(q: String) -> Element {
                 } else {
                     div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
                         for family in families.iter() {
-                            ProductCard {
+                            ProductGridCardRow {
                                 key: "{family.family_key}",
                                 product: family.lowest_price_variant().clone(),
                                 show_merchant: true,
                                 variant_count: family.variant_count(),
                                 from_price_prefix: family.has_price_range(),
+                                family_variants: family.variants.clone(),
                             }
                         }
                     }

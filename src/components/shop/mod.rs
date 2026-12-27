@@ -26,7 +26,7 @@ pub use nip15_cards::{
 };
 pub use order_status_badge::OrderStatusBadge;
 pub use price_display::PriceDisplay;
-pub use product_card::{ProductCard, ProductCardSkeleton};
+pub use product_card::{ProductCard, ProductCardSkeleton, ProductGridCardRow};
 pub use quantity_selector::QuantitySelector;
 pub use review_card::ReviewCard;
 pub use review_form::ReviewForm;

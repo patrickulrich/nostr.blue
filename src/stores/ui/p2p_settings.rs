@@ -29,6 +29,7 @@ const APP_DATA_KIND: u16 = 30078;
 /// fallback; never written.
 const P2P_SETTINGS_D_TAG: &str = "nostr.blue/p2p/settings";
 const P2P_SETTINGS_STORAGE_KEY: &str = "nostr_blue_p2p_settings";
+const P2P_SETTINGS_ENCRYPTED_PREFIX: &str = "mostro_p2p_settings_v2_";
 
 /// Schema version — bump when the struct changes.
 const SETTINGS_VERSION: u32 = 1;
@@ -131,6 +132,19 @@ impl Default for MostroSettings {
     }
 }
 
+impl MostroSettings {
+    /// Strip sensitive payout/endpoint addresses before persisting to any
+    /// plaintext localStorage cache; full settings live only in the encrypted
+    /// per-account cache and encrypted `MostroPrefsBlob`.
+    pub fn sanitized_for_plaintext_cache(&self) -> Self {
+        let mut copy = self.clone();
+        copy.default_ln_address = None;
+        copy.push_server_url = None;
+        copy.scruple_default_address = None;
+        copy
+    }
+}
+
 /// Global reactive state. Read with `MOSTRO_SETTINGS()`.
 pub static MOSTRO_SETTINGS: GlobalSignal<MostroSettings> = Signal::global(MostroSettings::default);
 
@@ -138,16 +152,61 @@ pub static MOSTRO_SETTINGS: GlobalSignal<MostroSettings> = Signal::global(Mostro
 pub static MOSTRO_SETTINGS_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
 
-/// Load from local cache synchronously. Call at app startup (alongside
-/// the other NIP-78 first-loaders) for instant availability.
+fn encrypted_cache_key_for(account_pubkey: Option<&str>) -> Option<String> {
+    account_pubkey
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .or_else(|| {
+            auth_store::get_pubkey()
+                .map(|pk| pk.trim().to_ascii_lowercase())
+                .filter(|pk| !pk.is_empty())
+        })
+        .map(|pk| format!("{P2P_SETTINGS_ENCRYPTED_PREFIX}{pk}"))
+}
+
+/// Load from encrypted per-account cache first, falling back to sanitized
+/// legacy cache for instant UI availability at boot.
 pub fn init_from_cache() {
+    if let Some(key) = encrypted_cache_key_for(None)
+        && let Ok(ct) = storage::get::<String>(&key)
+        && let Ok(parsed) =
+            crate::stores::private_app_data::decrypt_json_from_self::<MostroSettings>(&ct)
+    {
+        *MOSTRO_SETTINGS.write() = parsed;
+        *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
+        return;
+    }
     if let Ok(json) = storage::get::<String>(P2P_SETTINGS_STORAGE_KEY)
-        && let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json) {
-            *MOSTRO_SETTINGS.write() = parsed;
-            *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
-            return;
+        && let Ok(parsed) = serde_json::from_str::<MostroSettings>(&json)
+    {
+        let had_sensitive = parsed.default_ln_address.is_some()
+            || parsed.push_server_url.is_some()
+            || parsed.scruple_default_address.is_some();
+        *MOSTRO_SETTINGS.write() = parsed.clone();
+        *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
+        if had_sensitive {
+            // Migrate sensitive addresses into encrypted per-account cache
+            // and scrub them from the plaintext legacy key once keys exist.
+            write_cache(&parsed);
         }
+        return;
+    }
     *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Pending;
+}
+
+/// Apply settings decoded from `MostroPrefsBlob` into memory and caches.
+pub fn apply_from_blob(settings: MostroSettings) {
+    write_cache(&settings);
+    *MOSTRO_SETTINGS.write() = settings;
+    *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+}
+
+/// Wipe encrypted per-account settings cache on logout.
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    if let Some(key) = encrypted_cache_key_for(account_pubkey) {
+        let _ = storage::delete(&key);
+    }
+    let _ = storage::delete(P2P_SETTINGS_STORAGE_KEY);
 }
 
 /// The migration fallback: read the standalone `nostr.blue/p2p/settings`
@@ -286,7 +345,16 @@ pub async fn publish() -> Result<(), String> {
 
 
 fn write_cache(settings: &MostroSettings) {
-    if let Ok(json) = serde_json::to_string(settings) {
+    // Store full settings (including default LN address, push server URL, and
+    // Scruple receive address) only in the NIP-44 encrypted per-account cache.
+    if let Some(enc_key) = encrypted_cache_key_for(None)
+        && let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(settings)
+    {
+        let _ = storage::set(&enc_key, &ct);
+    }
+    // Keep only non-sensitive UI preferences in the plaintext boot cache.
+    let sanitized = settings.sanitized_for_plaintext_cache();
+    if let Ok(json) = serde_json::to_string(&sanitized) {
         let _ = storage::set(P2P_SETTINGS_STORAGE_KEY, &json);
     }
 }

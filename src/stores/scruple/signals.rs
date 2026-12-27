@@ -10,7 +10,8 @@ use nostrblue_protocol::scruple_tips::{
 };
 use nostrblue_scruple::ecash::{EcashTxRecord, FederationBalance, MaxAmountQuote, OutgoingTokenStatus};
 use nostrblue_scruple::onchain::{
-    AddressHistoryEntry, DoubleSpendProofSummary, FeeRatePresets, PendingBroadcastTx, SpendableUtxo,
+    AddressHistoryEntry, DoubleSpendProofSummary, FeeRatePresets, MultisigVaultSummary,
+    PendingBroadcastTx, SpendableUtxo,
 };
 use nostrblue_scruple::{MeltState, MintQuoteState};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,9 @@ pub struct ScruplePrefsData {
     pub electrum_url: String,
     /// Preferred default federation ID hex for sending/tipping when multiple are joined.
     pub default_federation_id: Option<String>,
+    /// Optional global default HTTPS CORS proxy prefix (strictly `wasm32`-only; ignored on native).
+    #[serde(default)]
+    pub default_cors_proxy_url: Option<String>,
     /// Optional per-federation CORS proxy prefix URL (Web WASM workaround for mints without CORS).
     pub cors_proxies: BTreeMap<String, String>,
     /// Optional custom per-federation eCash soft balance cap in grains (`None` = SIP-0002 default).
@@ -81,6 +85,18 @@ pub struct ScruplePrefsData {
     pub display_unit: ScrupleDisplayUnit,
     /// Digest of the last published `kind:10022` configuration to avoid redundant republishes.
     pub last_published_tip_config_sig: Option<String>,
+    /// Monotonic cross-device HD note counter high-water marks keyed by `"{fed_id_hex}:{tree_id}"`.
+    #[serde(default)]
+    pub ecash_counter_hwm: BTreeMap<String, u32>,
+    /// Monotonic cross-device mint-claim SQIsign HD counter high-water marks keyed by `"{fed_id_hex}"`.
+    #[serde(default)]
+    pub mint_claim_counter_hwm: BTreeMap<String, u32>,
+    /// Monotonic cross-device L1 HD receive index high-water mark (even).
+    #[serde(default)]
+    pub l1_next_receive_hwm: u32,
+    /// Monotonic cross-device L1 HD change index high-water mark (odd).
+    #[serde(default)]
+    pub l1_next_change_hwm: u32,
 }
 
 impl Default for ScruplePrefsData {
@@ -89,6 +105,7 @@ impl Default for ScruplePrefsData {
             auto_load: false,
             electrum_url: DEFAULT_SCRUPLE_ELECTRUM_URL.to_string(),
             default_federation_id: None,
+            default_cors_proxy_url: None,
             cors_proxies: BTreeMap::new(),
             soft_balance_cap_grains: None,
             tip_relays: Vec::new(),
@@ -98,6 +115,10 @@ impl Default for ScruplePrefsData {
             default_mint_dismissed: false,
             display_unit: ScrupleDisplayUnit::Xsl,
             last_published_tip_config_sig: None,
+            ecash_counter_hwm: BTreeMap::new(),
+            mint_claim_counter_hwm: BTreeMap::new(),
+            l1_next_receive_hwm: 0,
+            l1_next_change_hwm: 1,
         }
     }
 }
@@ -230,6 +251,15 @@ pub struct UnsentScrupleTip {
     pub target_kind: Option<u16>,
 }
 
+/// Secret-free summary of the optional encrypted Merchant ScruplePay Connector (`P2-2`).
+/// The `sp_...` API key remains strictly inside the encrypted eCash vault and is never placed in `GlobalStore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScruplePayMerchantSummary {
+    pub base_url: String,
+    pub store_id: String,
+    pub store_name: Option<String>,
+}
+
 /// Summary of a full 24-word Scruple wallet restore (eCash mints + L1 + Nostr tips).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrupleRestoreReport {
@@ -241,6 +271,9 @@ pub struct ScrupleRestoreReport {
     pub l1_utxos_found: usize,
     pub l1_spendable_grains: u64,
     pub tips_recovered: usize,
+    /// Non-fatal post-commit warnings (e.g., relay tip-history or `kind:10022` hiccups).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Fine-grained reactive store backing `/scruplewallet`, payment rails, and `ZapModal`.
@@ -268,20 +301,29 @@ pub struct ScrupleWalletStore {
     pub l1_network_dsproof_count: usize,
     pub l1_fee_presets: FeeRatePresets,
     pub l1_utxo_labels: BTreeMap<String, String>,
+    pub l1_address_labels: BTreeMap<String, String>,
+    pub l1_multisig_vaults: Vec<MultisigVaultSummary>,
+    pub my_multisig_pubkey_hex: Option<String>,
     pub electrum_transport_mode: ElectrumTransportMode,
     pub l1_chain_height: u64,
     pub l1_history: Vec<AddressHistoryEntry>,
     pub ecash_history: Vec<EcashTxRecord>,
     pub tip_sqisign_pk: Option<String>,
+    /// All SQIsign receiving keys owned by this wallet (active + rotated `pubkey_prev`) (`P1-7`).
+    pub all_tip_sqisign_pks: Vec<String>,
     pub my_tip_config: Option<ScrupleTipConfig>,
     pub pending_tips: Vec<PendingScrupleTip>,
     pub unsent_tips: Vec<UnsentScrupleTip>,
+    pub scruplepay_connector: Option<ScruplePayMerchantSummary>,
     pub restore_report: Option<ScrupleRestoreReport>,
     pub active_operation: Option<String>,
     pub proving_in_progress: bool,
+    pub proving_detail: Option<String>,
     pub cors_warning: Option<String>,
     pub last_error: Option<String>,
     pub last_sync_secs: u64,
+    /// Web WASM `navigator.storage.persist()` result (`None` on native or unsupported browsers).
+    pub storage_persisted: Option<bool>,
     pub prefs: ScruplePrefsData,
 }
 
@@ -316,13 +358,64 @@ pub static SCRUPLE_WALLET: GlobalStore<ScrupleWalletStore> =
 pub static SCRUPLE_TIP_CONFIG_CACHE: GlobalEntityStore<String, ScrupleTipConfig> =
     Global::new(|| EntityMap::new(500));
 
+const MAX_COMMITMENT_RING: usize = 4096;
+
+#[derive(Default)]
+struct BoundedCommitmentRing {
+    set: std::collections::HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl BoundedCommitmentRing {
+    fn insert(&mut self, cm: [u8; 32]) -> bool {
+        if !self.set.insert(cm) {
+            return false;
+        }
+        while self.order.len() >= MAX_COMMITMENT_RING {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.order.push_back(cm);
+        true
+    }
+
+    fn contains(&self, cm: &[u8; 32]) -> bool {
+        self.set.contains(cm)
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    fn recent_hex(&self, cap: usize) -> Vec<String> {
+        self.order
+            .iter()
+            .rev()
+            .take(cap)
+            .map(hex::encode)
+            .collect()
+    }
+}
+
 /// Federation-verified note commitments (`cm`) from Scruple tips that were either
 /// minted locally by this wallet or verified/claimed against the federation.
-/// Used by feed/notification aggregation to fail closed against forged `kind:9322`
-/// events carrying fabricated `scashA...` tokens.
-static VERIFIED_TIP_COMMITMENTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// Bounded FIFO ring (4,096 entries, evicting oldest 1-by-1 — no cliff wipe, `P1-7`).
+static VERIFIED_TIP_COMMITMENTS: std::sync::LazyLock<std::sync::Mutex<BoundedCommitmentRing>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BoundedCommitmentRing::default()));
+
+/// Persisted claimed/redeemed note commitments (`cm`) so `ScrupleTokenCard` and
+/// `ScrupleTipNotification` immediately show `"✓ Redeemed"` instead of a stale Redeem CTA (`P1-7`).
+static CLAIMED_TIP_COMMITMENTS: std::sync::LazyLock<std::sync::Mutex<BoundedCommitmentRing>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BoundedCommitmentRing::default()));
+
+fn claimed_cms_storage_key(pubkey_hex: &str) -> String {
+    format!(
+        "nostr_blue_scruple_claimed_cms_{}",
+        pubkey_hex.trim().to_ascii_lowercase()
+    )
+}
 
 /// Record one or more federation-verified Scruple tip note commitments.
 pub fn record_verified_tip_commitments(commitments: &[[u8; 32]]) {
@@ -330,9 +423,6 @@ pub fn record_verified_tip_commitments(commitments: &[[u8; 32]]) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for &cm in commitments {
-        if guard.len() >= 4096 {
-            guard.clear();
-        }
         guard.insert(cm);
     }
 }
@@ -345,11 +435,72 @@ pub fn is_tip_commitment_verified(cm: &[u8; 32]) -> bool {
         .contains(cm)
 }
 
+/// Record one or more claimed/redeemed Scruple tip note commitments and persist per account.
+pub fn record_claimed_tip_commitments(pubkey_hex: Option<&str>, commitments: &[[u8; 32]]) {
+    if commitments.is_empty() {
+        return;
+    }
+    let snapshot = {
+        let mut guard = CLAIMED_TIP_COMMITMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for &cm in commitments {
+            if guard.insert(cm) {
+                changed = true;
+            }
+        }
+        changed.then(|| guard.recent_hex(512))
+    };
+    if let Some(hex_list) = snapshot {
+        if let Some(pk) = pubkey_hex
+            && !pk.trim().is_empty()
+        {
+            let _ = crate::platform::storage::set(&claimed_cms_storage_key(pk), &hex_list);
+        }
+        let next = super::verifier::VERIFIED_TIP_COMMITMENTS_VERSION
+            .peek()
+            .wrapping_add(1);
+        *super::verifier::VERIFIED_TIP_COMMITMENTS_VERSION.write() = next;
+    }
+}
+
+/// Load persisted claimed tip commitments for `pubkey_hex` on wallet open (`P1-7`).
+pub(crate) fn load_persisted_claimed_commitments(pubkey_hex: &str) {
+    let saved: Vec<String> =
+        crate::platform::storage::get(&claimed_cms_storage_key(pubkey_hex)).unwrap_or_default();
+    if saved.is_empty() {
+        return;
+    }
+    let mut guard = CLAIMED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for h in saved.into_iter().rev() {
+        if let Ok(bytes) = hex::decode(h.trim())
+            && let Ok(cm) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            guard.insert(cm);
+        }
+    }
+}
+
+/// Whether `cm` has already been redeemed/claimed into this wallet (`P1-7`).
+pub fn is_tip_commitment_claimed(cm: &[u8; 32]) -> bool {
+    CLAIMED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(cm)
+}
+
 /// Clear all account-scoped reactive Scruple state (called from `account_reset::reset_account_signals`).
 pub fn reset_scruple_signals() {
     SCRUPLE_WALLET.resolve().set(ScrupleWalletStore::default());
     SCRUPLE_TIP_CONFIG_CACHE.resolve().clear_entries();
     VERIFIED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    CLAIMED_TIP_COMMITMENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();

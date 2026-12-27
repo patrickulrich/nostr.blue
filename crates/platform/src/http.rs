@@ -6,8 +6,10 @@
 //! client there has no timeout of its own).
 #![allow(clippy::disallowed_methods)] // Owns reqwest::Client construction so native proxy is honored everywhere.
 
-/// How long a request is given before it is given up on.
+/// How long a standard HTTP request is given before it is given up on.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Longer timeout for Scruple BFT quorum round-trips and `.onion` Tor requests.
+pub const SCRUPLE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Returns an HTTP client honoring the configured native SOCKS5/Tor proxy
 /// (when set), falling back to a shared default pooled client.
@@ -415,13 +417,22 @@ pub async fn send_with_timeout(
     request: reqwest::RequestBuilder,
     error_context: &str,
 ) -> Result<reqwest::Response, String> {
+    send_with_custom_timeout(request, REQUEST_TIMEOUT, error_context).await
+}
+
+/// Send `request`, giving up after `timeout` with `"Request timeout"`.
+pub async fn send_with_custom_timeout(
+    request: reqwest::RequestBuilder,
+    timeout: std::time::Duration,
+    error_context: &str,
+) -> Result<reqwest::Response, String> {
     #[cfg(target_arch = "wasm32")]
     let response = {
         // The browser's fetch cannot be timed out through the client: the
         // request is raced against the clock.
         use futures::FutureExt;
         let request = request.send().fuse();
-        let deadline = crate::timer::sleep(REQUEST_TIMEOUT).fuse();
+        let deadline = crate::timer::sleep(timeout).fuse();
         futures::pin_mut!(request, deadline);
         futures::select! {
             response = request => response,
@@ -429,7 +440,7 @@ pub async fn send_with_timeout(
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let response = request.timeout(REQUEST_TIMEOUT).send().await;
+    let response = request.timeout(timeout).send().await;
     response.map_err(|e| {
         if e.is_timeout() {
             "Request timeout".to_string()
@@ -632,4 +643,361 @@ pub async fn read_response_json_bounded<T: serde::de::DeserializeOwned>(
 ) -> Result<T, String> {
     let bytes = read_response_bytes_bounded(resp, max_bytes).await?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse JSON response: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// DNS-Rebinding TOCTOU Defense, Stalling-DNS Tracker & Zero-Redirect WASM Fetch
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+mod dns_guard {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
+    use universal_time::Instant;
+
+    const MAX_PER_HOST_CONCURRENT: usize = 2;
+    const MAX_GLOBAL_CONCURRENT: usize = 16;
+    const FAILED_HOST_COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_COOLDOWN_ENTRIES: usize = 256;
+    pub const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Default)]
+    struct TrackerState {
+        global_inflight: usize,
+        per_host_inflight: HashMap<String, usize>,
+        cooldown_until: HashMap<String, Instant>,
+    }
+
+    static TRACKER: LazyLock<Mutex<TrackerState>> =
+        LazyLock::new(|| Mutex::new(TrackerState::default()));
+
+    pub struct DnsLookupPermit {
+        host: String,
+    }
+
+    impl Drop for DnsLookupPermit {
+        fn drop(&mut self) {
+            let mut st = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+            st.global_inflight = st.global_inflight.saturating_sub(1);
+            if let Some(count) = st.per_host_inflight.get_mut(&self.host) {
+                if *count <= 1 {
+                    st.per_host_inflight.remove(&self.host);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn try_acquire(host: &str) -> Result<DnsLookupPermit, String> {
+        let key = host.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut st = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&until) = st.cooldown_until.get(&key) {
+            if now < until {
+                return Err(format!(
+                    "DNS lookups for '{host}' are temporarily in cooldown after a recent failure/timeout"
+                ));
+            }
+            st.cooldown_until.remove(&key);
+        }
+        if st.global_inflight >= MAX_GLOBAL_CONCURRENT {
+            return Err("Too many concurrent DNS lookups in flight".to_string());
+        }
+        let host_count = st.per_host_inflight.get(&key).copied().unwrap_or(0);
+        if host_count >= MAX_PER_HOST_CONCURRENT {
+            return Err(format!(
+                "Too many concurrent DNS lookups already in flight for '{host}'"
+            ));
+        }
+        st.global_inflight += 1;
+        st.per_host_inflight.insert(key.clone(), host_count + 1);
+        Ok(DnsLookupPermit { host: key })
+    }
+
+    pub fn record_failure(host: &str) {
+        let key = host.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut st = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        st.cooldown_until.retain(|_, until| *until > now);
+        if st.cooldown_until.len() >= MAX_COOLDOWN_ENTRIES
+            && let Some(oldest) = st
+                .cooldown_until
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+        {
+            st.cooldown_until.remove(&oldest);
+        }
+        st.cooldown_until.insert(key, now + FAILED_HOST_COOLDOWN);
+    }
+
+    #[cfg(test)]
+    pub fn reset_for_tests() {
+        let mut st = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        st.global_inflight = 0;
+        st.per_host_inflight.clear();
+        st.cooldown_until.clear();
+    }
+}
+
+/// Resolve `host:port` under strict concurrency/timeout/cooldown guards and verify that
+/// EVERY resolved IP is globally routable according to `is_non_public`.
+///
+/// Returns the validated `SocketAddr`s so callers can pin them into [`pinned_http_client`]
+/// and prevent DNS-rebinding TOCTOU attacks.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn resolve_and_validate_public_host<F>(
+    host: &str,
+    port: u16,
+    is_non_public: F,
+) -> Result<Vec<std::net::SocketAddr>, String>
+where
+    F: Fn(std::net::IpAddr) -> bool,
+{
+    let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if is_non_public(ip) {
+            return Err(format!(
+                "Host '{host}' is non-public IP {ip} (blocked by SSRF protection)"
+            ));
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+
+    let _permit = dns_guard::try_acquire(host_clean)?;
+    let lookup_res = tokio::time::timeout(
+        dns_guard::DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((host_clean, port)),
+    )
+    .await;
+    let addrs_iter = match lookup_res {
+        Ok(Ok(iter)) => iter,
+        Ok(Err(e)) => {
+            dns_guard::record_failure(host_clean);
+            return Err(format!("Failed to resolve host '{host_clean}': {e}"));
+        }
+        Err(_) => {
+            dns_guard::record_failure(host_clean);
+            return Err(format!(
+                "DNS lookup for '{host_clean}' timed out after {}s",
+                dns_guard::DNS_LOOKUP_TIMEOUT.as_secs()
+            ));
+        }
+    };
+
+    let mut validated = Vec::new();
+    for sock in addrs_iter {
+        if is_non_public(sock.ip()) {
+            return Err(format!(
+                "Host '{host_clean}' resolved to non-public IP {} (blocked by SSRF protection)",
+                sock.ip()
+            ));
+        }
+        validated.push(sock);
+    }
+    if validated.is_empty() {
+        dns_guard::record_failure(host_clean);
+        return Err(format!("Host '{host_clean}' resolved to no addresses"));
+    }
+    Ok(validated)
+}
+
+/// Build an HTTP client pinned to pre-validated DNS `addrs` (closing DNS-rebinding TOCTOU)
+/// with redirects disabled (`Policy::none()`), honoring the configured SOCKS5/Tor proxy
+/// (failing closed when misconfigured) and optional connection isolation (`pool_max_idle_per_host(0)`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pinned_http_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    privacy_unpooled: bool,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    if privacy_unpooled {
+        match &*PROXY_PRIVACY_CLIENT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::FailedClosed(reason) => {
+                return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+            }
+            ProxyClientState::Direct => {}
+        }
+    } else {
+        match &*PROXY_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
+            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::FailedClosed(reason) => {
+                return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+            }
+            ProxyClientState::Direct => {}
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if privacy_unpooled {
+        builder = builder.pool_max_idle_per_host(0);
+    }
+    if !addrs.is_empty() {
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        builder = builder.resolve_to_addrs(host_clean, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build pinned HTTP client: {e}"))
+}
+
+/// Zero-redirect bounded browser `fetch()` helper for Web WASM security-sensitive endpoints
+/// (Scruple BFT federations and ScruplePay checkouts).
+///
+/// Sets `RequestInit::redirect = RequestRedirect::Error` so browsers NEVER silently follow
+/// 3xx redirects with POST payloads or quorum votes, aborts on timeout via `AbortController`,
+/// and returns `(status, retry_after_header, body_bytes)`.
+#[cfg(target_arch = "wasm32")]
+pub async fn send_no_redirect_wasm(
+    method: &str,
+    url: &str,
+    body_json: Option<&str>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    send_no_redirect_wasm_with_auth(method, url, body_json, None, timeout, max_bytes).await
+}
+
+/// Variant of [`send_no_redirect_wasm`] supporting an optional `Authorization: Bearer <token>`
+/// header (used for ScruplePay Merchant Store Connector API calls).
+#[cfg(target_arch = "wasm32")]
+pub async fn send_no_redirect_wasm_with_auth(
+    method: &str,
+    url: &str,
+    body_json: Option<&str>,
+    bearer_token: Option<&str>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    use futures::FutureExt;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let window = web_sys::window().ok_or_else(|| "Browser window unavailable".to_string())?;
+    let controller = web_sys::AbortController::new()
+        .map_err(|_| "Failed to create AbortController".to_string())?;
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    init.set_mode(web_sys::RequestMode::Cors);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_signal(Some(&controller.signal()));
+
+    if body_json.is_some() || bearer_token.is_some() {
+        let headers = web_sys::Headers::new()
+            .map_err(|_| "Failed to create fetch Headers".to_string())?;
+        if let Some(body) = body_json {
+            headers
+                .set("Content-Type", "application/json")
+                .map_err(|_| "Failed to set Content-Type header".to_string())?;
+            init.set_body(&wasm_bindgen::JsValue::from_str(body));
+        }
+        if let Some(tok) = bearer_token {
+            headers
+                .set("Authorization", &format!("Bearer {tok}"))
+                .map_err(|_| "Failed to set Authorization header".to_string())?;
+        }
+        init.set_headers(&headers);
+    }
+
+    let request = web_sys::Request::new_with_str_and_init(url, &init)
+        .map_err(|e| format!("Failed to construct Request: {e:?}"))?;
+
+    let fetch_fut = JsFuture::from(window.fetch_with_request(&request)).fuse();
+    let deadline = crate::timer::sleep(timeout).fuse();
+    futures::pin_mut!(fetch_fut, deadline);
+
+    let js_resp = futures::select! {
+        res = fetch_fut => res.map_err(|e| format!("Failed to fetch: {e:?}"))?,
+        _ = deadline => {
+            controller.abort();
+            return Err("Request timeout".to_string());
+        }
+    };
+    let resp: web_sys::Response = js_resp
+        .dyn_into()
+        .map_err(|_| "Browser fetch did not return a Response".to_string())?;
+    let status = resp.status();
+    let headers = resp.headers();
+    let retry_after = headers.get("retry-after").ok().flatten();
+    if let Ok(Some(cl)) = headers.get("content-length")
+        && let Ok(len) = cl.trim().parse::<u64>()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "Response exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+        ));
+    }
+
+    let buf_promise = resp
+        .array_buffer()
+        .map_err(|e| format!("Failed to read response buffer: {e:?}"))?;
+    let buf_fut = JsFuture::from(buf_promise).fuse();
+    let read_deadline = crate::timer::sleep(timeout).fuse();
+    futures::pin_mut!(buf_fut, read_deadline);
+    let buf_js = futures::select! {
+        res = buf_fut => res.map_err(|e| format!("Failed to read response body: {e:?}"))?,
+        _ = read_deadline => {
+            controller.abort();
+            return Err("Request timeout".to_string());
+        }
+    };
+    let u8_arr = js_sys::Uint8Array::new(&buf_js);
+    let len = u8_arr.length() as usize;
+    if len > max_bytes {
+        return Err(format!(
+            "Response exceeded maximum allowed size ({len} > {max_bytes} bytes)"
+        ));
+    }
+    let mut body = vec![0u8; len];
+    u8_arr.copy_to(&mut body);
+    Ok((status, retry_after, body))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dns_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dns_pinning_and_lookup_limiter_block_rebind_and_stalling_hosts() {
+        dns_guard::reset_for_tests();
+        // 1. Direct private IP literal is immediately rejected by is_non_public predicate.
+        let err = resolve_and_validate_public_host("127.0.0.1", 443, |ip| ip.is_loopback())
+            .await
+            .unwrap_err();
+        assert!(err.contains("SSRF"), "expected SSRF rejection, got: {err}");
+
+        // 2. Per-host concurrent permit cap (2) rejects a 3rd concurrent lookup for the same host.
+        let _p1 = dns_guard::try_acquire("stalling.example.invalid").unwrap();
+        let _p2 = dns_guard::try_acquire("stalling.example.invalid").unwrap();
+        assert!(dns_guard::try_acquire("stalling.example.invalid").is_err());
+        drop(_p1);
+        drop(_p2);
+
+        // 3. Failure puts host into 60s cooldown so repeated stalling lookups fail fast.
+        dns_guard::record_failure("cooldown.example.invalid");
+        let err = dns_guard::try_acquire("cooldown.example.invalid")
+            .err()
+            .expect("cooldown must reject immediate retry");
+        assert!(err.contains("cooldown"));
+
+        // 4. Pinned client builds cleanly for a validated public SocketAddr.
+        let pub_addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert!(pinned_http_client(
+            "example.com",
+            &[pub_addr],
+            true,
+            SCRUPLE_REQUEST_TIMEOUT
+        )
+        .is_ok());
+    }
 }

@@ -663,7 +663,7 @@ pub fn Nip15AddressViewer(naddr: String, kind: u16) -> Element {
                     div { class: "rounded-2xl border border-border bg-card p-8 text-center space-y-3",
                         p { class: "text-sm font-medium text-foreground", "{err}" }
                         Link {
-                            to: Route::ShopHome {},
+                            to: Route::ShopHome { query: Default::default() },
                             class: "inline-flex items-center gap-2 px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-semibold",
                             ShoppingBagIcon { class: "w-4 h-4" }
                             "Browse NIP-99 Marketplace"

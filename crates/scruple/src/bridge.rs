@@ -43,6 +43,10 @@ where
     P: StarkProverBackend,
     C: ScrupleClock,
 {
+    // Dry-run L1 coin selection BEFORE requesting a mint quote so insufficient/frozen L1 funds
+    // never leave an orphaned unpaid PendingMintQuote on the wallet (`P1-4`).
+    onchain.dry_run_select_send(amount_grains, fee_rate_override)?;
+
     let quote = ecash.request_mint_quote(fed_id, amount_grains).await?;
     let l1_send = onchain
         .send(&quote.address, amount_grains, fee_rate_override)
@@ -57,7 +61,8 @@ where
 
 /// 1-click eCash → L1 withdrawal:
 /// 1. Allocates a fresh even HD receive address from the L1 on-chain wallet.
-/// 2. Requests a melt quote and executes a STARK-proven `POST /v1/melt/xsl` to that address.
+/// 2. Requests a melt quote and executes a STARK-proven `POST /v1/melt/xsl` to that address,
+///    rolling back `next_receive_index` cleanly if `melt_to_l1` fails before submission (`P1-4`).
 pub async fn withdraw_ecash_to_l1<T, S, P, C>(
     onchain: &mut ScrupleOnChainEngine<T, S, C>,
     ecash: &mut ScrupleEcashEngine<T, S, P, C>,
@@ -72,9 +77,19 @@ where
     C: ScrupleClock,
 {
     let receive = onchain.allocate_receive_address().await?;
-    let melt = ecash
+    let melt = match ecash
         .melt_to_l1(fed_id, &receive.address, amount_grains, speed)
-        .await?;
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => {
+            // Only roll back if the melt did not leave an ambiguous in-flight state.
+            if !matches!(err, crate::ScrupleError::OutcomeAmbiguous { .. }) {
+                let _ = onchain.rollback_unspent_receive_index(receive.index).await;
+            }
+            return Err(err);
+        }
+    };
     Ok(BridgeWithdrawResult {
         fed_id_hex: hex::encode(fed_id),
         receive_address: receive.address,

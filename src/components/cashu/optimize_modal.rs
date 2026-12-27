@@ -1,7 +1,10 @@
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu::ConsolidationResult;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::icons::{AlertTriangleIcon, SparklesIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
@@ -12,6 +15,7 @@ pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
     let mut results = use_signal(Vec::<(String, ConsolidationResult)>::new);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut is_complete = use_signal(|| false);
+    let toast = consume_toast();
     // Memo recomputes only when get_mints() signal changes
     let mint_proof_counts = use_memo(move || {
         let mints = cashu::get_mints();
@@ -29,16 +33,39 @@ pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
         is_optimizing.set(true);
         error_message.set(None);
         results.set(Vec::new());
-        spawn(async move {
-            match cashu::consolidate_all_mints().await {
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_consolidate_all_mints", async move {
+            let outcome = cashu::consolidate_all_mints().await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return;
+            }
+            match outcome {
                 Ok(consolidation_results) => {
-                    results.set(consolidation_results);
-                    is_complete.set(true);
-                    is_optimizing.set(false);
+                    let count = consolidation_results.len();
+                    let mounted = results.try_write().map(|mut w| *w = consolidation_results).is_ok();
+                    if let Ok(mut w) = is_complete.try_write() {
+                        *w = true;
+                    }
+                    if let Ok(mut w) = is_optimizing.try_write() {
+                        *w = false;
+                    }
+                    if !mounted {
+                        toast_api.success(
+                            format!("Wallet optimization finished ({count} mint(s))"),
+                            ToastOptions::new().duration(Duration::from_secs(4)),
+                        );
+                    }
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Optimization failed: {}", e)));
-                    is_optimizing.set(false);
+                    let msg = format!("Optimization failed: {}", e);
+                    let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
+                    if let Ok(mut w) = is_optimizing.try_write() {
+                        *w = false;
+                    }
+                    if !mounted {
+                        toast_api.error(msg, ToastOptions::new().duration(Duration::from_secs(5)));
+                    }
                 }
             }
         });

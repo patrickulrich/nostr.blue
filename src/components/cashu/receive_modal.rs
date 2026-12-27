@@ -1,9 +1,12 @@
 use crate::components::icons::{CameraIcon, XIcon};
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu::{ReceiveTokensOptions, TokenPreview};
 use crate::stores::ui::online_status::ONLINE_STATUS;
 use dioxus::prelude::*;
 use dioxus_core::Task;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -16,13 +19,16 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut success_message = use_signal(|| Option::<String>::None);
     let mut preview = use_signal(|| Option::<TokenPreview>::None);
+    let mut trust_prompt_mint = use_signal(|| Option::<String>::None);
     let mut preview_task = use_signal(|| None::<Task>);
     let mut show_trust_prompt = use_signal(|| false);
     let mut show_scanner = use_signal(|| false);
+    let toast = consume_toast();
     let on_token_change = move |evt: FormEvent| {
         let value = evt.value();
         token_string.set(value.clone());
         preview.set(None);
+        trust_prompt_mint.set(None);
         error_message.set(None);
         show_trust_prompt.set(false);
         if let Some(task) = preview_task.read().as_ref() {
@@ -69,58 +75,154 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
         success_message.set(None);
         show_trust_prompt.set(false);
         let is_online = *ONLINE_STATUS.read();
-        spawn(async move {
+        let preview_snapshot = preview.read().clone();
+        let session_gen = crate::stores::auth_store::session_generation();
+        let toast_api = toast;
+        spawn_forever_catch_unwind("cashu_receive_tokens", async move {
             if is_online {
                 let options = ReceiveTokensOptions {
                     preimages: vec![],
                 };
-                match cashu::receive_tokens_with_options(token, options).await {
+                let outcome = cashu::receive_tokens_with_options(token, options).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                match outcome {
                     Ok(amount) => {
-                        success_message.set(Some(format!("Successfully received {} sats!", amount)));
-                        is_receiving.set(false);
-                        token_string.set(String::new());
-                        preview.set(None);
+                        let msg = format!("Successfully received {} sats!", amount);
+                        let mounted = success_message
+                            .try_write()
+                            .map(|mut w| *w = Some(msg.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_receiving.try_write() {
+                            *w = false;
+                        }
+                        if let Ok(mut w) = token_string.try_write() {
+                            *w = String::new();
+                        }
+                        if let Ok(mut w) = preview.try_write() {
+                            *w = None;
+                        }
+                        if !mounted {
+                            toast_api.success(
+                                msg,
+                                ToastOptions::new().duration(Duration::from_secs(4)),
+                            );
+                        }
                     }
                     Err(e) => {
-                        error_message.set(Some(format!("Failed to receive: {}", e)));
-                        is_receiving.set(false);
+                        let msg = format!("Failed to receive: {}", e);
+                        let mounted = error_message
+                            .try_write()
+                            .map(|mut w| *w = Some(msg.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_receiving.try_write() {
+                            *w = false;
+                        }
+                        if !mounted {
+                            toast_api.error(
+                                msg,
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
                     }
                 }
             } else {
-                let mint_url = preview
-                    .read()
-                    .as_ref()
-                    .map(|p| p.mint_url.clone())
-                    .unwrap_or_default();
-                let value = preview.read().as_ref().map(|p| p.value).unwrap_or(0);
-                match cashu::offline_receive::store_offline_token(
-                    token, mint_url, value,
-                )
-                .await
-                {
+                // Parse the token locally when offline so stored metadata has the
+                // real mint URL and sat value even if the network preview did not run.
+                let (mint_url, value) = match preview_snapshot.as_ref() {
+                    Some(p) => (p.mint_url.clone(), p.value),
+                    None => match cashu::parse_token_summary_offline(&token) {
+                        Ok((m, v, _, _)) => (m, v),
+                        Err(e) => {
+                            if let Ok(mut w) = error_message.try_write() {
+                                *w = Some(e);
+                            }
+                            if let Ok(mut w) = is_receiving.try_write() {
+                                *w = false;
+                            }
+                            return;
+                        }
+                    },
+                };
+                let outcome =
+                    cashu::offline_receive::store_offline_token(token, mint_url, value).await;
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                match outcome {
                     Ok(()) => {
-                        success_message.set(Some(format!(
+                        let msg = format!(
                             "Token saved for offline receive. Will be redeemed when back online. ({} sats)",
                             value
-                        )));
-                        is_receiving.set(false);
-                        token_string.set(String::new());
-                        preview.set(None);
+                        );
+                        let mounted = success_message
+                            .try_write()
+                            .map(|mut w| *w = Some(msg.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_receiving.try_write() {
+                            *w = false;
+                        }
+                        if let Ok(mut w) = token_string.try_write() {
+                            *w = String::new();
+                        }
+                        if let Ok(mut w) = preview.try_write() {
+                            *w = None;
+                        }
+                        if !mounted {
+                            toast_api.info(
+                                msg,
+                                ToastOptions::new().duration(Duration::from_secs(4)),
+                            );
+                        }
                     }
                     Err(e) => {
-                        error_message.set(Some(format!("Failed to store offline token: {}", e)));
-                        is_receiving.set(false);
+                        let msg = format!("Failed to store offline token: {}", e);
+                        let mounted = error_message
+                            .try_write()
+                            .map(|mut w| *w = Some(msg.clone()))
+                            .is_ok();
+                        if let Ok(mut w) = is_receiving.try_write() {
+                            *w = false;
+                        }
+                        if !mounted {
+                            toast_api.error(
+                                msg,
+                                ToastOptions::new().duration(Duration::from_secs(5)),
+                            );
+                        }
                     }
                 }
             }
         });
     };
     let on_receive = move |_| {
-        if let Some(p) = preview.read().as_ref()
-            && p.is_new_mint && !*show_trust_prompt.read() {
-                show_trust_prompt.set(true);
-                return;
+        let token = token_string.read().trim().to_string();
+        if token.is_empty() {
+            error_message.set(Some("Please paste a token string".to_string()));
+            return;
+        }
+        // Synchronously check unknown-mint status before submitting so pasting
+        // and clicking immediately within the 300ms preview debounce cannot bypass
+        // the unknown-mint trust prompt.
+        let untrusted_mint = if let Some(p) = preview.read().as_ref() {
+            p.is_new_mint.then(|| p.mint_url.clone())
+        } else {
+            match cashu::parse_token_summary_offline(&token) {
+                Ok((m, _, _, is_new)) => is_new.then_some(m),
+                Err(e) => {
+                    error_message.set(Some(e));
+                    return;
+                }
             }
+        };
+        if let Some(mint_url) = untrusted_mint
+            && !*show_trust_prompt.read()
+        {
+            trust_prompt_mint.set(Some(mint_url));
+            show_trust_prompt.set(true);
+            return;
+        }
         do_receive();
     };
     let on_trust_and_receive = move |_| {
@@ -250,9 +352,14 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                         p { class: "text-sm text-muted-foreground",
                             "This token is from a mint not in your wallet:"
                         }
-                        if let Some(p) = preview.read().as_ref() {
+                        if let Some(mint_url) = preview
+                            .read()
+                            .as_ref()
+                            .map(|p| p.mint_url.clone())
+                            .or_else(|| trust_prompt_mint.read().clone())
+                        {
                             p { class: "text-xs font-mono break-all bg-background rounded p-2",
-                                "{p.mint_url}"
+                                "{mint_url}"
                             }
                         }
                         p { class: "text-xs text-muted-foreground",

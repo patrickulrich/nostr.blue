@@ -3,18 +3,28 @@
 
 pub mod attest;
 pub mod engine;
+pub mod htlc;
+mod melt;
+mod mint;
+mod quorum;
+mod restore;
+mod select;
 pub mod state;
+mod swap;
 pub mod token;
 pub mod url;
 
 pub use engine::{
-    FederationBalance, MaxAmountQuote, MeltSubmission, RecoverySummary, RestoreSummary,
-    ScrupleEcashEngine, SendResult, DEFAULT_RESTORE_GAP_LIMIT,
+    FederationBalance, MaxAmountQuote, MeltSubmission, ReceiveOutcome, RecoveryOptions,
+    RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult, TipActivityContext,
+    DEFAULT_RESTORE_GAP_LIMIT,
 };
+pub use htlc::{verify_htlc_locktime_margin, HtlcInvoice, MIN_HTLC_LOCKTIME_MARGIN_SECS};
 pub use state::{
     CompletedReceiveEntry, EcashNote, EcashNoteState, EcashTxKind, EcashTxRecord, EcashWalletState,
-    FederationRecord, OutgoingTokenRecord, OutgoingTokenStatus, PendingMeltRecord,
-    PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord,
+    FederationRecord, HtlcSecretRecord, OutgoingTokenRecord, OutgoingTokenStatus,
+    PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord,
+    ScruplePayMerchantConnectorRecord, StoredUnsentTipRecord,
 };
 pub use token::{
     decode_token_offline, DecodedLock, DecodedScrupleNote, DecodedScrupleToken,

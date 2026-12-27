@@ -32,6 +32,7 @@ pub enum AiContextKind {
     Publication,
     Highlight,
     Game,
+    Product,
     #[allow(dead_code)]
     Custom,
 }
@@ -56,6 +57,7 @@ impl AiContextKind {
             Self::Publication => "Publication",
             Self::Highlight => "Highlight",
             Self::Game => "Game",
+            Self::Product => "Product Listing",
             Self::Custom => "Context",
         }
     }

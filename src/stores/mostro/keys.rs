@@ -434,6 +434,42 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomic identity-phrase replacement modeled on reference session-wipe rules:
+/// validates the new 12/24-word BIP-39 phrase FIRST (leaving all state untouched
+/// on error), clears the previous identity's local Mostro session caches
+/// (trades, chats, read states, notifications, attestations, solver inbox,
+/// ledger, dedup, restore — preserving daemon config & UI settings), writes the
+/// new phrase, resets `trade_index = 1`, publishes updated blobs, and triggers
+/// `Action::RestoreSession` + `Action::LastTradeIndex` for the new identity.
+pub async fn replace_identity_session(words: &str) -> Result<(), String> {
+    let trimmed = words.trim();
+    let word_count = trimmed.split_whitespace().count();
+    if word_count != 12 && word_count != 24 {
+        return Err(format!("expected 12 or 24 words, got {word_count}"));
+    }
+    // Pre-validate derivation before touching any local state.
+    let _check = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+
+    let account_pk = crate::stores::auth_store::get_pubkey();
+    super::reset_identity_session_caches(account_pk.as_deref());
+    import_mnemonic(trimmed)?;
+
+    // Persist the clean session state for the new identity, then restore active
+    // trades/disputes and trade index from the configured daemon.
+    if crate::stores::auth_store::is_authenticated() {
+        let _ = crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+    }
+    if super::node_config::try_get().is_some() {
+        if let Err(e) = super::restore::request_restore().await {
+            log::warn!("replace_identity_session: auto-restore deferred: {e}");
+        }
+        if let Err(e) = super::restore::request_last_trade_index().await {
+            log::warn!("replace_identity_session: last_trade_index sync deferred: {e}");
+        }
+    }
+    Ok(())
+}
+
 /// Clear only in-memory Mostro key signals on logout or account switch,
 /// keeping the account's scoped `mostro_mnemonic_{pk}` intact in secure
 /// storage so switching accounts offline never destroys active-trade seeds.
