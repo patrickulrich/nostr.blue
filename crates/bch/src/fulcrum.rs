@@ -15,7 +15,7 @@ use crate::coin_selection::{DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE};
 use crate::error::{BchError, BchResult};
 use crate::hd::BchNetwork;
 use crate::traits::{BchFulcrumTransport, BchRpcRequest};
-use crate::tx::{parse_raw_tx_hex, ParsedRawTx};
+use crate::tx::{compute_txid_hex, parse_raw_tx_hex, ParsedRawTx};
 
 /// Post-BTC/BSV/XEC BCH CashTokens activation checkpoint height.
 pub const BCH_CHECKPOINT_HEIGHT: u64 = 792_772;
@@ -112,12 +112,33 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
         self.transport
     }
 
-    /// Negotiate Electrum protocol version (`1.4`/`1.5`), verify the BCH mainnet post-fork
+    /// Return cached handshake metadata if this persistent transport already completed
+    /// `server.version` + checkpoint verification, otherwise perform [`Self::handshake`] once
+    /// and cache it on the transport.
+    ///
+    /// Electrum Cash / Fulcrum servers reject a second `server.version` call on the same
+    /// session (`"server.version already sent"`), so all wallet operations MUST call
+    /// `ensure_handshake` rather than repeating `handshake`.
+    pub async fn ensure_handshake(&self, network: BchNetwork) -> BchResult<FulcrumHandshake> {
+        if let Some(hs) = self.transport.handshake_info()
+            && (network != BchNetwork::Mainnet || hs.checkpoint_verified)
+        {
+            return Ok(hs);
+        }
+        let hs = self.handshake(network).await?;
+        self.transport.set_handshake_info(hs.clone());
+        Ok(hs)
+    }
+
+    /// Negotiate Electrum protocol version (`1.4`/`1.5.2`), verify the BCH mainnet post-fork
     /// block `792,772` SHA256d checkpoint, and read the current chain tip height.
     pub async fn handshake(&self, network: BchNetwork) -> BchResult<FulcrumHandshake> {
         let ver_val = self
             .transport
-            .call("server.version", vec![json!("nostr.blue"), json!(["1.4", "1.5"])])
+            .call(
+                "server.version",
+                vec![json!("nostr.blue"), json!(["1.4", "1.5.2"])],
+            )
             .await?;
         let arr = ver_val.as_array().ok_or_else(|| {
             BchError::Electrum {
@@ -203,11 +224,19 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
         &self,
         scripthashes: &[String],
     ) -> BchResult<Vec<Vec<FulcrumUtxoRow>>> {
+        let supports_token_filter = self.transport.server_protocol_version() >= (1, 5);
         let mut all = Vec::with_capacity(scripthashes.len());
         for chunk in scripthashes.chunks(BATCH_CHUNK_SIZE) {
             let reqs: Vec<BchRpcRequest> = chunk
                 .iter()
-                .map(|sh| BchRpcRequest::new("blockchain.scripthash.listunspent", vec![json!(sh)]))
+                .map(|sh| {
+                    let params = if supports_token_filter {
+                        vec![json!(sh), json!("include_tokens")]
+                    } else {
+                        vec![json!(sh)]
+                    };
+                    BchRpcRequest::new("blockchain.scripthash.listunspent", params)
+                })
                 .collect();
             let responses = self.transport.batch(reqs).await?;
             if responses.len() != chunk.len() {
@@ -348,9 +377,19 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
                 Ok(txid)
             }
             Err(BchError::Electrum { code, message, .. }) => {
+                if is_already_broadcast_message(&message)
+                    && let Ok(raw) = hex::decode(raw_tx_hex.trim())
+                {
+                    return Ok(compute_txid_hex(&raw));
+                }
                 Err(BchError::BroadcastRejected { code, message })
             }
             Err(BchError::BroadcastRejected { code, message }) => {
+                if is_already_broadcast_message(&message)
+                    && let Ok(raw) = hex::decode(raw_tx_hex.trim())
+                {
+                    return Ok(compute_txid_hex(&raw));
+                }
                 Err(BchError::BroadcastRejected { code, message })
             }
             Err(other) => Err(BchError::BroadcastAmbiguous(other.to_string())),
@@ -532,6 +571,15 @@ fn decode_display_hash_to_le(display_hex: &str) -> BchResult<[u8; 32]> {
     }
     bytes.reverse();
     Ok(bytes.try_into().expect("32 bytes"))
+}
+
+pub(crate) fn is_already_broadcast_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("txn-already-known")
+        || lower.contains("txn-already-in-mempool")
+        || lower.contains("transaction already in block chain")
+        || lower.contains("already in mempool")
+        || lower.contains("already in block chain")
 }
 
 pub(crate) fn parse_protocol_version(s: &str) -> (u32, u32) {

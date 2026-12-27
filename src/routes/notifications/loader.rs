@@ -106,8 +106,12 @@ pub(super) fn extract_actor_pubkey(notification: &NotificationType) -> Option<St
     }
 }
 
-/// Classify a candidate Bitcoin Cash tip event (`kind:9323` or legacy `kind:9735` `#bch-tip`)
-/// fail-closed against cached recipient addresses & Fulcrum on-chain verification.
+/// Classify a candidate Bitcoin Cash tip event (`kind:9323` or legacy `kind:9735` `#bch-tip`).
+///
+/// Mirrors the NIP-57 Lightning zap notification pattern: retains the candidate event in
+/// `notifications`, triggers async CashAddr discovery + Fulcrum verification, and gates
+/// visibility strictly fail-closed inside `processed_feed` (which reacts to
+/// `VERIFIED_BCH_TIPS_VERSION`).
 fn classify_bch_tip_notification(
     event: &NostrEvent,
     my_pubkey: &str,
@@ -122,25 +126,30 @@ fn classify_bch_tip_notification(
         if event.pubkey.to_hex().eq_ignore_ascii_case(my_pubkey) {
             return None;
         }
-        let Some(info) = crate::stores::bch::peek_recipient_info(my_pubkey) else {
-            crate::stores::bch::queue_bch_address_request(my_pubkey.to_string());
-            return None;
-        };
-        if info.addresses.is_empty() {
-            return None;
+        let mut addrs = crate::stores::bch::all_own_receive_addresses();
+        if let Some(info) = crate::stores::bch::peek_recipient_info(my_pubkey) {
+            for a in info.addresses {
+                if !addrs.iter().any(|e| e.eq_ignore_ascii_case(&a)) {
+                    addrs.push(a);
+                }
+            }
         }
-        if let Some(rec) = crate::stores::bch::get_verified_bch_tip(
+        if addrs.is_empty() {
+            crate::stores::bch::park_tip_events_awaiting_address(
+                my_pubkey,
+                std::slice::from_ref(event),
+            );
+            crate::stores::bch::queue_bch_address_request(my_pubkey.to_string());
+        } else if crate::stores::bch::get_verified_bch_tip(
             &parsed.txid,
             my_pubkey,
             parsed.target_event_id.as_deref(),
-        ) {
-            if rec.paid_sats >= nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS {
-                return Some(NotificationType::BchTip(event.clone()));
-            }
-            return None;
+        )
+        .is_none()
+        {
+            crate::stores::bch::enqueue_bch_tip_verification(&[(event.clone(), addrs)]);
         }
-        crate::stores::bch::enqueue_bch_tip_verification(&[(event.clone(), info.addresses)]);
-        None
+        Some(NotificationType::BchTip(event.clone()))
     }
     #[cfg(not(feature = "bch"))]
     {

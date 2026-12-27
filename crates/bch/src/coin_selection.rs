@@ -246,7 +246,12 @@ pub fn select_coins_send_max(
     fee_rate_sat_per_byte: u64,
 ) -> BchResult<CoinSelectionResult> {
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
-    let eligible = filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip);
+    let per_input_fee = (P2PKH_COMPRESSED_INPUT_BYTES as u64).saturating_mul(rate);
+    let eligible: Vec<SpendableUtxo> =
+        filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip)
+            .into_iter()
+            .filter(|u| u.value_sats > per_input_fee)
+            .collect();
     if eligible.is_empty() {
         return Err(BchError::InsufficientFunds {
             available: 0,
@@ -284,11 +289,15 @@ pub fn select_coins_for_consolidation(
     fee_rate_sat_per_byte: u64,
 ) -> BchResult<CoinSelectionResult> {
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
-    let mut eligible =
-        filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip);
+    let per_input_fee = (P2PKH_COMPRESSED_INPUT_BYTES as u64).saturating_mul(rate);
+    let mut eligible: Vec<SpendableUtxo> =
+        filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip)
+            .into_iter()
+            .filter(|u| u.value_sats > per_input_fee)
+            .collect();
     if eligible.len() < 2 {
         return Err(BchError::InvalidArgument(
-            "At least 2 spendable UTXOs are required for consolidation".into(),
+            "At least 2 economical spendable UTXOs are required for consolidation".into(),
         ));
     }
     // Smallest UTXOs first so dust-adjacent micro-tip outputs get cleaned up first.

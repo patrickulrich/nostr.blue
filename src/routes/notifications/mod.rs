@@ -419,6 +419,8 @@ pub fn Notifications() -> Element {
                 spawn(async move {
                     crate::services::aggregation::prime_zap_recipient_pubkeys(&[pk]).await;
                 });
+                #[cfg(feature = "bch")]
+                crate::stores::bch::queue_bch_address_request(pk.to_hex());
             }
 
             // 1. Frame-0 local DB SWR hydration (instant paint before network stream)
@@ -802,6 +804,8 @@ pub fn Notifications() -> Element {
     let processed_feed = use_memo(move || {
         let _lnurl_ver = *crate::services::payments::lnurl::LNURL_PUBKEY_VERSION.read();
         let _wot_ver = *wot_store::WOT_VERSION.read();
+        #[cfg(feature = "bch")]
+        let _bch_ver = *crate::stores::bch::VERIFIED_BCH_TIPS_VERSION.read();
         let my_pk = auth_store::get_pubkey()
             .and_then(|hex| PublicKey::from_hex(&hex).ok());
         let settings_snap = SETTINGS.read();
@@ -832,6 +836,25 @@ pub fn Notifications() -> Element {
         let mut clean_items: Vec<NotificationType> = Vec::with_capacity(raw.len());
         let mut spam_items: Vec<NotificationType> = Vec::new();
         let mut spam_window = DuplicateSpamWindow::default();
+        #[cfg(feature = "bch")]
+        let mut seen_bch_tip_outpoints: HashSet<(String, u32)> = HashSet::new();
+
+        // Pre-pass: record canonical kind:9323 outpoints so dual-published legacy kind:9735
+        // #bch-tip receipts never create duplicate notification rows for the same tx.
+        #[cfg(feature = "bch")]
+        let canonical_9323_txids: HashSet<String> = raw
+            .iter()
+            .filter_map(|n| match n {
+                NotificationType::BchTip(ev)
+                    if ev.kind == Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP) =>
+                {
+                    nostrblue_protocol::bch_tips::parse_bch_tip_event(ev)
+                        .ok()
+                        .map(|p| p.txid.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
 
         for notif in raw.iter() {
             // Fail closed on unverified/forged `kind 9735` zap receipts across single cards,
@@ -841,6 +864,35 @@ pub fn Notifications() -> Element {
                     crate::services::aggregation::verified_zap_for_profile(ev, pk).is_some()
                 });
                 if !verified {
+                    continue;
+                }
+            }
+            // Fail closed on unverified/forged BCH tips (reactively updates on `VERIFIED_BCH_TIPS_VERSION`)
+            // and deduplicate dual-published `kind:9323` + legacy `kind:9735` `#bch-tip` by `(txid, vout)`.
+            #[cfg(feature = "bch")]
+            if let NotificationType::BchTip(ev) = notif {
+                let Some(ref pk) = my_pk else {
+                    continue;
+                };
+                let pk_hex = pk.to_hex();
+                let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(ev) else {
+                    continue;
+                };
+                let txid_lower = parsed.txid.to_ascii_lowercase();
+                if ev.kind == Kind::ZapReceipt && canonical_9323_txids.contains(&txid_lower) {
+                    continue;
+                }
+                let Some(rec) = crate::stores::bch::get_verified_bch_tip(
+                    &txid_lower,
+                    &pk_hex,
+                    parsed.target_event_id.as_deref(),
+                ) else {
+                    continue;
+                };
+                if rec.paid_sats < nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS {
+                    continue;
+                }
+                if !seen_bch_tip_outpoints.insert((txid_lower, rec.vout)) {
                     continue;
                 }
             }

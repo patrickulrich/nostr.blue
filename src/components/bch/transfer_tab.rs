@@ -18,7 +18,18 @@ use crate::components::icons::{
     RefreshIcon,
 };
 use crate::components::qr_code::QrCodeSvg;
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::stores::bch::{self, BchDisplayUnit, BchWalletStoreStoreExt, BCH_WALLET};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfirmSendSnapshot {
+    dest_addr: String,
+    send_sats: u64,
+    fee_sats: u64,
+    input_count: usize,
+    est_bytes: usize,
+    is_max: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransferSubTab {
@@ -47,10 +58,30 @@ pub fn BchTransferTab(
     let mut send_max_mode = use_signal(|| false);
     let mut local_memo_input = use_signal(String::new);
     let mut fee_estimate = use_signal(|| Option::<BchFeeEstimate>::None);
+    let fee_est_guard = use_stale_guard();
+    let mut prev_in_bch = use_signal(|| in_bch);
     let mut send_error = use_signal(|| Option::<String>::None);
     let mut send_success = use_signal(|| Option::<(String, u64)>::None);
     let mut confirm_open = use_signal(|| false);
+    let mut confirm_snapshot = use_signal(|| Option::<ConfirmSendSnapshot>::None);
     let mut sending = use_signal(|| false);
+
+    // Automatically convert typed amount text when the user toggles BCH <-> sats unit.
+    use_effect(use_reactive!(|in_bch| {
+        let prev = *prev_in_bch.peek();
+        if prev != in_bch {
+            prev_in_bch.set(in_bch);
+            let cur = amount_input.peek().clone();
+            if let Ok(sats) = parse_bch_input_to_sats(&cur, prev) {
+                let converted = if in_bch {
+                    format_bch_number_plain(sats)
+                } else {
+                    sats.to_string()
+                };
+                amount_input.set(converted);
+            }
+        }
+    }));
 
     // ── Receive Form State ──
     let mut recv_amount_input = use_signal(String::new);
@@ -147,13 +178,18 @@ pub fn BchTransferTab(
         let is_max = *send_max_mode.read();
         let raw_amt = amount_input.read().clone();
         use_effect(use_reactive!(|recip_ok, is_max, raw_amt, in_bch| {
+            let ver = fee_est_guard.bump();
             let Some(addr) = recip_ok else {
                 fee_estimate.set(None);
                 return;
             };
             if is_max {
                 spawn(async move {
-                    match bch::estimate_send_max_fee(&addr, None).await {
+                    let res = bch::estimate_send_max_fee(&addr, None).await;
+                    if fee_est_guard.current() != ver {
+                        return;
+                    }
+                    match res {
                         Ok(est) => {
                             fee_estimate.set(Some(est));
                             send_error.set(None);
@@ -166,7 +202,11 @@ pub fn BchTransferTab(
                 });
             } else if let Ok(sats) = parse_bch_input_to_sats(&raw_amt, in_bch) {
                 spawn(async move {
-                    match bch::estimate_send_fee(&addr, sats, None, None).await {
+                    let res = bch::estimate_send_fee(&addr, sats, None, None).await;
+                    if fee_est_guard.current() != ver {
+                        return;
+                    }
+                    match res {
                         Ok(est) => {
                             fee_estimate.set(Some(est));
                             send_error.set(None);
@@ -412,15 +452,31 @@ pub fn BchTransferTab(
                     }
 
                     {
-                        let can_review = matches!(validated_recipient, Some(Ok(_)))
-                            && fee_estimate.read().is_some()
+                        let review_dest = validated_recipient
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok().cloned());
+                        let review_est = fee_estimate.read().clone();
+                        let can_review = review_dest.is_some()
+                            && review_est.is_some()
                             && parsed_send_sats.is_some_and(|s| s >= BCH_DUST_FLOOR_SATS);
                         rsx! {
                             button {
                                 r#type: "button",
                                 disabled: !can_review || *sending.read(),
                                 class: "w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition cursor-pointer disabled:opacity-50",
-                                onclick: move |_| confirm_open.set(true),
+                                onclick: move |_| {
+                                    if let (Some(dest), Some(est)) = (review_dest.clone(), review_est.clone()) {
+                                        confirm_snapshot.set(Some(ConfirmSendSnapshot {
+                                            dest_addr: dest,
+                                            send_sats: est.sendable_amount_sats,
+                                            fee_sats: est.fee_sats,
+                                            input_count: est.input_count,
+                                            est_bytes: est.estimated_bytes,
+                                            is_max: *send_max_mode.peek(),
+                                        }));
+                                        confirm_open.set(true);
+                                    }
+                                },
                                 "Review & Confirm Send"
                             }
                         }
@@ -701,15 +757,15 @@ pub fn BchTransferTab(
                 }
             }
 
-            // ── Confirm Send Modal (4-char grouped CashAddr review) ──
-            if let (Some(Ok(dest)), Some(est)) = (&validated_recipient, &*fee_estimate.read()) {
+            // ── Confirm Send Modal (frozen snapshot + 4-char grouped CashAddr review) ──
+            if let Some(snap) = confirm_snapshot.read().clone() {
                 {
-                    let dest_addr = dest.clone();
-                    let send_sats = est.sendable_amount_sats;
-                    let fee_sats = est.fee_sats;
-                    let input_count = est.input_count;
-                    let est_bytes = est.estimated_bytes;
-                    let is_max = *send_max_mode.read();
+                    let dest_addr = snap.dest_addr;
+                    let send_sats = snap.send_sats;
+                    let fee_sats = snap.fee_sats;
+                    let input_count = snap.input_count;
+                    let est_bytes = snap.est_bytes;
+                    let is_max = snap.is_max;
                     let fiat = format_bch_fiat(send_sats);
                     let grouped = group_cashaddr_4(&dest_addr);
                     rsx! {
@@ -720,6 +776,7 @@ pub fn BchTransferTab(
                             on_close: move |_| {
                                 if !*sending.peek() {
                                     confirm_open.set(false);
+                                    confirm_snapshot.set(None);
                                 }
                             },
                             ModalBody {
@@ -759,7 +816,10 @@ pub fn BchTransferTab(
                                         r#type: "button",
                                         disabled: *sending.read(),
                                         class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
-                                        onclick: move |_| confirm_open.set(false),
+                                        onclick: move |_| {
+                                            confirm_open.set(false);
+                                            confirm_snapshot.set(None);
+                                        },
                                         "Cancel"
                                     }
                                     button {
@@ -791,10 +851,12 @@ pub fn BchTransferTab(
                                                         send_max_mode.set(false);
                                                         fee_estimate.set(None);
                                                         confirm_open.set(false);
+                                                        confirm_snapshot.set(None);
                                                     }
                                                     Err(e) => {
                                                         send_error.set(Some(e));
                                                         confirm_open.set(false);
+                                                        confirm_snapshot.set(None);
                                                     }
                                                 }
                                                 sending.set(false);

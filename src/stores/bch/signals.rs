@@ -68,6 +68,10 @@ pub struct BchPrefsData {
     pub include_op_return_binding: bool,
     /// Last CashAddr published to Nostr relays (prevents redundant republishes).
     pub last_published_address: Option<String>,
+    /// Event ID of a legacy `d = "bchnostr/tip-wallet"` backup already swept, tombstoned, or dismissed.
+    pub dismissed_legacy_wallet_event_id: Option<String>,
+    /// Count of archived legacy Funding Keys the user dismissed after confirming empty.
+    pub dismissed_legacy_mnemonics_count: usize,
 }
 
 impl Default for BchPrefsData {
@@ -79,6 +83,8 @@ impl Default for BchPrefsData {
             legacy_interop_writes: true,
             include_op_return_binding: true,
             last_published_address: None,
+            dismissed_legacy_wallet_event_id: None,
+            dismissed_legacy_mnemonics_count: 0,
         }
     }
 }
@@ -124,9 +130,11 @@ pub struct BchWalletStore {
     pub last_sync_secs: u64,
     pub current_receive_address: Option<String>,
     pub published_tip_address: Option<String>,
+    pub all_external_addresses: Vec<String>,
     pub xpub: Option<String>,
     pub utxos: Vec<SpendableUtxo>,
     pub frozen_outpoints: Vec<String>,
+    pub pending_spent_outpoints: Vec<String>,
     pub utxo_labels: BTreeMap<String, String>,
     pub history: Vec<BchHistoryEntry>,
     pub pending_outgoing: Vec<PendingBroadcastBchTx>,
@@ -161,9 +169,11 @@ impl Default for BchWalletStore {
             last_sync_secs: 0,
             current_receive_address: None,
             published_tip_address: None,
+            all_external_addresses: Vec::new(),
             xpub: None,
             utxos: Vec::new(),
             frozen_outpoints: Vec::new(),
+            pending_spent_outpoints: Vec::new(),
             utxo_labels: BTreeMap::new(),
             history: Vec::new(),
             pending_outgoing: Vec::new(),
@@ -191,6 +201,7 @@ pub fn project_engine_state_granular(
     state: &BchWalletState,
     current_receive_addr: Option<String>,
     published_tip_addr: Option<String>,
+    all_external_addrs: Vec<String>,
     xpub: Option<String>,
     legacy_mnemonics_count: usize,
 ) {
@@ -226,11 +237,20 @@ pub fn project_engine_state_granular(
     set_if_changed!(last_sync_secs, state.last_sync_secs);
     set_if_changed!(current_receive_address, current_receive_addr);
     set_if_changed!(published_tip_address, published_tip_addr);
+    set_if_changed!(all_external_addresses, all_external_addrs);
     set_if_changed!(xpub, xpub);
     set_if_changed!(utxos, state.utxos.clone());
     set_if_changed!(
         frozen_outpoints,
         state.frozen_outpoints.iter().cloned().collect::<Vec<_>>()
+    );
+    set_if_changed!(
+        pending_spent_outpoints,
+        state
+            .pending_spent_outpoints
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
     );
     set_if_changed!(utxo_labels, state.utxo_labels.clone());
     set_if_changed!(history, state.history.clone());

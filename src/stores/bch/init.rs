@@ -8,7 +8,7 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostrblue_bch::{
     verify_payment_to_address, BchDerivationScheme, BchError, BchFeeEstimate, BchNetwork,
-    BchPaymentVerification, BchSendResult, BchWalletEngine, StrandedTipReceipt,
+    BchOutputRecipient, BchPaymentVerification, BchSendResult, BchWalletEngine, StrandedTipReceipt,
 };
 use nostrblue_protocol::bch_tips::{
     LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_SENTINEL,
@@ -16,7 +16,9 @@ use nostrblue_protocol::bch_tips::{
 use nostrblue_protocol::bch_uri::validate_mainnet_wif;
 use tokio::sync::Mutex;
 
-use super::fulcrum_ws::{get_or_connect_transport, stop_fulcrum_ws};
+use super::fulcrum_ws::{
+    disconnect_fulcrum_ws, get_or_connect_transport, stop_fulcrum_ws, try_get_active_transport,
+};
 use super::monitors::{ensure_background_monitors_started, stop_background_monitors};
 use super::operation_gate::acquire_operation;
 use super::signals::{
@@ -149,9 +151,56 @@ pub(crate) fn sync_signals_from_holder(holder: &BchEngineHolder) {
         .published_tip_address()
         .ok()
         .map(|a| a.cashaddr);
+    let all_ext = holder.engine.all_external_cashaddrs();
     let xpub = holder.engine.account_xpub().ok();
     let legacy_count = onboarding::load_legacy_bch_mnemonics().len();
-    project_engine_state_granular(holder.engine.state(), recv, tip, xpub, legacy_count);
+    project_engine_state_granular(
+        holder.engine.state(),
+        recv,
+        tip,
+        all_ext,
+        xpub,
+        legacy_count,
+    );
+}
+
+fn subscribe_watched_if_connected(holder: &BchEngineHolder) {
+    if let Some(transport) = try_get_active_transport() {
+        transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
+    }
+}
+
+/// Return all known receive CashAddrs for the signed-in user (all derived HD external
+/// addresses + published tip address + current receive address), deduplicated.
+pub fn all_own_receive_addresses() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |addr: String| {
+        let lower = addr.to_ascii_lowercase();
+        if !lower.is_empty() && seen.insert(lower) {
+            out.push(addr);
+        }
+    };
+    if dioxus_core::Runtime::try_current().is_some() {
+        let store = BCH_WALLET.resolve();
+        if let Some(a) = store.published_tip_address().peek().clone() {
+            push(a);
+        }
+        if let Some(a) = store.current_receive_address().peek().clone() {
+            push(a);
+        }
+        for a in store.all_external_addresses().peek().iter() {
+            push(a.clone());
+        }
+        if let Some(pk) = active_pubkey_hex()
+            && let Some(info) = super::signals::peek_recipient_info(&pk)
+        {
+            for a in info.addresses {
+                push(a);
+            }
+        }
+    }
+    out
 }
 
 fn custom_server_pref() -> Option<String> {
@@ -238,8 +287,12 @@ pub async fn init_wallet() -> Result<(), String> {
         BCH_WALLET.resolve().status().set(BchWalletStatus::Ready);
     }
 
-    // Hydrate persisted verified BCH tip records for this account.
+    // Hydrate persisted verified BCH tip records for this account and wake any parked own-pubkey tips.
     super::verifier::load_persisted_verified_tips(&pk);
+    let own_addrs = all_own_receive_addresses();
+    if !own_addrs.is_empty() {
+        super::verifier::drain_tip_events_for_resolved_address(&pk, &own_addrs);
+    }
 
     // Connect lazily to Fulcrum WSS and perform an atomic initial sync (transient outages
     // keep hydrated NBB1 balances intact and surface a non-fatal error notice).
@@ -348,6 +401,7 @@ pub async fn allocate_receive_address() -> Result<String, String> {
         .next_fresh_receive_address()
         .await
         .map_err(|e| e.to_string())?;
+    subscribe_watched_if_connected(holder);
     sync_signals_from_holder(holder);
     Ok(next.cashaddr)
 }
@@ -364,6 +418,7 @@ pub async fn rotate_and_publish_tip_address() -> Result<String, String> {
             .rotate_published_tip_address()
             .await
             .map_err(|e| e.to_string())?;
+        subscribe_watched_if_connected(holder);
         sync_signals_from_holder(holder);
         next.cashaddr
     };
@@ -425,7 +480,9 @@ pub async fn set_custom_server_url(server_url: Option<String>) -> Result<(), Str
         return Err("Custom Fulcrum server must start with wss:// or ws://".to_string());
     }
     update_bch_prefs(|p| p.custom_server_url = cleaned);
-    stop_fulcrum_ws();
+    // Disconnect only the transport so the live push monitor channel (`PUSH_EVENT_TX`)
+    // remains registered for the new connection.
+    disconnect_fulcrum_ws();
     if is_wallet_ready() {
         sync_wallet().await?;
     }
@@ -486,6 +543,71 @@ pub async fn send_bch(
             fee_rate_override,
         )
         .await;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
+    sync_signals_from_holder(holder);
+    res
+}
+
+/// Send to multiple BCH recipients in one transaction (e.g., tip splits or multi-merchant settlement).
+#[allow(dead_code)]
+pub async fn send_bch_many(
+    recipients: &[BchOutputRecipient],
+    op_return_data: Option<&[u8]>,
+    local_memo: Option<String>,
+    fee_rate_override: Option<u64>,
+) -> Result<BchSendResult, BchError> {
+    let _op = acquire_operation("Broadcasting multi-output BCH transaction…").await;
+    let transport = get_or_connect_transport(custom_server_pref().as_deref()).await?;
+    let mut guard = BCH_ENGINE.lock().await;
+    let holder = guard
+        .as_mut()
+        .ok_or_else(|| BchError::InvalidArgument("Bitcoin Cash wallet is not initialized".into()))?;
+    let res = holder
+        .engine
+        .send_many(
+            &transport,
+            recipients,
+            op_return_data,
+            local_memo,
+            fee_rate_override,
+        )
+        .await;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
+    sync_signals_from_holder(holder);
+    res
+}
+
+/// Rebroadcast a stored WAL raw transaction (e.g., after an ambiguous broadcast timeout).
+pub async fn rebroadcast_pending_bch_tx(txid: &str) -> Result<String, String> {
+    let _op = acquire_operation("Rebroadcasting pending BCH transaction…").await;
+    let transport = get_or_connect_transport(custom_server_pref().as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = BCH_ENGINE.lock().await;
+    let holder = guard.as_mut().ok_or("Bitcoin Cash wallet is not initialized")?;
+    let res = holder
+        .engine
+        .rebroadcast_pending_tx(&transport, txid)
+        .await
+        .map_err(|e| e.to_string());
+    sync_signals_from_holder(holder);
+    res
+}
+
+/// Verify an ambiguous pending tx is absent from Fulcrum and safely release its spend locks.
+/// Returns `Ok(true)` if locks were released, `Ok(false)` if the tx was actually found on-chain.
+pub async fn release_ambiguous_bch_tx(txid: &str) -> Result<bool, String> {
+    let _op = acquire_operation("Checking ambiguous BCH transaction on Fulcrum…").await;
+    let transport = get_or_connect_transport(custom_server_pref().as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = BCH_ENGINE.lock().await;
+    let holder = guard.as_mut().ok_or("Bitcoin Cash wallet is not initialized")?;
+    let res = holder
+        .engine
+        .release_ambiguous_tx(&transport, txid)
+        .await
+        .map_err(|e| e.to_string());
     sync_signals_from_holder(holder);
     res
 }
@@ -506,6 +628,7 @@ pub async fn send_bch_max(
         .engine
         .send_max(&transport, recipient_cashaddr, None, local_memo, fee_rate_override)
         .await;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
     sync_signals_from_holder(holder);
     res
 }
@@ -523,6 +646,7 @@ pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
         .consolidate_utxos(&transport, None)
         .await
         .map_err(|e| e.to_string())?;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
     sync_signals_from_holder(holder);
     Ok(res)
 }
@@ -541,6 +665,7 @@ pub async fn sweep_wif(wif: &str) -> Result<BchSendResult, String> {
         .sweep_wif(&transport, wif, None)
         .await
         .map_err(|e| e.to_string())?;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
     sync_signals_from_holder(holder);
     Ok(res)
 }
@@ -561,29 +686,44 @@ pub async fn sweep_external_mnemonic(
         .sweep_external_mnemonic(&transport, external_mnemonic, scheme, None)
         .await
         .map_err(|e| e.to_string())?;
+    transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
     sync_signals_from_holder(holder);
     Ok(res)
 }
 
 /// Sweep any BCH left on prior Funding Keys archived during a 12-word -> 24-word upgrade.
+/// Returns `Ok(Vec::new())` (not an error) when archived keys are already empty.
 pub async fn sweep_archived_legacy_bch_mnemonics() -> Result<Vec<BchSendResult>, String> {
     let archived = onboarding::load_legacy_bch_mnemonics();
     if archived.is_empty() {
-        return Err("No archived legacy Funding Keys found.".to_string());
+        return Ok(Vec::new());
     }
     let mut results = Vec::new();
-    let mut last_err = None;
+    let mut fatal_err = None;
     for phrase in archived {
         match sweep_external_mnemonic(&phrase, BchDerivationScheme::StandardBip44Coin145).await {
             Ok(res) => results.push(res),
-            Err(e) => last_err = Some(e),
+            Err(e)
+                if e.to_ascii_lowercase().contains("insufficient")
+                    || e.to_ascii_lowercase().contains("dust") => {}
+            Err(e) => fatal_err = Some(e),
         }
     }
     if results.is_empty() {
-        Err(last_err.unwrap_or_else(|| "No spendable BCH found on archived Funding Keys.".to_string()))
+        if let Some(err) = fatal_err {
+            Err(err)
+        } else {
+            Ok(Vec::new())
+        }
     } else {
         Ok(results)
     }
+}
+
+/// Dismiss the archived legacy Funding Keys sweep banner after verifying keys are empty.
+pub fn dismiss_archived_legacy_bch_mnemonics() {
+    let count = onboarding::load_legacy_bch_mnemonics().len();
+    update_bch_prefs(|p| p.dismissed_legacy_mnemonics_count = count);
 }
 
 /// Non-intrusive metadata-only check whether the signed-in user has an encrypted legacy
@@ -602,7 +742,27 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
     let Some(newest) = events.into_iter().max_by_key(|e| e.created_at) else {
         return Ok(false);
     };
-    Ok(!newest.content.trim().is_empty())
+    if newest.content.trim().is_empty() {
+        return Ok(false);
+    }
+    // Respect non-secret tombstone marker tag so swept & tombstoned backups never re-trigger.
+    let is_tombstoned_tag = newest.tags.iter().any(|t| {
+        let s = t.as_slice();
+        s.len() >= 2 && s[0] == "status" && s[1].eq_ignore_ascii_case("tombstoned")
+    });
+    if is_tombstoned_tag {
+        return Ok(false);
+    }
+    let newest_id = newest.id.to_hex();
+    let dismissed = dioxus_core::Runtime::try_current().is_some()
+        && BCH_WALLET
+            .resolve()
+            .prefs()
+            .peek()
+            .dismissed_legacy_wallet_event_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&newest_id));
+    Ok(!dismissed)
 }
 
 /// Strictly user-initiated 1-click decrypt, sweep, and optional tombstone of an existing
@@ -622,6 +782,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(tombstone_after_sweep: bool) -> Resul
         .into_iter()
         .max_by_key(|e| e.created_at)
         .ok_or("No legacy encrypted BCH tip-wallet backup found on relays.")?;
+    let newest_id = newest.id.to_hex();
 
     let signer = crate::stores::signer::get_signer()
         .ok_or("No active signer available to decrypt legacy wallet backup.")?;
@@ -632,6 +793,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(tombstone_after_sweep: bool) -> Resul
         .map_err(|e| format!("Failed to decrypt legacy BCH tip-wallet backup: {e}"))?;
     let trimmed = decrypted.trim();
     if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
+        update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
         if dioxus_core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()
@@ -666,8 +828,21 @@ pub async fn sweep_legacy_nostr_tip_wallet(tombstone_after_sweep: bool) -> Resul
             .map_err(|e| format!("Swept funds ({}) but failed to encrypt tombstone: {e}", result.txid))?;
         let builder = EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone).tags(vec![
             nostr::event::Tag::custom("d", vec![LEGACY_BCH_WALLET_D_TAG.to_string()]),
+            nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
         ]);
-        let _ = publish_queue::enqueue_builder(builder, QueueEventType::Bch).await;
+        if let Ok(tomb_ev) = publish_queue::enqueue_builder(builder, QueueEventType::Bch).await {
+            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(tomb_ev.id.to_hex()));
+        } else {
+            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
+        }
+        if dioxus_core::Runtime::try_current().is_some() {
+            BCH_WALLET
+                .resolve()
+                .has_legacy_tip_wallet_backup()
+                .set(false);
+        }
+    } else {
+        update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
         if dioxus_core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()

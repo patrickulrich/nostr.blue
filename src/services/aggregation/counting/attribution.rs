@@ -429,7 +429,13 @@ impl BchTipAccumulator {
             let addrs = lookup_addresses(&recipient_pk);
             if addrs.is_empty() {
                 #[cfg(feature = "bch")]
-                crate::stores::bch::queue_bch_address_request(recipient_pk.clone());
+                {
+                    crate::stores::bch::park_tip_events_awaiting_address(
+                        &recipient_pk,
+                        &tip_events,
+                    );
+                    crate::stores::bch::queue_bch_address_request(recipient_pk.clone());
+                }
                 continue;
             }
 
@@ -497,9 +503,19 @@ impl BchTipAccumulator {
 fn cached_bch_recipient_addresses(recipient_pk: &str) -> Vec<String> {
     #[cfg(feature = "bch")]
     {
-        crate::stores::bch::peek_recipient_info(recipient_pk)
+        let mut addrs = crate::stores::bch::peek_recipient_info(recipient_pk)
             .map(|i| i.addresses)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if crate::stores::auth_store::get_pubkey()
+            .is_some_and(|me| me.eq_ignore_ascii_case(recipient_pk))
+        {
+            for own in crate::stores::bch::all_own_receive_addresses() {
+                if !addrs.iter().any(|a| a.eq_ignore_ascii_case(&own)) {
+                    addrs.push(own);
+                }
+            }
+        }
+        addrs
     }
     #[cfg(not(feature = "bch"))]
     {
@@ -537,7 +553,13 @@ pub(crate) fn verify_live_bch_tip(
     let addrs = cached_bch_recipient_addresses(recipient_pk);
     if addrs.is_empty() {
         #[cfg(feature = "bch")]
-        crate::stores::bch::queue_bch_address_request(recipient_pk.to_string());
+        {
+            crate::stores::bch::park_tip_events_awaiting_address(
+                recipient_pk,
+                std::slice::from_ref(event),
+            );
+            crate::stores::bch::queue_bch_address_request(recipient_pk.to_string());
+        }
         return None;
     }
     let txid_lower = parsed.txid.to_ascii_lowercase();

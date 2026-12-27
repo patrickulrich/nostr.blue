@@ -27,6 +27,15 @@ pub fn BchHomeTab(
     let utxo_count = *store.utxo_count().read();
 
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
+    // Auto-query our own 3-layer relay readiness on mount so status pills populate immediately.
+    {
+        let pk_for_probe = my_pk.clone();
+        use_effect(use_reactive!(|pk_for_probe| {
+            if !pk_for_probe.is_empty() && bch::peek_recipient_info(&pk_for_probe).is_none() {
+                bch::queue_bch_address_request(pk_for_probe.clone());
+            }
+        }));
+    }
     let my_discovery = if !my_pk.is_empty() {
         bch::get_recipient_info_tracked(&my_pk)
     } else {

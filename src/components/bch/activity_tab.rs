@@ -20,6 +20,8 @@ pub fn BchActivityTab() -> Element {
     let history = store.history().read().clone();
     let utxos = store.utxos().read().clone();
     let frozen_outpoints = store.frozen_outpoints().read().clone();
+    let pending_spent_outpoints = store.pending_spent_outpoints().read().clone();
+    let chain_tip = *store.chain_tip().read();
     let utxo_labels = store.utxo_labels().read().clone();
     let dsproofs = store.dsproofs().read().clone();
 
@@ -32,7 +34,13 @@ pub fn BchActivityTab() -> Element {
     let active_sub = *sub_tab.read();
     let spendable_utxo_count = utxos
         .iter()
-        .filter(|u| !u.has_cashtokens && !frozen_outpoints.contains(&u.outpoint_key()))
+        .filter(|u| {
+            let key = u.outpoint_key();
+            !u.has_cashtokens
+                && u.is_mature(chain_tip)
+                && !frozen_outpoints.contains(&key)
+                && !pending_spent_outpoints.contains(&key)
+        })
         .count();
 
     rsx! {
@@ -278,6 +286,8 @@ pub fn BchActivityTab() -> Element {
                                     let outpoint_freeze = outpoint.clone();
                                     let outpoint_label = outpoint.clone();
                                     let is_frozen = frozen_outpoints.contains(&outpoint);
+                                    let is_pending_spent = pending_spent_outpoints.contains(&outpoint);
+                                    let is_immature = !u.is_mature(chain_tip);
                                     let label_text = utxo_labels.get(&outpoint).cloned().unwrap_or_default();
                                     let chain_idx = u.chain.as_u32();
                                     let path = format!("m/44'/145'/0'/{}/{}", chain_idx, u.hd_index);
@@ -302,6 +312,16 @@ pub fn BchActivityTab() -> Element {
                                                             span { class: "inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold",
                                                                 ShieldIcon { class: "w-3 h-3".to_string() }
                                                                 "CashTokens Protected"
+                                                            }
+                                                        }
+                                                        if is_pending_spent {
+                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold",
+                                                                "Pending spend"
+                                                            }
+                                                        }
+                                                        if is_immature {
+                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-semibold",
+                                                                "Immature coinbase"
                                                             }
                                                         }
                                                         if is_frozen {
@@ -337,7 +357,7 @@ pub fn BchActivityTab() -> Element {
                                                         },
                                                         "Label"
                                                     }
-                                                    if !u.has_cashtokens {
+                                                    if !u.has_cashtokens && !is_pending_spent {
                                                         button {
                                                             r#type: "button",
                                                             class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer",
@@ -348,7 +368,17 @@ pub fn BchActivityTab() -> Element {
                                                                     let _ = bch::set_utxo_frozen(&key, next).await;
                                                                 });
                                                             },
-                                                            if is_frozen { "Unfreeze" } else { "Freeze" }
+                                                            if is_pending_spent {
+                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold",
+                                                                "Pending spend"
+                                                            }
+                                                        }
+                                                        if is_immature {
+                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-semibold",
+                                                                "Immature coinbase"
+                                                            }
+                                                        }
+                                                        if is_frozen { "Unfreeze" } else { "Freeze" }
                                                         }
                                                     }
                                                 }

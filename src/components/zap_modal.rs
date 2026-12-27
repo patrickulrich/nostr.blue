@@ -273,6 +273,20 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut bch_sending = use_signal(|| false);
     #[cfg(feature = "bch")]
     let mut bch_error = use_signal(|| None::<String>);
+    #[cfg(feature = "bch")]
+    let mut bch_fee_estimate = use_signal(|| None::<nostrblue_bch::BchFeeEstimate>);
+    #[cfg(feature = "bch")]
+    let mut bch_fee_insufficient = use_signal(|| false);
+    #[cfg(feature = "bch")]
+    let bch_fee_guard = use_stale_guard();
+
+    // Hydrate live BCH/fiat exchange rates when ZapModal mounts or switches into BCH mode.
+    use_effect(move || {
+        let _in_bch = *bch_mode.read();
+        spawn(async move {
+            crate::services::payments::btc_price::ensure_prices_fresh().await;
+        });
+    });
     {
         let initial_amount_prop = props.initial_amount;
         let min_amount_prop = props.min_amount;
@@ -375,6 +389,72 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 bch_loading_addr.set(false);
             });
         }));
+    }
+    #[cfg(feature = "bch")]
+    {
+        let recip_pk = props.recipient_pubkey.clone();
+        let target_eid = props.event_id.clone();
+        let target_coord = props.target_coordinate.clone();
+        use_effect(move || {
+            use crate::stores::bch::BchWalletStoreStoreExt;
+            let ver = bch_fee_guard.bump();
+            let in_bch_tab = *bch_mode.read();
+            let sats = *bch_amount_sats.read();
+            let ready = *bch::BCH_WALLET.resolve().status().read() == bch::BchWalletStatus::Ready;
+            let _utxo_tick = bch::BCH_WALLET.resolve().utxos().read().len();
+            let addr_opt = bch_recipient_info
+                .read()
+                .as_ref()
+                .and_then(|i| i.primary_address())
+                .map(str::to_string);
+            if !in_bch_tab
+                || !ready
+                || sats < nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS
+                || addr_opt.is_none()
+            {
+                bch_fee_estimate.set(None);
+                bch_fee_insufficient.set(false);
+                return;
+            }
+            let addr = addr_opt.unwrap();
+            let use_op_ret = bch::BCH_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .include_op_return_binding;
+            let op_bytes = if use_op_ret {
+                nostrblue_protocol::bch_tips::compute_bch_tip_op_return(
+                    &recip_pk,
+                    target_eid.as_deref(),
+                    target_coord.as_deref(),
+                )
+                .ok()
+            } else {
+                None
+            };
+            spawn(async move {
+                let res = bch::estimate_send_fee(
+                    &addr,
+                    sats,
+                    op_bytes.as_ref().map(|b| b.as_slice()),
+                    None,
+                )
+                .await;
+                if bch_fee_guard.current() != ver {
+                    return;
+                }
+                match res {
+                    Ok(est) => {
+                        bch_fee_estimate.set(Some(est));
+                        bch_fee_insufficient.set(false);
+                    }
+                    Err(_) => {
+                        bch_fee_estimate.set(None);
+                        bch_fee_insufficient.set(true);
+                    }
+                }
+            });
+        });
     }
     let notify_success = move || {
         if let Some(cb) = props.on_success {
@@ -1452,7 +1532,24 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                 r#type: "button",
                                                 class: "text-xs text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer",
                                                 onclick: move |_| {
-                                                    let next = !*bch_in_bch.peek();
+                                                    let prev = *bch_in_bch.peek();
+                                                    let next = !prev;
+                                                    let cur_text = bch_custom_input.peek().clone();
+                                                    if !cur_text.trim().is_empty() {
+                                                        let parsed = if prev {
+                                                            parse_bch_to_sats(&cur_text).ok()
+                                                        } else {
+                                                            cur_text.trim().replace(',', "").parse::<u64>().ok()
+                                                        };
+                                                        if let Some(s) = parsed {
+                                                            let converted = if next {
+                                                                nostrblue_protocol::bch_tips::format_bch_number_plain(s)
+                                                            } else {
+                                                                s.to_string()
+                                                            };
+                                                            bch_custom_input.set(converted);
+                                                        }
+                                                    }
                                                     bch_in_bch.set(next);
                                                 },
                                                 if *bch_in_bch.read() { "Input: BCH" } else { "Input: sats" }
@@ -1577,11 +1674,30 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                             let coord_bch = target_coordinate_for_bch.clone();
                                             let kind_bch = target_kind_for_bch;
                                             let toast_bch = toast;
+                                            #[cfg(feature = "bch")]
+                                            let live_bch_est = bch_fee_estimate.read().clone();
+                                            #[cfg(feature = "bch")]
+                                            let live_bch_insufficient = *bch_fee_insufficient.read();
+                                            let min_fee_est = {
+                                                #[cfg(feature = "bch")]
+                                                {
+                                                    live_bch_est
+                                                        .as_ref()
+                                                        .map(|e| e.fee_sats)
+                                                        .unwrap_or(260)
+                                                }
+                                                #[cfg(not(feature = "bch"))]
+                                                {
+                                                    260u64
+                                                }
+                                            };
                                             let can_send_builtin = resolved_bch_addr.is_some()
                                                 && !is_self_tip
                                                 && cur_sats >= BCH_DUST_FLOOR_SATS
                                                 && bch_terms_ok
-                                                && (!bch_wallet_ready || cur_sats.saturating_add(250) <= bch_spendable)
+                                                && (!bch_wallet_ready
+                                                    || (!live_bch_insufficient
+                                                        && cur_sats.saturating_add(min_fee_est) <= bch_spendable))
                                                 && !*bch_sending.read();
                                             rsx! {
                                                 if !bch_terms_ok {
@@ -1614,6 +1730,19 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                                 onchange: move |e| bch_anonymous.set(e.checked()),
                                                             }
                                                             span { "Send anonymously (sign Nostr tip receipt with an ephemeral key)" }
+                                                        }
+                                                    }
+
+                                                    if let Some(ref est) = live_bch_est {
+                                                        p { class: "text-[11px] text-muted-foreground flex items-center justify-between px-0.5",
+                                                            span { "Network fee ({est.input_count} input(s) · ~{est.estimated_bytes} B)" }
+                                                            span { class: "font-mono text-foreground tabular-nums",
+                                                                "{est.fee_sats} sats · 0% platform fee"
+                                                            }
+                                                        }
+                                                    } else if bch_wallet_ready && live_bch_insufficient {
+                                                        p { class: "text-[11px] text-destructive",
+                                                            "Insufficient spendable BCH balance to cover amount + multi-input miner fee."
                                                         }
                                                     }
 

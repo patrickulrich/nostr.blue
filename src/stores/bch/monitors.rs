@@ -19,14 +19,20 @@ use crate::stores::{auth_store, nostr_client, relay};
 
 const PUSH_SYNC_DEBOUNCE_MS: u32 = 1_200;
 const SAFETY_SYNC_INTERVAL_MS: u32 = 120_000;
+const RECONNECT_INITIAL_MS: u32 = 3_000;
+const RECONNECT_MAX_MS: u32 = 60_000;
 
 static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SYNC_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static RECONNECT_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static RECONNECT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Stop all BCH background monitors & live tip subscriptions (called on logout).
 pub fn stop_background_monitors() {
     MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
     SYNC_SCHEDULED.store(false, Ordering::SeqCst);
+    RECONNECT_SCHEDULED.store(false, Ordering::SeqCst);
+    RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
     tips::stop_live_bch_tip_subscription();
 }
 
@@ -67,6 +73,7 @@ async fn run_incremental_sync() {
     let Ok(transport) = get_or_connect_transport(custom_srv.as_deref()).await else {
         return;
     };
+    RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
     let mut guard = BCH_ENGINE.lock().await;
     if let Some(ref mut holder) = *guard
         && holder.engine.sync(&transport).await.is_ok()
@@ -74,6 +81,28 @@ async fn run_incremental_sync() {
         transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
         sync_signals_from_holder(holder);
     }
+}
+
+fn schedule_reconnect_with_backoff() {
+    if RECONNECT_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let attempt = RECONNECT_ATTEMPTS.fetch_add(1, Ordering::SeqCst).min(5) as u32;
+    let delay_ms = RECONNECT_INITIAL_MS
+        .saturating_mul(1u32 << attempt)
+        .min(RECONNECT_MAX_MS);
+    let session_gen = auth_store::session_generation();
+    let monitor_gen = MONITOR_GENERATION.load(Ordering::SeqCst);
+    crate::platform::spawn::spawn_forever_catch_unwind("bch_fulcrum_reconnect", async move {
+        crate::platform::timer::sleep_ms(delay_ms).await;
+        RECONNECT_SCHEDULED.store(false, Ordering::SeqCst);
+        if !auth_store::session_current(session_gen)
+            || MONITOR_GENERATION.load(Ordering::SeqCst) != monitor_gen
+        {
+            return;
+        }
+        run_incremental_sync().await;
+    });
 }
 
 /// Start the Fulcrum push listener, periodic safety-net reconciliation timer, and live
@@ -105,6 +134,9 @@ pub fn ensure_background_monitors_started() {
                 }
                 FulcrumPushEvent::ScripthashChanged(_) | FulcrumPushEvent::DsProofAlert => {
                     trigger_debounced_sync();
+                }
+                FulcrumPushEvent::Disconnected => {
+                    schedule_reconnect_with_backoff();
                 }
             }
         }

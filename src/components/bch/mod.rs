@@ -50,10 +50,10 @@ pub enum BchPrefillAction {
     },
 }
 
-/// Active user fiat currency preference (defaults to `"USD"`).
+/// Active user fiat currency preference (defaults to `"USD"`, reactive to settings changes).
 pub fn active_fiat_currency() -> String {
     SETTINGS
-        .peek()
+        .read()
         .payments
         .display_currency
         .trim()

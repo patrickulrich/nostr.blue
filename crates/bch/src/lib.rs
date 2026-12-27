@@ -44,13 +44,13 @@ pub use nostrblue_protocol::bch_tips::{
 };
 pub use state::{
     verify_payment_to_address, BchBalanceSummary, BchFeeEstimate, BchHistoryEntry,
-    BchPaymentVerification, BchSendResult, BchWalletEngine, BchWalletState, PendingBroadcastBchTx,
-    StrandedTipReceipt,
+    BchOutputRecipient, BchPaymentVerification, BchSendResult, BchWalletEngine, BchWalletState,
+    PendingBroadcastBchTx, PendingTxStatus, StrandedTipReceipt,
 };
 pub use traits::{BchClock, BchFulcrumTransport, BchRpcRequest, BchStorage};
 pub use tx::{
     build_and_sign_p2pkh_tx, compute_txid_hex, encode_op_return_script, extract_op_return_data,
-    parse_raw_tx, parse_raw_tx_hex, ParsedRawTx, ParsedTxInput, ParsedTxOutput, SignedBchTx,
-    SigningInputSpec, TxOutputSpec, BCH_SEQUENCE_LOCKTIME, BCH_SIGHASH_ALL_FORKID,
-    CASHTOKENS_PREFIX_BYTE, MAX_OP_RETURN_DATA_BYTES, MIN_BCH_TX_BYTES,
+    parse_raw_tx, parse_raw_tx_hex, strip_cashtokens_prefix, ParsedRawTx, ParsedTxInput,
+    ParsedTxOutput, SignedBchTx, SigningInputSpec, TxOutputSpec, BCH_SEQUENCE_LOCKTIME,
+    BCH_SIGHASH_ALL_FORKID, CASHTOKENS_PREFIX_BYTE, MAX_OP_RETURN_DATA_BYTES, MIN_BCH_TX_BYTES,
 };

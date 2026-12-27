@@ -154,15 +154,23 @@ pub async fn process_order_message(
                     .get("note")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                if let Some(authoritative) = compute_authoritative_seller_total(
+                if let Some((authoritative, is_fiat_quoted)) = compute_authoritative_seller_total(
                     &items,
                     shipping_option.as_deref(),
                     &merchant_pubkey,
                     order_asset,
                 ) {
+                    // For fiat-denominated listings settled via live FX quote, allow a 2%
+                    // slippage floor so minor rate movement between checkout and receipt does
+                    // not falsely flag honest orders while still catching underpayment spoofing.
+                    let min_acceptable = if is_fiat_quoted {
+                        authoritative.saturating_mul(98) / 100
+                    } else {
+                        authoritative
+                    };
                     if is_scruple {
                         let claimed = amount_grains.unwrap_or(0);
-                        if claimed < authoritative {
+                        if claimed < min_acceptable {
                             amount_grains = Some(authoritative);
                             note = Some(format!(
                                 "Buyer claimed {} grains; enforced catalog total ({} grains).",
@@ -171,14 +179,14 @@ pub async fn process_order_message(
                         }
                     } else if is_bch {
                         let claimed = amount_bch_sats.unwrap_or(0);
-                        if claimed < authoritative {
+                        if claimed < min_acceptable {
                             amount_bch_sats = Some(authoritative);
                             note = Some(format!(
                                 "Buyer claimed {} BCH sats; enforced catalog total ({} BCH sats).",
                                 claimed, authoritative
                             ));
                         }
-                    } else if total_sats < authoritative {
+                    } else if total_sats < min_acceptable {
                         note = Some(format!(
                             "Buyer claimed {} sats; enforced catalog total ({} sats).",
                             total_sats, authoritative

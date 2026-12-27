@@ -11,6 +11,7 @@
 use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::{BchError, BchResult};
 
@@ -159,6 +160,33 @@ pub fn parse_raw_tx(raw: &[u8], expected_txid: Option<&str>) -> BchResult<Parsed
     })
 }
 
+/// Strip an optional CHIP-2022-02 CashTokens prefix (`0xef <32B category> <bitfield> [commitment] [amount]`)
+/// from a serialized `scriptPubKey`, returning the underlying locking bytecode (e.g. 25-byte P2PKH).
+/// If no valid CashTokens prefix is present, returns `script_pubkey` unchanged.
+pub fn strip_cashtokens_prefix(script_pubkey: &[u8]) -> &[u8] {
+    if script_pubkey.first() != Some(&CASHTOKENS_PREFIX_BYTE) || script_pubkey.len() < 34 {
+        return script_pubkey;
+    }
+    let mut cur = TxCursor::new(&script_pubkey[33..]);
+    let Ok(bitfield) = cur.read_u8() else {
+        return script_pubkey;
+    };
+    let has_commitment = (bitfield & 0x40) != 0;
+    let has_amount = (bitfield & 0x10) != 0;
+    if has_commitment {
+        let Ok(len) = cur.read_compact_size() else {
+            return script_pubkey;
+        };
+        if cur.read_exact(len as usize).is_err() {
+            return script_pubkey;
+        }
+    }
+    if has_amount && cur.read_compact_size().is_err() {
+        return script_pubkey;
+    }
+    &script_pubkey[33 + cur.pos..]
+}
+
 /// Extract the first pushed byte payload from an `OP_RETURN` locking script (`0x6a ...`).
 pub fn extract_op_return_data(script_pubkey: &[u8]) -> Option<Vec<u8>> {
     if script_pubkey.first() != Some(&0x6a) || script_pubkey.len() < 2 {
@@ -205,8 +233,8 @@ pub struct SigningInputSpec {
     pub value_sats: u64,
     /// Exact previous P2PKH locking `scriptPubKey` (25 bytes: `76 a9 14 <20B> 88 ac`).
     pub prev_script_pubkey: Vec<u8>,
-    /// 32-byte private key scalar.
-    pub secret_key: [u8; 32],
+    /// 32-byte private key scalar (automatically zeroized on drop).
+    pub secret_key: Zeroizing<[u8; 32]>,
     /// 33-byte compressed (or 65-byte uncompressed for legacy WIF sweeps) public key bytes.
     pub pubkey_bytes: Vec<u8>,
 }
@@ -308,7 +336,7 @@ pub fn build_and_sign_p2pkh_tx(
         let sighash = *sha256d::Hash::hash(&preimage).as_byte_array();
         let msg = Message::from_digest_slice(&sighash)
             .map_err(|e| BchError::Crypto(format!("invalid sighash digest: {e}")))?;
-        let sk = SecretKey::from_slice(&inp.secret_key)
+        let sk = SecretKey::from_slice(&*inp.secret_key)
             .map_err(|e| BchError::Crypto(format!("invalid input signing key: {e}")))?;
         let mut sig = secp.sign_ecdsa(&msg, &sk);
         sig.normalize_s();
@@ -486,7 +514,7 @@ mod tests {
                 prev_vout: 1,
                 value_sats: 50_000,
                 prev_script_pubkey: prev_script.clone(),
-                secret_key: *sk,
+                secret_key: Zeroizing::new(*sk),
                 pubkey_bytes: pk_bytes.clone(),
             }],
             &[

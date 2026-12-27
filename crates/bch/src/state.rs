@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::coin_selection::{
-    estimate_tx_bytes, outpoint_key, select_coins,
-    select_coins_for_consolidation, select_coins_send_max, validate_fee_ceiling, SpendableUtxo,
-    DEFAULT_MIN_FEE_PER_BYTE, MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE,
-    UTXO_CONSOLIDATION_HINT_THRESHOLD,
+    estimate_tx_bytes, outpoint_key, select_coins, select_coins_for_consolidation,
+    select_coins_send_max, validate_fee_ceiling, SpendableUtxo, DEFAULT_MIN_FEE_PER_BYTE,
+    MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE, P2PKH_COMPRESSED_INPUT_BYTES,
+    P2PKH_UNCOMPRESSED_INPUT_BYTES, UTXO_CONSOLIDATION_HINT_THRESHOLD,
 };
 use crate::crypto_envelope::{open_json, seal_json};
 use crate::error::{BchError, BchResult};
@@ -35,7 +35,8 @@ use crate::hd::{
 };
 use crate::traits::{BchClock, BchFulcrumTransport, BchStorage};
 use crate::tx::{
-    build_and_sign_p2pkh_tx, encode_op_return_script, ParsedRawTx, SigningInputSpec, TxOutputSpec,
+    build_and_sign_p2pkh_tx, encode_op_return_script, strip_cashtokens_prefix, ParsedRawTx,
+    SigningInputSpec, TxOutputSpec,
 };
 
 const BCH_STORAGE_DOMAIN: &str = "bch_state_v1";
@@ -95,6 +96,26 @@ pub struct BchHistoryEntry {
     pub memo: Option<String>,
 }
 
+/// Broadcast lifecycle status for write-ahead tracked outgoing BCH transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PendingTxStatus {
+    /// Persisted to WAL immediately before broadcasting (survives mid-RPC crash).
+    BroadcastPending,
+    /// Accepted by Fulcrum (or seen in mempool); awaiting confirmation.
+    #[default]
+    BroadcastAccepted,
+    /// Transport timeout / unknown outcome: spend locks stay active until confirmed,
+    /// rebroadcast, or explicitly verified absent and released.
+    Ambiguous,
+}
+
+/// One recipient output for multi-output [`BchWalletEngine::send_many`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchOutputRecipient {
+    pub cashaddr: String,
+    pub amount_sats: u64,
+}
+
 /// Locally broadcast unconfirmed outgoing transaction tracked until Fulcrum indexes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingBroadcastBchTx {
@@ -110,6 +131,11 @@ pub struct PendingBroadcastBchTx {
     pub local_memo: Option<String>,
     #[serde(default)]
     pub missing_sync_count: u32,
+    #[serde(default)]
+    pub status: PendingTxStatus,
+    /// Raw signed hex retained in WAL so ambiguous broadcasts can be safely rebroadcast.
+    #[serde(default)]
+    pub raw_tx_hex: Option<String>,
 }
 
 /// Broadcast BCH tip whose Nostr receipt event failed to publish (retryable without re-spending).
@@ -125,6 +151,13 @@ pub struct StrandedTipReceipt {
     pub target_kind: Option<u16>,
     pub comment: String,
     pub created_at_secs: u64,
+    /// Preserves anonymous tip intent across retries so retrying never de-anonymizes the sender.
+    #[serde(default)]
+    pub anonymous: bool,
+    #[serde(default)]
+    pub is_superchat: bool,
+    #[serde(default)]
+    pub target_relay_hint: Option<String>,
 }
 
 /// Result of verifying an on-chain BCH payment via Fulcrum raw-tx + DSProof + optional SPV Merkle.
@@ -163,6 +196,9 @@ pub struct BchWalletState {
     /// Locally broadcast outgoing transactions awaiting Fulcrum confirmation/indexing.
     #[serde(default)]
     pub pending_outgoing: BTreeMap<String, PendingBroadcastBchTx>,
+    /// Recently broadcast incoming sweep UTXOs preserved across pre-index syncs until Fulcrum indexes them.
+    #[serde(default)]
+    pub pending_sweeps: BTreeMap<String, (SpendableUtxo, u32)>,
     /// Cached parsed raw transactions keyed by lowercase 64-hex txid (bounded at 2,000).
     #[serde(default)]
     pub tx_cache: BTreeMap<String, ParsedRawTx>,
@@ -205,6 +241,7 @@ impl BchWalletState {
             utxos: Vec::new(),
             pending_spent_outpoints: BTreeSet::new(),
             pending_outgoing: BTreeMap::new(),
+            pending_sweeps: BTreeMap::new(),
             tx_cache: BTreeMap::new(),
             block_headers: BTreeMap::new(),
             frozen_outpoints: BTreeSet::new(),
@@ -390,13 +427,89 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         Ok(addr)
     }
 
-    /// Return all watched Electrum scripthashes for `blockchain.scripthash.subscribe`.
+    /// Return priority-ordered watched Electrum scripthashes for `blockchain.scripthash.subscribe`:
+    /// 1. Published Nostr tip address (`published_tip_index`)
+    /// 2. Addresses currently holding live UTXOs
+    /// 3. Active receive & change frontiers (`next_receive_index..` and `next_change_index..`)
+    /// 4. Recent historical addresses (descending index)
+    ///
+    /// Ordering ensures the 100-scripthash Fulcrum subscription cap NEVER evicts the user's
+    /// public tip address or active frontiers.
     pub fn watched_scripthashes(&self) -> Vec<String> {
-        self.state
+        let mut ordered = Vec::with_capacity(self.state.derived_addresses.len());
+        let mut seen = HashSet::with_capacity(self.state.derived_addresses.len());
+        let mut push_unique = |sh: &str| {
+            let norm = sh.to_ascii_lowercase();
+            if seen.insert(norm.clone()) {
+                ordered.push(norm);
+            }
+        };
+
+        // 1. Dedicated published Nostr tip address first.
+        if let Some(tip) = self
+            .state
             .derived_addresses
             .iter()
-            .map(|a| a.scripthash.clone())
-            .collect()
+            .find(|a| a.chain == BchChain::External && a.index == self.state.published_tip_index)
+        {
+            push_unique(&tip.scripthash);
+        }
+        // 2. Current receive address & all addresses currently holding UTXOs.
+        if let Some(cur) = self
+            .state
+            .derived_addresses
+            .iter()
+            .find(|a| a.chain == BchChain::External && a.index == self.state.next_receive_index)
+        {
+            push_unique(&cur.scripthash);
+        }
+        for u in &self.state.utxos {
+            push_unique(&u.scripthash);
+        }
+        // 3. Active External & Change frontiers (upcoming unused gap window).
+        for a in self.state.derived_addresses.iter().filter(|a| match a.chain {
+            BchChain::External => a.index >= self.state.next_receive_index,
+            BchChain::Change => a.index >= self.state.next_change_index,
+        }) {
+            push_unique(&a.scripthash);
+        }
+        // 4. Remaining historical addresses, newest index first.
+        let mut historical: Vec<&DerivedBchAddress> =
+            self.state.derived_addresses.iter().collect();
+        historical.sort_by(|a, b| b.index.cmp(&a.index).then_with(|| a.chain.cmp(&b.chain)));
+        for a in historical {
+            push_unique(&a.scripthash);
+        }
+        ordered
+    }
+
+    /// Return all derived External CashAddrs (starting with `published_tip_address` and
+    /// `current_receive_address`), enabling tip and merchant order verification across
+    /// rotated addresses.
+    pub fn all_external_cashaddrs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |addr: String| {
+            let lower = addr.to_ascii_lowercase();
+            if seen.insert(lower) {
+                out.push(addr);
+            }
+        };
+        if let Ok(tip) = self.published_tip_address() {
+            push(tip.cashaddr);
+        }
+        if let Ok(cur) = self.current_receive_address() {
+            push(cur.cashaddr);
+        }
+        for a in self
+            .state
+            .derived_addresses
+            .iter()
+            .filter(|a| a.chain == BchChain::External)
+        {
+            push(a.cashaddr.clone());
+        }
+        out
     }
 
     pub async fn set_utxo_frozen(&mut self, outpoint: &str, frozen: bool) -> BchResult<()> {
@@ -533,7 +646,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         transport: &T,
     ) -> BchResult<BchBalanceSummary> {
         let client = FulcrumClient::new(transport);
-        let handshake = client.handshake(self.state.network).await?;
+        let handshake = client.ensure_handshake(self.state.network).await?;
         let relay_fee = client
             .get_relay_fee_sat_per_byte()
             .await
@@ -624,17 +737,31 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         }
         ensure_gap_addresses(&self.master_seed, &mut next)?;
 
-        // Fetch missing raw transactions (bounded to most recent 100 uncached txs per sync,
-        // PLUS ALL uncached UTXO funding txs when server < v1.5 for defense-in-depth CashTokens 0xef checks).
-        let mut needed_txids: BTreeSet<String> = BTreeSet::new();
+        // Fetch missing raw transactions ordered strictly by RECENCY (unconfirmed first, then
+        // highest block height descending — never lexicographical txid order!), PLUS all uncached
+        // UTXO funding txs for defense-in-depth CashTokens 0xef & coinbase checks.
+        let mut needed_txids: Vec<String> = Vec::new();
+        let mut needed_set: HashSet<String> = HashSet::new();
         for u in &new_utxos {
-            if !next.tx_cache.contains_key(&u.txid) && (!supports_v15_tokens || !u.has_cashtokens) {
-                needed_txids.insert(u.txid.clone());
+            if !next.tx_cache.contains_key(&u.txid)
+                && (!supports_v15_tokens || !u.has_cashtokens)
+                && needed_set.insert(u.txid.clone())
+            {
+                needed_txids.push(u.txid.clone());
             }
         }
-        for txid in tx_heights.keys().rev().take(100) {
-            if !next.tx_cache.contains_key(txid) {
-                needed_txids.insert(txid.clone());
+        let mut recent_txs: Vec<(&String, i64)> = tx_heights.iter().map(|(k, &v)| (k, v)).collect();
+        recent_txs.sort_by(|(a_id, a_h), (b_id, b_h)| {
+            let a_unconf = *a_h <= 0;
+            let b_unconf = *b_h <= 0;
+            b_unconf
+                .cmp(&a_unconf)
+                .then_with(|| b_h.cmp(a_h))
+                .then_with(|| a_id.cmp(b_id))
+        });
+        for (txid, _) in recent_txs.iter().take(100) {
+            if !next.tx_cache.contains_key(*txid) && needed_set.insert((*txid).clone()) {
+                needed_txids.push((*txid).clone());
             }
         }
         for txid in needed_txids {
@@ -643,7 +770,37 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             }
         }
 
+        // Also fetch missing parent input txs for the 50 newest transactions so outgoing
+        // `compute_tx_net_delta` knows spent input values even on fresh/restored wallets.
+        let mut parent_needed: Vec<String> = Vec::new();
+        let mut parent_seen: HashSet<String> = HashSet::new();
+        for (txid, _) in recent_txs.iter().take(50) {
+            if let Some(parsed) = next.tx_cache.get(*txid) {
+                for inp in &parsed.inputs {
+                    if inp.prev_txid != "00".repeat(32)
+                        && !next.tx_cache.contains_key(&inp.prev_txid)
+                        && parent_seen.insert(inp.prev_txid.clone())
+                    {
+                        parent_needed.push(inp.prev_txid.clone());
+                        if parent_needed.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if parent_needed.len() >= 50 {
+                break;
+            }
+        }
+        for prev_txid in parent_needed {
+            if let Ok(parsed) = client.get_raw_transaction(&prev_txid).await {
+                next.tx_cache.insert(prev_txid, parsed);
+            }
+        }
+
         // Defense-in-depth CashTokens 0xef check & coinbase detection from parsed raw txs!
+        // FAIL CLOSED: on Fulcrum < 1.5 (where `listunspent` lacks `token_data`), any UTXO whose
+        // raw funding tx could not be fetched MUST be quarantined to prevent token burn.
         for u in &mut new_utxos {
             if let Some(parsed) = next.tx_cache.get(&u.txid) {
                 if let Some(out) = parsed.outputs.iter().find(|o| o.vout == u.vout)
@@ -657,10 +814,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 {
                     u.is_coinbase = true;
                 }
+            } else if !supports_v15_tokens && !u.has_cashtokens {
+                u.has_cashtokens = true;
             }
         }
 
-        // Reconcile pending outgoing broadcasts & synthetic 0-conf change UTXOs.
+        // Reconcile pending outgoing broadcasts (including WAL BroadcastPending / Ambiguous)
+        // and synthetic 0-conf change UTXOs.
         let mut still_pending: BTreeMap<String, PendingBroadcastBchTx> = BTreeMap::new();
         let mut new_pending_spent: BTreeSet<String> = BTreeSet::new();
         for (txid, mut pend) in next.pending_outgoing.into_iter() {
@@ -671,10 +831,33 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                     continue;
                 }
                 // Indexed in mempool: Fulcrum's listunspent already reflects spent inputs & change.
+                pend.status = PendingTxStatus::BroadcastAccepted;
                 pend.missing_sync_count = 0;
                 still_pending.insert(txid, pend);
+            } else if pend.status != PendingTxStatus::BroadcastAccepted {
+                // Ambiguous or interrupted WAL broadcast: probe Fulcrum directly before deciding!
+                if let Ok(parsed) = client.get_raw_transaction(&txid).await {
+                    next.tx_cache.insert(txid.clone(), parsed);
+                    pend.status = PendingTxStatus::BroadcastAccepted;
+                    pend.missing_sync_count = 0;
+                    for op in &pend.spent_outpoints {
+                        new_pending_spent.insert(op.clone());
+                    }
+                    if let Some(ref synth) = pend.synthetic_change
+                        && !seen_outpoints.contains(&synth.outpoint_key())
+                    {
+                        new_utxos.push(synth.clone());
+                    }
+                } else {
+                    // Still uncertain: NEVER auto-release spend locks on an ambiguous tx!
+                    pend.status = PendingTxStatus::Ambiguous;
+                    for op in &pend.spent_outpoints {
+                        new_pending_spent.insert(op.clone());
+                    }
+                }
+                still_pending.insert(txid, pend);
             } else if pend.missing_sync_count < MAX_SYNTHETIC_MISSING_SYNCS {
-                // Not yet visible in Fulcrum index: preserve write-ahead spend locks & synthetic change!
+                // Accepted broadcast not yet visible in Fulcrum index: preserve write-ahead spend locks & synthetic change!
                 pend.missing_sync_count += 1;
                 for op in &pend.spent_outpoints {
                     new_pending_spent.insert(op.clone());
@@ -689,6 +872,21 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         }
         next.pending_outgoing = still_pending;
         next.pending_spent_outpoints = new_pending_spent;
+
+        // Preserve synthetic sweep outputs until Fulcrum indexes them (prevents balance flicker).
+        let mut still_sweeps: BTreeMap<String, (SpendableUtxo, u32)> = BTreeMap::new();
+        for (sweep_txid, (utxo, miss_count)) in next.pending_sweeps.into_iter() {
+            let op_key = utxo.outpoint_key();
+            if seen_outpoints.contains(&op_key) || tx_heights.contains_key(&sweep_txid) {
+                continue;
+            }
+            if miss_count < MAX_SYNTHETIC_MISSING_SYNCS {
+                seen_outpoints.insert(op_key);
+                new_utxos.push(utxo.clone());
+                still_sweeps.insert(sweep_txid, (utxo, miss_count + 1));
+            }
+        }
+        next.pending_sweeps = still_sweeps;
         next.utxos = new_utxos;
 
         // Fetch missing block headers for confirmed timestamps (bounded to 40 per sync).
@@ -718,10 +916,33 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         }
         next.dsproofs = active_dsproofs;
 
-        // Enforce bounded LRU-style caps on caches so encrypted NBB1 stays compact.
-        while next.tx_cache.len() > MAX_TX_CACHE_ENTRIES {
-            if let Some(first_key) = next.tx_cache.keys().next().cloned() {
-                next.tx_cache.remove(&first_key);
+        // Enforce bounded recency-preserving caps on caches so encrypted NBB1 stays compact
+        // without ever evicting live UTXO funding txs or parent inputs of recent history entries.
+        if next.tx_cache.len() > MAX_TX_CACHE_ENTRIES {
+            let mut pinned: HashSet<String> = next.utxos.iter().map(|u| u.txid.clone()).collect();
+            for (txid, _) in recent_txs.iter().take(100) {
+                pinned.insert((*txid).clone());
+                if let Some(parsed) = next.tx_cache.get(*txid) {
+                    for inp in &parsed.inputs {
+                        pinned.insert(inp.prev_txid.clone());
+                    }
+                }
+            }
+            let mut evictable: Vec<(String, i64)> = next
+                .tx_cache
+                .keys()
+                .filter(|k| !pinned.contains(*k))
+                .map(|k| {
+                    let h = tx_heights.get(k).copied().unwrap_or(1);
+                    let sort_h = if h <= 0 { i64::MAX } else { h };
+                    (k.clone(), sort_h)
+                })
+                .collect();
+            // Evict oldest confirmed height first (lowest `sort_h`).
+            evictable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let excess = next.tx_cache.len().saturating_sub(MAX_TX_CACHE_ENTRIES);
+            for (k, _) in evictable.into_iter().take(excess) {
+                next.tx_cache.remove(&k);
             }
         }
         while next.block_headers.len() > MAX_HEADER_CACHE_ENTRIES {
@@ -780,7 +1001,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         transport: &T,
     ) -> BchResult<BchBalanceSummary> {
         let client = FulcrumClient::new(transport);
-        client.handshake(self.state.network).await?;
+        client.ensure_handshake(self.state.network).await?;
 
         for chain in [BchChain::External, BchChain::Change] {
             let mut cursor: u32 = 0;
@@ -922,17 +1143,223 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         )?;
         let dest_addr = dest.cashaddr.clone();
         let dest_script = hex::decode(&dest.script_pubkey_hex).expect("valid hex");
+        let send_amount = sel.send_amount_sats;
         self.execute_selected_tx(
             transport,
             sel,
-            &dest_addr,
-            dest_script,
+            vec![(dest_addr, dest_script, send_amount)],
             None,
             Some(dest),
             Some("UTXO consolidation".into()),
             true,
         )
         .await
+    }
+
+    /// Send to multiple BCH recipients in a single transaction (useful for tip splits and
+    /// multi-merchant checkout) with full WAL safety, change materialization, and 1x conflict retry.
+    pub async fn send_many<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        recipients: &[BchOutputRecipient],
+        op_return_data: Option<&[u8]>,
+        local_memo: Option<String>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        if recipients.is_empty() {
+            return Err(BchError::InvalidArgument(
+                "send_many requires at least one recipient".into(),
+            ));
+        }
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .send_many_once(
+                    transport,
+                    recipients,
+                    op_return_data,
+                    local_memo.clone(),
+                    fee_rate_override,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if attempt == 0 && e.is_retryable_mempool_conflict() => {
+                    attempt += 1;
+                    self.sync(transport).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn send_many_once<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        recipients: &[BchOutputRecipient],
+        op_return_data: Option<&[u8]>,
+        local_memo: Option<String>,
+        fee_rate_override: Option<u64>,
+    ) -> BchResult<BchSendResult> {
+        let mut decoded_outputs: Vec<(String, Vec<u8>, u64)> =
+            Vec::with_capacity(recipients.len());
+        let mut out_lens: Vec<usize> = Vec::with_capacity(recipients.len() + 1);
+        let mut total_target: u64 = 0;
+
+        for r in recipients {
+            if r.amount_sats < BCH_DUST_FLOOR_SATS {
+                return Err(BchError::DustOutput {
+                    amount: r.amount_sats,
+                    dust_floor: BCH_DUST_FLOOR_SATS,
+                });
+            }
+            let dec = parse_cashaddr_with_default_network(
+                &r.cashaddr,
+                self.state.network.cashaddr_network(),
+            )
+            .map_err(|e| BchError::InvalidAddress(e.to_string()))?;
+            let script = dec.script_pubkey();
+            out_lens.push(script.len());
+            decoded_outputs.push((dec.encode(), script, r.amount_sats));
+            total_target = total_target
+                .checked_add(r.amount_sats)
+                .ok_or_else(|| BchError::InvalidArgument("recipient sum overflow".into()))?;
+        }
+
+        let op_script = match op_return_data {
+            Some(data) => Some(encode_op_return_script(data)?),
+            None => None,
+        };
+        if let Some(ref os) = op_script {
+            out_lens.push(os.len());
+        }
+
+        let rate = fee_rate_override
+            .unwrap_or(self.state.fee_rate_sat_per_byte)
+            .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+
+        let sel = select_coins(
+            &self.state.utxos,
+            &self.state.frozen_outpoints,
+            &self.state.pending_spent_outpoints,
+            self.state.chain_tip,
+            total_target,
+            &out_lens,
+            rate,
+        )?;
+
+        let change_dest = if sel.change_sats >= BCH_DUST_FLOOR_SATS {
+            Some(derive_bch_address(
+                &self.master_seed,
+                self.state.network,
+                BchDerivationScheme::StandardBip44Coin145,
+                BchChain::Change,
+                self.state.next_change_index,
+            )?)
+        } else {
+            None
+        };
+
+        self.execute_selected_tx(
+            transport,
+            sel,
+            decoded_outputs,
+            op_script,
+            change_dest,
+            local_memo,
+            false,
+        )
+        .await
+    }
+
+    /// Rebroadcast a stored WAL raw transaction (e.g. after an ambiguous timeout) safely without
+    /// altering inputs or creating a double-spend.
+    pub async fn rebroadcast_pending_tx<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        txid: &str,
+    ) -> BchResult<String> {
+        let norm = txid.trim().to_ascii_lowercase();
+        let raw_hex = self
+            .state
+            .pending_outgoing
+            .get(&norm)
+            .and_then(|p| p.raw_tx_hex.clone())
+            .ok_or_else(|| {
+                BchError::InvalidArgument(format!(
+                    "No stored raw transaction found for pending tx {norm}"
+                ))
+            })?;
+        let client = FulcrumClient::new(transport);
+        client.ensure_handshake(self.state.network).await?;
+        let accepted_txid = client.broadcast_transaction(&raw_hex).await?;
+        if let Some(pend) = self.state.pending_outgoing.get_mut(&norm) {
+            pend.status = PendingTxStatus::BroadcastAccepted;
+            pend.missing_sync_count = 0;
+            if let Some(ref synth) = pend.synthetic_change
+                && !self
+                    .state
+                    .utxos
+                    .iter()
+                    .any(|u| u.outpoint_key() == synth.outpoint_key())
+            {
+                self.state.utxos.push(synth.clone());
+            }
+        }
+        self.persist().await?;
+        Ok(accepted_txid)
+    }
+
+    /// Explicitly verify an ambiguous outgoing transaction is NOT in the mempool/chain before
+    /// releasing its write-ahead spend locks.
+    ///
+    /// Returns `Ok(true)` if the tx was confirmed absent and locks were safely released, or
+    /// `Ok(false)` if the tx WAS found on Fulcrum (transitioning it to `BroadcastAccepted` instead).
+    pub async fn release_ambiguous_tx<T: BchFulcrumTransport>(
+        &mut self,
+        transport: &T,
+        txid: &str,
+    ) -> BchResult<bool> {
+        let norm = txid.trim().to_ascii_lowercase();
+        let Some(pend) = self.state.pending_outgoing.get(&norm).cloned() else {
+            return Ok(false);
+        };
+        let client = FulcrumClient::new(transport);
+        client.ensure_handshake(self.state.network).await?;
+        match client.get_raw_transaction(&norm).await {
+            Ok(parsed) => {
+                // Transaction actually propagated! Promote to BroadcastAccepted and refuse to double-spend.
+                self.state.tx_cache.insert(norm.clone(), parsed);
+                if let Some(entry) = self.state.pending_outgoing.get_mut(&norm) {
+                    entry.status = PendingTxStatus::BroadcastAccepted;
+                    entry.missing_sync_count = 0;
+                    if let Some(ref synth) = entry.synthetic_change
+                        && !self
+                            .state
+                            .utxos
+                            .iter()
+                            .any(|u| u.outpoint_key() == synth.outpoint_key())
+                    {
+                        self.state.utxos.push(synth.clone());
+                    }
+                }
+                self.persist().await?;
+                Ok(false)
+            }
+            Err(BchError::Electrum { .. }) => {
+                // Server definitively reports tx unknown: safely release spend locks & synthetic UTXO.
+                self.state.pending_outgoing.remove(&norm);
+                for op in &pend.spent_outpoints {
+                    self.state.pending_spent_outpoints.remove(op);
+                }
+                self.state
+                    .utxos
+                    .retain(|u| !(u.synthetic_local && u.txid == norm));
+                self.persist().await?;
+                Ok(true)
+            }
+            Err(transport_err) => Err(transport_err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -998,11 +1425,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             None
         };
 
+        let send_amount = sel.send_amount_sats;
         self.execute_selected_tx(
             transport,
             sel,
-            &canonical_recipient,
-            recipient_script,
+            vec![(canonical_recipient, recipient_script, send_amount)],
             op_script,
             change_dest,
             local_memo,
@@ -1016,8 +1443,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         &mut self,
         transport: &T,
         sel: crate::coin_selection::CoinSelectionResult,
-        recipient_cashaddr: &str,
-        recipient_script: Vec<u8>,
+        recipient_outputs: Vec<(String, Vec<u8>, u64)>,
         op_return_script: Option<Vec<u8>>,
         change_dest: Option<DerivedBchAddress>,
         local_memo: Option<String>,
@@ -1040,18 +1466,24 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 prev_vout: utxo.vout,
                 value_sats: utxo.value_sats,
                 prev_script_pubkey: prev_script,
-                secret_key: *sk,
+                secret_key: Zeroizing::new(*sk),
                 pubkey_bytes: pk_bytes,
             });
             spent_keys.push(utxo.outpoint_key());
         }
 
-        let mut outputs = Vec::with_capacity(3);
+        let primary_recipient = recipient_outputs
+            .first()
+            .map(|(addr, _, _)| addr.clone())
+            .unwrap_or_default();
+        let mut outputs = Vec::with_capacity(recipient_outputs.len() + 2);
         let recipient_vout = 0u32;
-        outputs.push(TxOutputSpec {
-            value_sats: sel.send_amount_sats,
-            script_pubkey: recipient_script,
-        });
+        for (_, script_pubkey, value_sats) in recipient_outputs {
+            outputs.push(TxOutputSpec {
+                value_sats,
+                script_pubkey,
+            });
+        }
         if let Some(op_s) = op_return_script {
             outputs.push(TxOutputSpec {
                 value_sats: 0,
@@ -1075,14 +1507,69 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let signed = build_and_sign_p2pkh_tx(&signing_inputs, &outputs, lock_time)?;
         validate_fee_ceiling(sel.fee_sats, signed.size_bytes)?;
 
-        // Write-ahead lock spent outpoints and advance change index BEFORE broadcast!
+        // Prepare synthetic change descriptor (materialized into spendable UTXOs only once accepted).
+        let synthetic_change = if is_self_consolidation {
+            change_dest.as_ref().map(|chg| SpendableUtxo {
+                txid: signed.txid.clone(),
+                vout: 0,
+                value_sats: sel.send_amount_sats,
+                height: 0,
+                is_coinbase: false,
+                has_cashtokens: false,
+                chain: chg.chain,
+                hd_index: chg.index,
+                cashaddr: chg.cashaddr.clone(),
+                script_pubkey_hex: chg.script_pubkey_hex.clone(),
+                scripthash: chg.scripthash.clone(),
+                synthetic_local: true,
+            })
+        } else if let (Some(chg), Some(cvout)) = (change_dest.as_ref(), change_vout) {
+            Some(SpendableUtxo {
+                txid: signed.txid.clone(),
+                vout: cvout,
+                value_sats: sel.change_sats,
+                height: 0,
+                is_coinbase: false,
+                has_cashtokens: false,
+                chain: chg.chain,
+                hd_index: chg.index,
+                cashaddr: chg.cashaddr.clone(),
+                script_pubkey_hex: chg.script_pubkey_hex.clone(),
+                scripthash: chg.scripthash.clone(),
+                synthetic_local: true,
+            })
+        } else {
+            None
+        };
+
+        // True Write-Ahead Log (WAL): lock spent outpoints, record PendingTxStatus::BroadcastPending
+        // with raw_tx_hex, advance change index, and persist BEFORE broadcasting!
+        let prev_change_index = self.state.next_change_index;
+        let bumped_change = change_dest.is_some();
         for key in &spent_keys {
             self.state.pending_spent_outpoints.insert(key.clone());
         }
-        if change_dest.is_some() {
+        if bumped_change {
             self.state.next_change_index = self.state.next_change_index.saturating_add(1);
             ensure_gap_addresses(&self.master_seed, &mut self.state)?;
         }
+        self.state.pending_outgoing.insert(
+            signed.txid.clone(),
+            PendingBroadcastBchTx {
+                txid: signed.txid.clone(),
+                amount_sats: sel.send_amount_sats,
+                fee_sats: sel.fee_sats,
+                recipient_address: primary_recipient,
+                recipient_vout,
+                spent_outpoints: spent_keys.clone(),
+                synthetic_change: synthetic_change.clone(),
+                created_at_secs: self.clock.now_secs(),
+                local_memo: local_memo.clone(),
+                missing_sync_count: 0,
+                status: PendingTxStatus::BroadcastPending,
+                raw_tx_hex: Some(signed.raw_tx_hex.clone()),
+            },
+        );
         self.persist().await?;
 
         let client = FulcrumClient::new(transport);
@@ -1090,40 +1577,6 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             Ok(broadcast_txid) => {
                 // Materialize synthetic 0-conf HD change (or consolidation output) immediately
                 // so rapid back-to-back tipping works without waiting for Fulcrum re-indexing!
-                let synthetic_change = if is_self_consolidation {
-                    change_dest.map(|chg| SpendableUtxo {
-                        txid: broadcast_txid.clone(),
-                        vout: 0,
-                        value_sats: sel.send_amount_sats,
-                        height: 0,
-                        is_coinbase: false,
-                        has_cashtokens: false,
-                        chain: chg.chain,
-                        hd_index: chg.index,
-                        cashaddr: chg.cashaddr,
-                        script_pubkey_hex: chg.script_pubkey_hex,
-                        scripthash: chg.scripthash,
-                        synthetic_local: true,
-                    })
-                } else if let (Some(chg), Some(cvout)) = (change_dest, change_vout) {
-                    Some(SpendableUtxo {
-                        txid: broadcast_txid.clone(),
-                        vout: cvout,
-                        value_sats: sel.change_sats,
-                        height: 0,
-                        is_coinbase: false,
-                        has_cashtokens: false,
-                        chain: chg.chain,
-                        hd_index: chg.index,
-                        cashaddr: chg.cashaddr,
-                        script_pubkey_hex: chg.script_pubkey_hex,
-                        scripthash: chg.scripthash,
-                        synthetic_local: true,
-                    })
-                } else {
-                    None
-                };
-
                 if let Some(ref synth) = synthetic_change {
                     self.state.utxos.push(synth.clone());
                 }
@@ -1134,21 +1587,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         .tx_memos
                         .insert(broadcast_txid.clone(), memo.trim().to_string());
                 }
-                self.state.pending_outgoing.insert(
-                    broadcast_txid.clone(),
-                    PendingBroadcastBchTx {
-                        txid: broadcast_txid.clone(),
-                        amount_sats: sel.send_amount_sats,
-                        fee_sats: sel.fee_sats,
-                        recipient_address: recipient_cashaddr.to_string(),
-                        recipient_vout,
-                        spent_outpoints: spent_keys,
-                        synthetic_change,
-                        created_at_secs: self.clock.now_secs(),
-                        local_memo,
-                        missing_sync_count: 0,
-                    },
-                );
+                if let Some(mut wal) = self.state.pending_outgoing.remove(&signed.txid) {
+                    wal.txid = broadcast_txid.clone();
+                    wal.status = PendingTxStatus::BroadcastAccepted;
+                    self.state.pending_outgoing.insert(broadcast_txid.clone(), wal);
+                }
                 self.persist().await?;
                 Ok(BchSendResult {
                     txid: broadcast_txid,
@@ -1162,15 +1605,27 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 })
             }
             Err(BchError::BroadcastRejected { code, message }) => {
-                // Definite pre-mempool rejection: safely release write-ahead spend locks!
+                // Definite pre-mempool rejection: remove WAL entry, release write-ahead spend
+                // locks, and roll back `next_change_index` so rejections never exhaust the gap limit!
+                self.state.pending_outgoing.remove(&signed.txid);
                 for key in &spent_keys {
                     self.state.pending_spent_outpoints.remove(key);
+                }
+                if bumped_change
+                    && self.state.next_change_index == prev_change_index.saturating_add(1)
+                {
+                    self.state.next_change_index = prev_change_index;
                 }
                 self.persist().await?;
                 Err(BchError::BroadcastRejected { code, message })
             }
             Err(ambiguous) => {
-                // Ambiguous transport outcome: KEEP spend locks active to prevent double-spend!
+                // Ambiguous transport outcome: mark WAL entry `Ambiguous` and KEEP spend locks
+                // active across subsequent syncs until confirmed, rebroadcast, or verified absent!
+                if let Some(wal) = self.state.pending_outgoing.get_mut(&signed.txid) {
+                    wal.status = PendingTxStatus::Ambiguous;
+                }
+                self.persist().await?;
                 Err(BchError::BroadcastAmbiguous(ambiguous.to_string()))
             }
         }
@@ -1186,10 +1641,17 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
     ) -> BchResult<BchSendResult> {
         let decoded_wif = decode_wif(wif, self.state.network)?;
         let client = FulcrumClient::new(transport);
-        let handshake = client.handshake(self.state.network).await?;
+        let handshake = client.ensure_handshake(self.state.network).await?;
+        let supports_v15_tokens = handshake.protocol_version >= (1, 5);
         let rate = fee_rate_override
             .unwrap_or(self.state.fee_rate_sat_per_byte)
             .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+        let per_input_fee = (if decoded_wif.compressed {
+            P2PKH_COMPRESSED_INPUT_BYTES
+        } else {
+            P2PKH_UNCOMPRESSED_INPUT_BYTES
+        } as u64)
+            .saturating_mul(rate);
 
         let batches = client
             .batch_list_unspent(std::slice::from_ref(&decoded_wif.scripthash))
@@ -1207,13 +1669,27 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let mut skipped_tokens = 0usize;
 
         for row in rows.into_iter().take(MAX_CONSOLIDATION_INPUTS) {
+            if row.value_sats <= per_input_fee {
+                continue;
+            }
             let mut has_tokens = row.has_token_data;
-            if !has_tokens
-                && let Ok(parsed) = client.get_raw_transaction(&row.txid).await
-                && let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
-                && out.has_cashtokens
-            {
-                has_tokens = true;
+            if !has_tokens {
+                match client.get_raw_transaction(&row.txid).await {
+                    Ok(parsed) => {
+                        if let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
+                            && out.has_cashtokens
+                        {
+                            has_tokens = true;
+                        }
+                    }
+                    Err(e) if !supports_v15_tokens => {
+                        return Err(BchError::CashTokensProtected(format!(
+                            "Aborted WIF sweep: could not verify CashTokens status of {} on Fulcrum < 1.5 ({e})",
+                            row.txid
+                        )));
+                    }
+                    Err(_) => {}
+                }
             }
             if has_tokens {
                 skipped_tokens += 1;
@@ -1225,7 +1701,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 prev_vout: row.vout,
                 value_sats: row.value_sats,
                 prev_script_pubkey: decoded_wif.script_pubkey.clone(),
-                secret_key: *decoded_wif.secret_key,
+                secret_key: Zeroizing::new(*decoded_wif.secret_key),
                 pubkey_bytes: decoded_wif.pubkey_bytes.clone(),
             });
         }
@@ -1274,7 +1750,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         validate_fee_ceiling(fee, signed.size_bytes)?;
 
         let txid = client.broadcast_transaction(&signed.raw_tx_hex).await?;
-        self.state.utxos.push(SpendableUtxo {
+        let synth_utxo = SpendableUtxo {
             txid: txid.clone(),
             vout: 0,
             value_sats: sweep_amount,
@@ -1287,7 +1763,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             script_pubkey_hex: dest.script_pubkey_hex,
             scripthash: dest.scripthash,
             synthetic_local: true,
-        });
+        };
+        self.state.utxos.push(synth_utxo.clone());
+        self.state
+            .pending_sweeps
+            .insert(txid.clone(), (synth_utxo, 0));
         self.state
             .tx_memos
             .insert(txid.clone(), format!("Swept WIF {}", decoded_wif.cashaddr));
@@ -1316,10 +1796,12 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
     ) -> BchResult<BchSendResult> {
         let ext_seed = mnemonic_to_seed(external_mnemonic)?;
         let client = FulcrumClient::new(transport);
-        let handshake = client.handshake(self.state.network).await?;
+        let handshake = client.ensure_handshake(self.state.network).await?;
+        let supports_v15_tokens = handshake.protocol_version >= (1, 5);
         let rate = fee_rate_override
             .unwrap_or(self.state.fee_rate_sat_per_byte)
             .clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
+        let per_input_fee = (P2PKH_COMPRESSED_INPUT_BYTES as u64).saturating_mul(rate);
 
         let mut signing_inputs = Vec::new();
         let mut total_sats = 0u64;
@@ -1355,13 +1837,28 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         if signing_inputs.len() >= MAX_CONSOLIDATION_INPUTS {
                             break;
                         }
+                        if row.value_sats <= per_input_fee {
+                            continue;
+                        }
                         let mut has_tokens = row.has_token_data;
-                        if !has_tokens
-                            && let Ok(parsed) = client.get_raw_transaction(&row.txid).await
-                            && let Some(out) = parsed.outputs.iter().find(|o| o.vout == row.vout)
-                            && out.has_cashtokens
-                        {
-                            has_tokens = true;
+                        if !has_tokens {
+                            match client.get_raw_transaction(&row.txid).await {
+                                Ok(parsed) => {
+                                    if let Some(out) =
+                                        parsed.outputs.iter().find(|o| o.vout == row.vout)
+                                        && out.has_cashtokens
+                                    {
+                                        has_tokens = true;
+                                    }
+                                }
+                                Err(e) if !supports_v15_tokens => {
+                                    return Err(BchError::CashTokensProtected(format!(
+                                        "Aborted mnemonic sweep: could not verify CashTokens status of {} on Fulcrum < 1.5 ({e})",
+                                        row.txid
+                                    )));
+                                }
+                                Err(_) => {}
+                            }
                         }
                         if has_tokens {
                             skipped_tokens += 1;
@@ -1381,7 +1878,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             value_sats: row.value_sats,
                             prev_script_pubkey: hex::decode(&addr.script_pubkey_hex)
                                 .expect("valid script hex"),
-                            secret_key: *sk,
+                            secret_key: Zeroizing::new(*sk),
                             pubkey_bytes: pk_bytes,
                         });
                     }
@@ -1432,7 +1929,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         validate_fee_ceiling(fee, signed.size_bytes)?;
 
         let txid = client.broadcast_transaction(&signed.raw_tx_hex).await?;
-        self.state.utxos.push(SpendableUtxo {
+        let synth_utxo = SpendableUtxo {
             txid: txid.clone(),
             vout: 0,
             value_sats: sweep_amount,
@@ -1445,7 +1942,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             script_pubkey_hex: dest.script_pubkey_hex,
             scripthash: dest.scripthash,
             synthetic_local: true,
-        });
+        };
+        self.state.utxos.push(synth_utxo.clone());
+        self.state
+            .pending_sweeps
+            .insert(txid.clone(), (synth_utxo, 0));
         self.state
             .tx_memos
             .insert(txid.clone(), "Swept external BCH recovery phrase".into());
@@ -1499,7 +2000,7 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
     }
 
     let client = FulcrumClient::new(transport);
-    let handshake = client.handshake(network).await?;
+    let handshake = client.ensure_handshake(network).await?;
     let parsed = client.get_raw_transaction(&norm_txid).await?;
 
     // Find outputs paying any of `expected_addresses` (excluding CashTokens 0xef outputs).
@@ -1509,8 +2010,10 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
     let mut op_return_data: Option<Vec<u8>> = None;
 
     for out in &parsed.outputs {
-        if op_return_data.is_none() && out.op_return_data.is_some() {
-            op_return_data = out.op_return_data.clone();
+        if let Some(ref data) = out.op_return_data
+            && (data.starts_with(b"NBT1") || op_return_data.is_none())
+        {
+            op_return_data = Some(data.clone());
         }
         if out.has_cashtokens {
             continue;
@@ -1677,7 +2180,8 @@ fn compute_tx_net_delta(
     let mut total_outputs: u64 = 0;
     for out in &tx.outputs {
         total_outputs = total_outputs.saturating_add(out.value_sats);
-        let shex = hex::encode(&out.script_pubkey);
+        let base_script = strip_cashtokens_prefix(&out.script_pubkey);
+        let shex = hex::encode(base_script);
         if own_scripts.contains(shex.as_str()) {
             outputs_to_us = outputs_to_us.saturating_add(out.value_sats);
         }
@@ -1691,7 +2195,8 @@ fn compute_tx_net_delta(
             && let Some(prev_out) = prev.outputs.iter().find(|o| o.vout == inp.prev_vout)
         {
             total_inputs = total_inputs.saturating_add(prev_out.value_sats);
-            let shex = hex::encode(&prev_out.script_pubkey);
+            let base_script = strip_cashtokens_prefix(&prev_out.script_pubkey);
+            let shex = hex::encode(base_script);
             if own_scripts.contains(shex.as_str()) {
                 inputs_from_us = inputs_from_us.saturating_add(prev_out.value_sats);
             }
@@ -1743,11 +2248,22 @@ mod tests {
         }
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::fulcrum::FulcrumHandshake;
+
     struct MockFulcrum {
         fail_listunspent: bool,
+        protocol_ver_str: String,
+        protocol_ver: (u32, u32),
+        version_sent: AtomicBool,
+        handshake: Mutex<Option<FulcrumHandshake>>,
         fail_first_broadcast_conflict: Mutex<bool>,
+        fail_broadcast_ambiguous: Mutex<bool>,
+        fail_broadcast_rejected: Mutex<bool>,
+        broadcast_already_known: Mutex<bool>,
         broadcasted: Mutex<Vec<String>>,
         unspents: Mutex<HashMap<String, Vec<Value>>>,
+        histories: Mutex<HashMap<String, Vec<Value>>>,
         raw_txs: Mutex<HashMap<String, String>>,
         dsproofs: Mutex<HashSet<String>>,
     }
@@ -1756,12 +2272,27 @@ mod tests {
         fn new() -> Self {
             Self {
                 fail_listunspent: false,
+                protocol_ver_str: "1.5.2".into(),
+                protocol_ver: (1, 5),
+                version_sent: AtomicBool::new(false),
+                handshake: Mutex::new(None),
                 fail_first_broadcast_conflict: Mutex::new(false),
+                fail_broadcast_ambiguous: Mutex::new(false),
+                fail_broadcast_rejected: Mutex::new(false),
+                broadcast_already_known: Mutex::new(false),
                 broadcasted: Mutex::new(Vec::new()),
                 unspents: Mutex::new(HashMap::new()),
+                histories: Mutex::new(HashMap::new()),
                 raw_txs: Mutex::new(HashMap::new()),
                 dsproofs: Mutex::new(HashSet::new()),
             }
+        }
+
+        fn with_protocol_v14() -> Self {
+            let mut m = Self::new();
+            m.protocol_ver_str = "1.4".into();
+            m.protocol_ver = (1, 4);
+            m
         }
     }
 
@@ -1769,18 +2300,46 @@ mod tests {
     impl BchFulcrumTransport for MockFulcrum {
         async fn call(&self, method: &str, params: Vec<Value>) -> BchResult<Value> {
             match method {
-                "server.version" => Ok(json!(["Fulcrum 1.9.1", "1.5"])),
-                "blockchain.headers.subscribe" => Ok(json!({ "height": 880_000, "hex": "00".repeat(80) })),
+                "server.version" => {
+                    // Enforce real Electrum Cash / Fulcrum rule: duplicate `server.version` is an error!
+                    if self.version_sent.swap(true, Ordering::SeqCst) {
+                        return Err(BchError::Electrum {
+                            method: method.into(),
+                            code: Some(1),
+                            message: "server.version already sent".into(),
+                        });
+                    }
+                    Ok(json!(["Fulcrum 1.9.1", self.protocol_ver_str]))
+                }
+                "blockchain.headers.subscribe" => {
+                    Ok(json!({ "height": 880_000, "hex": "00".repeat(80) }))
+                }
                 "blockchain.relayfee" => Ok(json!(0.00001)),
                 "blockchain.scripthash.listunspent" => {
                     if self.fail_listunspent {
                         return Err(BchError::Transport("simulated outage".into()));
                     }
                     let sh = params[0].as_str().unwrap_or("");
-                    let rows = self.unspents.lock().unwrap().get(sh).cloned().unwrap_or_default();
+                    let rows = self
+                        .unspents
+                        .lock()
+                        .unwrap()
+                        .get(sh)
+                        .cloned()
+                        .unwrap_or_default();
                     Ok(Value::Array(rows))
                 }
-                "blockchain.scripthash.get_history" => Ok(json!([])),
+                "blockchain.scripthash.get_history" => {
+                    let sh = params[0].as_str().unwrap_or("");
+                    let rows = self
+                        .histories
+                        .lock()
+                        .unwrap()
+                        .get(sh)
+                        .cloned()
+                        .unwrap_or_default();
+                    Ok(Value::Array(rows))
+                }
                 "blockchain.transaction.get" => {
                     let txid = params[0].as_str().unwrap_or("");
                     self.raw_txs
@@ -1796,6 +2355,23 @@ mod tests {
                         })
                 }
                 "blockchain.transaction.broadcast" => {
+                    if *self.fail_broadcast_ambiguous.lock().unwrap() {
+                        return Err(BchError::Transport("RPC timed out after 15s".into()));
+                    }
+                    if *self.fail_broadcast_rejected.lock().unwrap() {
+                        return Err(BchError::Electrum {
+                            method: method.into(),
+                            code: Some(-26),
+                            message: "dust".into(),
+                        });
+                    }
+                    if *self.broadcast_already_known.lock().unwrap() {
+                        return Err(BchError::Electrum {
+                            method: method.into(),
+                            code: Some(-27),
+                            message: "txn-already-in-mempool".into(),
+                        });
+                    }
                     let mut fail_once = self.fail_first_broadcast_conflict.lock().unwrap();
                     if *fail_once {
                         *fail_once = false;
@@ -1808,7 +2384,10 @@ mod tests {
                     let raw_hex = params[0].as_str().unwrap().to_string();
                     let parsed = crate::tx::parse_raw_tx_hex(&raw_hex, None)?;
                     self.broadcasted.lock().unwrap().push(parsed.txid.clone());
-                    self.raw_txs.lock().unwrap().insert(parsed.txid.clone(), raw_hex);
+                    self.raw_txs
+                        .lock()
+                        .unwrap()
+                        .insert(parsed.txid.clone(), raw_hex);
                     Ok(Value::String(parsed.txid))
                 }
                 "blockchain.transaction.dsproof.get" => {
@@ -1824,7 +2403,28 @@ mod tests {
         }
 
         fn server_protocol_version(&self) -> (u32, u32) {
-            (1, 5)
+            self.handshake
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|h| h.protocol_version)
+                .unwrap_or(self.protocol_ver)
+        }
+
+        fn handshake_info(&self) -> Option<FulcrumHandshake> {
+            self.handshake.lock().unwrap().clone()
+        }
+
+        fn set_handshake_info(&self, handshake: FulcrumHandshake) {
+            *self.handshake.lock().unwrap() = Some(handshake);
+        }
+
+        fn update_tip_height(&self, tip_height: u64) {
+            if let Some(ref mut hs) = *self.handshake.lock().unwrap()
+                && tip_height > hs.tip_height
+            {
+                hs.tip_height = tip_height;
+            }
         }
 
         fn server_url(&self) -> &str {
@@ -1921,5 +2521,307 @@ mod tests {
         assert!(before > 30_000);
         assert!(engine.sync(&failing_mock).await.is_err());
         assert_eq!(engine.balance_summary().spendable_sats, before);
+    }
+
+    #[tokio::test]
+    async fn persistent_transport_never_sends_duplicate_server_version() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_handshake_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let recv1 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            1,
+        )
+        .unwrap();
+
+        let mock = MockFulcrum::new();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "22".repeat(32),
+                "tx_pos": 0,
+                "value": 30_000,
+                "height": 879_990
+            })],
+        );
+
+        // Simulate connect-time handshake (just like FulcrumWssTransport::connect_and_verify_server).
+        let client = FulcrumClient::new(&mock);
+        let hs = client.ensure_handshake(BchNetwork::Chipnet).await.unwrap();
+        assert_eq!(hs.protocol_version, (1, 5));
+
+        // Multiple subsequent engine operations on the SAME persistent transport MUST succeed
+        // without re-sending `server.version` (MockFulcrum fails hard on any 2nd call).
+        engine.sync(&mock).await.unwrap();
+        engine.full_rescan(&mock).await.unwrap();
+        let sent = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await
+            .unwrap();
+        engine.sync(&mock).await.unwrap();
+        let ver = verify_payment_to_address(
+            &mock,
+            BchNetwork::Chipnet,
+            &sent.txid,
+            std::slice::from_ref(&recv1.cashaddr),
+            546,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver.paid_sats, 5_000);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_broadcast_preserves_locks_across_sync_and_supports_recovery() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_wal_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let recv1 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            1,
+        )
+        .unwrap();
+
+        let mock = MockFulcrum::new();
+        let funding_txid = "33".repeat(32);
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": funding_txid,
+                "tx_pos": 0,
+                "value": 40_000,
+                "height": 879_990
+            })],
+        );
+        engine.sync(&mock).await.unwrap();
+        assert_eq!(engine.state().next_change_index, 0);
+
+        // 1. Definite rejection MUST release locks AND roll back next_change_index.
+        *mock.fail_broadcast_rejected.lock().unwrap() = true;
+        let rej = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await;
+        assert!(matches!(rej, Err(BchError::BroadcastRejected { .. })));
+        assert!(engine.state().pending_spent_outpoints.is_empty());
+        assert!(engine.state().pending_outgoing.is_empty());
+        assert_eq!(engine.state().next_change_index, 0);
+        *mock.fail_broadcast_rejected.lock().unwrap() = false;
+
+        // 2. Ambiguous timeout MUST record Ambiguous WAL entry and KEEP locks across sync().
+        *mock.fail_broadcast_ambiguous.lock().unwrap() = true;
+        let amb = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await;
+        assert!(matches!(amb, Err(BchError::BroadcastAmbiguous(_))));
+        assert_eq!(engine.state().pending_outgoing.len(), 1);
+        let (amb_txid, wal) = engine.state().pending_outgoing.iter().next().unwrap();
+        let amb_txid = amb_txid.clone();
+        assert_eq!(wal.status, PendingTxStatus::Ambiguous);
+        assert!(wal.raw_tx_hex.is_some());
+        assert_eq!(engine.state().pending_spent_outpoints.len(), 1);
+
+        // Even after repeated sync() calls while server hasn't seen it, spend locks MUST stay active!
+        engine.sync(&mock).await.unwrap();
+        engine.sync(&mock).await.unwrap();
+        assert_eq!(engine.state().pending_spent_outpoints.len(), 1);
+        assert_eq!(engine.balance_summary().spendable_sats, 0);
+
+        // 3. Rebroadcast stored WAL raw tx succeeds cleanly once server recovers!
+        *mock.fail_broadcast_ambiguous.lock().unwrap() = false;
+        let rebroadcasted = engine.rebroadcast_pending_tx(&mock, &amb_txid).await.unwrap();
+        assert_eq!(rebroadcasted, amb_txid);
+        assert_eq!(
+            engine.state().pending_outgoing.get(&amb_txid).unwrap().status,
+            PendingTxStatus::BroadcastAccepted
+        );
+        assert!(engine.balance_summary().spendable_sats > 30_000);
+
+        // 4. Attempting to release a tx that IS on the server must refuse (Ok(false)).
+        assert!(!engine.release_ambiguous_tx(&mock, &amb_txid).await.unwrap());
+
+        // 5. "txn-already-in-mempool" treated as accepted (not rejected!).
+        *mock.broadcast_already_known.lock().unwrap() = true;
+        let already_ok = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(already_ok.amount_sats, 5_000);
+        *mock.broadcast_already_known.lock().unwrap() = false;
+    }
+
+    #[tokio::test]
+    async fn fulcrum_v14_missing_raw_tx_quarantines_cashtokens_fail_closed() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_fail_closed_tokens",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let mock = MockFulcrum::with_protocol_v14();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "44".repeat(32),
+                "tx_pos": 0,
+                "value": 25_000,
+                "height": 879_990
+            })],
+        );
+
+        // Raw tx for "44"x32 is NOT in mock.raw_txs -> on Fulcrum < 1.5, sync MUST fail closed
+        // and quarantine the UTXO rather than treating it as spendable!
+        let bal = engine.sync(&mock).await.unwrap();
+        assert_eq!(bal.spendable_sats, 0);
+        assert_eq!(bal.cashtokens_utxo_count, 1);
+        assert_eq!(bal.cashtokens_quarantined_sats, 25_000);
+    }
+
+    #[tokio::test]
+    async fn watched_scripthashes_prioritizes_tip_address_and_send_many_works() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_prio_and_many",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        // Advance indices well past 100 addresses total.
+        for _ in 0..70 {
+            let _ = engine.next_fresh_receive_address().await.unwrap();
+        }
+        let tip_sh = engine.published_tip_address().unwrap().scripthash;
+        let watched = engine.watched_scripthashes();
+        assert!(watched.len() > 100);
+        assert_eq!(
+            watched[0], tip_sh,
+            "published tip address MUST remain at priority index 0"
+        );
+
+        // Multi-output send_many pays two recipients in one tx.
+        let mock = MockFulcrum::new();
+        let recv0 = engine.published_tip_address().unwrap();
+        let r1 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            1,
+        )
+        .unwrap();
+        let r2 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            2,
+        )
+        .unwrap();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": "55".repeat(32),
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_990
+            })],
+        );
+        engine.sync(&mock).await.unwrap();
+        let res = engine
+            .send_many(
+                &mock,
+                &[
+                    BchOutputRecipient {
+                        cashaddr: r1.cashaddr.clone(),
+                        amount_sats: 6_000,
+                    },
+                    BchOutputRecipient {
+                        cashaddr: r2.cashaddr.clone(),
+                        amount_sats: 4_000,
+                    },
+                ],
+                None,
+                Some("split tip".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.amount_sats, 10_000);
+        let parsed = crate::tx::parse_raw_tx_hex(&res.raw_tx_hex, Some(&res.txid)).unwrap();
+        assert_eq!(parsed.outputs.len(), 3); // r1 + r2 + change
+        assert_eq!(parsed.outputs[0].value_sats, 6_000);
+        assert_eq!(parsed.outputs[1].value_sats, 4_000);
+    }
+
+    #[test]
+    fn strip_cashtokens_prefix_recovers_underlying_p2pkh_and_skips_dust_in_send_max() {
+        let p2pkh = vec![0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0x88, 0xac];
+        let mut token_script = vec![0xef];
+        token_script.extend_from_slice(&[0xab; 32]); // category
+        token_script.push(0x50); // HAS_COMMITMENT (0x40) | HAS_AMOUNT (0x10)
+        token_script.push(3); // commitment len
+        token_script.extend_from_slice(&[0x01, 0x02, 0x03]);
+        token_script.push(100); // fungible amount
+        token_script.extend_from_slice(&p2pkh);
+        assert_eq!(strip_cashtokens_prefix(&token_script), p2pkh.as_slice());
+
+        // Dust input (100 sats <= 148 * 1) must be excluded from send_max.
+        let mk_utxo = |vout: u32, value_sats: u64| SpendableUtxo {
+            txid: "66".repeat(32),
+            vout,
+            value_sats,
+            height: 800_000,
+            is_coinbase: false,
+            has_cashtokens: false,
+            chain: BchChain::External,
+            hd_index: 0,
+            cashaddr: String::new(),
+            script_pubkey_hex: String::new(),
+            scripthash: String::new(),
+            synthetic_local: false,
+        };
+        let utxos = vec![mk_utxo(0, 10_000), mk_utxo(1, 100)];
+        let sel = select_coins_send_max(&utxos, &BTreeSet::new(), &BTreeSet::new(), 880_000, &[25], 1)
+            .unwrap();
+        assert_eq!(sel.selected.len(), 1);
+        assert_eq!(sel.selected[0].vout, 0);
     }
 }

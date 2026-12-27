@@ -1759,7 +1759,7 @@ fn BchTipNotification(event: NostrEvent) -> Element {
     let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
     let fiat_str = verified_sats.and_then(|s| {
         let cur = crate::stores::ui::settings_store::SETTINGS
-            .peek()
+            .read()
             .payments
             .display_currency
             .clone();

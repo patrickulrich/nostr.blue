@@ -119,7 +119,7 @@ pub fn BchSettingsTab() -> Element {
                                 "OP_RETURN Tip Context Binding (NBT1)"
                             }
                             p { class: "text-[11px] text-muted-foreground leading-relaxed",
-                                "Attach a compact 24-byte SHA-256 commitment in outgoing BCH tips binding the transaction to the target Nostr event (prevents cross-post txid replay; adds ~34 sats byte-cost at 1 sat/B)."
+                                "Attach a compact 24-byte BLAKE3 commitment (NBT1) in outgoing BCH tips binding the transaction to the target Nostr event (prevents cross-post txid replay; adds ~34 sats byte-cost at 1 sat/B)."
                             }
                         }
                         input {
@@ -229,6 +229,20 @@ pub fn BchSettingsTab() -> Element {
                             });
                         },
                         if *busy.read() == Some("server") { "Connecting…" } else { "Save & Connect" }
+                    }
+                }
+                {
+                    let raw_srv = custom_server_input.read().trim().to_ascii_lowercase();
+                    let is_cleartext_remote = raw_srv.starts_with("ws://")
+                        && !raw_srv.starts_with("ws://localhost")
+                        && !raw_srv.starts_with("ws://127.0.0.1")
+                        && !raw_srv.contains(".onion");
+                    rsx! {
+                        if is_cleartext_remote {
+                            p { class: "text-[11px] text-amber-700 dark:text-amber-300",
+                                "Warning: unencrypted ws:// on a public host exposes your addresses and txids to network observers. Prefer wss:// (or ws:// only over Tor .onion / localhost)."
+                            }
+                        }
                     }
                 }
             }

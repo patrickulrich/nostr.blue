@@ -681,13 +681,12 @@ pub fn ShopMerchantOrders() -> Element {
                                                                             let p_bch = proof.clone();
                                                                             let exp_bch = order.amount_bch_sats.unwrap_or(0);
                                                                             let addrs: Vec<String> = {
-                                                                                use crate::stores::bch::{BchWalletStoreStoreExt, BCH_WALLET};
                                                                                 let mut list = Vec::new();
-                                                                                if let Some(a) = order.bch_onchain_option() { list.push(a); }
+                                                                                if let Some(a) = order.bch_onchain_option() {
+                                                                                    list.push(a);
+                                                                                }
                                                                                 if list.is_empty() {
-                                                                                    let s = BCH_WALLET.resolve();
-                                                                                    if let Some(a) = s.published_tip_address().read().clone() { list.push(a); }
-                                                                                    if let Some(a) = s.current_receive_address().read().clone() && !list.contains(&a) { list.push(a); }
+                                                                                    list = crate::stores::bch::all_own_receive_addresses();
                                                                                 }
                                                                                 list
                                                                             };

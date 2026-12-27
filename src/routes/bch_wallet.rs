@@ -72,6 +72,16 @@ pub fn BchWallet(tab: Option<String>) -> Element {
     let unit = store.prefs().read().display_unit;
     let transport_mode = *store.transport_mode().read();
 
+    // Hydrate BCH fiat exchange rates on mount and refresh periodically while /bchwallet is open.
+    use_effect(move || {
+        spawn(async move {
+            loop {
+                crate::services::payments::btc_price::ensure_prices_fresh().await;
+                crate::platform::timer::sleep_ms(60_000).await;
+            }
+        });
+    });
+
     // Auto-initialize once authenticated, relays applied, and terms accepted.
     use_effect(move || {
         let funds_schema = *onboarding::FUNDS_SCHEMA_VERSION.read();

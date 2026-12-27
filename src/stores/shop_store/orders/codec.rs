@@ -671,18 +671,24 @@ pub fn sender_is_buyer(buyer_pubkey: &str, sender: Option<&str>) -> bool {
 }
 
 /// Recompute the merchant's authoritative total from their own cached listings & shipping.
+///
+/// Returns `(authoritative_minor_units, is_fiat_quoted)`:
+/// - `is_fiat_quoted == false` for native currency listings (exact match enforced).
+/// - `is_fiat_quoted == true` when a fiat-denominated listing is settled in BCH or BTC
+///   via live FX rates (allowing a small FX slippage tolerance during verification).
 pub(super) fn compute_authoritative_seller_total(
     items: &[OrderItem],
     shipping_option: Option<&str>,
     merchant_pubkey: &str,
     asset: crate::services::payments::asset::PaymentAsset,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     use crate::services::payments::asset::PaymentAsset;
     if items.is_empty() {
         return None;
     }
     let my_products = MY_PRODUCTS.peek().clone();
     let mut total: u64 = 0;
+    let mut any_fiat_quoted = false;
     for item in items {
         if item.quantity == 0 {
             return None;
@@ -697,8 +703,25 @@ pub(super) fn compute_authoritative_seller_total(
             .or_else(|| get_cached_product_by_coord(&item.product_coordinate))?;
         let unit_minor = match asset {
             PaymentAsset::ScrupleGrains => product.price.to_grains()?,
-            PaymentAsset::BchSats => product.price.to_bch_sats()?,
-            PaymentAsset::BtcSats => product.price.to_sats()?,
+            PaymentAsset::BchSats => {
+                if let Some(native_bch) = product.price.to_bch_sats() {
+                    native_bch
+                } else if product.price.is_fiat() {
+                    any_fiat_quoted = true;
+                    crate::services::btc_price::fiat_to_bch_sats(
+                        product.price.amount,
+                        &product.price.currency,
+                    )?
+                } else {
+                    return None;
+                }
+            }
+            PaymentAsset::BtcSats => {
+                if product.price.is_fiat() {
+                    any_fiat_quoted = true;
+                }
+                product.price.to_sats()?
+            }
         };
         let line_total = unit_minor.checked_mul(item.quantity as u64)?;
         total = total.checked_add(line_total)?;
@@ -708,14 +731,26 @@ pub(super) fn compute_authoritative_seller_total(
     {
         let ship_cost = match asset {
             PaymentAsset::ScrupleGrains => shipping.to_grains(),
-            PaymentAsset::BchSats => shipping.to_bch_sats(),
+            PaymentAsset::BchSats => {
+                if let Some(native_bch) = shipping.to_bch_sats() {
+                    Some(native_bch)
+                } else if shipping.base_price == 0.0 {
+                    Some(0)
+                } else {
+                    any_fiat_quoted = true;
+                    crate::services::btc_price::fiat_to_bch_sats(
+                        shipping.base_price,
+                        &shipping.currency,
+                    )
+                }
+            }
             PaymentAsset::BtcSats => shipping.to_sats(),
         };
         if let Some(cost) = ship_cost {
             total = total.checked_add(cost)?;
         }
     }
-    Some(total)
+    Some((total, any_fiat_quoted))
 }
 
 /// Cryptographically / economically verify an incoming buyer payment proof across
@@ -929,12 +964,21 @@ pub(super) async fn verify_incoming_seller_payment(
                 );
                 return false;
             }
-            let Some(addr) = order.bch_onchain_option() else {
+            // Accept explicit per-order BCH payment option, OR fall back to all derived external
+            // addresses in the merchant's own wallet (covering direct Pay Now orders & rotations).
+            let mut candidate_addrs: Vec<String> = Vec::new();
+            if let Some(addr) = order.bch_onchain_option() {
+                candidate_addrs.push(addr);
+            }
+            if candidate_addrs.is_empty() {
+                candidate_addrs = crate::stores::bch::all_own_receive_addresses();
+            }
+            if candidate_addrs.is_empty() {
                 return false;
-            };
+            }
             match crate::stores::bch::verify_bch_payment(
                 trimmed,
-                &[addr],
+                &candidate_addrs,
                 expected_bch_sats,
                 true,
             )

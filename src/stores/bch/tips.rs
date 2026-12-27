@@ -292,7 +292,14 @@ pub async fn fetch_recipient_bch_info_batch(
                     .or_insert(ev);
             }
             Kind::ApplicationSpecificData => {
-                if parse_legacy_30078_bch_address(&ev).is_some() {
+                // Reduce ALL events matching `d = "bchnostr/bch-address"` by newest `created_at`
+                // BEFORE parsing content so a newer empty tombstone (`content == ""`) properly
+                // clears deleted addresses instead of resurrecting an older cached event!
+                let matches_d = ev.tags.iter().any(|t| {
+                    let s = t.as_slice();
+                    s.len() >= 2 && s[0] == "d" && s[1] == LEGACY_BCH_ADDRESS_D_TAG
+                });
+                if matches_d {
                     newest_30078
                         .entry(author)
                         .and_modify(|cur| {
@@ -366,13 +373,15 @@ pub async fn fetch_recipient_bch_info_batch(
         if !addresses.is_empty() {
             let info = BchRecipientInfo {
                 pubkey: pk_hex.clone(),
-                addresses,
+                addresses: addresses.clone(),
                 has_nip_a3,
                 has_legacy_30078,
                 has_kind0,
                 updated_at: now,
             };
             cache_recipient_info(info.clone());
+            // Immediately wake any feed/notification tip events waiting on this recipient's address!
+            super::verifier::drain_tip_events_for_resolved_address(&pk_hex, &addresses);
             result.insert(pk_hex, info);
         } else {
             ADDRESS_NEGATIVE_CACHE
@@ -412,23 +421,45 @@ pub async fn publish_my_bch_address(
         }
     });
 
-    // 1. Canonical NIP-A3 kind:10133 read-modify-write (preserves all other payment targets).
+    // 1. Canonical NIP-A3 kind:10133 read-modify-write (checks local DB, cache, AND remote
+    // relays so a transient fetch failure never clobbers non-BCH payment targets!).
     let my_pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
     let filter_10133 = Filter::new()
         .author(my_pk)
         .kind(Kind::Custom(KIND_PAYMENT_TARGETS))
         .limit(1);
-    let existing_10133 = nostr_client::fetch(
+    let mut candidates_10133 = Vec::new();
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(local) = client.database().query(filter_10133.clone()).await
+    {
+        candidates_10133.extend(local);
+    }
+    let remote_res = nostr_client::fetch(
         FetchTarget::Auto(vec![filter_10133]),
         FetchProfile::Discovery,
     )
-    .await
-    .ok()
-    .and_then(|evs| evs.into_iter().max_by_key(|e| e.created_at));
+    .await;
+    let remote_ok = remote_res.is_ok();
+    if let Ok(remote_evs) = remote_res {
+        candidates_10133.extend(remote_evs);
+    }
+    let existing_10133 = candidates_10133
+        .into_iter()
+        .filter(|e| e.verify().is_ok())
+        .max_by_key(|e| e.created_at);
+
+    let cached_targets = crate::stores::payto_targets_cache::peek_targets(&pk_hex);
+    if existing_10133.is_none() && cached_targets.is_none() && !remote_ok {
+        return Err(
+            "Unable to fetch existing NIP-A3 payment targets from relays; aborting to avoid overwriting other payment addresses."
+                .to_string(),
+        );
+    }
 
     let mut targets: Vec<PayToTarget> = existing_10133
         .as_ref()
         .map(nipa3::parse_payto_targets)
+        .or(cached_targets)
         .unwrap_or_default();
     targets.retain(|t| t.payto_type != "bitcoincash");
     targets.push(PayToTarget {
@@ -675,6 +706,9 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
                 target_kind: req.target_kind,
                 comment: req.comment.clone(),
                 created_at_secs: crate::platform::timestamp::now_secs(),
+                anonymous: req.anonymous,
+                is_superchat: req.is_superchat,
+                target_relay_hint: req.target_relay_hint.clone(),
             })
             .await;
             None
@@ -698,6 +732,7 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
         sent.amount_sats,
         &recipient_pk_hex,
         req.target_event_id.as_deref(),
+        !req.anonymous,
     );
 
     Ok(SendBchTipOutcome {
@@ -709,7 +744,8 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
     })
 }
 
-/// Retry publishing a stranded canonical `kind:9323` tip receipt without re-spending BCH.
+/// Retry publishing a stranded canonical `kind:9323` tip receipt without re-spending BCH,
+/// strictly preserving original `anonymous` & `is_superchat` settings and optional legacy dual-write.
 pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<String, String> {
     let params = BchTipReceiptParams {
         txid: &receipt.txid,
@@ -719,14 +755,32 @@ pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<
         recipient_pubkey: &receipt.recipient_pubkey,
         recipient_address: &receipt.recipient_address,
         target_event_id: receipt.target_event_id.as_deref(),
-        target_relay_hint: None,
+        target_relay_hint: receipt.target_relay_hint.as_deref(),
         target_coordinate: receipt.target_coordinate.as_deref(),
         target_kind: receipt.target_kind,
-        is_superchat: false,
+        is_superchat: receipt.is_superchat,
     };
     let recipient_relays = resolve_recipient_read_relays(&receipt.recipient_pubkey).await;
-    let ev_id =
-        publish_canonical_9323_receipt(&params, &receipt.comment, false, &recipient_relays).await?;
+    let ev_id = publish_canonical_9323_receipt(
+        &params,
+        &receipt.comment,
+        receipt.anonymous,
+        &recipient_relays,
+    )
+    .await?;
+    let write_legacy = if dioxus_core::Runtime::try_current().is_some() {
+        BCH_WALLET.resolve().prefs().peek().legacy_interop_writes
+    } else {
+        true
+    };
+    if write_legacy {
+        let _ = publish_legacy_9735_receipt_silent(
+            &params,
+            receipt.anonymous,
+            &recipient_relays,
+        )
+        .await;
+    }
     clear_stranded_receipt(&receipt.txid).await;
     Ok(ev_id)
 }
@@ -798,10 +852,19 @@ async fn resolve_recipient_read_relays(recipient_pubkey_hex: &str) -> Vec<String
         return Vec::new();
     };
     let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(1);
-    let mut urls = Vec::new();
-    if let Ok(events) = client.database().query(filter).await
-        && let Some(ev) = events.into_iter().max_by_key(|e| e.created_at)
+    let mut candidates = Vec::new();
+    if let Ok(events) = client.database().query(filter.clone()).await {
+        candidates.extend(events);
+    }
+    // DISCOVERY-only indexers hold kind:10002 when absent from local DB.
+    if candidates.is_empty()
+        && let Ok(idx_events) =
+            relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(3)).await
     {
+        candidates.extend(idx_events);
+    }
+    let mut urls = Vec::new();
+    if let Some(ev) = candidates.into_iter().max_by_key(|e| e.created_at) {
         for tag in ev.tags.iter() {
             let s = tag.as_slice();
             if s.len() >= 2 && s[0] == "r" {
@@ -868,6 +931,13 @@ pub fn start_live_bch_tip_subscription() {
                     return;
                 }
                 if parse_bch_tip_event(event).is_ok() {
+                    let own_addrs = super::init::all_own_receive_addresses();
+                    if !own_addrs.is_empty() {
+                        super::verifier::enqueue_bch_tip_verification(&[(
+                            event.clone(),
+                            own_addrs,
+                        )]);
+                    }
                     super::monitors::trigger_debounced_sync();
                 }
             },

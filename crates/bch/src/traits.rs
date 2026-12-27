@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::BchResult;
+use crate::fulcrum::FulcrumHandshake;
 
 /// One Electrum Cash JSON-RPC 2.0 request item for batched Fulcrum calls.
 #[derive(Debug, Clone)]
@@ -39,8 +40,22 @@ pub trait BchFulcrumTransport {
 
     /// Negotiated Electrum protocol `(major, minor)` version (e.g. `(1, 5)` for CashTokens `token_data`).
     fn server_protocol_version(&self) -> (u32, u32) {
-        (1, 4)
+        self.handshake_info()
+            .map(|hs| hs.protocol_version)
+            .unwrap_or((1, 4))
     }
+
+    /// Return cached verified handshake metadata for this persistent connection, if already completed.
+    /// Prevents sending duplicate `server.version` RPCs (which real Fulcrum servers reject).
+    fn handshake_info(&self) -> Option<FulcrumHandshake> {
+        None
+    }
+
+    /// Store verified handshake metadata on this persistent connection.
+    fn set_handshake_info(&self, _handshake: FulcrumHandshake) {}
+
+    /// Advance the cached tip height on this connection when a live header push arrives.
+    fn update_tip_height(&self, _tip_height: u64) {}
 
     /// Connected server URL for diagnostics/state recording.
     fn server_url(&self) -> &str;

@@ -1,6 +1,7 @@
 //! In-Flight Operations, DSProof Danger Alerts, Stranded Tip Receipts, and Legacy Sweep Banners for `/bchwallet`.
 
 use dioxus::prelude::*;
+use nostrblue_bch::PendingTxStatus;
 use nostrblue_protocol::bch_uri::explorer_tx_url;
 
 use super::{format_bch_unit, truncate_mid};
@@ -12,11 +13,14 @@ use crate::stores::bch::{self, BchWalletStoreStoreExt, BCH_WALLET};
 #[component]
 pub fn BchInFlightStrip() -> Element {
     let store = BCH_WALLET.resolve();
-    let unit = store.prefs().read().display_unit;
+    let prefs = store.prefs().read().clone();
+    let unit = prefs.display_unit;
     let pending = store.pending_outgoing().read().clone();
     let dsproofs = store.dsproofs().read().clone();
     let stranded = store.stranded_receipts().read().clone();
     let legacy_mnemonics_count = *store.legacy_bch_mnemonics_count().read();
+    let show_legacy_mnemonics =
+        legacy_mnemonics_count > 0 && legacy_mnemonics_count > prefs.dismissed_legacy_mnemonics_count;
     let has_legacy_tip_wallet = *store.has_legacy_tip_wallet_backup().read();
 
     let mut busy_key = use_signal(|| Option::<String>::None);
@@ -26,14 +30,33 @@ pub fn BchInFlightStrip() -> Element {
     if pending.is_empty()
         && dsproofs.is_empty()
         && stranded.is_empty()
-        && legacy_mnemonics_count == 0
+        && !show_legacy_mnemonics
         && !has_legacy_tip_wallet
+        && feedback.read().is_none()
     {
         return rsx! {};
     }
 
     rsx! {
         div { class: "space-y-3",
+            if let Some(ref fb) = *feedback.read() {
+                div { class: "rounded-xl border border-border bg-card px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs",
+                    match fb {
+                        Ok(ok) => rsx! {
+                            p { class: "text-emerald-600 dark:text-emerald-400 break-words", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-destructive break-words", "{err}" }
+                        },
+                    }
+                    button {
+                        r#type: "button",
+                        class: "text-[11px] text-muted-foreground hover:text-foreground shrink-0 cursor-pointer",
+                        onclick: move |_| feedback.set(None),
+                        "Dismiss"
+                    }
+                }
+            }
             // ── Red DSProof Double-Spend Alerts ──
             if !dsproofs.is_empty() {
                 section { class: "rounded-2xl border border-destructive/60 bg-destructive/10 p-4 space-y-2.5",
@@ -81,28 +104,32 @@ pub fn BchInFlightStrip() -> Element {
                         }
                     }
 
-                    if let Some(ref fb) = *feedback.read() {
-                        match fb {
-                            Ok(ok) => rsx! {
-                                p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
-                            },
-                            Err(err) => rsx! {
-                                p { class: "text-xs text-destructive break-words", "{err}" }
-                            },
-                        }
-                    }
-
                     for tx in pending.iter() {
                         {
                             let txid = tx.txid.clone();
+                            let is_ambiguous = tx.status != PendingTxStatus::BroadcastAccepted;
+                            let has_raw_hex = tx.raw_tx_hex.is_some();
                             let is_busy = busy_key.read().as_deref() == Some(txid.as_str());
+                            let row_cls = if is_ambiguous {
+                                "rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            } else {
+                                "rounded-xl border border-border/80 bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            };
                             rsx! {
                                 div {
                                     key: "pend-{txid}",
-                                    class: "rounded-xl border border-border/80 bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2 text-xs",
+                                    class: "{row_cls}",
                                     div { class: "space-y-0.5 min-w-0",
                                         div { class: "flex items-center gap-2 flex-wrap",
-                                            span { class: "font-semibold text-foreground", "Outgoing BCH (0-conf)" }
+                                            if is_ambiguous {
+                                                span { class: "font-semibold text-amber-700 dark:text-amber-300",
+                                                    "Broadcast Uncertain (Inputs Locked)"
+                                                }
+                                            } else {
+                                                span { class: "font-semibold text-foreground",
+                                                    "In Mempool (0-conf)"
+                                                }
+                                            }
                                             span { class: "font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums",
                                                 "-{format_bch_unit(tx.amount_sats, unit)}"
                                             }
@@ -113,8 +140,13 @@ pub fn BchInFlightStrip() -> Element {
                                         p { class: "text-[11px] font-mono text-muted-foreground truncate",
                                             "To: {truncate_mid(&tx.recipient_address, 18, 10)}"
                                         }
+                                        if is_ambiguous {
+                                            p { class: "text-[11px] text-amber-700/90 dark:text-amber-300/90",
+                                                "Network timed out during broadcast. Inputs stay locked to prevent double-spend until confirmed, rebroadcast, or verified absent."
+                                            }
+                                        }
                                     }
-                                    div { class: "flex items-center gap-1.5 shrink-0",
+                                    div { class: "flex flex-wrap items-center gap-1.5 shrink-0",
                                         a {
                                             href: "{explorer_tx_url(&txid)}",
                                             target: "_blank",
@@ -143,6 +175,64 @@ pub fn BchInFlightStrip() -> Element {
                                                     },
                                                     RefreshIcon { class: "w-3 h-3".to_string() }
                                                     "Check"
+                                                }
+                                            }
+                                        }
+                                        if is_ambiguous && has_raw_hex {
+                                            {
+                                                let txid_rebroadcast = txid.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: is_busy,
+                                                        class: "px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            let id = txid_rebroadcast.clone();
+                                                            busy_key.set(Some(id.clone()));
+                                                            feedback.set(None);
+                                                            spawn(async move {
+                                                                match bch::rebroadcast_pending_bch_tx(&id).await {
+                                                                    Ok(accepted) => feedback.set(Some(Ok(format!(
+                                                                        "Transaction {} accepted by Fulcrum!",
+                                                                        truncate_mid(&accepted, 10, 8)
+                                                                    )))),
+                                                                    Err(e) => feedback.set(Some(Err(e))),
+                                                                }
+                                                                busy_key.set(None);
+                                                            });
+                                                        },
+                                                        "Rebroadcast"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if is_ambiguous {
+                                            {
+                                                let txid_release = txid.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: is_busy,
+                                                        class: "px-2 py-1 rounded-lg border border-amber-500/50 bg-background hover:bg-accent text-[11px] font-medium text-amber-700 dark:text-amber-300 cursor-pointer disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            let id = txid_release.clone();
+                                                            busy_key.set(Some(id.clone()));
+                                                            feedback.set(None);
+                                                            spawn(async move {
+                                                                match bch::release_ambiguous_bch_tx(&id).await {
+                                                                    Ok(true) => feedback.set(Some(Ok(
+                                                                        "Confirmed absent on Fulcrum — spend locks safely released.".to_string()
+                                                                    ))),
+                                                                    Ok(false) => feedback.set(Some(Ok(
+                                                                        "Transaction was found on Fulcrum and marked In Mempool (locks retained).".to_string()
+                                                                    ))),
+                                                                    Err(e) => feedback.set(Some(Err(e))),
+                                                                }
+                                                                busy_key.set(None);
+                                                            });
+                                                        },
+                                                        "Release Locks"
+                                                    }
                                                 }
                                             }
                                         }
@@ -219,7 +309,7 @@ pub fn BchInFlightStrip() -> Element {
             }
 
             // ── Archived 12-word -> 24-word Funding Key Sweep Banner ──
-            if legacy_mnemonics_count > 0 {
+            if show_legacy_mnemonics {
                 section { class: "rounded-2xl border border-emerald-500/35 bg-emerald-500/8 p-4 flex flex-wrap items-center justify-between gap-3",
                     div { class: "flex items-start gap-2.5 min-w-0",
                         KeyIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5".to_string() }
@@ -232,35 +322,45 @@ pub fn BchInFlightStrip() -> Element {
                             }
                         }
                     }
-                    button {
-                        r#type: "button",
-                        disabled: busy_key.read().as_deref() == Some("sweep-archived"),
-                        class: "px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50 shrink-0",
-                        onclick: move |_| {
-                            busy_key.set(Some("sweep-archived".to_string()));
-                            feedback.set(None);
-                            spawn(async move {
-                                match bch::sweep_archived_legacy_bch_mnemonics().await {
-                                    Ok(results) if results.is_empty() => {
-                                        feedback.set(Some(Ok("No spendable BCH balance found on archived phrase(s).".to_string())));
+                    div { class: "flex items-center gap-2 shrink-0",
+                        button {
+                            r#type: "button",
+                            disabled: busy_key.read().as_deref() == Some("sweep-archived"),
+                            class: "px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                busy_key.set(Some("sweep-archived".to_string()));
+                                feedback.set(None);
+                                spawn(async move {
+                                    match bch::sweep_archived_legacy_bch_mnemonics().await {
+                                        Ok(results) if results.is_empty() => {
+                                            feedback.set(Some(Ok("No spendable BCH balance found on archived phrase(s). You can safely dismiss this banner.".to_string())));
+                                        }
+                                        Ok(results) => {
+                                            let total: u64 = results.iter().map(|r| r.amount_sats).sum();
+                                            feedback.set(Some(Ok(format!(
+                                                "Swept {} across {} transaction(s) into your active BCH wallet!",
+                                                format_bch_unit(total, unit),
+                                                results.len()
+                                            ))));
+                                        }
+                                        Err(e) => feedback.set(Some(Err(e))),
                                     }
-                                    Ok(results) => {
-                                        let total: u64 = results.iter().map(|r| r.amount_sats).sum();
-                                        feedback.set(Some(Ok(format!(
-                                            "Swept {} across {} transaction(s) into your active BCH wallet!",
-                                            format_bch_unit(total, unit),
-                                            results.len()
-                                        ))));
-                                    }
-                                    Err(e) => feedback.set(Some(Err(e))),
-                                }
-                                busy_key.set(None);
-                            });
-                        },
-                        if busy_key.read().as_deref() == Some("sweep-archived") {
-                            "Checking & Sweeping…"
-                        } else {
-                            "Check & Sweep Archived BCH"
+                                    busy_key.set(None);
+                                });
+                            },
+                            if busy_key.read().as_deref() == Some("sweep-archived") {
+                                "Checking & Sweeping…"
+                            } else {
+                                "Check & Sweep Archived BCH"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer",
+                            onclick: move |_| {
+                                bch::dismiss_archived_legacy_bch_mnemonics();
+                            },
+                            "Dismiss"
                         }
                     }
                 }

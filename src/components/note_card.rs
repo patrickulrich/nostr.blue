@@ -1620,6 +1620,8 @@ fn NoteActionBar(
     let nav = use_navigator();
     let event_id_repost = event_id.clone();
     let event_id_bookmark = event_id.clone();
+    #[cfg(feature = "bch")]
+    let bch_author_pk_hex = event.pubkey.to_hex();
     rsx! {
         div { class: "flex items-center justify-between max-w-md mt-2 -ml-2",
             button {
@@ -1776,12 +1778,24 @@ fn NoteActionBar(
                     .and_then(|m| m.lud16.as_ref().or(m.lud06.as_ref()))
                     .is_some();
                 if has_lightning {
+                    #[cfg(feature = "bch")]
+                    let pk_prefetch = bch_author_pk_hex.clone();
                     rsx! {
                         button {
                             r#type: "button",
                             aria_label: "Zap note",
                             title: "Zap",
                             class: "{zap_button_class}",
+                            onmouseenter: move |_| {
+                                #[cfg(feature = "bch")]
+                                {
+                                    if crate::stores::bch::verifier::is_bch_verification_enabled()
+                                        && crate::stores::bch::peek_recipient_info(&pk_prefetch).is_none()
+                                    {
+                                        crate::stores::bch::queue_bch_address_request(pk_prefetch.clone());
+                                    }
+                                }
+                            },
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 active_modal.set(NoteModal::Zap);
@@ -1832,28 +1846,53 @@ fn NoteActionBar(
             }
             {
                 #[cfg(feature = "bch")]
-                let bch_sats = *bch_tip_sats.read();
+                let (bch_sats, show_bch_btn, bch_author_pk) = {
+                    let sats = *bch_tip_sats.read();
+                    let author_pk = bch_author_pk_hex.clone();
+                    let bch_enabled = crate::stores::bch::verifier::is_bch_verification_enabled();
+                    let author_has_bch = bch_enabled
+                        && (crate::stores::bch::get_recipient_info_tracked(&author_pk).is_some()
+                            || author_metadata
+                                .read()
+                                .as_ref()
+                                .and_then(|m| m.custom.get("bch_address"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty()));
+                    (sats, sats > 0 || author_has_bch, author_pk)
+                };
                 #[cfg(not(feature = "bch"))]
-                let bch_sats = 0u64;
-                if bch_sats > 0 {
+                let (bch_sats, show_bch_btn) = (0u64, false);
+                if show_bch_btn {
                     let bch_cls = if *is_bch_tipped.read() {
                         "flex items-center gap-1 text-emerald-600 dark:text-emerald-400 transition px-2 py-1.5 rounded"
-                    } else {
+                    } else if bch_sats > 0 {
                         "flex items-center gap-1 text-emerald-600/85 dark:text-emerald-400/85 hover:text-emerald-500 hover:bg-emerald-500/10 transition px-2 py-1.5 rounded"
+                    } else {
+                        "flex items-center gap-1 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition px-2 py-1.5 rounded"
                     };
                     rsx! {
                         button {
                             r#type: "button",
-                            aria_label: "Bitcoin Cash tips on this note",
-                            title: "Bitcoin Cash Tips",
+                            aria_label: if bch_sats > 0 { "Bitcoin Cash tips on this note" } else { "Tip with Bitcoin Cash" },
+                            title: if bch_sats > 0 { "Bitcoin Cash Tips" } else { "Tip BCH" },
                             class: "{bch_cls}",
+                            onmouseenter: move |_| {
+                                #[cfg(feature = "bch")]
+                                {
+                                    if crate::stores::bch::peek_recipient_info(&bch_author_pk).is_none() {
+                                        crate::stores::bch::queue_bch_address_request(bch_author_pk.clone());
+                                    }
+                                }
+                            },
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 active_modal.set(NoteModal::ZapBch);
                             },
                             BchIcon { class: "h-4 w-4".to_string() }
-                            span { class: "text-xs font-mono",
-                                "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)}"
+                            if bch_sats > 0 {
+                                span { class: "text-xs font-mono",
+                                    "{nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)}"
+                                }
                             }
                         }
                     }

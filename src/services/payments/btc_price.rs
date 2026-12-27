@@ -9,12 +9,13 @@
 //! cascade pattern, Mostro rates take precedence when fresh — they
 //! represent the daemon's actual quote (more relevant for trades on
 //! that daemon than broad-market CoinGecko).
-#![cfg_attr(not(any(feature = "mostro", feature = "marketplace", feature = "cashu")), allow(dead_code))]
+#![cfg_attr(not(any(feature = "mostro", feature = "marketplace", feature = "cashu", feature = "bch")), allow(dead_code))]
 use crate::platform::http::http_client;
 use dioxus::prelude::*;
 use dioxus_stores::GlobalStore;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, Default, PartialEq, Store)]
 pub struct RateTable {
@@ -57,42 +58,113 @@ const MOSTRO_RATES_MAX_EVENT_AGE_SECS: u64 = 3600;
 
 /// Supported fiat currencies for CoinGecko
 const SUPPORTED_CURRENCIES: &str = "usd,eur,gbp,cad,jpy,chf,brl,try,ars,aud,mxn,cop";
-/// Fetch BTC and BCH prices from CoinGecko in a single CORS-friendly request.
+static PRICE_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Deserialize)]
+struct CoinbaseRatesEnvelope {
+    data: CoinbaseRatesData,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CoinbaseRatesData {
+    rates: HashMap<String, String>,
+}
+
+/// Fallback BCH fiat rate fetch via Coinbase public spot rates API if CoinGecko rate-limits (429).
+async fn fetch_bch_prices_coinbase_fallback() -> Result<(), String> {
+    let url = "https://api.coinbase.com/v2/exchange-rates?currency=BCH";
+    let response = http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Coinbase BCH fallback fetch failed: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("Coinbase BCH API error: {}", response.status()));
+    }
+    let env: CoinbaseRatesEnvelope = response
+        .json()
+        .await
+        .map_err(|e| format!("Coinbase BCH parse error: {}", e))?;
+    let mut updated = 0usize;
+    {
+        let mut bch_store = BCH_PRICES.resolve().data();
+        let mut bch_prices = bch_store.write();
+        for cur in SUPPORTED_CURRENCIES.split(',') {
+            let upper = cur.to_ascii_uppercase();
+            if let Some(raw) = env.data.rates.get(&upper)
+                && let Ok(val) = raw.parse::<f64>()
+                && val > 0.0
+                && val.is_finite()
+            {
+                bch_prices.insert(upper, val);
+                updated += 1;
+            }
+        }
+    }
+    if updated == 0 {
+        return Err("Coinbase BCH fallback returned no usable currencies".to_string());
+    }
+    *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
+    log::debug!("Updated {updated} BCH prices via Coinbase fallback");
+    Ok(())
+}
+
+/// Fetch BTC and BCH prices from CoinGecko in a single CORS-friendly request,
+/// falling back to Coinbase spot rates for BCH if CoinGecko rate-limits or errors.
 pub async fn fetch_btc_prices() -> Result<(), String> {
     let url = format!(
         "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,bitcoin-cash&vs_currencies={}",
         SUPPORTED_CURRENCIES,
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch prices: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("CoinGecko API error: {}", response.status()));
+    let cg_result: Result<CoinGeckoResponse, String> = async {
+        let response = http_client()
+            .map_err(|e| format!("HTTP client init failed: {}", e))?
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch prices: {}", e))?;
+        if !response.status().is_success() {
+            return Err(format!("CoinGecko API error: {}", response.status()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse prices: {}", e))
     }
-    let data: CoinGeckoResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse prices: {}", e))?;
-    {
-        let mut data_store = BTC_PRICES.resolve().data();
-        let mut prices = data_store.write();
-        for (currency, price) in data.bitcoin {
-            prices.insert(currency.to_uppercase(), price);
+    .await;
+
+    match cg_result {
+        Ok(data) => {
+            {
+                let mut data_store = BTC_PRICES.resolve().data();
+                let mut prices = data_store.write();
+                for (currency, price) in data.bitcoin {
+                    prices.insert(currency.to_uppercase(), price);
+                }
+            }
+            if !data.bitcoin_cash.is_empty() {
+                let mut bch_store = BCH_PRICES.resolve().data();
+                let mut bch_prices = bch_store.write();
+                for (currency, price) in data.bitcoin_cash {
+                    bch_prices.insert(currency.to_uppercase(), price);
+                }
+            } else {
+                let _ = fetch_bch_prices_coinbase_fallback().await;
+            }
+            *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
+            log::debug!("Updated BTC + BCH prices from CoinGecko");
+            Ok(())
+        }
+        Err(cg_err) => {
+            if fetch_bch_prices_coinbase_fallback().await.is_ok() {
+                log::debug!("CoinGecko unavailable ({cg_err}); hydrated BCH prices via Coinbase fallback");
+                Ok(())
+            } else {
+                Err(cg_err)
+            }
         }
     }
-    if !data.bitcoin_cash.is_empty() {
-        let mut bch_store = BCH_PRICES.resolve().data();
-        let mut bch_prices = bch_store.write();
-        for (currency, price) in data.bitcoin_cash {
-            bch_prices.insert(currency.to_uppercase(), price);
-        }
-    }
-    *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
-    log::debug!("Updated BTC + BCH prices from CoinGecko");
-    Ok(())
 }
 
 /// C1: ingest Mostro rates from a kind 30078 event's content. The
@@ -372,11 +444,22 @@ pub fn format_secondary_price(
     ))
 }
 
-/// Fetch BTC prices only if stale (safe to call on Marketplace / Checkout mount).
+/// Fetch BTC + BCH prices only if stale, deduplicated across concurrent callers.
 pub async fn ensure_prices_fresh() {
-    if prices_are_stale()
-        && let Err(e) = fetch_btc_prices().await
-    {
+    if !prices_are_stale() {
+        return;
+    }
+    if PRICE_FETCH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            PRICE_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = InFlightGuard;
+    if let Err(e) = fetch_btc_prices().await {
         log::debug!("FX rate refresh skipped/failed: {e}");
     }
 }

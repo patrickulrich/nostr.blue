@@ -30,7 +30,9 @@ use crate::stores::{auth_store, settings_store};
 
 const MAX_PENDING_QUEUE: usize = 64;
 const MAX_VERIFIED_RECORDS: usize = 2_048;
+const MAX_AWAITING_ADDRESS_EVENTS: usize = 128;
 const NEGATIVE_COOLDOWN_SECS: u64 = 120;
+const UNCONFIRMED_RECHECK_SECS: u64 = 60;
 const DEBOUNCE_MS: u32 = 180;
 
 /// Reactive version signal bumped when new BCH tip transactions pass Fulcrum verification
@@ -50,11 +52,18 @@ pub struct VerifiedBchTipRecord {
     pub confirmed: bool,
     pub op_return_bound: bool,
     pub earliest_receipt_ts: u64,
+    /// Verified raw on-chain `OP_RETURN` payload (used to arbitrate competing receipts locally).
+    #[serde(default)]
+    pub on_chain_op_return: Option<Vec<u8>>,
+    /// Wall-clock unix seconds when this record was last verified on Fulcrum.
+    #[serde(default)]
+    pub last_checked_secs: u64,
 }
 
 #[derive(Clone, Debug)]
 struct QueuedBchTipVerify {
     txid: String,
+    sender_pubkey: String,
     recipient_pubkey: String,
     recipient_addresses: Vec<String>,
     target_event_id: Option<String>,
@@ -69,6 +78,10 @@ struct VerifierState {
     verified_order: VecDeque<String>,
     /// Global single-target binding keyed by `"{txid}:{vout}"` -> `(bound_event_id, op_return_bound, earliest_ts)`.
     outpoint_binding: HashMap<String, (Option<String>, bool, u64)>,
+    /// Tracks `(target_event_id, txid, vout)` already delta-applied to `INTERACTION_REGISTRY`.
+    credited_registry_outpoints: HashSet<(String, String, u32)>,
+    /// Candidate tip events parked while recipient CashAddr discovery is in flight.
+    awaiting_address: HashMap<String, Vec<Event>>,
     /// Failed/rejected cooldown keyed by `"{txid}:{recipient_pubkey}"` -> `retry_after_secs`.
     failed_until: HashMap<String, u64>,
     pending_queue: VecDeque<QueuedBchTipVerify>,
@@ -149,12 +162,90 @@ fn persist_verified_tips_for_active_account(st: &VerifierState) {
     let Some(pk) = auth_store::get_pubkey() else {
         return;
     };
+    // Only persist confirmed on-chain tips permanently; 0-conf tips stay in-memory
+    // during the session and re-verify on reload until confirmed (preventing permanent
+    // crediting of a later double-spent 0-conf tip).
     let list: Vec<&VerifiedBchTipRecord> = st
         .verified_order
         .iter()
         .filter_map(|k| st.verified.get(k))
+        .filter(|rec| rec.confirmed)
         .collect();
     let _ = crate::platform::storage::set(&persisted_storage_key(&pk), &list);
+}
+
+/// Evaluate optional `"NBT1"` `OP_RETURN` context binding:
+/// - `Some(true)`: transaction carries `"NBT1"` and matches `(recipient, target_event_id, target_coordinate)`
+/// - `Some(false)`: transaction has no `OP_RETURN` or a non-`NBT1` `OP_RETURN` (external wallet tip)
+/// - `None`: transaction carries an `"NBT1"` commitment for a DIFFERENT target — MUST REJECT!
+pub(crate) fn evaluate_nbt1_binding(
+    op_return: Option<&[u8]>,
+    recipient_pubkey: &str,
+    target_event_id: Option<&str>,
+    target_coordinate: Option<&str>,
+) -> Option<bool> {
+    let Some(bytes) = op_return else {
+        return Some(false);
+    };
+    if !bytes.starts_with(b"NBT1") {
+        return Some(false);
+    }
+    let expected =
+        compute_bch_tip_op_return(recipient_pubkey, target_event_id, target_coordinate).ok()?;
+    if bytes == expected.as_slice() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Park candidate tip events whose recipient CashAddr is still being fetched so they
+/// automatically enter Fulcrum verification as soon as discovery completes.
+pub fn park_tip_events_awaiting_address(recipient_pubkey: &str, events: &[Event]) {
+    if events.is_empty() || !is_bch_verification_enabled() {
+        return;
+    }
+    let pk = recipient_pubkey.trim().to_ascii_lowercase();
+    if pk.len() != 64 {
+        return;
+    }
+    let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let total: usize = st.awaiting_address.values().map(Vec::len).sum();
+    if total >= MAX_AWAITING_ADDRESS_EVENTS {
+        return;
+    }
+    let entry = st.awaiting_address.entry(pk).or_default();
+    let mut remaining = MAX_AWAITING_ADDRESS_EVENTS.saturating_sub(total);
+    for ev in events {
+        if remaining == 0 {
+            break;
+        }
+        if !entry.iter().any(|existing| existing.id == ev.id) {
+            entry.push(ev.clone());
+            remaining -= 1;
+        }
+    }
+}
+
+/// Drain any parked tip events for `recipient_pubkey` once their CashAddrs have been resolved
+/// and immediately enqueue them for Fulcrum verification.
+pub fn drain_tip_events_for_resolved_address(recipient_pubkey: &str, addresses: &[String]) {
+    if addresses.is_empty() {
+        return;
+    }
+    let pk = recipient_pubkey.trim().to_ascii_lowercase();
+    let parked = {
+        let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.awaiting_address.remove(&pk).unwrap_or_default()
+    };
+    if parked.is_empty() {
+        return;
+    }
+    let pairs: Vec<(Event, Vec<String>)> = parked
+        .into_iter()
+        .map(|ev| (ev, addresses.to_vec()))
+        .collect();
+    enqueue_bch_tip_verification(&pairs);
 }
 
 /// Clear all in-memory verifier caches and reset reactive version signal on logout.
@@ -168,8 +259,8 @@ pub fn clear_verifier_caches() {
 
 /// Synchronous lookup of a verified BCH tip record for `(txid, recipient_pubkey)`.
 ///
-/// If `target_event_id` is supplied, enforces single-target outpoint binding so one
-/// on-chain `(txid, vout)` can never be replayed across multiple notes.
+/// If `target_event_id` is supplied, strictly requires the verified record to be bound to
+/// that exact note ID so neither cross-note nor profile-tip (`None`) replays are possible.
 pub fn get_verified_bch_tip(
     txid: &str,
     recipient_pubkey: &str,
@@ -178,11 +269,11 @@ pub fn get_verified_bch_tip(
     let key = cache_key(txid, recipient_pubkey);
     let st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let rec = st.verified.get(&key)?.clone();
-    if let Some(req_target) = target_event_id
-        && let Some(ref bound) = rec.bound_target_event_id
-        && !bound.eq_ignore_ascii_case(req_target)
-    {
-        return None;
+    if let Some(req_target) = target_event_id {
+        match rec.bound_target_event_id {
+            Some(ref bound) if bound.eq_ignore_ascii_case(req_target) => {}
+            _ => return None,
+        }
     }
     Some(rec)
 }
@@ -195,6 +286,7 @@ pub fn record_locally_sent_verified_tip(
     paid_sats: u64,
     recipient_pubkey: &str,
     target_event_id: Option<&str>,
+    is_public_sender: bool,
 ) {
     let norm_txid = txid.trim().to_ascii_lowercase();
     let norm_pk = recipient_pubkey.trim().to_ascii_lowercase();
@@ -209,13 +301,20 @@ pub fn record_locally_sent_verified_tip(
         confirmed: false,
         op_return_bound: true,
         earliest_receipt_ts: now,
+        on_chain_op_return: None,
+        last_checked_secs: now,
     };
-    {
+    let should_apply_delta = {
         let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
         insert_verified_record(&mut st, rec);
-        persist_verified_tips_for_active_account(&st);
-    }
-    bump_verified_version_and_invalidate(bound_eid.as_deref());
+        bound_eid
+            .as_ref()
+            .is_some_and(|eid| st.credited_registry_outpoints.insert((eid.clone(), norm_txid, vout)))
+    };
+    bump_verified_version_and_update_registry(
+        bound_eid.as_deref(),
+        should_apply_delta.then_some((paid_sats, is_public_sender)),
+    );
 }
 
 /// Queue parsed BCH tip events (`kind:9323` or legacy `kind:9735` `#bch-tip`) for
@@ -226,6 +325,7 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
     }
     let now = crate::platform::timestamp::now_secs();
     let mut should_spawn = false;
+    let mut superseded_updates: Vec<(Option<String>, Option<String>, u64, bool)> = Vec::new();
 
     {
         let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -237,9 +337,57 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                 continue;
             };
             let key = cache_key(&parsed.txid, &parsed.recipient_pubkey);
-            if st.verified.contains_key(&key) || st.in_flight.contains(&key) {
+
+            if let Some(existing) = st.verified.get(&key).cloned() {
+                // Arbitrate competing receipts locally if this event has higher precedence
+                // (`NBT1` match > earliest receipt) without needing an extra Fulcrum RPC!
+                let cand_target = parsed
+                    .target_event_id
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if cand_target != existing.bound_target_event_id
+                    && let Some(cand_op_bound) = evaluate_nbt1_binding(
+                        existing.on_chain_op_return.as_deref(),
+                        &parsed.recipient_pubkey,
+                        cand_target.as_deref(),
+                        parsed.target_coordinate.as_deref(),
+                    )
+                {
+                    let new_wins = (cand_op_bound && !existing.op_return_bound)
+                        || (cand_op_bound == existing.op_return_bound
+                            && parsed.created_at < existing.earliest_receipt_ts);
+                    if new_wins {
+                        let old_target = existing.bound_target_event_id.clone();
+                        let mut updated = existing.clone();
+                        updated.bound_target_event_id = cand_target.clone();
+                        updated.op_return_bound = cand_op_bound;
+                        updated.earliest_receipt_ts = parsed.created_at;
+                        let is_me = auth_store::get_pubkey().is_some_and(|me| {
+                            me.eq_ignore_ascii_case(&ev.pubkey.to_hex())
+                        });
+                        if let Some(ref eid) = cand_target {
+                            st.credited_registry_outpoints.insert((
+                                eid.clone(),
+                                updated.txid.clone(),
+                                updated.vout,
+                            ));
+                        }
+                        insert_verified_record(&mut st, updated.clone());
+                        persist_verified_tips_for_active_account(&st);
+                        superseded_updates.push((old_target, cand_target, updated.paid_sats, is_me));
+                    }
+                }
+
+                // Re-check unconfirmed 0-conf tips after cooldown to promote to confirmed or catch DSProofs.
+                let needs_recheck = !existing.confirmed
+                    && now >= existing.last_checked_secs.saturating_add(UNCONFIRMED_RECHECK_SECS);
+                if !needs_recheck || st.in_flight.contains(&key) {
+                    continue;
+                }
+            } else if st.in_flight.contains(&key) {
                 continue;
             }
+
             if st
                 .failed_until
                 .get(&key)
@@ -253,9 +401,12 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
             st.in_flight.insert(key);
             st.pending_queue.push_back(QueuedBchTipVerify {
                 txid: parsed.txid,
+                sender_pubkey: ev.pubkey.to_hex(),
                 recipient_pubkey: parsed.recipient_pubkey,
                 recipient_addresses: addrs.clone(),
-                target_event_id: parsed.target_event_id,
+                target_event_id: parsed
+                    .target_event_id
+                    .map(|s| s.trim().to_ascii_lowercase()),
                 target_coordinate: parsed.target_coordinate,
                 receipt_created_at: parsed.created_at,
             });
@@ -264,6 +415,13 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
             st.worker_scheduled = true;
             should_spawn = true;
         }
+    }
+
+    for (old_t, new_t, paid_sats, is_me) in superseded_updates {
+        if let Some(ref old_eid) = old_t {
+            crate::services::aggregation::invalidate_interaction_counts(old_eid);
+        }
+        bump_verified_version_and_update_registry(new_t.as_deref(), Some((paid_sats, is_me)));
     }
 
     if should_spawn {
@@ -312,24 +470,38 @@ async fn run_verifier_queue(session_gen: u64) {
             break;
         }
 
+        let now = crate::platform::timestamp::now_secs();
         let mut verified_target_to_invalidate: Option<String> = None;
+        let mut delta_to_apply: Option<(u64, bool)> = None;
         let mut newly_verified = false;
+        let mut revoked_target: Option<String> = None;
+
         {
             let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight.remove(&key);
 
             match ver_result {
-                Ok(ver) if !ver.double_spend_detected && ver.paid_sats >= BCH_DUST_FLOOR_SATS => {
-                    // Check optional NBT1 OP_RETURN context binding match.
-                    let op_return_bound = if let Some(ref op_bytes) = ver.op_return_data {
-                        compute_bch_tip_op_return(
-                            &item.recipient_pubkey,
-                            item.target_event_id.as_deref(),
-                            item.target_coordinate.as_deref(),
-                        )
-                        .is_ok_and(|expected| op_bytes.as_slice() == expected.as_slice())
-                    } else {
-                        false
+                Ok(ver) if ver.double_spend_detected => {
+                    // Fail closed: revoke any previously cached unconfirmed record if a DSProof appeared!
+                    if let Some(old) = st.verified.remove(&key) {
+                        st.outpoint_binding
+                            .remove(&outpoint_binding_key(&old.txid, old.vout));
+                        revoked_target = old.bound_target_event_id;
+                    }
+                    st.failed_until
+                        .insert(key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
+                }
+                Ok(ver) if ver.paid_sats >= BCH_DUST_FLOOR_SATS => {
+                    // Strictly reject mismatched `"NBT1"` OP_RETURN commitments!
+                    let Some(op_return_bound) = evaluate_nbt1_binding(
+                        ver.op_return_data.as_deref(),
+                        &item.recipient_pubkey,
+                        item.target_event_id.as_deref(),
+                        item.target_coordinate.as_deref(),
+                    ) else {
+                        st.failed_until
+                            .insert(key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
+                        continue;
                     };
 
                     // Enforce single-target binding per `(txid, vout)`:
@@ -350,7 +522,7 @@ async fn run_verifier_queue(session_gen: u64) {
                     }
 
                     let rec = VerifiedBchTipRecord {
-                        txid: ver.txid,
+                        txid: ver.txid.clone(),
                         vout: ver.matched_vout,
                         paid_sats: ver.paid_sats,
                         recipient_pubkey: item.recipient_pubkey.clone(),
@@ -358,22 +530,40 @@ async fn run_verifier_queue(session_gen: u64) {
                         confirmed: ver.confirmed,
                         op_return_bound: final_op_bound,
                         earliest_receipt_ts: final_ts,
+                        on_chain_op_return: ver.op_return_data,
+                        last_checked_secs: now,
                     };
+                    if let Some(ref eid) = final_bound_target
+                        && st.credited_registry_outpoints.insert((
+                            eid.clone(),
+                            ver.txid.clone(),
+                            ver.matched_vout,
+                        ))
+                    {
+                        let is_me = auth_store::get_pubkey()
+                            .is_some_and(|me| me.eq_ignore_ascii_case(&item.sender_pubkey));
+                        delta_to_apply = Some((ver.paid_sats, is_me));
+                    }
                     insert_verified_record(&mut st, rec);
                     persist_verified_tips_for_active_account(&st);
                     verified_target_to_invalidate = final_bound_target;
                     newly_verified = true;
                 }
                 _ => {
-                    let retry_after =
-                        crate::platform::timestamp::now_secs().saturating_add(NEGATIVE_COOLDOWN_SECS);
+                    let retry_after = now.saturating_add(NEGATIVE_COOLDOWN_SECS);
                     st.failed_until.insert(key, retry_after);
                 }
             }
         }
 
+        if let Some(revoked_eid) = revoked_target {
+            bump_verified_version_and_update_registry(Some(&revoked_eid), None);
+        }
         if newly_verified {
-            bump_verified_version_and_invalidate(verified_target_to_invalidate.as_deref());
+            bump_verified_version_and_update_registry(
+                verified_target_to_invalidate.as_deref(),
+                delta_to_apply,
+            );
         }
     }
 }
@@ -400,7 +590,10 @@ fn insert_verified_record(st: &mut VerifierState, rec: VerifiedBchTipRecord) {
     }
 }
 
-fn bump_verified_version_and_invalidate(target_event_id: Option<&str>) {
+fn bump_verified_version_and_update_registry(
+    target_event_id: Option<&str>,
+    delta: Option<(u64, bool)>,
+) {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
     }
@@ -408,5 +601,92 @@ fn bump_verified_version_and_invalidate(target_event_id: Option<&str>) {
     *VERIFIED_BCH_TIPS_VERSION.write() = next;
     if let Some(eid) = target_event_id {
         crate::services::aggregation::invalidate_interaction_counts(eid);
+        if let Some((paid_sats, is_current_user)) = delta {
+            let inc = crate::services::aggregation::InteractionCounts {
+                bch_tips: 1,
+                bch_tip_sats: paid_sats,
+                ..Default::default()
+            };
+            crate::hooks::use_global_interaction::apply_global_interaction_delta(
+                eid,
+                &inc,
+                nostr::event::Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
+                None,
+                is_current_user,
+                None,
+                false,
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nbt1_binding_rejects_mismatched_target_and_accepts_external_non_nbt1() {
+        let recipient = "aa".repeat(32);
+        let note_a = "11".repeat(32);
+        let note_b = "22".repeat(32);
+        let nbt1_a = compute_bch_tip_op_return(&recipient, Some(&note_a), None).unwrap();
+
+        // Exact NBT1 match -> Some(true)
+        assert_eq!(
+            evaluate_nbt1_binding(Some(&nbt1_a), &recipient, Some(&note_a), None),
+            Some(true)
+        );
+        // Mismatched NBT1 target -> None (strict rejection!)
+        assert_eq!(
+            evaluate_nbt1_binding(Some(&nbt1_a), &recipient, Some(&note_b), None),
+            None
+        );
+        // Profile target vs note NBT1 -> None (strict rejection!)
+        assert_eq!(
+            evaluate_nbt1_binding(Some(&nbt1_a), &recipient, None, None),
+            None
+        );
+        // No OP_RETURN or external non-NBT1 OP_RETURN -> Some(false)
+        assert_eq!(
+            evaluate_nbt1_binding(None, &recipient, Some(&note_a), None),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_nbt1_binding(Some(b"MEMOhello"), &recipient, Some(&note_a), None),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn profile_tip_never_replays_onto_note_target() {
+        let txid = "cc".repeat(32);
+        let recipient = "dd".repeat(32);
+        let note_a = "ee".repeat(32);
+        {
+            let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            insert_verified_record(
+                &mut st,
+                VerifiedBchTipRecord {
+                    txid: txid.clone(),
+                    vout: 0,
+                    paid_sats: 10_000,
+                    recipient_pubkey: recipient.clone(),
+                    bound_target_event_id: None, // profile tip
+                    confirmed: true,
+                    op_return_bound: false,
+                    earliest_receipt_ts: 1_700_000_000,
+                    on_chain_op_return: None,
+                    last_checked_secs: 1_700_000_000,
+                },
+            );
+        }
+        // Profile lookup (`None`) succeeds
+        assert!(get_verified_bch_tip(&txid, &recipient, None).is_some());
+        // Note lookup (`Some(note_a)`) MUST fail closed!
+        assert!(get_verified_bch_tip(&txid, &recipient, Some(&note_a)).is_none());
+        // Clean up static state for other tests
+        let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.verified.remove(&cache_key(&txid, &recipient));
     }
 }
