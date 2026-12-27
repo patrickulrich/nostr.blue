@@ -21,9 +21,16 @@ pub use embed_registry::{
     NostrUriRenderer, RichContent, RichContentProps,
 };
 pub use ports::{
-    register_highlight_card_renderer, register_mini_map_renderer,
-    register_mobile_menu_trigger_renderer, register_share_modal_renderer,
-    register_verse_card_modal_renderer, HighlightCard, HighlightCardProps, HighlightCardSkeleton,
-    MiniMap, MiniMapProps, MobileMenuAvatarTrigger, PendingImageAttachment, ShareKind, ShareModal,
-    ShareModalProps, ShareTarget, VerseCardModal, VerseCardModalProps,
+    register_attestation_summary_pill_renderer, register_content_menu_renderer,
+    register_domain_boards_rail_renderer, register_highlight_card_renderer,
+    register_login_modal_renderer, register_mini_map_renderer,
+    register_mobile_menu_trigger_renderer, register_pin_save_button_renderer,
+    register_scruplepay_checkout_modal_renderer, register_share_modal_renderer,
+    register_verse_card_modal_renderer, register_zap_modal_renderer, AttestationSummaryPill,
+    AttestationSummaryPillProps, ContentMenu, ContentMenuProps, ContentMenuType, DomainBoardsRail,
+    DomainBoardsRailProps, HighlightCard, HighlightCardProps, HighlightCardSkeleton, LoginModal,
+    LoginModalProps, MiniMap, MiniMapProps, MobileMenuAvatarTrigger, PendingImageAttachment,
+    PinReferencePort, PinSaveButton, PinSaveButtonProps, ScruplePayCheckoutModal,
+    ScruplePayCheckoutModalProps, ShareKind, ShareModal, ShareModalProps, ShareTarget,
+    VerseCardModal, VerseCardModalProps, ZapModal, ZapModalProps,
 };

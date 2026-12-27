@@ -112,9 +112,10 @@ pub mod onboarding;
 pub use nostrblue_core::stores::profiles;
 pub use nostrblue_core::stores::relay;
 #[cfg(feature = "marketplace")]
-pub mod shop_database;
+#[allow(unused_imports)]
+pub use nostrblue_shop::stores::shop_database;
 #[cfg(feature = "marketplace")]
-pub mod shop_store;
+pub use nostrblue_shop::stores::shop_store;
 pub mod stories_store;
 pub use nostrblue_core::stores::signer;
 pub use nostrblue_core::stores::notification_dispatcher;

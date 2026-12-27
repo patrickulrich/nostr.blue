@@ -874,3 +874,165 @@ pub fn ai_nostr_tools_host_port() -> Option<Arc<dyn AiNostrToolsHostPort>> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+
+// ─── 9. DM Actions & Marketplace Multi-Asset Settlement Ports ───────────
+
+/// Lightweight DM handoff & inbox-relay lookup port for vertical crates
+/// (`crates/shop`, `crates/mostro-ui`, etc.) without importing root `stores::dms`.
+pub trait DmsActionPort: Send + Sync {
+    fn open_conversation_with(&self, pubkey: String);
+    fn get_dm_draft_peek(&self, pubkey: &str) -> String;
+    fn set_dm_draft(&self, pubkey: &str, draft: String);
+    fn inbox_relay_urls_for(&self, pubkey: PublicKey) -> LocalBoxFuture<'static, Vec<String>>;
+}
+
+static DMS_ACTION_PORT: LazyLock<Mutex<Option<Arc<dyn DmsActionPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_dms_action_port(port: Arc<dyn DmsActionPort>) {
+    *DMS_ACTION_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn dms_action_port() -> Option<Arc<dyn DmsActionPort>> {
+    DMS_ACTION_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Recipient Cashu NIP-61 nutzap target discovered at marketplace checkout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CashuNutzapTarget {
+    pub sat_mints: Vec<String>,
+    pub p2pk_pubkey: Option<String>,
+}
+
+/// Recipient Scruple tip/checkout config discovered at marketplace checkout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrupleRecipientTipInfo {
+    pub federations: Vec<(String, String)>,
+    pub active_sqisign_pk: Option<String>,
+}
+
+/// Merchant's own local Scruple wallet capabilities for issuing order invoices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrupleMerchantWalletInfo {
+    pub federations: Vec<(String, String)>,
+    pub tip_sqisign_pk: Option<String>,
+    pub current_l1_address: Option<String>,
+    pub has_scruplepay_connector: bool,
+}
+
+/// Result of verifying an on-chain Bitcoin Cash payment on Fulcrum.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BchPaymentVerification {
+    pub paid_sats: u64,
+    pub confirmations: u32,
+    pub confirmed: bool,
+    pub double_spend_detected: bool,
+}
+
+/// Detailed result of verifying an on-chain Scruple L1 payment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrupleL1Verification {
+    pub paid_grains: u64,
+    pub confirmations: u32,
+    pub double_spend_detected: bool,
+    pub spv_merkle_verified: bool,
+}
+
+/// Multi-asset wallet settlement & verification port for `crates/shop`.
+///
+/// Decouples marketplace UI/stores from `cdk`, `nostrblue-bch`, `nostrblue-scruple`,
+/// and `nostrblue-spark` so `crates/shop` compiles cleanly across `playstore`,
+/// `mobile`, `desktop`, and `web` without any wallet crate dependencies.
+pub trait ShopWalletSettlementPort: Send + Sync {
+    // Cashu
+    fn fetch_recipient_nutzap_target(
+        &self,
+        pubkey: String,
+    ) -> LocalBoxFuture<'static, Option<CashuNutzapTarget>>;
+    fn get_own_cashu_mints(&self) -> Vec<String>;
+    fn create_cashu_mint_quote(
+        &self,
+        mint_url: String,
+        amount_sats: u64,
+        memo: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn validate_and_claim_seller_cashu_token(
+        &self,
+        token: String,
+        expected_sats: u64,
+    ) -> LocalBoxFuture<'static, Result<u64, String>>;
+
+    // Bitcoin Cash
+    fn is_bch_wallet_ready(&self) -> bool;
+    fn allocate_bch_receive_address(&self) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn all_own_bch_receive_addresses(&self) -> Vec<String>;
+    fn fetch_recipient_bch_address(
+        &self,
+        pubkey: String,
+    ) -> LocalBoxFuture<'static, Option<String>>;
+    fn verify_bch_payment(
+        &self,
+        txid: String,
+        addrs: Vec<String>,
+        expected_sats: u64,
+        min_ts: Option<u64>,
+        check_dsproof: bool,
+    ) -> LocalBoxFuture<'static, Result<BchPaymentVerification, String>>;
+
+    // Scruple
+    fn is_scruple_wallet_ready(&self) -> bool;
+    fn merchant_scruple_wallet_info(&self) -> Option<ScrupleMerchantWalletInfo>;
+    fn fetch_recipient_scruple_tip_info(
+        &self,
+        pubkey: String,
+    ) -> LocalBoxFuture<'static, Option<ScrupleRecipientTipInfo>>;
+    fn create_merchant_scruplepay_invoice(
+        &self,
+        order_id: String,
+        amount_grains: u64,
+        memo: String,
+    ) -> LocalBoxFuture<'static, Result<(String, String), String>>;
+    fn extract_scruple_token_nullifiers_offline(&self, token: &str) -> Vec<String>;
+    fn receive_scruple_ecash_for_settlement(
+        &self,
+        token: String,
+        expected_grains: u64,
+        accepted_feds: Vec<String>,
+        excluded_nullifiers: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<u64, String>>;
+    fn verify_scruple_l1_payment(
+        &self,
+        txid: String,
+        addr: String,
+        expected_grains: u64,
+        min_ts: Option<i64>,
+        excluded_txids: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<Option<(u64, bool)>, String>>;
+    fn verify_scruple_l1_payment_detailed(
+        &self,
+        txid: String,
+        addr: String,
+        expected_grains: u64,
+        min_ts: Option<i64>,
+        excluded_txids: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<Option<ScrupleL1Verification>, String>>;
+}
+
+static SHOP_WALLET_SETTLEMENT_PORT: LazyLock<Mutex<Option<Arc<dyn ShopWalletSettlementPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_shop_wallet_settlement_port(port: Arc<dyn ShopWalletSettlementPort>) {
+    *SHOP_WALLET_SETTLEMENT_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn shop_wallet_settlement_port() -> Option<Arc<dyn ShopWalletSettlementPort>> {
+    SHOP_WALLET_SETTLEMENT_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}

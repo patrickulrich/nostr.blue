@@ -74,7 +74,7 @@ pub mod relay_explorer;
 pub mod search;
 pub mod settings;
 #[cfg(feature = "marketplace")]
-pub mod shop;
+pub use nostrblue_shop::routes as shop;
 pub mod sites;
 pub mod terms;
 pub mod topics;

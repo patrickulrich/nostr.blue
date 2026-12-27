@@ -28,6 +28,7 @@ pub use nips::nip73;
 pub use nips::nip84;
 pub use nips::nip89;
 pub use nips::nip98;
+pub use nips::nip99;
 pub use nips::nipa3;
 #[allow(unused_imports)]
 pub use nips::nip101e;

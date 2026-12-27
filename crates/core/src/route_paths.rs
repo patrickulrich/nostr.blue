@@ -489,6 +489,15 @@ pub fn shop_home() -> RoutePath {
     RoutePath("/marketplace".to_string())
 }
 
+pub fn shop_home_with_query(qs: &str) -> RoutePath {
+    let trimmed = qs.trim().trim_start_matches('?');
+    if trimmed.is_empty() {
+        shop_home()
+    } else {
+        RoutePath(format!("/marketplace?{trimmed}"))
+    }
+}
+
 pub fn shop_product_detail(naddr: &str) -> RoutePath {
     RoutePath(format!("/marketplace/product/{}", enc(naddr)))
 }

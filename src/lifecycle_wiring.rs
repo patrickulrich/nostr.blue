@@ -119,9 +119,136 @@ pub fn register_all() {
                 }
             }
         });
+        nostrblue_shared_ui::register_login_modal_renderer(|props| {
+            rsx! {
+                crate::components::LoginModal {
+                    on_close: props.on_close,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_zap_modal_renderer(|props| {
+            rsx! {
+                crate::components::ZapModal {
+                    recipient_pubkey: props.recipient_pubkey,
+                    recipient_name: props.recipient_name,
+                    lud16: props.lud16,
+                    lud06: props.lud06,
+                    event_id: props.event_id,
+                    initial_amount: props.initial_amount,
+                    relay_hints: props.relay_hints,
+                    extra_tags: props.extra_tags,
+                    min_amount: props.min_amount,
+                    max_amount: props.max_amount,
+                    lightning_only: props.lightning_only,
+                    subtitle: props.subtitle,
+                    zap_splits: props.zap_splits,
+                    zapraiser_target_sats: props.zapraiser_target_sats,
+                    zapraiser_raised_sats: props.zapraiser_raised_sats,
+                    target_coordinate: props.target_coordinate,
+                    target_kind: props.target_kind,
+                    initial_asset: props.initial_asset,
+                    on_success: props.on_success,
+                    on_close: props.on_close,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_attestation_summary_pill_renderer(|props| {
+            rsx! {
+                crate::components::attestations::AttestationSummaryPill {
+                    assertion_ref: props.assertion_ref,
+                    assertion_kind: props.assertion_kind,
+                    fetch_on_mount: props.fetch_on_mount,
+                    compact: props.compact,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_content_menu_renderer(|props| {
+            use crate::components::content_menu::ContentMenuType as RootKind;
+            use nostrblue_shared_ui::ContentMenuType as PortKind;
+            let content_type = match props.content_type {
+                PortKind::Article => RootKind::Article,
+                #[cfg(feature = "marketplace")]
+                PortKind::Product => RootKind::Product,
+                #[cfg(not(feature = "marketplace"))]
+                PortKind::Product => RootKind::Article,
+                #[cfg(feature = "places")]
+                PortKind::Place => RootKind::Place,
+                #[cfg(not(feature = "places"))]
+                PortKind::Place => RootKind::Article,
+                PortKind::Wiki => RootKind::Wiki,
+                PortKind::Recipe => RootKind::Recipe,
+                PortKind::Publication => RootKind::Publication,
+                PortKind::Citation => RootKind::Citation,
+            };
+            rsx! {
+                crate::components::content_menu::ContentMenu {
+                    content_type,
+                    author_pubkey: props.author_pubkey,
+                    naddr: props.naddr,
+                    event_id: props.event_id,
+                    title: props.title,
+                    assertion_ref: props.assertion_ref,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_pin_save_button_renderer(|props| {
+            use crate::stores::pin_boards_store::PinReference as RootPinRef;
+            use nostrblue_shared_ui::PinReferencePort as PortPinRef;
+            let reference = match props.reference {
+                PortPinRef::Event { id, relay_hint } => RootPinRef::Event { id, relay_hint },
+                PortPinRef::Coordinate {
+                    address,
+                    relay_hint,
+                } => RootPinRef::Coordinate {
+                    address,
+                    relay_hint,
+                },
+                PortPinRef::External { content, hint } => RootPinRef::External { content, hint },
+            };
+            rsx! {
+                crate::components::PinSaveButton {
+                    content_type: props.content_type,
+                    reference,
+                    title: props.title,
+                    image: props.image,
+                    geo: props.geo,
+                    domain_preset: props.domain_preset,
+                    initial_tags: props.initial_tags,
+                    label: props.label,
+                    saved_label: props.saved_label,
+                    icon_only: props.icon_only,
+                    class: props.class,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_domain_boards_rail_renderer(|props| {
+            rsx! {
+                crate::components::DomainBoardsRail {
+                    domain: props.domain,
+                    heading: props.heading,
+                    subtitle: props.subtitle,
+                    limit: props.limit,
+                    hide_when_empty: props.hide_when_empty,
+                }
+            }
+        });
+        #[cfg(feature = "scruple")]
+        nostrblue_shared_ui::register_scruplepay_checkout_modal_renderer(|props| {
+            rsx! {
+                crate::components::scruple::ScruplePayCheckoutModal {
+                    open: props.open,
+                    origin: props.origin,
+                    invoice_id: props.invoice_id,
+                    on_close: props.on_close,
+                    on_settled: props.on_settled,
+                }
+            }
+        });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
+        lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
+        lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
 
         #[cfg(feature = "cashu")]
         lifecycle::register_cashu_ecash_port(Arc::new(RootCashuEcashPort));
@@ -131,6 +258,9 @@ pub fn register_all() {
 
         #[cfg(feature = "scripture")]
         nostrblue_faith::init();
+
+        #[cfg(feature = "marketplace")]
+        nostrblue_shop::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -851,6 +981,411 @@ impl lifecycle::AiNostrToolsHostPort for RootAiNostrToolsHostPort {
                 "count": entries.len(),
                 "trusted_attestors": entries,
             }))
+        })
+    }
+}
+
+struct RootDmsActionPort;
+
+impl lifecycle::DmsActionPort for RootDmsActionPort {
+    fn open_conversation_with(&self, pubkey: String) {
+        crate::stores::dms::open_conversation_with(pubkey);
+    }
+
+    fn get_dm_draft_peek(&self, pubkey: &str) -> String {
+        crate::stores::dms::get_dm_draft_peek(pubkey)
+    }
+
+    fn set_dm_draft(&self, pubkey: &str, draft: String) {
+        crate::stores::dms::set_dm_draft(pubkey, draft);
+    }
+
+    fn inbox_relay_urls_for(
+        &self,
+        pubkey: nostr::key::PublicKey,
+    ) -> lifecycle::LocalBoxFuture<'static, Vec<String>> {
+        Box::pin(async move {
+            let Some(client) = crate::stores::nostr_client::get_client() else {
+                return Vec::new();
+            };
+            crate::stores::social::dms::inbox_relay_urls_for(&client, pubkey)
+                .await
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect()
+        })
+    }
+}
+
+struct RootShopWalletSettlementPort;
+
+impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
+    fn fetch_recipient_nutzap_target(
+        &self,
+        pubkey: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Option<lifecycle::CashuNutzapTarget>> {
+        Box::pin(async move {
+            #[cfg(feature = "cashu")]
+            {
+                let info = crate::stores::cashu::fetch_nutzap_info(&pubkey).await.ok()?;
+                let sat_mints: Vec<String> = info
+                    .mints
+                    .into_iter()
+                    .filter(|m| m.unit.eq_ignore_ascii_case("sat"))
+                    .map(|m| m.url)
+                    .collect();
+                let p2pk_pubkey = (!sat_mints.is_empty() && !info.p2pk_pubkey.is_empty())
+                    .then_some(info.p2pk_pubkey);
+                Some(lifecycle::CashuNutzapTarget {
+                    sat_mints,
+                    p2pk_pubkey,
+                })
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = pubkey;
+                None
+            }
+        })
+    }
+
+    fn get_own_cashu_mints(&self) -> Vec<String> {
+        #[cfg(feature = "cashu")]
+        {
+            crate::stores::cashu::get_mints()
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn create_cashu_mint_quote(
+        &self,
+        mint_url: String,
+        amount_sats: u64,
+        memo: Option<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "cashu")]
+            {
+                let quote =
+                    crate::stores::cashu::lightning::create_mint_quote(mint_url, amount_sats, memo)
+                        .await?;
+                Ok(quote.invoice)
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = (mint_url, amount_sats, memo);
+                Err("Cashu wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn validate_and_claim_seller_cashu_token(
+        &self,
+        token: String,
+        expected_sats: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "cashu")]
+            {
+                let accepted_mints = crate::stores::cashu::receive::seller_accepted_cashu_mints();
+                crate::stores::cashu::receive::validate_seller_cashu_token_meta(
+                    &token,
+                    expected_sats,
+                    &accepted_mints,
+                )?;
+                crate::stores::cashu::receive_tokens(token).await
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = (token, expected_sats);
+                Err("Cashu wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn is_bch_wallet_ready(&self) -> bool {
+        #[cfg(feature = "bch")]
+        {
+            crate::stores::bch::is_wallet_ready()
+        }
+        #[cfg(not(feature = "bch"))]
+        {
+            false
+        }
+    }
+
+    fn allocate_bch_receive_address(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "bch")]
+            {
+                crate::stores::bch::allocate_receive_address().await
+            }
+            #[cfg(not(feature = "bch"))]
+            {
+                Err("Bitcoin Cash wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn all_own_bch_receive_addresses(&self) -> Vec<String> {
+        #[cfg(feature = "bch")]
+        {
+            crate::stores::bch::all_own_receive_addresses()
+        }
+        #[cfg(not(feature = "bch"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn fetch_recipient_bch_address(
+        &self,
+        pubkey: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Option<String>> {
+        Box::pin(async move {
+            #[cfg(feature = "bch")]
+            {
+                crate::stores::bch::fetch_recipient_bch_info(&pubkey, false)
+                    .await
+                    .and_then(|info| info.primary_address().map(str::to_string))
+            }
+            #[cfg(not(feature = "bch"))]
+            {
+                let _ = pubkey;
+                None
+            }
+        })
+    }
+
+    fn verify_bch_payment(
+        &self,
+        txid: String,
+        addrs: Vec<String>,
+        expected_sats: u64,
+        min_ts: Option<u64>,
+        check_dsproof: bool,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::BchPaymentVerification, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "bch")]
+            {
+                let v = crate::stores::bch::verify_bch_payment(
+                    &txid,
+                    &addrs,
+                    expected_sats,
+                    min_ts,
+                    check_dsproof,
+                )
+                .await?;
+                Ok(lifecycle::BchPaymentVerification {
+                    paid_sats: v.paid_sats,
+                    confirmations: v.confirmations,
+                    confirmed: v.confirmed,
+                    double_spend_detected: v.double_spend_detected,
+                })
+            }
+            #[cfg(not(feature = "bch"))]
+            {
+                let _ = (txid, addrs, expected_sats, min_ts, check_dsproof);
+                Err("Bitcoin Cash wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn is_scruple_wallet_ready(&self) -> bool {
+        #[cfg(feature = "scruple")]
+        {
+            crate::stores::scruple::is_wallet_ready()
+        }
+        #[cfg(not(feature = "scruple"))]
+        {
+            false
+        }
+    }
+
+    fn merchant_scruple_wallet_info(&self) -> Option<lifecycle::ScrupleMerchantWalletInfo> {
+        #[cfg(feature = "scruple")]
+        {
+            use crate::stores::scruple::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
+            let store = SCRUPLE_WALLET.resolve();
+            let federations = store
+                .federations()
+                .read()
+                .iter()
+                .map(|f| (f.federation_id.clone(), String::new()))
+                .collect();
+            let tip_sqisign_pk = store.tip_sqisign_pk().read().clone();
+            let current_l1_address = store.current_l1_address().read().clone();
+            let has_scruplepay_connector = store.scruplepay_connector().read().is_some();
+            Some(lifecycle::ScrupleMerchantWalletInfo {
+                federations,
+                tip_sqisign_pk,
+                current_l1_address,
+                has_scruplepay_connector,
+            })
+        }
+        #[cfg(not(feature = "scruple"))]
+        {
+            None
+        }
+    }
+
+    fn fetch_recipient_scruple_tip_info(
+        &self,
+        pubkey: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Option<lifecycle::ScrupleRecipientTipInfo>> {
+        Box::pin(async move {
+            #[cfg(feature = "scruple")]
+            {
+                let cfg = crate::stores::scruple::fetch_tip_config(&pubkey, false)
+                    .await
+                    .ok()??;
+                let federations = cfg
+                    .mints
+                    .iter()
+                    .map(|f| (f.fed_id.clone(), f.gateway_url.clone()))
+                    .collect();
+                let active_sqisign_pk = (!cfg.active_sqisign_pk.is_empty())
+                    .then_some(cfg.active_sqisign_pk);
+                Some(lifecycle::ScrupleRecipientTipInfo {
+                    federations,
+                    active_sqisign_pk,
+                })
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                let _ = pubkey;
+                None
+            }
+        })
+    }
+
+    fn create_merchant_scruplepay_invoice(
+        &self,
+        order_id: String,
+        amount_grains: u64,
+        memo: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(String, String), String>> {
+        Box::pin(async move {
+            #[cfg(feature = "scruple")]
+            {
+                crate::stores::scruple::scruplepay::create_merchant_scruplepay_invoice(
+                    &order_id,
+                    amount_grains,
+                    &memo,
+                )
+                .await
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                let _ = (order_id, amount_grains, memo);
+                Err("Scruple wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn extract_scruple_token_nullifiers_offline(&self, token: &str) -> Vec<String> {
+        #[cfg(feature = "scruple")]
+        {
+            crate::stores::scruple::extract_token_nullifiers_offline(token)
+        }
+        #[cfg(not(feature = "scruple"))]
+        {
+            let _ = token;
+            Vec::new()
+        }
+    }
+
+    fn receive_scruple_ecash_for_settlement(
+        &self,
+        token: String,
+        expected_grains: u64,
+        accepted_feds: Vec<String>,
+        excluded_nullifiers: Vec<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "scruple")]
+            {
+                let note = crate::stores::scruple::receive_ecash_token_for_settlement(
+                    &token,
+                    expected_grains,
+                    &accepted_feds,
+                    &excluded_nullifiers,
+                )
+                .await?;
+                Ok(note.amount)
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                let _ = (token, expected_grains, accepted_feds, excluded_nullifiers);
+                Err("Scruple wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn verify_scruple_l1_payment(
+        &self,
+        txid: String,
+        addr: String,
+        expected_grains: u64,
+        min_ts: Option<i64>,
+        excluded_txids: Vec<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Option<(u64, bool)>, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "scruple")]
+            {
+                crate::stores::scruple::verify_l1_payment_with_constraints(
+                    &txid,
+                    &addr,
+                    expected_grains,
+                    min_ts,
+                    &excluded_txids,
+                )
+                .await
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                let _ = (txid, addr, expected_grains, min_ts, excluded_txids);
+                Err("Scruple wallet is not enabled".to_string())
+            }
+        })
+    }
+
+    fn verify_scruple_l1_payment_detailed(
+        &self,
+        txid: String,
+        addr: String,
+        expected_grains: u64,
+        min_ts: Option<i64>,
+        excluded_txids: Vec<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Option<lifecycle::ScrupleL1Verification>, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "scruple")]
+            {
+                let opt = crate::stores::scruple::verify_l1_payment_detailed_with_constraints(
+                    &txid,
+                    &addr,
+                    expected_grains,
+                    min_ts,
+                    &excluded_txids,
+                )
+                .await?;
+                Ok(opt.map(|v| lifecycle::ScrupleL1Verification {
+                    paid_grains: v.paid_grains,
+                    confirmations: v.confirmations,
+                    double_spend_detected: v.double_spend_detected,
+                    spv_merkle_verified: v.spv_merkle_verified,
+                }))
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                let _ = (txid, addr, expected_grains, min_ts, excluded_txids);
+                Err("Scruple wallet is not enabled".to_string())
+            }
         })
     }
 }

@@ -20,5 +20,5 @@ pub mod nip5a;
 pub use nostrblue_core::utils::nips::nip84;
 pub use nostrblue_core::utils::nips::nip89;
 pub use nostrblue_core::utils::nips::nip98;
-pub mod nip99;
+pub use nostrblue_core::utils::nips::nip99;
 pub use nostrblue_core::utils::nips::nipa3;

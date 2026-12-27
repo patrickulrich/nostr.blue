@@ -360,3 +360,310 @@ pub fn VerseCardModal(props: VerseCardModalProps) -> Element {
         None => rsx! {},
     }
 }
+
+// ─── LoginModal Port ────────────────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct LoginModalProps {
+    pub on_close: EventHandler<()>,
+}
+
+type LoginModalRenderer = fn(LoginModalProps) -> Element;
+
+static LOGIN_MODAL_RENDERER: LazyLock<Mutex<Option<LoginModalRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_login_modal_renderer(renderer: LoginModalRenderer) {
+    *LOGIN_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn LoginModal(props: LoginModalProps) -> Element {
+    let renderer = *LOGIN_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── ZapModal Port ──────────────────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct ZapModalProps {
+    pub recipient_pubkey: String,
+    pub recipient_name: String,
+    pub lud16: Option<String>,
+    pub lud06: Option<String>,
+    pub event_id: Option<String>,
+    #[props(default)]
+    pub initial_amount: Option<u64>,
+    #[props(default)]
+    pub relay_hints: Option<Vec<String>>,
+    #[props(default)]
+    pub extra_tags: Vec<nostr::event::Tag>,
+    #[props(default)]
+    pub min_amount: Option<u64>,
+    #[props(default)]
+    pub max_amount: Option<u64>,
+    #[props(default = false)]
+    pub lightning_only: bool,
+    #[props(default)]
+    pub subtitle: Option<String>,
+    #[props(default)]
+    pub zap_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit>,
+    #[props(default)]
+    pub zapraiser_target_sats: Option<u64>,
+    #[props(default = 0)]
+    pub zapraiser_raised_sats: u64,
+    #[props(default)]
+    pub target_coordinate: Option<String>,
+    #[props(default)]
+    pub target_kind: Option<u16>,
+    #[props(default)]
+    pub initial_asset: Option<nostrblue_core::services::payments::asset::PaymentAsset>,
+    #[props(default)]
+    pub on_success: Option<EventHandler<()>>,
+    pub on_close: EventHandler<()>,
+}
+
+type ZapModalRenderer = fn(ZapModalProps) -> Element;
+
+static ZAP_MODAL_RENDERER: LazyLock<Mutex<Option<ZapModalRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_zap_modal_renderer(renderer: ZapModalRenderer) {
+    *ZAP_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn ZapModal(props: ZapModalProps) -> Element {
+    let renderer = *ZAP_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── AttestationSummaryPill Port ────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct AttestationSummaryPillProps {
+    pub assertion_ref: nostrblue_protocol::attestations::AssertionRef,
+    pub assertion_kind: u16,
+    #[props(default = false)]
+    pub fetch_on_mount: bool,
+    #[props(default = false)]
+    pub compact: bool,
+}
+
+type AttestationSummaryPillRenderer = fn(AttestationSummaryPillProps) -> Element;
+
+static ATTESTATION_SUMMARY_PILL_RENDERER: LazyLock<Mutex<Option<AttestationSummaryPillRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_attestation_summary_pill_renderer(renderer: AttestationSummaryPillRenderer) {
+    *ATTESTATION_SUMMARY_PILL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn AttestationSummaryPill(props: AttestationSummaryPillProps) -> Element {
+    let renderer = *ATTESTATION_SUMMARY_PILL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── ContentMenu Port ───────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContentMenuType {
+    Article,
+    Product,
+    Place,
+    Wiki,
+    Recipe,
+    Publication,
+    Citation,
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct ContentMenuProps {
+    pub content_type: ContentMenuType,
+    pub author_pubkey: String,
+    pub naddr: String,
+    #[props(default)]
+    pub event_id: Option<String>,
+    #[props(default)]
+    pub title: Option<String>,
+    #[props(default)]
+    pub assertion_ref: Option<nostrblue_protocol::attestations::AssertionRef>,
+}
+
+type ContentMenuRenderer = fn(ContentMenuProps) -> Element;
+
+static CONTENT_MENU_RENDERER: LazyLock<Mutex<Option<ContentMenuRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_content_menu_renderer(renderer: ContentMenuRenderer) {
+    *CONTENT_MENU_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn ContentMenu(props: ContentMenuProps) -> Element {
+    let renderer = *CONTENT_MENU_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── Pinboards Ports (PinSaveButton & DomainBoardsRail) ─────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PinReferencePort {
+    Event {
+        id: String,
+        relay_hint: Option<String>,
+    },
+    Coordinate {
+        address: String,
+        relay_hint: Option<String>,
+    },
+    External {
+        content: nostrblue_protocol::nips::nip73::ExternalContentId,
+        hint: Option<String>,
+    },
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct PinSaveButtonProps {
+    pub content_type: nostrblue_protocol::pinboards::PinContentType,
+    pub reference: PinReferencePort,
+    #[props(default)]
+    pub title: Option<String>,
+    #[props(default)]
+    pub image: Option<String>,
+    #[props(default)]
+    pub geo: Option<nostrblue_protocol::pinboards::PinGeoHint>,
+    #[props(default)]
+    pub domain_preset: Option<nostrblue_protocol::pinboards::BoardDomainId>,
+    #[props(default)]
+    pub initial_tags: Vec<String>,
+    #[props(default)]
+    pub label: Option<String>,
+    #[props(default)]
+    pub saved_label: Option<String>,
+    #[props(default = false)]
+    pub icon_only: bool,
+    #[props(default)]
+    pub class: Option<String>,
+}
+
+type PinSaveButtonRenderer = fn(PinSaveButtonProps) -> Element;
+
+static PIN_SAVE_BUTTON_RENDERER: LazyLock<Mutex<Option<PinSaveButtonRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_pin_save_button_renderer(renderer: PinSaveButtonRenderer) {
+    *PIN_SAVE_BUTTON_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn PinSaveButton(props: PinSaveButtonProps) -> Element {
+    let renderer = *PIN_SAVE_BUTTON_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct DomainBoardsRailProps {
+    pub domain: nostrblue_protocol::pinboards::BoardDomainId,
+    #[props(default)]
+    pub heading: Option<String>,
+    #[props(default)]
+    pub subtitle: Option<String>,
+    #[props(default = 12)]
+    pub limit: usize,
+    #[props(default = true)]
+    pub hide_when_empty: bool,
+}
+
+type DomainBoardsRailRenderer = fn(DomainBoardsRailProps) -> Element;
+
+static DOMAIN_BOARDS_RAIL_RENDERER: LazyLock<Mutex<Option<DomainBoardsRailRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_domain_boards_rail_renderer(renderer: DomainBoardsRailRenderer) {
+    *DOMAIN_BOARDS_RAIL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn DomainBoardsRail(props: DomainBoardsRailProps) -> Element {
+    let renderer = *DOMAIN_BOARDS_RAIL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── ScruplePayCheckoutModal Port ───────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct ScruplePayCheckoutModalProps {
+    pub open: Signal<bool>,
+    pub origin: String,
+    pub invoice_id: String,
+    pub on_close: EventHandler<()>,
+    #[props(default)]
+    pub on_settled: Option<EventHandler<(String, String)>>,
+}
+
+type ScruplePayCheckoutModalRenderer = fn(ScruplePayCheckoutModalProps) -> Element;
+
+static SCRUPLEPAY_CHECKOUT_MODAL_RENDERER: LazyLock<
+    Mutex<Option<ScruplePayCheckoutModalRenderer>>,
+> = LazyLock::new(|| Mutex::new(None));
+
+pub fn register_scruplepay_checkout_modal_renderer(renderer: ScruplePayCheckoutModalRenderer) {
+    *SCRUPLEPAY_CHECKOUT_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn ScruplePayCheckoutModal(props: ScruplePayCheckoutModalProps) -> Element {
+    let renderer = *SCRUPLEPAY_CHECKOUT_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}

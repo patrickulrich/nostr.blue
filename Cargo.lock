@@ -7163,6 +7163,7 @@ dependencies = [
  "nostrblue-scruple",
  "nostrblue-services-api",
  "nostrblue-shared-ui",
+ "nostrblue-shop",
  "nostrblue-spark",
  "nostrblue-ui",
  "nostrblue-weather",
@@ -7593,6 +7594,38 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "nostrblue-shop"
+version = "0.8.24"
+dependencies = [
+ "bitcoin_hashes 1.2.0",
+ "chrono",
+ "dioxus",
+ "dioxus-stores",
+ "futures",
+ "geohash",
+ "hex",
+ "lightning-invoice 0.34.9",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-services-api",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "universal-time",
+ "url",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]

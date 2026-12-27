@@ -84,10 +84,12 @@ pub mod chat_message_text;
 pub mod encrypted_chat;
 pub use nostrblue_shared_ui::components::qr_code;
 #[cfg(feature = "marketplace")]
-pub mod orders_view;
+#[allow(unused_imports)]
+pub use nostrblue_shop::components::orders_view;
 pub mod pin_board_form;
 #[cfg(feature = "marketplace")]
-pub mod shop_product_form;
+#[allow(unused_imports)]
+pub use nostrblue_shop::components::shop_product_form;
 pub mod video_composer_form;
 pub mod zap_visibility_selector;
 pub use nostrblue_shared_ui::components::lightning_invoice_panel;
@@ -206,7 +208,7 @@ pub use nostrblue_shared_ui::components::sensitive_content;
 pub mod shared_states;
 pub use nostrblue_ui::sheet;
 #[cfg(feature = "marketplace")]
-pub mod shop;
+pub use nostrblue_shop::components::shop;
 pub mod stories;
 // The stories rail renders above the photos feed.
 pub use stories::StoriesRail;
@@ -223,8 +225,11 @@ pub use nostrblue_faith::components::quran_edition_picker_modal;
 pub use nostrblue_faith::components::translation_picker_modal;
 pub mod video;
 pub mod video_card;
-pub mod wallet_selector;
-#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(unused_imports))]
+#[cfg(any(feature = "marketplace", feature = "mostro"))]
+#[allow(unused_imports)]
+pub use nostrblue_shared_ui::components::wallet_selector;
+#[cfg(any(feature = "marketplace", feature = "mostro"))]
+#[allow(unused_imports)]
 pub use wallet_selector::WalletRailPicker;
 #[cfg(feature = "cashu")]
 pub mod wallet_balance_card;
@@ -268,11 +273,13 @@ pub use nostrblue_shared_ui::components::blossom_server_select;
 pub use qr_code::QrCodeSvg;
 pub use pin_board_form::PinBoardForm;
 #[cfg(feature = "marketplace")]
+#[allow(unused_imports)]
 pub use orders_view::{
     flow_kind_badge, order_date, use_shop_orders, OrderDigitalDeliveryCard, OrderInlineChatPanel,
     OrderListRow, OrderPickupQrCard, OrderSide, OrderTimelineView,
 };
 #[cfg(feature = "marketplace")]
+#[allow(unused_imports)]
 pub use shop_product_form::ShopProductForm;
 pub use video_composer_form::VideoComposerForm;
 pub use global_toast_drainer::GlobalToastDrainer;

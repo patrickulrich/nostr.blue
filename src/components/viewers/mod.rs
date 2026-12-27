@@ -51,9 +51,9 @@ pub mod publication_viewer;
 pub mod radio_viewer;
 pub mod recipe_viewer;
 #[cfg(feature = "marketplace")]
-pub mod shop_collection_viewer;
+pub use nostrblue_shop::components::viewers::shop_collection_viewer;
 #[cfg(feature = "marketplace")]
-pub mod shop_product_viewer;
+pub use nostrblue_shop::components::viewers::shop_product_viewer;
 pub mod video_list_viewer;
 pub mod video_viewer;
 pub mod viewer_shell;

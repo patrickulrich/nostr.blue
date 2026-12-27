@@ -1646,7 +1646,7 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
             || matches!(
                 path.as_str(),
                 "components/pin_board_form.rs"
-                    | "components/shop_product_form.rs"
+                    | "crates/shop/src/components/shop_product_form.rs"
                     | "components/video_composer_form.rs"
                     | "components/code/file_form.rs"
                     | "components/composer/shell.rs"

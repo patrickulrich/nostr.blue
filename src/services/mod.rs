@@ -13,6 +13,7 @@ pub use search::search_relays;
 pub use search::trending;
 
 pub mod payments;
+#[allow(unused_imports)]
 pub use payments::btc_price;
 pub use payments::lnurl;
 pub use payments::mempool;

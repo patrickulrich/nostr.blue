@@ -588,3 +588,117 @@ pub async fn receive_proofs_with_extra_keys(
     let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
     Ok(amount)
 }
+
+/// Returns the seller's trusted Cashu mint URLs (NIP-61 nutzap mints if configured,
+/// otherwise all active wallet mints).
+pub fn seller_accepted_cashu_mints() -> Vec<String> {
+    if let Some(info) = super::MY_NUTZAP_INFO.peek().as_ref()
+        && !info.mints.is_empty()
+    {
+        return info.mints.iter().map(|m| m.url.clone()).collect();
+    }
+    super::get_mints()
+}
+
+/// Fail-closed pre-redemption check for buyer-submitted Cashu ecash payment proofs.
+///
+/// Rejects unparseable tokens, non-`sat` units (such as `msat` or `usd`), any mint
+/// not explicitly trusted by the seller, and underpaid tokens (`value < expected_sats`)
+/// BEFORE calling `receive_tokens()` so underpaid tokens are never swapped/claimed.
+pub fn validate_seller_cashu_token_meta(
+    token_str: &str,
+    expected_sats: u64,
+    accepted_mints: &[String],
+) -> Result<(), String> {
+    use cdk::nuts::{CurrencyUnit, Token};
+    use std::str::FromStr;
+
+    if accepted_mints.is_empty() {
+        return Err("seller has no trusted Cashu mints configured".to_string());
+    }
+    let token = Token::from_str(token_str).map_err(|e| format!("invalid Cashu token: {e}"))?;
+    let unit = token.unit().unwrap_or_default();
+    if unit != CurrencyUnit::Sat {
+        return Err(format!("unsupported Cashu unit '{unit}' (expected 'sat')"));
+    }
+    let mint_url = token
+        .mint_url()
+        .map_err(|e| format!("missing mint URL in Cashu token: {e}"))?
+        .to_string();
+    if !accepted_mints
+        .iter()
+        .any(|m| super::mint_matches(m, &mint_url))
+    {
+        return Err(format!("untrusted Cashu mint '{mint_url}'"));
+    }
+    let token_sats = u64::from(
+        token
+            .value()
+            .map_err(|e| format!("invalid Cashu token amount: {e}"))?,
+    );
+    if token_sats < expected_sats {
+        return Err(format!(
+            "underpaid Cashu token ({token_sats} < expected {expected_sats} sats); left unswapped"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod seller_token_tests {
+    use super::*;
+
+    fn encode_test_cashu_token(
+        mint_url: &str,
+        unit: cdk::nuts::CurrencyUnit,
+        amount: u64,
+    ) -> String {
+        use cdk::nuts::{Id, Proof, SecretKey, Token};
+        use cdk::secret::Secret;
+        use cdk::Amount;
+        use std::str::FromStr;
+
+        let keyset_id = Id::from_str("009a1f293253e41e").expect("valid keyset id");
+        let c = SecretKey::generate().public_key();
+        let proof = Proof::new(Amount::from(amount), keyset_id, Secret::generate(), c);
+        let mint: cdk::mint_url::MintUrl = mint_url.parse().expect("valid mint url");
+        Token::new(mint, vec![proof], None, unit).to_string()
+    }
+
+    #[test]
+    fn cashu_shop_order_rejects_untrusted_mint_non_sat_unit_and_underpay() {
+        let trusted = vec!["https://mint.example.com".to_string()];
+
+        let ok_tok = encode_test_cashu_token(
+            "https://mint.example.com/",
+            cdk::nuts::CurrencyUnit::Sat,
+            500,
+        );
+        assert!(validate_seller_cashu_token_meta(&ok_tok, 500, &trusted).is_ok());
+
+        let underpay_err = validate_seller_cashu_token_meta(&ok_tok, 501, &trusted).unwrap_err();
+        assert!(
+            underpay_err.contains("underpaid") && underpay_err.contains("unswapped"),
+            "unexpected error: {underpay_err}"
+        );
+
+        let evil_tok = encode_test_cashu_token(
+            "https://evil-attacker-mint.example.net",
+            cdk::nuts::CurrencyUnit::Sat,
+            500,
+        );
+        let err = validate_seller_cashu_token_meta(&evil_tok, 500, &trusted).unwrap_err();
+        assert!(err.contains("untrusted"), "unexpected error: {err}");
+
+        let msat_tok = encode_test_cashu_token(
+            "https://mint.example.com",
+            cdk::nuts::CurrencyUnit::Msat,
+            500,
+        );
+        let err = validate_seller_cashu_token_meta(&msat_tok, 500, &trusted).unwrap_err();
+        assert!(err.contains("unsupported Cashu unit"), "unexpected error: {err}");
+
+        let err = validate_seller_cashu_token_meta(&ok_tok, 500, &[]).unwrap_err();
+        assert!(err.contains("no trusted Cashu mints"), "unexpected error: {err}");
+    }
+}

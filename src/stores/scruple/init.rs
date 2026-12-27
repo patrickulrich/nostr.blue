@@ -3765,4 +3765,76 @@ mod pr0c_tests {
             );
         });
     }
+
+    fn encode_test_scash_token(fed_id: [u8; 32], notes: &[(u32, u32, u64, [u8; 32])]) -> String {
+        nostrblue_scruple::TokenV1 {
+            version: 1,
+            suite_id: 1,
+            fed_id,
+            gateway_url: "https://mint.example.com".to_string(),
+            memo: String::new(),
+            notes: notes
+                .iter()
+                .map(|&(tree_id, leaf_index, amount, secret)| nostrblue_scruple::CompactNote {
+                    tree_id,
+                    leaf_index,
+                    amount,
+                    secret,
+                    lock_desc: None,
+                })
+                .collect(),
+        }
+        .encode_string()
+        .unwrap()
+    }
+
+    #[test]
+    fn scruple_shop_order_rejects_underpay_without_swapping() {
+        let fed = [0x33u8; 32];
+        let tok = encode_test_scash_token(fed, &[(0, 1, 99_999, [0x11u8; 32])]);
+        let err = validate_settlement_token_preswap(&tok, 100_000, &[hex::encode(fed)], &[], &[])
+            .unwrap_err();
+        assert!(
+            err.contains("Underpaid") && err.contains("left unswapped"),
+            "unexpected error: {err}"
+        );
+
+        let dup_tok = encode_test_scash_token(
+            fed,
+            &[(0, 1, 60_000, [0x22u8; 32]), (0, 1, 60_000, [0x22u8; 32])],
+        );
+        let dup_err =
+            validate_settlement_token_preswap(&dup_tok, 100_000, &[hex::encode(fed)], &[], &[])
+                .unwrap_err();
+        assert!(dup_err.contains("duplicate"), "unexpected error: {dup_err}");
+    }
+
+    #[test]
+    fn scruple_shop_order_accepts_exact_amount_absorbing_swap_fee() {
+        let fed = [0x44u8; 32];
+        let tok = encode_test_scash_token(fed, &[(0, 2, 100_000, [0x55u8; 32])]);
+        let (fed_hex, gross, nfs) =
+            validate_settlement_token_preswap(&tok, 100_000, &[hex::encode(fed)], &[], &[])
+                .unwrap();
+        assert_eq!(fed_hex, hex::encode(fed));
+        assert_eq!(gross, 100_000);
+        assert_eq!(nfs.len(), 1);
+        assert!(settlement_net_amount_sufficient(99_999, 100_000, 1));
+        assert!(!settlement_net_amount_sufficient(99_998, 100_000, 1));
+    }
+
+    #[test]
+    fn scruple_shop_order_rejects_replayed_already_claimed_token_across_orders() {
+        let fed = [0x55u8; 32];
+        let tok = encode_test_scash_token(fed, &[(0, 7, 100_000, [0x66u8; 32])]);
+        let nfs = super::extract_token_nullifiers_offline(&tok);
+        assert_eq!(nfs.len(), 1);
+        let err =
+            validate_settlement_token_preswap(&tok, 100_000, &[hex::encode(fed)], &nfs, &[])
+                .unwrap_err();
+        assert!(
+            err.contains("replay") || err.contains("another order"),
+            "unexpected error: {err}"
+        );
+    }
 }
