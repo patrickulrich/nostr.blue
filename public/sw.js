@@ -6,7 +6,7 @@ const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
   '/disable-create-task.js',
   '/git-worker.js',
-  '/scruple-prover-worker.js',
+  '/scruple-worker.js',
   '/spark-worker.js',
   '/qr-worker.js',
   '/marmot-worker.js',
@@ -271,7 +271,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, /scruple-prover/,
+  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, /*-sdk/,
   // or root JS workers and compiled stylesheets), use network-first with cache fallback so
   // deploys never pair fresh WASM with stale workers/bundles (and local dev is
   // never poisoned across rebuilds).
@@ -280,7 +280,11 @@ self.addEventListener('fetch', (event) => {
     ((pathname.startsWith('/assets/') ||
       pathname.startsWith('/wasm/') ||
       pathname.startsWith('/vendor/') ||
-      pathname.startsWith('/scruple-prover/')) &&
+      pathname.startsWith('/scruple-sdk/') ||
+      pathname.startsWith('/spark-sdk/') ||
+      pathname.startsWith('/qr-sdk/') ||
+      pathname.startsWith('/marmot-sdk/') ||
+      pathname.startsWith('/bch-sdk/')) &&
       (pathname.endsWith('.css') ||
         pathname.endsWith('.js') ||
         pathname.endsWith('.mjs') ||

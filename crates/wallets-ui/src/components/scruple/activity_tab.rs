@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
 use nostrblue_protocol::scruple_uri::explorer_tx_url;
-use nostrblue_scruple::ecash::EcashTxKind;
+use nostrblue_protocol::scruple_types::EcashTxKind;
 use nostrblue_ui::{Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{format_scruple_unit, truncate_mid};

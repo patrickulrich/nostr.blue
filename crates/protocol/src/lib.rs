@@ -49,6 +49,7 @@ pub mod path_validation;
 pub mod pinboards;
 pub mod ratings;
 pub mod recipes;
+pub mod scruple_types;
 pub mod sort;
 pub mod stories;
 pub mod text;

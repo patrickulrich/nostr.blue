@@ -7,14 +7,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
+use nostrblue_protocol::scruple_types::{
+    ScrupleWorkerOutcome, ScrupleWorkerRequest, ScrupleWorkerResponse,
+};
 
+use super::engine_client::call_scruple_engine;
 use super::init::{
-    recover_ecash_with_block_tracking, sync_signals_from_engines, SCRUPLE_ENGINES,
+    apply_snapshot_to_signals, build_active_recovery_inputs, has_active_pending_ecash_ops,
+    record_blocked_mint_failures_from_recovery,
 };
 use super::operation_gate::try_acquire_operation;
-use super::pending_monitor::{
-    is_mint_quote_actively_watchable, BlockedMintQuoteTracker, PaidDepositTracker,
-};
 use super::signals::{
     ElectrumTransportMode, ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
 };
@@ -52,40 +54,45 @@ pub fn ensure_background_monitors_started() {
 
             // Every 15s: poll actively watchable eCash mint quotes, melts, & sends
             // (serialized via try_acquire_operation so background ticks never race user ops).
-            if let Some(_op) = try_acquire_operation("Syncing Scruple wallet…") {
-                let mut guard = SCRUPLE_ENGINES.lock().await;
-                if let Some(ref mut pair) = *guard {
-                    let now_secs = crate::platform::timestamp::now_secs();
-                    let blocked = BlockedMintQuoteTracker::load(&pair.owner_pubkey);
-                    let paid = PaidDepositTracker::load(&pair.owner_pubkey);
-                    let has_active_mint = pair.ecash.state().pending_mint_quotes.values().any(|pq| {
-                        let is_blocked = blocked.is_blocked(&pq.quote.quote_id);
-                        let is_paid = paid
-                            .existing_txid(&pq.quote.quote_id, &pq.quote.address)
-                            .is_some();
-                        is_mint_quote_actively_watchable(&pq.quote, now_secs, is_paid, is_blocked)
-                    });
-                    let has_pending = has_active_mint
-                        || !pair.ecash.state().pending_melts.is_empty()
-                        || !pair.ecash.state().pending_sends.is_empty()
-                        || !pair.ecash.state().pending_receives.is_empty();
-                    if has_pending {
-                        let _ = recover_ecash_with_block_tracking(pair, true).await;
-                        sync_signals_from_engines(pair);
-                    }
-
-                    // L1 Electrum sync cadence: 120s safety net when live WS push is connected,
-                    // 60s when running in HTTP polling fallback mode.
-                    let ws_live = matches!(
-                        *SCRUPLE_WALLET.resolve().electrum_transport_mode().peek(),
-                        ElectrumTransportMode::LiveWebSocket
-                            | ElectrumTransportMode::LiveWebSocketTor
-                    );
-                    let l1_interval_ticks = if ws_live { 8 } else { 4 };
-                    if tick.is_multiple_of(l1_interval_ticks) && pair.onchain.sync().await.is_ok()
+            if let Some(_op) = try_acquire_operation("Syncing Scruple wallet…")
+                && let Some(owner_pk) =
+                    auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase())
+            {
+                if has_active_pending_ecash_ops(&owner_pk) {
+                    let (skip_ids, active_watch) = build_active_recovery_inputs(&owner_pk, true);
+                    if let ScrupleWorkerOutcome::Ok {
+                        response:
+                            ScrupleWorkerResponse::RecoveryWithSnapshot {
+                                summary, snapshot, ..
+                            },
+                    } = call_scruple_engine(ScrupleWorkerRequest::RecoverPending {
+                        skip_mint_quote_ids: skip_ids,
+                        active_watch_quote_ids: active_watch,
+                    })
+                    .await
                     {
-                        sync_signals_from_engines(pair);
+                        record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
+                        if auth_store::session_current(session_gen) {
+                            apply_snapshot_to_signals(*snapshot);
+                        }
                     }
+                }
+
+                // L1 Electrum sync cadence: 120s safety net when live WS push is connected,
+                // 60s when running in HTTP polling fallback mode.
+                let ws_live = matches!(
+                    *SCRUPLE_WALLET.resolve().electrum_transport_mode().peek(),
+                    ElectrumTransportMode::LiveWebSocket
+                        | ElectrumTransportMode::LiveWebSocketTor
+                );
+                let l1_interval_ticks = if ws_live { 8 } else { 4 };
+                if tick.is_multiple_of(l1_interval_ticks)
+                    && let ScrupleWorkerOutcome::Ok {
+                        response: ScrupleWorkerResponse::Snapshot { snapshot },
+                    } = call_scruple_engine(ScrupleWorkerRequest::SyncOnchain).await
+                    && auth_store::session_current(session_gen)
+                {
+                    apply_snapshot_to_signals(*snapshot);
                 }
             }
 

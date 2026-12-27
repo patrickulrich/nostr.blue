@@ -5,6 +5,7 @@
 //! - Nostr Scruple Tips (`kind:10022` & `kind:9322`)
 
 pub mod electrum_ws;
+pub mod engine_client;
 pub mod init;
 pub mod monitors;
 pub mod operation_gate;

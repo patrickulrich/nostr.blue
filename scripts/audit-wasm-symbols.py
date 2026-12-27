@@ -227,7 +227,7 @@ def main() -> None:
         root = Path("target/dx/nostrblue/release/web/public")
         cands = [
             p for p in root.rglob("*.wasm")
-            if not any(part in p.parts for part in ("scruple-prover", "scruple-sdk", "spark-sdk", "cashu-sdk", "marmot-sdk", "qr-sdk"))
+            if not any(part in p.parts for part in ("scruple-sdk", "spark-sdk", "cashu-sdk", "marmot-sdk", "bch-sdk", "qr-sdk"))
         ] if root.is_dir() else []
         if cands:
             opt_path = max(cands, key=lambda p: p.stat().st_mtime)

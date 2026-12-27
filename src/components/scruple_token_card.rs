@@ -182,8 +182,8 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                 {
                     #[cfg(feature = "scruple")]
                     {
-                        if let Ok(full_tok) = nostrblue_scruple::ecash::decode_token_offline(&token)
-                            && let Some(nostrblue_scruple::ecash::DecodedLock::Htlc {
+                        if let Ok(full_tok) = nostrblue_protocol::scruple_types::decode_token_offline(&token)
+                            && let Some(nostrblue_protocol::scruple_types::DecodedLock::Htlc {
                                 htlc_digest_hex,
                                 receiver_pk_hex,
                                 locktime,

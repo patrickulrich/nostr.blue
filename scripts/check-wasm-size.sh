@@ -24,7 +24,6 @@ if [ -f "$ROOT_DIR" ]; then
 else
     SEARCH_DIR="$ROOT_DIR"
     WASM_FILE="$(find "$ROOT_DIR" -type f -name '*.wasm' \
-        ! -path '*/scruple-prover/*' \
         ! -path '*/scruple-sdk/*' \
         ! -path '*/spark-sdk/*' \
         ! -path '*/cashu-sdk/*' \
@@ -81,7 +80,6 @@ report_sidecar() {
     fi
 }
 
-report_sidecar "Scruple STARK prover" "*/scruple-prover/*.wasm"
 report_sidecar "Scruple SDK" "*/scruple-sdk/*.wasm"
 report_sidecar "Spark Bitcoin Lightning SDK" "*/spark-sdk/*.wasm"
 report_sidecar "Cashu CDK" "*/cashu-sdk/*.wasm"

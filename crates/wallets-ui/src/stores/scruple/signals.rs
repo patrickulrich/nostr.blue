@@ -8,12 +8,11 @@ use dioxus_stores::{GlobalStore, Store};
 use nostrblue_protocol::scruple_tips::{
     ScrupleTipConfig, DEFAULT_SCRUPLE_ELECTRUM_URL,
 };
-use nostrblue_scruple::ecash::{EcashTxRecord, FederationBalance, MaxAmountQuote, OutgoingTokenStatus};
-use nostrblue_scruple::onchain::{
-    AddressHistoryEntry, DoubleSpendProofSummary, FeeRatePresets, MultisigVaultSummary,
+use nostrblue_protocol::scruple_types::{
+    AddressHistoryEntry, DoubleSpendProofSummary, EcashTxRecord, FederationBalance,
+    FeeRatePresets, MeltState, MintQuoteState, MultisigVaultSummary, OutgoingTokenStatus,
     PendingBroadcastTx, SpendableUtxo,
 };
-use nostrblue_scruple::{MeltState, MintQuoteState};
 use serde::{Deserialize, Serialize};
 
 use super::pending_monitor::BlockedMintQuoteEntry;
@@ -226,13 +225,9 @@ pub struct OutgoingTokenSummary {
     pub status: OutgoingTokenStatus,
 }
 
-/// Maximum sendable and withdrawable quotes per joined federation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FedMaxQuotes {
-    pub send_max: MaxAmountQuote,
-    pub withdraw_batched_max: MaxAmountQuote,
-    pub withdraw_immediate_max: MaxAmountQuote,
-}
+/// Maximum sendable and withdrawable quotes per joined federation, and
+/// secret-free Merchant ScruplePay Connector summary.
+pub use nostrblue_protocol::scruple_types::{FedMaxQuotes, ScruplePayMerchantSummary};
 
 /// Persisted stranded Nostr Scruple Tip whose P2PK token was minted locally before
 /// relay publishing failed (B12 recovery surface).
@@ -251,14 +246,7 @@ pub struct UnsentScrupleTip {
     pub target_kind: Option<u16>,
 }
 
-/// Secret-free summary of the optional encrypted Merchant ScruplePay Connector (`P2-2`).
-/// The `sp_...` API key remains strictly inside the encrypted eCash vault and is never placed in `GlobalStore`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScruplePayMerchantSummary {
-    pub base_url: String,
-    pub store_id: String,
-    pub store_name: Option<String>,
-}
+// `ScruplePayMerchantSummary` is imported from `nostrblue_protocol::scruple_types` and re-exported below.
 
 /// Summary of a full 24-word Scruple wallet restore (eCash mints + L1 + Nostr tips).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

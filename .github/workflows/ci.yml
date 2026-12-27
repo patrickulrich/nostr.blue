@@ -55,8 +55,8 @@ jobs:
       - name: Cargo check
         run: cargo check --workspace --target wasm32-unknown-unknown
 
-      - name: Cargo check (lazy Scruple STARK prover WASM)
-        run: cargo check --manifest-path crates/scruple-prover-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Cargo check (lazy Scruple SDK WASM)
+        run: cargo check --manifest-path crates/scruple-wasm/Cargo.toml --target wasm32-unknown-unknown
 
       - name: Cargo check (lazy Spark SDK WASM)
         run: cargo check --manifest-path crates/spark-wasm/Cargo.toml --target wasm32-unknown-unknown
@@ -644,13 +644,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
 
-      - name: Build lazy Scruple STARK prover & Spark SDK WASM sidecars
+      - name: Build lazy WASM worker sidecars
         run: |
           if ! command -v wasm-bindgen >/dev/null 2>&1; then
             curl -sL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.128/wasm-bindgen-0.2.128-x86_64-unknown-linux-musl.tar.gz | tar xz
             sudo mv wasm-bindgen-0.2.128-x86_64-unknown-linux-musl/wasm-bindgen /usr/local/bin/
           fi
-          npm run scruple-prover:build
+          npm run scruple-wasm:build
           npm run spark-wasm:build
           npm run qr-wasm:build
           npm run marmot-wasm:build

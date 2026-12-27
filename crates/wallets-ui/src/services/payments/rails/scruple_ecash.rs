@@ -205,13 +205,13 @@ pub async fn pay(
         let send_res = if let Some(ref lock_hex) = target.recipient_scruple_lock_pubkey {
             match hex::decode(lock_hex.trim())
                 .map_err(|e| {
-                    nostrblue_scruple::ScrupleError::InvalidArgument(format!(
+                    nostrblue_protocol::scruple_types::ScrupleError::InvalidArgument(format!(
                         "Invalid recipient SQIsign pubkey: {e}"
                     ))
                 })
                 .and_then(|bytes| {
-                    let arr: [u8; nostrblue_scruple::PK_LEN] = bytes.try_into().map_err(|_| {
-                        nostrblue_scruple::ScrupleError::InvalidArgument(
+                    let arr: [u8; nostrblue_protocol::scruple_types::PK_LEN] = bytes.try_into().map_err(|_| {
+                        nostrblue_protocol::scruple_types::ScrupleError::InvalidArgument(
                             "Recipient SQIsign pubkey must be 83 bytes".to_string(),
                         )
                     })?;
@@ -253,10 +253,10 @@ pub async fn pay(
 #[cfg(feature = "scruple")]
 pub(crate) fn classify_scruple_send_error(
     rail_id: &str,
-    err: nostrblue_scruple::ScrupleError,
+    err: nostrblue_protocol::scruple_types::ScrupleError,
 ) -> CoordinatorPayOutcome {
     match err {
-        nostrblue_scruple::ScrupleError::OutcomeAmbiguous { detail, .. } => {
+        nostrblue_protocol::scruple_types::ScrupleError::OutcomeAmbiguous { detail, .. } => {
             CoordinatorPayOutcome::Ambiguous {
                 rail_id: rail_id.to_string(),
                 reason: detail,
@@ -273,7 +273,7 @@ pub(crate) fn classify_scruple_send_error(
 #[cfg(all(test, feature = "scruple"))]
 mod tests {
     use super::*;
-    use nostrblue_scruple::ScrupleError;
+    use nostrblue_protocol::scruple_types::ScrupleError;
 
     #[test]
     fn ambiguous_swap_or_broadcast_timeout_maps_to_coordinator_ambiguous() {

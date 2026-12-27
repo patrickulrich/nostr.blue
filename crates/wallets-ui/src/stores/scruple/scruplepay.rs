@@ -15,15 +15,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nostrblue_protocol::scruple_tips::parse_scruple_l1_address;
-use nostrblue_scruple::ecash::{
-    validate_untrusted_gateway_url, EcashTxKind, EcashTxRecord, GatewayUrlPolicy,
-    ScruplePayMerchantConnectorRecord,
+#[cfg(not(target_arch = "wasm32"))]
+use nostrblue_protocol::scruple_types::is_non_public_ip;
+use nostrblue_protocol::scruple_types::{
+    validate_untrusted_gateway_url, EcashTxKind, EcashTxRecord,
+    GatewayUrlPolicy, OnChainSendResult, ScruplePayMerchantConnectorRecord, ScrupleWorkerOutcome,
+    ScrupleWorkerRequest, ScrupleWorkerResponse,
 };
 use serde::{Deserialize, Serialize};
 
+use super::engine_client::{call_scruple_engine, call_scruple_engine_result};
 use super::init::{
-    ensure_engines_fresh_before_mutation, record_scruple_error, run_detached_wallet_op,
-    sync_signals_from_engines, SCRUPLE_ENGINES,
+    apply_snapshot_to_signals, record_scruple_error, run_detached_wallet_op,
 };
 use super::signals::ScruplePayMerchantSummary;
 use crate::stores::auth_store;
@@ -302,7 +305,7 @@ async fn scruplepay_http_json(
             let addrs = crate::platform::http::resolve_and_validate_public_host(
                 host,
                 port,
-                nostrblue_scruple::ecash::is_non_public_ip,
+                is_non_public_ip,
             )
             .await?;
             crate::platform::http::pinned_http_client(host, &addrs, false, CHECKOUT_HTTP_TIMEOUT)?
@@ -669,37 +672,39 @@ async fn record_scruplepay_receipt_activity(
     receipt: &ScruplePayEcashReceipt,
     conflict: bool,
 ) {
-    let mut guard = SCRUPLE_ENGINES.lock().await;
     if !auth_store::session_current(session_gen) {
         return;
     }
-    if let Some(pair) = guard.as_mut() {
-        let memo = if conflict {
-            format!(
-                "ScruplePay conflict-after-swap ({origin}, invoice {invoice_id}, receipt {})",
-                receipt.request_id
-            )
-        } else {
-            format!(
-                "ScruplePay checkout settled ({origin}, invoice {invoice_id}, receipt {})",
-                receipt.request_id
-            )
-        };
-        let _ = pair
-            .ecash
-            .record_activity_dedup(EcashTxRecord {
-                id: format!("scruplepay:{invoice_id}:{}", receipt.request_id),
-                kind: EcashTxKind::SendBearer,
-                fed_id_hex: receipt.federation_id.clone(),
-                amount_grains: receipt.gross_grains,
-                fee_grains: receipt.fee_grains,
-                timestamp: crate::platform::timestamp::now_secs(),
-                memo,
-                reference: Some(receipt.request_id.clone()),
-                counterparty_pubkey: None,
-            })
-            .await;
-        sync_signals_from_engines(pair);
+    let memo = if conflict {
+        format!(
+            "ScruplePay conflict-after-swap ({origin}, invoice {invoice_id}, receipt {})",
+            receipt.request_id
+        )
+    } else {
+        format!(
+            "ScruplePay checkout settled ({origin}, invoice {invoice_id}, receipt {})",
+            receipt.request_id
+        )
+    };
+    if let ScrupleWorkerOutcome::Ok {
+        response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snapshot) },
+    } = call_scruple_engine(ScrupleWorkerRequest::RecordActivityDedup {
+        record: EcashTxRecord {
+            id: format!("scruplepay:{invoice_id}:{}", receipt.request_id),
+            kind: EcashTxKind::SendBearer,
+            fed_id_hex: receipt.federation_id.clone(),
+            amount_grains: receipt.gross_grains,
+            fee_grains: receipt.fee_grains,
+            timestamp: crate::platform::timestamp::now_secs(),
+            memo,
+            reference: Some(receipt.request_id.clone()),
+            counterparty_pubkey: None,
+        },
+    })
+    .await
+        && auth_store::session_current(session_gen)
+    {
+        apply_snapshot_to_signals(*snapshot);
     }
 }
 
@@ -707,7 +712,7 @@ async fn record_scruplepay_receipt_activity(
 pub async fn pay_checkout_l1(
     payment_address: &str,
     amount_grains: u64,
-) -> Result<nostrblue_scruple::onchain::OnChainSendResult, String> {
+) -> Result<OnChainSendResult, String> {
     let (hrp, _, _) = parse_scruple_l1_address(payment_address.trim())?;
     if hrp != "xsl" {
         return Err("Only mainnet Scruple Bech32m addresses (xsl1...) are supported".into());
@@ -860,7 +865,7 @@ where
                 let Ok(addrs) = crate::platform::http::resolve_and_validate_public_host(
                     host,
                     port,
-                    nostrblue_scruple::ecash::is_non_public_ip,
+                    is_non_public_ip,
                 )
                 .await
                 else {
@@ -1003,38 +1008,42 @@ pub async fn save_merchant_scruplepay_connector(
         store_name,
     };
 
-    let mut guard = SCRUPLE_ENGINES.lock().await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed while saving ScruplePay connector".into());
     }
-    let pair = guard
-        .as_mut()
-        .ok_or_else(|| "Initialize your Scruple wallet before saving a ScruplePay connector".to_string())?;
-    ensure_engines_fresh_before_mutation(pair).await?;
-    pair.ecash
-        .set_scruplepay_merchant_connector(Some(record))
-        .await
-        .map_err(|e| record_scruple_error(&e))?;
-    sync_signals_from_engines(pair);
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::SetScruplePayMerchantConnector {
+            record: Some(record),
+        },
+        apply_snapshot_to_signals,
+    )
+    .await
+    .map_err(|e| record_scruple_error(&e))?;
+    if let ScrupleWorkerResponse::Snapshot { snapshot } = resp
+        && auth_store::session_current(session_gen)
+    {
+        apply_snapshot_to_signals(*snapshot);
+    }
     Ok(summary)
 }
 
 /// Remove the encrypted Merchant ScruplePay Connector from the vault.
 pub async fn clear_merchant_scruplepay_connector() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
-    let mut guard = SCRUPLE_ENGINES.lock().await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".into());
     }
-    let pair = guard
-        .as_mut()
-        .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
-    ensure_engines_fresh_before_mutation(pair).await?;
-    pair.ecash
-        .set_scruplepay_merchant_connector(None)
-        .await
-        .map_err(|e| record_scruple_error(&e))?;
-    sync_signals_from_engines(pair);
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::SetScruplePayMerchantConnector { record: None },
+        apply_snapshot_to_signals,
+    )
+    .await
+    .map_err(|e| record_scruple_error(&e))?;
+    if let ScrupleWorkerResponse::Snapshot { snapshot } = resp
+        && auth_store::session_current(session_gen)
+    {
+        apply_snapshot_to_signals(*snapshot);
+    }
     Ok(())
 }
 
@@ -1049,23 +1058,25 @@ pub async fn create_merchant_scruplepay_invoice(
     if amount_grains < 2 {
         return Err("ScruplePay invoice amount must be at least 2 grains".into());
     }
-    let connector = {
-        let guard = SCRUPLE_ENGINES.lock().await;
-        let pair = guard
-            .as_ref()
-            .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
-        pair.ecash
-            .scruplepay_merchant_connector()
-            .cloned()
-            .ok_or_else(|| {
+    let connector = match call_scruple_engine_result(
+        ScrupleWorkerRequest::GetScruplePayMerchantConnector,
+        apply_snapshot_to_signals,
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        ScrupleWorkerResponse::ScruplePayMerchantConnector { record: Some(rec) } => rec,
+        _ => {
+            return Err(
                 "No Merchant ScruplePay Connector configured (set it up in Scruple Wallet → Settings)"
-                    .to_string()
-            })?
+                    .to_string(),
+            );
+        }
     };
     let canon_url = validate_scruplepay_origin(&connector.base_url)?;
     let clean_store_id = validate_store_id(&connector.store_id)?;
     let url = format!("{canon_url}/api/v1/stores/{clean_store_id}/invoices");
-    let methods: Vec<&str> = if amount_grains >= nostrblue_scruple::L1_DUST_FLOOR_GRAINS {
+    let methods: Vec<&str> = if amount_grains >= nostrblue_protocol::scruple_types::L1_DUST_FLOOR_GRAINS {
         vec!["ecash", "onchain"]
     } else {
         vec!["ecash"]

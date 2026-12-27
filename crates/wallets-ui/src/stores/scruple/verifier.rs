@@ -1,36 +1,29 @@
 //! Mode-2 Observer Subtree Verifier for Nostr Scruple Tips (`kind:9322`).
 //!
 //! Independently verifies note commitments (`cm`) from third-party `kind:9322` tips on
-//! feeds and notifications WITHOUT joining untrusted federations into the user's wallet:
-//! 1. Validates untrusted gateway URLs via strict RFC 3986 + SSRF + DNS checks.
-//! 2. Fetches & caches verified `FederationInfo` (`compute_federation_id`, `3M > 2N`, mainnet).
-//! 3. Batches queued Mode-1-valid notes by `(fed_id, tree_id, bucket_index)` so each
-//!    1,024-leaf subtree bucket is fetched ONCE over an isolated connection (`privacy_get`).
-//! 4. Verifies `>= M` ML-DSA-65 guardian signatures over `/v1/merkle/root/{tree_id}` and
-//!    reconstructs `merkle_leaf_hash(cm)` -> upper siblings -> attested `anchor_root`.
-//! 5. Persists verified commitments in a bounded per-pubkey LRU (`<= 2,048` entries) and
-//!    bumps `VERIFIED_TIP_COMMITMENTS_VERSION` so feed/notification totals update reactively.
+//! feeds and notifications WITHOUT joining untrusted federations into the user's wallet.
+//! Delegates ML-DSA-65 guardian quorum and 1,024-leaf subtree verification to
+//! `engine_client::call_scruple_engine(ScrupleWorkerRequest::VerifyObserverTipBatch)` so
+//! Web WASM keeps `fips204` completely inside the lazy `/scruple-worker.js` sidecar.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
 use nostr::event::Event;
 use nostrblue_protocol::scruple_tips::{parse_tip_event, ScrupleTipConfig};
-use nostrblue_scruple::ecash::attest::{
-    verify_and_extract_subtree_path, verify_federation_info, verify_merkle_root_response,
+use nostrblue_protocol::scruple_types::{
+    ObserverTipVerifyItem, ScrupleWorkerOutcome, ScrupleWorkerRequest, ScrupleWorkerResponse,
 };
-use nostrblue_scruple::ecash::{validate_untrusted_gateway_url, GatewayUrlPolicy};
-use nostrblue_scruple::traits::ScrupleTransport;
-use nostrblue_scruple::{FederationInfo, MerkleRootResponse, MerkleSubtreeResponse, Network};
 
-use super::signals::{is_tip_commitment_verified, record_verified_tip_commitments};
-use super::transport::{verify_untrusted_gateway_dns, PlatformScrupleTransport};
+use super::engine_client::call_scruple_engine;
+use super::signals::{
+    is_tip_commitment_verified, record_verified_tip_commitments, ScrupleWalletStoreStoreExt,
+    SCRUPLE_WALLET,
+};
 use crate::stores::auth_store;
 
 const SUBTREE_BUCKET_SIZE: u32 = 1024;
-const MAX_OBSERVER_FEDS: usize = 64;
-const MAX_OBSERVER_SUBTREES: usize = 64;
 const MAX_PERSISTED_VERIFIED_CMS: usize = 2_048;
 const NEGATIVE_COOLDOWN_SECS: u64 = 120;
 const DEBOUNCE_WINDOW_MS: u32 = 150;
@@ -41,7 +34,6 @@ pub static VERIFIED_TIP_COMMITMENTS_VERSION: GlobalSignal<u64> = Signal::global(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct QueuedTipNote {
-    fed_id: [u8; 32],
     fed_id_hex: String,
     gateway_url: String,
     tree_id: u32,
@@ -51,10 +43,6 @@ struct QueuedTipNote {
 
 #[derive(Default)]
 struct ObserverState {
-    fed_cache: HashMap<String, FederationInfo>,
-    fed_order: VecDeque<String>,
-    subtree_cache: HashMap<(String, u32, u32), (MerkleRootResponse, MerkleSubtreeResponse)>,
-    subtree_order: VecDeque<(String, u32, u32)>,
     /// Failed federation/bucket cooldown (`key -> failed_at_secs`).
     failed_until: HashMap<String, u64>,
     /// Pending notes awaiting debounced Mode-2 verification.
@@ -163,7 +151,6 @@ pub fn enqueue_mode2_tip_verification(events: &[(Event, ScrupleTipConfig)]) {
                 }
                 st.in_flight_cms.insert(cm);
                 st.pending_queue.push(QueuedTipNote {
-                    fed_id: parsed.token.fed_id,
                     fed_id_hex: parsed.fed_id.clone(),
                     gateway_url: gateway_url.clone(),
                     tree_id: note.tree_id,
@@ -209,206 +196,61 @@ async fn run_mode2_verification_loop(session_gen: u64) {
             std::mem::take(&mut st.pending_queue)
         };
 
-        // Group queued notes by (fed_id_hex, gateway_url, tree_id, bucket_index) so each
-        // 1,024-leaf bucket is fetched at most once.
-        let mut by_bucket: BTreeMap<(String, String, u32, u32), Vec<QueuedTipNote>> =
-            BTreeMap::new();
-        for item in batch {
-            let bucket = item.leaf_index / SUBTREE_BUCKET_SIZE;
-            by_bucket
-                .entry((item.fed_id_hex.clone(), item.gateway_url.clone(), item.tree_id, bucket))
-                .or_default()
-                .push(item);
+        let items: Vec<ObserverTipVerifyItem> = batch
+            .iter()
+            .map(|n| ObserverTipVerifyItem {
+                fed_id_hex: n.fed_id_hex.clone(),
+                gateway_url: n.gateway_url.clone(),
+                tree_id: n.tree_id,
+                leaf_index: n.leaf_index,
+                cm_hex: hex::encode(n.cm),
+            })
+            .collect();
+
+        let prefs = SCRUPLE_WALLET.resolve().prefs().peek().clone();
+        let allow_onion = crate::platform::http::is_proxy_active();
+        let outcome = call_scruple_engine(ScrupleWorkerRequest::VerifyObserverTipBatch {
+            items,
+            allow_onion_http: allow_onion,
+            default_cors_proxy_url: prefs.default_cors_proxy_url,
+            cors_proxies: prefs.cors_proxies,
+        })
+        .await;
+
+        let now_secs = crate::platform::timestamp::now_secs();
+        let mut newly_verified: Vec<[u8; 32]> = Vec::new();
+        if let ScrupleWorkerOutcome::Ok {
+            response:
+                ScrupleWorkerResponse::ObserverTipVerifyResult {
+                    verified_cms_hex,
+                    failed_keys,
+                },
+        } = outcome
+        {
+            for cm_hex in verified_cms_hex {
+                if let Ok(bytes) = hex::decode(&cm_hex)
+                    && let Ok(cm) = <[u8; 32]>::try_from(bytes)
+                {
+                    newly_verified.push(cm);
+                }
+            }
+            if !failed_keys.is_empty() {
+                let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if st.failed_until.len() >= 256 {
+                    st.failed_until.retain(|_, until| *until > now_secs);
+                }
+                for key in failed_keys {
+                    st.failed_until
+                        .insert(key, now_secs.saturating_add(NEGATIVE_COOLDOWN_SECS));
+                }
+            }
         }
 
-        let mut newly_verified: Vec<[u8; 32]> = Vec::new();
-        let transport = PlatformScrupleTransport;
-        let allow_onion = crate::platform::http::is_proxy_active();
-
-        for ((fed_hex, raw_gateway, tree_id, bucket_index), notes) in by_bucket {
-            if !auth_store::session_current(session_gen) {
-                break;
+        {
+            let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            for n in &batch {
+                st.in_flight_cms.remove(&n.cm);
             }
-            let expected_fed_id = notes[0].fed_id;
-            let now_secs = crate::platform::timestamp::now_secs();
-
-            // 1. Resolve & validate `FederationInfo` (from cache or SSRF-checked `/v1/info`).
-            let cached_info = {
-                OBSERVER_STATE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .fed_cache
-                    .get(&fed_hex)
-                    .cloned()
-            };
-
-            let (info, verified_urls) = match cached_info {
-                Some(info) => {
-                    // SECURITY (`P0-8`): NEVER use untrusted `raw_gateway` from a `kind:9322`
-                    // event when `FederationInfo` is already cached; ALWAYS fetch strictly from
-                    // the cached federation's verified canonical guardian URLs.
-                    let urls = resolve_cached_federation_gateway_urls(&info, allow_onion);
-                    if urls.is_empty() {
-                        mark_notes_done(&notes);
-                        continue;
-                    }
-                    (info, urls)
-                }
-                None => {
-                    let canon = match validate_untrusted_gateway_url(
-                        &raw_gateway,
-                        GatewayUrlPolicy::strict_mainnet(allow_onion),
-                    ) {
-                        Ok(u) => u,
-                        Err(_) => {
-                            record_failure(&fed_hex, now_secs, &notes);
-                            continue;
-                        }
-                    };
-                    if verify_untrusted_gateway_dns(&canon).await.is_err() {
-                        record_failure(&fed_hex, now_secs, &notes);
-                        continue;
-                    }
-                    let info_url = build_observer_request_url(&fed_hex, &canon, "/v1/info");
-                    let Ok(resp) = transport.privacy_get(&info_url).await else {
-                        record_failure(&fed_hex, now_secs, &notes);
-                        continue;
-                    };
-                    if !(200..300).contains(&resp.status) {
-                        record_failure(&fed_hex, now_secs, &notes);
-                        continue;
-                    }
-                    let Ok(info) = serde_json::from_slice::<FederationInfo>(&resp.body) else {
-                        record_failure(&fed_hex, now_secs, &notes);
-                        continue;
-                    };
-                    if info.network != Network::Mainnet
-                        || info.federation_id != expected_fed_id
-                        || verify_federation_info(&info).is_err()
-                    {
-                        record_failure(&fed_hex, now_secs, &notes);
-                        continue;
-                    }
-                    let verified_urls = resolve_cached_federation_gateway_urls(&info, allow_onion);
-                    let urls_to_use = if verified_urls.is_empty() {
-                        vec![canon]
-                    } else {
-                        verified_urls
-                    };
-                    {
-                        let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.fed_cache.len() >= MAX_OBSERVER_FEDS
-                            && !st.fed_cache.contains_key(&fed_hex)
-                            && let Some(evict) = st.fed_order.pop_front()
-                        {
-                            st.fed_cache.remove(&evict);
-                        }
-                        st.fed_cache.insert(fed_hex.clone(), info.clone());
-                        st.fed_order.push_back(fed_hex.clone());
-                    }
-                    (info, urls_to_use)
-                }
-            };
-
-            // 2. Fetch or reuse cached `(MerkleRootResponse, MerkleSubtreeResponse)` for this bucket.
-            let cache_key = (fed_hex.clone(), tree_id, bucket_index);
-            let cached_pair = {
-                OBSERVER_STATE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .subtree_cache
-                    .get(&cache_key)
-                    .cloned()
-            };
-
-            let used_cached_bucket = cached_pair.is_some();
-            let pair_opt = match cached_pair {
-                Some(p) => Some(p),
-                None => fetch_verified_bucket_failover(
-                    &transport,
-                    &fed_hex,
-                    &verified_urls,
-                    &info,
-                    tree_id,
-                    bucket_index,
-                )
-                .await
-                .inspect(|(root, sub)| {
-                    let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.subtree_cache.len() >= MAX_OBSERVER_SUBTREES
-                        && !st.subtree_cache.contains_key(&cache_key)
-                        && let Some(evict) = st.subtree_order.pop_front()
-                    {
-                        st.subtree_cache.remove(&evict);
-                    }
-                    st.subtree_cache
-                        .insert(cache_key.clone(), (root.clone(), sub.clone()));
-                    st.subtree_order.push_back(cache_key.clone());
-                }),
-            };
-
-            let Some((root_resp, subtree_resp)) = pair_opt else {
-                let fail_key = format!("{fed_hex}:{tree_id}:{bucket_index}");
-                record_failure(&fail_key, now_secs, &notes);
-                continue;
-            };
-
-            // 3. Verify every queued note in this bucket against the attested Merkle root.
-            let mut bucket_had_miss = false;
-            for n in &notes {
-                if verify_and_extract_subtree_path(
-                    &info,
-                    &subtree_resp,
-                    &root_resp,
-                    n.leaf_index,
-                    &n.cm,
-                    None,
-                    None,
-                )
-                .is_ok()
-                {
-                    newly_verified.push(n.cm);
-                } else {
-                    bucket_had_miss = true;
-                }
-            }
-
-            // If we used a cached bucket and a newer note missed, refresh the bucket once.
-            if bucket_had_miss
-                && used_cached_bucket
-                && let Some((fresh_root, fresh_sub)) = fetch_verified_bucket_failover(
-                    &transport,
-                    &fed_hex,
-                    &verified_urls,
-                    &info,
-                    tree_id,
-                    bucket_index,
-                )
-                .await
-            {
-                {
-                    let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    st.subtree_cache
-                        .insert(cache_key.clone(), (fresh_root.clone(), fresh_sub.clone()));
-                }
-                for n in &notes {
-                    if !newly_verified.contains(&n.cm)
-                        && verify_and_extract_subtree_path(
-                            &info,
-                            &fresh_sub,
-                            &fresh_root,
-                            n.leaf_index,
-                            &n.cm,
-                            None,
-                            None,
-                        )
-                        .is_ok()
-                    {
-                        newly_verified.push(n.cm);
-                    }
-                }
-            }
-            mark_notes_done(&notes);
         }
 
         if !newly_verified.is_empty() && auth_store::session_current(session_gen) {
@@ -417,137 +259,6 @@ async fn run_mode2_verification_loop(session_gen: u64) {
             let next = VERIFIED_TIP_COMMITMENTS_VERSION.peek().wrapping_add(1);
             *VERIFIED_TIP_COMMITMENTS_VERSION.write() = next;
         }
-    }
-}
-
-/// Extract and validate canonical guardian gateway URLs strictly from verified `FederationInfo`
-/// (never from untrusted `kind:9322` `raw_gateway` tags).
-pub(crate) fn resolve_cached_federation_gateway_urls(
-    info: &FederationInfo,
-    allow_onion: bool,
-) -> Vec<String> {
-    let raw_urls: Vec<&str> = info.custody.guardians.iter().map(|g| g.url.as_str()).collect();
-    resolve_canonical_guardian_urls(&raw_urls, allow_onion)
-}
-
-fn resolve_canonical_guardian_urls(raw_urls: &[&str], allow_onion: bool) -> Vec<String> {
-    let policy = GatewayUrlPolicy::strict_mainnet(allow_onion);
-    let mut urls = Vec::new();
-    for raw in raw_urls {
-        if let Ok(canon) = validate_untrusted_gateway_url(raw, policy)
-            && !urls.contains(&canon)
-        {
-            urls.push(canon);
-        }
-    }
-    urls
-}
-
-/// Resolve effective Web WASM CORS proxy (`fed.cors_proxy_url.or(prefs.default_cors_proxy_url)`)
-/// strictly on `wasm32`; native Desktop and Android ALWAYS connect directly (or via Tor).
-fn build_observer_request_url(fed_hex: &str, canonical_base: &str, path: &str) -> String {
-    let target = format!("{}{}", canonical_base.trim_end_matches('/'), path);
-    #[cfg(target_arch = "wasm32")]
-    {
-        use super::signals::{ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
-        let prefs = SCRUPLE_WALLET.resolve().prefs().peek().clone();
-        let proxy = prefs
-            .cors_proxies
-            .get(&fed_hex.trim().to_ascii_lowercase())
-            .cloned()
-            .or(prefs.default_cors_proxy_url);
-        if let Some(p) = proxy {
-            let clean = p.trim().trim_end_matches('/');
-            if !clean.is_empty() {
-                return format!("{clean}/{target}");
-            }
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = fed_hex;
-    target
-}
-
-async fn fetch_verified_bucket_failover(
-    transport: &PlatformScrupleTransport,
-    fed_hex: &str,
-    verified_urls: &[String],
-    info: &FederationInfo,
-    tree_id: u32,
-    bucket_index: u32,
-) -> Option<(MerkleRootResponse, MerkleSubtreeResponse)> {
-    for base in verified_urls {
-        if let Some(pair) =
-            fetch_verified_bucket(transport, fed_hex, base, info, tree_id, bucket_index).await
-        {
-            return Some(pair);
-        }
-    }
-    None
-}
-
-async fn fetch_verified_bucket(
-    transport: &PlatformScrupleTransport,
-    fed_hex: &str,
-    canonical_url: &str,
-    info: &FederationInfo,
-    tree_id: u32,
-    bucket_index: u32,
-) -> Option<(MerkleRootResponse, MerkleSubtreeResponse)> {
-    let sub_url = build_observer_request_url(
-        fed_hex,
-        canonical_url,
-        &format!("/v1/merkle/subtree/{tree_id}/{bucket_index}"),
-    );
-    let root_url = build_observer_request_url(
-        fed_hex,
-        canonical_url,
-        &format!("/v1/merkle/root/{tree_id}"),
-    );
-
-    let sub_resp = transport.privacy_get(&sub_url).await.ok()?;
-    if !(200..300).contains(&sub_resp.status) {
-        return None;
-    }
-    let subtree: MerkleSubtreeResponse = serde_json::from_slice(&sub_resp.body).ok()?;
-
-    let root_resp = transport.privacy_get(&root_url).await.ok()?;
-    if !(200..300).contains(&root_resp.status) {
-        return None;
-    }
-    let root: MerkleRootResponse = serde_json::from_slice(&root_resp.body).ok()?;
-    verify_merkle_root_response(info, &root, None, None).ok()?;
-    if subtree.anchor_root != root.anchor_root {
-        // Epoch rolled over between subtree and root fetch; re-fetch subtree once.
-        let sub_resp2 = transport.privacy_get(&sub_url).await.ok()?;
-        if !(200..300).contains(&sub_resp2.status) {
-            return None;
-        }
-        let subtree2: MerkleSubtreeResponse = serde_json::from_slice(&sub_resp2.body).ok()?;
-        if subtree2.anchor_root != root.anchor_root {
-            return None;
-        }
-        return Some((root, subtree2));
-    }
-    Some((root, subtree))
-}
-
-fn mark_notes_done(notes: &[QueuedTipNote]) {
-    let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for n in notes {
-        st.in_flight_cms.remove(&n.cm);
-    }
-}
-
-fn record_failure(fail_key: &str, now_secs: u64, notes: &[QueuedTipNote]) {
-    let mut st = OBSERVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if st.failed_until.len() >= 256 {
-        st.failed_until.retain(|_, until| *until > now_secs);
-    }
-    st.failed_until
-        .insert(fail_key.to_string(), now_secs.saturating_add(NEGATIVE_COOLDOWN_SECS));
-    for n in notes {
-        st.in_flight_cms.remove(&n.cm);
     }
 }
 
@@ -573,18 +284,19 @@ fn persist_verified_commitments(cms: &[[u8; 32]]) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use nostrblue_protocol::scruple_types::{validate_untrusted_gateway_url, GatewayUrlPolicy};
 
     #[test]
     fn verifier_cached_fed_never_uses_untrusted_raw_gateway() {
-        let urls = resolve_canonical_guardian_urls(
-            &[
-                "https://honest.mint.example:443/",
-                "https://127.0.0.1/internal",
-                "http://10.0.0.5/ssrf",
-            ],
-            false,
-        );
+        let policy = GatewayUrlPolicy::strict_mainnet(false);
+        let urls: Vec<String> = [
+            "https://honest.mint.example:443/",
+            "https://127.0.0.1/internal",
+            "http://10.0.0.5/ssrf",
+        ]
+        .iter()
+        .filter_map(|raw| validate_untrusted_gateway_url(raw, policy).ok())
+        .collect();
         assert_eq!(urls, vec!["https://honest.mint.example".to_string()]);
         assert!(!urls.iter().any(|u| u.contains("127.0.0.1") || u.contains("10.0.0.5")));
     }

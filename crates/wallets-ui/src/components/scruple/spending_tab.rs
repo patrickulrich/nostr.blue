@@ -5,7 +5,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
-use nostrblue_scruple::ecash::{decode_token_offline, DecodedLock, OutgoingTokenStatus};
+use nostrblue_protocol::scruple_types::{decode_token_offline, DecodedLock, OutgoingTokenStatus};
 use nostrblue_ui::{Modal, ModalBody, ModalSize};
 
 use super::{

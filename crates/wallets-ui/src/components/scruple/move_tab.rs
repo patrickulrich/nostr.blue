@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::{format_grains_exact, format_xsl_number};
-use nostrblue_scruple::{MeltSpeed, MintQuote};
+use nostrblue_protocol::scruple_types::{MeltSpeed, MintQuote};
 
 use super::{
     federation_display_name, format_scruple_unit, parse_scruple_input_to_grains, truncate_mid,

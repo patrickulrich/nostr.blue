@@ -14,12 +14,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
-use nostrblue_scruple::onchain::expected_genesis_hash;
-use nostrblue_scruple::Network;
+use nostrblue_protocol::scruple_types::{
+    expected_genesis_hash, Network, ScrupleWorkerOutcome, ScrupleWorkerRequest,
+    ScrupleWorkerResponse,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::init::{recover_ecash_with_block_tracking, sync_signals_from_engines, SCRUPLE_ENGINES};
+use super::engine_client::call_scruple_engine;
+use super::init::{
+    apply_snapshot_to_signals, build_active_recovery_inputs,
+    record_blocked_mint_failures_from_recovery,
+};
 use super::operation_gate::try_acquire_operation;
 use super::signals::{
     ElectrumTransportMode, ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
@@ -162,11 +168,12 @@ fn is_generation_live(session_gen: u64, ws_gen: u64) -> bool {
 }
 
 async fn collect_prioritized_addr_hashes(limit: usize) -> Vec<String> {
-    let guard = SCRUPLE_ENGINES.lock().await;
-    let Some(pair) = guard.as_ref() else {
-        return Vec::new();
-    };
-    pair.onchain.prioritized_ws_addr_hashes(limit)
+    match call_scruple_engine(ScrupleWorkerRequest::PrioritizedWsAddrHashes { limit }).await {
+        ScrupleWorkerOutcome::Ok {
+            response: ScrupleWorkerResponse::StringList { values },
+        } => values,
+        _ => Vec::new(),
+    }
 }
 
 #[cfg_attr(
@@ -521,13 +528,31 @@ async fn run_incremental_push_sync(
     let Some(_op) = try_acquire_operation("Updating Scruple balance…") else {
         return;
     };
-    let mut guard = SCRUPLE_ENGINES.lock().await;
-    if let Some(ref mut pair) = *guard {
-        let _ = pair.onchain.sync_incremental(changed_addr_hashes).await;
-        if include_pending_mints && !pair.ecash.state().pending_mint_quotes.is_empty() {
-            let _ = recover_ecash_with_block_tracking(pair, true).await;
+    let owner_pk = auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let (skip_ids, active_watch) = if include_pending_mints && !owner_pk.is_empty() {
+        build_active_recovery_inputs(&owner_pk, true)
+    } else {
+        (Vec::new(), None)
+    };
+    if let ScrupleWorkerOutcome::Ok {
+        response:
+            ScrupleWorkerResponse::RecoveryWithSnapshot {
+                summary, snapshot, ..
+            },
+    } = call_scruple_engine(ScrupleWorkerRequest::SyncIncremental {
+        changed_addr_hashes: changed_addr_hashes.map(|s| s.to_vec()),
+        include_pending_mints,
+        skip_mint_quote_ids: skip_ids,
+        active_watch_quote_ids: active_watch,
+    })
+    .await
+    {
+        if !owner_pk.is_empty() {
+            record_blocked_mint_failures_from_recovery(&owner_pk, &summary);
         }
-        sync_signals_from_engines(pair);
+        apply_snapshot_to_signals(*snapshot);
     }
 }
 

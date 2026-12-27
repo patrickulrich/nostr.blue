@@ -45,6 +45,11 @@ pub trait ScrupleTransport {
     ) -> Result<HttpResponse, TransportError> {
         self.post_json(url, body_json).await
     }
+
+    /// Optional DNS SSRF verification before fetching an untrusted gateway URL on native builds.
+    async fn verify_untrusted_gateway_dns(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Encrypted key-value persistence backend (IndexedDB on Web, atomic `.enc` file on Native).
@@ -64,6 +69,59 @@ pub trait ScrupleStorage {
     /// corrupted primary over the known-good backup.
     async fn repair_primary_blob(&self, key: &str, data: &[u8]) -> ScrupleResult<()> {
         self.save_blob(key, data).await
+    }
+
+    /// Returns `true` when another browser tab bumped the IndexedDB revision counter for
+    /// `owner_pubkey`'s vaults since this host last loaded or saved them.
+    async fn has_external_revision_bump(&self, _owner_pubkey: &str) -> bool {
+        false
+    }
+
+    /// Atomically promote verified staged restore blobs into live vault keys (preserving `.bak`).
+    async fn promote_staged_vault_blobs(
+        &self,
+        owner_pubkey: &str,
+        ecash_live_key: &str,
+        ecash_stage_key: &str,
+        onchain_live_key: &str,
+        onchain_stage_key: &str,
+    ) -> ScrupleResult<()> {
+        let ecash_bytes = self
+            .load_blob(ecash_stage_key)
+            .await?
+            .ok_or_else(|| crate::ScrupleError::Storage("Staged eCash restore blob missing".into()))?;
+        let onchain_bytes = self
+            .load_blob(onchain_stage_key)
+            .await?
+            .ok_or_else(|| crate::ScrupleError::Storage("Staged L1 restore blob missing".into()))?;
+        self.save_blob(ecash_live_key, &ecash_bytes).await?;
+        self.save_blob(onchain_live_key, &onchain_bytes).await?;
+        self.cleanup_staged_restore_blobs(owner_pubkey, ecash_stage_key, onchain_stage_key)
+            .await;
+        Ok(())
+    }
+
+    /// Remove uncommitted restore staging blobs without touching live `.enc` or `.bak`.
+    async fn cleanup_staged_restore_blobs(
+        &self,
+        _owner_pubkey: &str,
+        ecash_stage_key: &str,
+        onchain_stage_key: &str,
+    ) {
+        let _ = self.delete_blob(ecash_stage_key).await;
+        let _ = self.delete_blob(onchain_stage_key).await;
+    }
+
+    /// Reconcile any interrupted restore staging blobs before opening live vaults.
+    async fn reconcile_orphaned_restore_staging(&self, owner_pubkey: &str) {
+        let pk = owner_pubkey.trim().to_ascii_lowercase();
+        if pk.is_empty() {
+            return;
+        }
+        let ecash_stage = format!("scruple_ecash_restore_stage_{pk}");
+        let onchain_stage = format!("scruple_onchain_restore_stage_{pk}");
+        self.cleanup_staged_restore_blobs(&pk, &ecash_stage, &onchain_stage)
+            .await;
     }
 }
 
@@ -89,7 +147,7 @@ pub struct StarkOutputWitnessDto {
     pub out_lock_hash_hex: String,
 }
 
-/// Complete JSON-serializable STARK proving request matching `crates/scruple-prover-wasm`.
+/// Complete JSON-serializable STARK proving request matching `crates/scruple-wasm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StarkProveRequest {
     pub federation_id_hex: String,
@@ -108,7 +166,7 @@ pub struct StarkProveRequest {
 
 /// Pluggable Winterfell FRI STARK prover backend:
 /// - Desktop / FOSS Android: [`NativeStarkProver`] (`spawn_blocking` around `scruple-cash-zk`)
-/// - Web WASM: lazy Web Worker calling `public/scruple-prover-worker.js`
+/// - Web WASM: lazy Web Worker calling `public/scruple-worker.js` (`crates/scruple-wasm`)
 #[async_trait(?Send)]
 pub trait StarkProverBackend {
     /// Generate a SIP-0002 STARK proof and return it encoded as standard Base64.
@@ -190,9 +248,15 @@ impl NativeStarkProver {
             });
         }
 
-        let witness = SwapMeltWitness { inputs, outputs };
-        let proof = prove_swap_melt(&pub_inputs, &witness)
-            .map_err(|e| crate::ScrupleError::Prover(e.to_string()))?;
+        let mut witness = SwapMeltWitness { inputs, outputs };
+        let proof_res = prove_swap_melt(&pub_inputs, &witness);
+        {
+            use zeroize::Zeroize;
+            for inp in &mut witness.inputs {
+                inp.secret.zeroize();
+            }
+        }
+        let proof = proof_res.map_err(|e| crate::ScrupleError::Prover(e.to_string()))?;
         Ok(BASE64_STD.encode(proof.as_bytes()))
     }
 }

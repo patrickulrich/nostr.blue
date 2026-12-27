@@ -35,8 +35,9 @@ pub use spending_tab::ScrupleSpendingTab;
 
 use nostrblue_protocol::nip99_commerce::format_int_commas;
 use nostrblue_protocol::scruple_tips::{format_xsl_number, parse_xsl_to_grains};
-use nostrblue_scruple::ecash::{clean_host_label, FederationBalance};
-use nostrblue_scruple::{DEFAULT_FEDERATION_NAME, DEFAULT_FEDERATION_URL};
+use nostrblue_protocol::scruple_types::{
+    clean_host_label, FederationBalance, DEFAULT_FEDERATION_NAME, DEFAULT_FEDERATION_URL,
+};
 
 use crate::stores::scruple::ScrupleDisplayUnit;
 

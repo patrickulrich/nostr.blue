@@ -16,7 +16,7 @@ use dioxus::prelude::ReadableExt;
 #[cfg(feature = "scruple")]
 use nostrblue_protocol::scruple_tips::{format_scruple_auto, is_valid_scruple_l1_address};
 #[cfg(feature = "scruple")]
-use nostrblue_scruple::L1_DUST_FLOOR_GRAINS;
+use nostrblue_protocol::scruple_types::L1_DUST_FLOOR_GRAINS;
 
 pub fn evaluate(
     spec: &PaymentRailSpec,

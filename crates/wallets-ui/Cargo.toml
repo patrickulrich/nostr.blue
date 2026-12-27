@@ -19,12 +19,12 @@ cashu = [
 ]
 cashu_native = ["cashu", "dep:cdk-redb"]
 scruple = [
-    "dep:nostrblue-scruple",
     "nostrblue-core/scruple",
     "nostrblue-shared-ui/scruple",
 ]
 scruple_native = [
     "scruple",
+    "dep:nostrblue-scruple",
     "nostrblue-scruple/native-prover",
     "dep:tokio-tungstenite",
     "dep:tokio-socks",

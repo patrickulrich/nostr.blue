@@ -673,28 +673,25 @@ mod tests {
         let receiver_pk_hex = hex::encode(receiver_pk_bytes);
 
         // Encode a 2-note P2PK token: Note 1 = 100 grains (verified), Note 2 = 100_000_000 grains (forged/unverified).
-        let lock_desc = nostrblue_scruple::LockDescriptor::P2pk(nostrblue_scruple::P2pkLock {
-            receiver_pk: receiver_pk_bytes,
-            locktime: 0,
-            refund_pk: [0u8; 83],
-        })
-        .to_bytes();
+        let lock_desc = nostrblue_protocol::scruple_types::encode_p2pk_lock_bytes(
+            &receiver_pk_bytes,
+            0,
+            &[0u8; 83],
+        );
 
-        let raw_token = nostrblue_scruple::TokenV1 {
-            version: 1,
-            suite_id: 1,
-            fed_id: fed,
-            gateway_url: "https://mint.example.com".to_string(),
-            memo: String::new(),
-            notes: vec![
-                nostrblue_scruple::CompactNote {
+        let raw_token = nostrblue_protocol::scruple_types::encode_scash_token_v1(
+            fed,
+            "https://mint.example.com",
+            "",
+            &[
+                nostrblue_protocol::scruple_types::CompactNoteInput {
                     tree_id: 0,
                     leaf_index: 10,
                     amount: 100,
                     secret: [0x11u8; 32],
                     lock_desc: Some(lock_desc.clone()),
                 },
-                nostrblue_scruple::CompactNote {
+                nostrblue_protocol::scruple_types::CompactNoteInput {
                     tree_id: 0,
                     leaf_index: 11,
                     amount: 100_000_000,
@@ -702,8 +699,7 @@ mod tests {
                     lock_desc: Some(lock_desc),
                 },
             ],
-        }
-        .encode_string()
+        )
         .unwrap();
 
         let decoded = nostrblue_protocol::scruple_tips::decode_scash_token_offline(&raw_token).unwrap();

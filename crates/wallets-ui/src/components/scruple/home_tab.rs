@@ -5,8 +5,7 @@
 
 use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
-use nostrblue_scruple::ecash::EcashTxKind;
-use nostrblue_scruple::FederationStatus;
+use nostrblue_protocol::scruple_types::{EcashTxKind, FederationStatus};
 
 use super::{format_scruple_unit, ScrupleInFlightStrip};
 use crate::components::icons::{

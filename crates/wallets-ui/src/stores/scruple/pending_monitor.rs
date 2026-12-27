@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use nostrblue_scruple::{MintQuote, MintQuoteState, ScrupleError};
+use nostrblue_protocol::scruple_types::{MintQuote, MintQuoteState, ScrupleError};
 use serde::{Deserialize, Serialize};
 
 /// Grace period (seconds) past `expiry_unix` during which an unfunded/pending quote remains

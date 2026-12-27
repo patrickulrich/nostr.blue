@@ -3,7 +3,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
-use nostrblue_scruple::{FederationStatus, DEFAULT_FEDERATION_URL};
+use nostrblue_protocol::scruple_types::{FederationStatus, DEFAULT_FEDERATION_URL};
 use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{

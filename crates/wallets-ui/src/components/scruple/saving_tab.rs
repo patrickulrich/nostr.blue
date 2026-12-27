@@ -11,8 +11,10 @@ use nostrblue_protocol::scruple_uri::{
     explorer_address_url, explorer_tx_url, format_l1_payment_uri, parse_scruple_input,
     ParsedScrupleInput,
 };
-use nostrblue_scruple::onchain::{is_high_fee, outpoint_key, L1FeeEstimate, PartialTxInspection};
-use nostrblue_scruple::{L1_DUST_FLOOR_GRAINS, MAINNET_COINBASE_MATURITY};
+use nostrblue_protocol::scruple_types::{
+    is_high_fee, outpoint_key, L1FeeEstimate, PartialTxInspection, L1_DUST_FLOOR_GRAINS,
+    MAINNET_COINBASE_MATURITY,
+};
 use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{

@@ -3,8 +3,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_uri::explorer_tx_url;
-use nostrblue_scruple::ecash::OutgoingTokenStatus;
-use nostrblue_scruple::{MeltState, MintQuoteState};
+use nostrblue_protocol::scruple_types::{MeltState, MintQuoteState, OutgoingTokenStatus};
 use nostrblue_ui::ConfirmModal;
 
 use super::{format_scruple_unit, truncate_mid};

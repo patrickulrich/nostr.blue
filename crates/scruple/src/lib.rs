@@ -24,6 +24,7 @@ pub mod ecash;
 pub mod error;
 pub mod onchain;
 pub mod traits;
+pub mod worker_dispatch;
 
 pub use error::{ScrupleError, ScrupleResult};
 pub use scruple_cash_core::{

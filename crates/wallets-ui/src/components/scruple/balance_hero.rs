@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_uri::explorer_tx_url;
-use nostrblue_scruple::{FederationStatus, MAINNET_COINBASE_MATURITY};
+use nostrblue_protocol::scruple_types::{FederationStatus, MAINNET_COINBASE_MATURITY};
 
 use super::{
     federation_display_name, format_scruple_alt, format_scruple_unit, truncate_mid,

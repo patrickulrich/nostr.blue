@@ -70,9 +70,9 @@ android-release-credentials.txt
 /assets/tailwind.css
 /public/tailwind.css
 /public/git-worker.js
-/public/scruple-prover-worker.js
-/public/scruple-prover/
-crates/scruple-prover-wasm/target/
+/public/scruple-worker.js
+/public/scruple-sdk/
+crates/scruple-wasm/target/
 /public/spark-worker.js
 /public/spark-sdk/
 /public/qr-worker.js
