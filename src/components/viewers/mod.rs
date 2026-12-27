@@ -3,7 +3,7 @@ pub mod attestation_viewer;
 pub mod availability_viewer;
 pub mod bookmark_set_viewer;
 pub mod comment_thread_section;
-pub mod community_viewer;
+pub use nostrblue_social_spaces::components::viewers::community_viewer;
 pub use nostrblue_knowledge_base::components::viewers::directory_viewer;
 pub mod badge_viewer;
 pub mod calendar_collection_viewer;

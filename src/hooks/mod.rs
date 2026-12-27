@@ -8,7 +8,7 @@ pub mod use_selected_mint;
 #[cfg(feature = "cashu")]
 pub use use_selected_mint::use_selected_mint;
 
-pub mod use_composer_editor;
+pub use nostrblue_core::hooks::use_composer_editor;
 pub use nostrblue_core::hooks::use_global_interaction;
 #[allow(unused_imports)]
 pub use nostrblue_core::hooks::use_lists;
@@ -47,7 +47,7 @@ pub use nostrblue_core::hooks::{
 };
 
 #[allow(unused_imports)]
-pub use use_composer_editor::{use_composer_editor, ComposerConfig, UseComposerEditor};
+pub use use_composer_editor::{ComposerConfig, UseComposerEditor};
 #[cfg(feature = "code_hosting")]
 #[allow(unused_imports)]
 pub use nostrblue_code::hooks::{

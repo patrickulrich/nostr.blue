@@ -13,7 +13,6 @@ pub mod content_menu {
 }
 
 pub mod article_card;
-pub mod article_cover_uploader;
 pub mod book_picker_modal;
 pub mod citation;
 pub mod nip_card;
@@ -26,7 +25,6 @@ pub use article_card::{
     ArticleCard, ArticleCardSkeleton, ArticleCardVariant, ArticleFrontPageSkeleton,
     ArticleStreamRowSkeleton,
 };
-pub use article_cover_uploader::ArticleCoverUploader;
 pub use book_picker_modal::{BookPickerModal, BookSelection};
 pub use citation::{CitationPickerModal, CitationSelection};
 pub use nip_card::{CustomNipCard, NipCardSkeleton};

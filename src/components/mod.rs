@@ -79,12 +79,13 @@ pub use composer::{
 };
 #[allow(unused_imports)]
 pub use composer::{ComposerMediaItem, ComposerMediaTray};
-pub mod composer_body;
+pub use nostrblue_shared_ui::components::composer_body;
 pub use nostrblue_ui::confirm_modal;
 pub use nostrblue_shared_ui::components::copy_button;
 pub mod custom_feeds;
 pub use custom_feeds::CustomFeedManagerModal;
-pub mod chat;
+#[allow(unused_imports)]
+pub use nostrblue_social_spaces::components::chat;
 pub mod chat_message_text;
 #[cfg(feature = "mostro")]
 #[allow(unused_imports)]
@@ -340,7 +341,7 @@ pub use zap_goal_card::ZapGoalCard;
 pub use zap_modal::ZapModal;
 pub use payto_section::{PayToChips, PayToTargetPanel};
 #[allow(unused_imports)]
-pub use nostrblue_knowledge_base::components::article_cover_uploader;
+pub use nostrblue_shared_ui::components::article_cover_uploader;
 #[allow(unused_imports)]
 pub use article_cover_uploader::ArticleCoverUploader;
 pub use nostrblue_shared_ui::components::publish_confirm_dialog;
@@ -391,6 +392,7 @@ pub use note_menu::NoteMenu;
 pub use nwc_setup_modal::NwcSetupModal;
 pub use create_launcher::{CreateLauncherOverlay, WelcomeCreateFoldoutDemo};
 pub use create_menu_customizer_modal::CreateMenuCustomizerModal;
+#[allow(unused_imports)]
 pub use link_preview::LinkPreview;
 pub use report_modal::ReportModal;
 pub use right_discovery_sidebar::RightDiscoverySidebar;
@@ -434,13 +436,16 @@ pub use mostro::{
     P2PNetworkBadge, P2POrderCard, P2POrderCardSkeleton, P2POrderFilters, P2PStatusBadge,
     P2PTypeBadge, TakeMostroButton,
 };
-pub mod community;
+#[allow(unused_imports)]
+pub use nostrblue_social_spaces::components::community;
+#[allow(unused_imports)]
 pub use community::{
     CommunityCardSkeleton, CommunityCardWithMembership, CommunityPostCard,
     CommunityPostCardSkeleton, CommunityPostComposer, CommunityPostComposerInline, JoinButton,
     PinCommunityButton, UserRoleBadge,
 };
-pub mod topic;
+#[allow(unused_imports)]
+pub use nostrblue_social_spaces::components::topic;
 #[allow(unused_imports)]
 pub use topic::{
     ThreadView, TopicBadge, TopicCard, TopicPostCard, TopicPostComposer, TopicSidebar, VoteColumn,
@@ -470,7 +475,8 @@ pub mod highlight;
 #[allow(unused_imports)]
 pub use highlight::{HighlightCard, HighlightCardSkeleton, HighlightModal};
 
-pub mod groups;
+#[allow(unused_imports)]
+pub use nostrblue_social_spaces::components::groups;
 #[allow(unused_imports)]
 pub use groups::{GroupCard, GroupCardSkeleton, GroupExplore};
 

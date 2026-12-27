@@ -20,6 +20,7 @@ pub use nostrblue_core::utils::nips::nip58;
 #[allow(unused_imports)]
 pub use nostrblue_code::utils::nip5a;
 pub use nostrblue_core::utils::nips::nip84;
+#[allow(unused_imports)]
 pub use nostrblue_core::utils::nips::nip89;
 pub use nostrblue_core::utils::nips::nip98;
 pub use nostrblue_core::utils::nips::nip99;

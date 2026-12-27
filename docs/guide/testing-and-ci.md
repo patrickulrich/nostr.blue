@@ -40,6 +40,7 @@ cargo test -p nostrblue-audio --no-default-features --features "desktop,podcasts
 cargo test -p nostrblue-code --no-default-features --features "desktop,ai_chat,cashu,spark,external_payment_uris"
 cargo test -p nostrblue-mostro-ui --no-default-features --features "desktop,cashu,scruple,bch,spark,external_payment_uris"
 cargo test -p nostrblue-video-live --no-default-features --features "desktop,marketplace,nests,external_payment_uris"
+cargo test -p nostrblue-social-spaces --no-default-features --features "desktop,external_payment_uris"
 cargo test -p nostrblue-marmot
 cargo test -p nostrblue-mostro
 cargo test -p nostrblue-ui

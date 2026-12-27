@@ -433,6 +433,29 @@ pub fn register_all() {
                 RootLiveStreamRecipePanel { coord: props.coord }
             }
         });
+        nostrblue_shared_ui::register_poll_card_renderer(|props| {
+            rsx! {
+                crate::components::PollCard { event: props.event }
+            }
+        });
+        nostrblue_shared_ui::register_gif_picker_renderer(|props| {
+            rsx! {
+                crate::components::GifPicker {
+                    on_gif_selected: props.on_gif_selected,
+                    icon_only: props.icon_only,
+                    aria_label: props.aria_label,
+                    disabled: props.disabled,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_poll_creator_modal_renderer(|props| {
+            rsx! {
+                crate::components::PollCreatorModal {
+                    show: props.show,
+                    on_poll_created: props.on_poll_created,
+                }
+            }
+        });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
@@ -466,6 +489,7 @@ pub fn register_all() {
         nostrblue_mostro_ui::init();
 
         nostrblue_video_live::init();
+        nostrblue_social_spaces::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -1809,6 +1833,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
             amount_sats: zap.amount_sats(),
             amount_msats: zap.amount_msats,
             sender: zap.sender,
+            recipient: Some(zap.recipient),
             comment: None,
         })
     }
@@ -1828,6 +1853,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
             amount_sats: zap.amount_sats(),
             amount_msats: zap.amount_msats,
             sender: zap.sender,
+            recipient: Some(zap.recipient),
             comment: None,
         })
     }
@@ -1848,6 +1874,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 amount_sats: zap.amount_sats(),
                 amount_msats: zap.amount_msats,
                 sender: zap.sender,
+                recipient: Some(zap.recipient),
                 comment: None,
             },
             coord,
@@ -1871,6 +1898,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 amount_sats: zap.amount_sats(),
                 amount_msats: zap.amount_msats,
                 sender: zap.sender,
+                recipient: Some(zap.recipient),
                 comment,
             },
             coord,
@@ -1905,6 +1933,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 amount_sats: zap.amount_sats(),
                 amount_msats: zap.amount_msats,
                 sender: zap.sender,
+                recipient: Some(zap.recipient),
                 comment: None,
             },
             coord,

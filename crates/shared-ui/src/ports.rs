@@ -1036,3 +1036,97 @@ pub fn LiveStreamRecipePanel(props: LiveStreamRecipePanelProps) -> Element {
         None => rsx! {},
     }
 }
+
+// ─── PollCard Port (for NIP-29 Group inline polls) ──────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct PollCardProps {
+    pub event: nostr::event::Event,
+}
+
+type PollCardRenderer = fn(PollCardProps) -> Element;
+
+static POLL_CARD_RENDERER: LazyLock<Mutex<Option<PollCardRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_poll_card_renderer(renderer: PollCardRenderer) {
+    *POLL_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn PollCard(props: PollCardProps) -> Element {
+    let renderer = *POLL_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── GifPicker Port (for ComposerBody) ──────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct GifPickerProps {
+    pub on_gif_selected: EventHandler<String>,
+    #[props(default = false)]
+    pub icon_only: bool,
+    #[props(default = "Add GIF".to_string())]
+    pub aria_label: String,
+    #[props(default = false)]
+    pub disabled: bool,
+}
+
+type GifPickerRenderer = fn(GifPickerProps) -> Element;
+
+static GIF_PICKER_RENDERER: LazyLock<Mutex<Option<GifPickerRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_gif_picker_renderer(renderer: GifPickerRenderer) {
+    *GIF_PICKER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn GifPicker(props: GifPickerProps) -> Element {
+    let renderer = *GIF_PICKER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── PollCreatorModal Port (for ComposerBody) ───────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct PollCreatorModalProps {
+    pub show: Signal<bool>,
+    pub on_poll_created: EventHandler<String>,
+}
+
+type PollCreatorModalRenderer = fn(PollCreatorModalProps) -> Element;
+
+static POLL_CREATOR_MODAL_RENDERER: LazyLock<Mutex<Option<PollCreatorModalRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_poll_creator_modal_renderer(renderer: PollCreatorModalRenderer) {
+    *POLL_CREATOR_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn PollCreatorModal(props: PollCreatorModalProps) -> Element {
+    let renderer = *POLL_CREATOR_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}

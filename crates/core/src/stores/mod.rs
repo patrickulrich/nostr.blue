@@ -32,6 +32,7 @@ pub mod ui;
 
 pub use content::draft_store;
 pub use content::local_draft_store;
+pub use content::note_draft_store;
 pub use media::blossom_payment;
 pub use media::blossom_store;
 pub use media::blossom_uri;

@@ -14,6 +14,7 @@ pub use nostrblue_ui::sheet::{
 pub use nostrblue_ui::toast;
 
 pub mod article_content;
+pub mod article_cover_uploader;
 pub mod author_header;
 pub mod blossom_library_picker;
 pub mod blossom_server_manager;
@@ -21,6 +22,7 @@ pub mod blossom_server_select;
 pub mod chat_timeline;
 pub mod client_initializing;
 pub mod composer;
+pub mod composer_body;
 pub mod copy_button;
 pub mod draft_discard_modal;
 pub mod emoji_pack_manager_modal;
@@ -70,6 +72,7 @@ pub mod wot;
 pub mod zap_visibility_selector;
 
 pub use article_content::ArticleContent;
+pub use article_cover_uploader::ArticleCoverUploader;
 pub use author_header::AuthorHeader;
 pub use blossom_library_picker::BlossomLibraryPicker;
 pub use blossom_server_manager::BlossomServerManager;
@@ -81,6 +84,7 @@ pub use composer::{
     ComposerMediaTray, ComposerSegmentedControl, ComposerShell, ComposerTagChips, ComposerWidth,
     NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, SegmentedOption,
 };
+pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;
 pub use draft_discard_modal::DraftDiscardModal;
 pub use emoji_pack_manager_modal::EmojiPackManagerModal;

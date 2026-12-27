@@ -7167,6 +7167,7 @@ dependencies = [
  "nostrblue-services-api",
  "nostrblue-shared-ui",
  "nostrblue-shop",
+ "nostrblue-social-spaces",
  "nostrblue-spark",
  "nostrblue-ui",
  "nostrblue-video-live",
@@ -7783,6 +7784,33 @@ dependencies = [
  "serde_json",
  "tokio",
  "universal-time",
+ "url",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "nostrblue-social-spaces"
+version = "0.8.24"
+dependencies = [
+ "base64 0.22.1",
+ "dioxus",
+ "dioxus-core",
+ "dioxus-stores",
+ "futures",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "serde",
+ "serde_json",
+ "tokio",
  "url",
  "urlencoding",
  "uuid",

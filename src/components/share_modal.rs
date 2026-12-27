@@ -43,16 +43,6 @@ fn share_kind_icon(kind: ShareKind) -> Element {
     }
 }
 
-/// Build a `ShareTarget` for a NIP-29 group.
-pub fn share_target_for_group(group: &crate::stores::social::group_store::Group) -> ShareTarget {
-    ShareTarget::new(
-        group.name.clone().unwrap_or_else(|| group.id.clone()),
-        crate::stores::social::group_store::share_uri(group).unwrap_or_default(),
-        ShareKind::Group,
-        group.picture.clone(),
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShareMode {
     Main,

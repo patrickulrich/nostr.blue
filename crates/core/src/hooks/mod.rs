@@ -1,4 +1,5 @@
 pub mod use_author_metadata;
+pub mod use_composer_editor;
 pub mod use_content_filter;
 pub mod use_fetch_event_by_id;
 pub mod use_file_picker;
@@ -21,6 +22,9 @@ pub mod use_windowed_list;
 
 pub use nostrblue_ui::{use_stale_guard, StaleGuard};
 pub use use_author_metadata::use_author_metadata;
+pub use use_composer_editor::{
+    restore_draft_or_empty, use_composer_editor, ComposerConfig, UseComposerEditor,
+};
 pub use use_content_filter::{use_content_filter, use_content_filter_with_reposter, HiddenReason};
 pub use use_fetch_event_by_id::use_fetch_event_by_id;
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};

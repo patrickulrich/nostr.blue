@@ -792,18 +792,17 @@ pub fn channel_query_port() -> Option<Arc<dyn ChannelQueryPort>> {
         .clone()
 }
 
-/// Read-only group metadata query port (`crates/events-places` → `crates/social-spaces`).
+/// Read-only NIP-29 group metadata query port (`crates/events-places` → `crates/social-spaces`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupSummary {
-    pub group_id: String,
+    pub id: String,
     pub relay_url: String,
-    pub name: String,
+    pub name: Option<String>,
     pub picture: Option<String>,
 }
 
 pub trait GroupQueryPort: Send + Sync {
-    fn list_joined_groups(&self) -> Vec<GroupSummary>;
-    fn lookup_group(&self, relay_url: &str, group_id: &str) -> Option<GroupSummary>;
+    fn fetch_user_groups(&self) -> LocalBoxFuture<'static, Result<Vec<GroupSummary>, String>>;
 }
 
 static GROUP_QUERY_PORT: LazyLock<Mutex<Option<Arc<dyn GroupQueryPort>>>> =
@@ -1078,6 +1077,7 @@ pub struct VerifiedZapSummary {
     pub amount_sats: u64,
     pub amount_msats: u64,
     pub sender: Option<PublicKey>,
+    pub recipient: Option<PublicKey>,
     pub comment: Option<String>,
 }
 
