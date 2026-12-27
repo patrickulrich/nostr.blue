@@ -26,23 +26,27 @@ pub fn normalize_mint_url(url: &str) -> String {
 pub fn mint_matches(stored_mint: &str, other_mint: &str) -> bool {
     normalize_mint_url(stored_mint) == normalize_mint_url(other_mint)
 }
-/// Match every CDK proof with its own NUT-07 mint state by `Y` point —
+/// Match every Cashu proof with its own NUT-07 mint state by `Y` point —
 /// never by positional index — so an out-of-order or partial mint response
 /// can never assign one proof's `Spent` state to a different unspent proof.
-pub(crate) fn align_cdk_proof_states<'a>(
-    proofs: &'a [cdk::nuts::Proof],
-    response: &[cdk::nuts::ProofState],
-) -> Vec<(&'a cdk::nuts::Proof, Option<cdk::nuts::State>)> {
+pub(crate) fn align_proof_states_by_y<'a, T>(
+    proofs: &'a [T],
+    secret_of: impl Fn(&T) -> &str,
+    response: &[nostrblue_protocol::cashu_types::CashuProofStateEntry],
+) -> Vec<(&'a T, Option<nostrblue_protocol::cashu_types::CashuProofState>)> {
     use std::collections::HashMap;
-    let by_y: HashMap<cdk::nuts::PublicKey, cdk::nuts::State> =
-        response.iter().map(|s| (s.y, s.state)).collect();
+    let by_y: HashMap<&str, nostrblue_protocol::cashu_types::CashuProofState> = response
+        .iter()
+        .map(|s| (s.y_hex.as_str(), s.state))
+        .collect();
     proofs
         .iter()
         .map(|proof| {
-            let state = match proof.y() {
-                Ok(y) => by_y.get(&y).copied(),
+            let secret = secret_of(proof);
+            let state = match nostrblue_protocol::cashu_types::cashu_secret_to_y_hex(secret) {
+                Ok(y) => by_y.get(y.as_str()).copied(),
                 Err(e) => {
-                    let prefix: String = proof.secret.to_string().chars().take(8).collect();
+                    let prefix: String = secret.chars().take(8).collect();
                     log::warn!("Could not derive y for proof {prefix}: {e}");
                     None
                 }

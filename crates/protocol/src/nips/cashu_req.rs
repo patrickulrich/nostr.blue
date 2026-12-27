@@ -1,0 +1,1153 @@
+//! Pure-Rust Cashu NUT-18 (`creqA…` CBOR+base64) & NUT-26 (`creqb1…` bech32m TLV)
+//! Payment Request encoder/decoder, plus a zero-dependency minimal CBOR codec
+//! shared with offline Cashu V4 (`cashuB`) token parsing.
+//!
+//! Keeps `ciborium`, `cashu`, and `cdk` completely out of the main Web WASM binary.
+
+use std::fmt;
+use std::str::FromStr;
+
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine as _};
+use bech32::{Bech32m, Hrp};
+use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
+use nostr::types::url::RelayUrl;
+use nostr::key::PublicKey as NostrPublicKey;
+use serde::{Deserialize, Serialize};
+
+pub const CREQ_A_PREFIX: &str = "creqA";
+pub const CREQ_B_HRP: &str = "creqb";
+
+// ============================================================================
+// Minimal Pure-Rust CBOR Codec (RFC 8949 subset: uint, nint, bytes, text, array, map, bool, null)
+// ============================================================================
+
+/// Minimal RFC 8949 CBOR value sufficient for NUT-18 payment requests and Cashu V4 tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CborValue {
+    Unsigned(u64),
+    Negative(i128),
+    Bytes(Vec<u8>),
+    Text(String),
+    Array(Vec<CborValue>),
+    Map(Vec<(CborValue, CborValue)>),
+    Bool(bool),
+    Null,
+}
+
+impl CborValue {
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Unsigned(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[CborValue]> {
+        match self {
+            Self::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&[(CborValue, CborValue)]> {
+        match self {
+            Self::Map(m) => Some(m.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn map_get_str(&self, key: &str) -> Option<&CborValue> {
+        self.as_map()?
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, v)| v)
+    }
+}
+
+const MAX_CBOR_DEPTH: usize = 32;
+const MAX_CBOR_ITEMS: usize = 65_536;
+
+pub fn cbor_decode(bytes: &[u8]) -> Result<CborValue, String> {
+    let mut pos = 0usize;
+    let val = cbor_decode_value(bytes, &mut pos, 0)?;
+    Ok(val)
+}
+
+fn read_cbor_arg(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, String> {
+    match ai {
+        0..=23 => Ok(u64::from(ai)),
+        24 => {
+            let b = *bytes.get(*pos).ok_or("CBOR: unexpected EOF in u8 arg")?;
+            *pos += 1;
+            Ok(u64::from(b))
+        }
+        25 => {
+            if *pos + 2 > bytes.len() {
+                return Err("CBOR: unexpected EOF in u16 arg".into());
+            }
+            let v = u16::from_be_bytes([bytes[*pos], bytes[*pos + 1]]);
+            *pos += 2;
+            Ok(u64::from(v))
+        }
+        26 => {
+            if *pos + 4 > bytes.len() {
+                return Err("CBOR: unexpected EOF in u32 arg".into());
+            }
+            let v = u32::from_be_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+            ]);
+            *pos += 4;
+            Ok(u64::from(v))
+        }
+        27 => {
+            if *pos + 8 > bytes.len() {
+                return Err("CBOR: unexpected EOF in u64 arg".into());
+            }
+            let v = u64::from_be_bytes([
+                bytes[*pos],
+                bytes[*pos + 1],
+                bytes[*pos + 2],
+                bytes[*pos + 3],
+                bytes[*pos + 4],
+                bytes[*pos + 5],
+                bytes[*pos + 6],
+                bytes[*pos + 7],
+            ]);
+            *pos += 8;
+            Ok(v)
+        }
+        _ => Err(format!("CBOR: unsupported additional info {ai}")),
+    }
+}
+
+fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue, String> {
+    if depth > MAX_CBOR_DEPTH {
+        return Err("CBOR: maximum nesting depth exceeded".into());
+    }
+    let head = *bytes.get(*pos).ok_or("CBOR: unexpected EOF")?;
+    *pos += 1;
+    let major = head >> 5;
+    let ai = head & 0x1f;
+
+    match major {
+        0 => Ok(CborValue::Unsigned(read_cbor_arg(bytes, pos, ai)?)),
+        1 => {
+            let arg = read_cbor_arg(bytes, pos, ai)?;
+            Ok(CborValue::Negative(-1i128 - i128::from(arg)))
+        }
+        2 => {
+            if ai == 31 {
+                // Indefinite-length byte string
+                let mut out = Vec::new();
+                while *pos < bytes.len() && bytes[*pos] != 0xff {
+                    match cbor_decode_value(bytes, pos, depth + 1)? {
+                        CborValue::Bytes(chunk) => out.extend_from_slice(&chunk),
+                        _ => return Err("CBOR: non-byte chunk in indefinite byte string".into()),
+                    }
+                }
+                if bytes.get(*pos) != Some(&0xff) {
+                    return Err("CBOR: unterminated indefinite byte string".into());
+                }
+                *pos += 1;
+                Ok(CborValue::Bytes(out))
+            } else {
+                let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
+                    .map_err(|_| "CBOR: byte string length overflow")?;
+                if *pos + len > bytes.len() {
+                    return Err("CBOR: truncated byte string".into());
+                }
+                let out = bytes[*pos..*pos + len].to_vec();
+                *pos += len;
+                Ok(CborValue::Bytes(out))
+            }
+        }
+        3 => {
+            if ai == 31 {
+                let mut out = String::new();
+                while *pos < bytes.len() && bytes[*pos] != 0xff {
+                    match cbor_decode_value(bytes, pos, depth + 1)? {
+                        CborValue::Text(chunk) => out.push_str(&chunk),
+                        _ => return Err("CBOR: non-text chunk in indefinite text string".into()),
+                    }
+                }
+                if bytes.get(*pos) != Some(&0xff) {
+                    return Err("CBOR: unterminated indefinite text string".into());
+                }
+                *pos += 1;
+                Ok(CborValue::Text(out))
+            } else {
+                let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
+                    .map_err(|_| "CBOR: text string length overflow")?;
+                if *pos + len > bytes.len() {
+                    return Err("CBOR: truncated text string".into());
+                }
+                let s = std::str::from_utf8(&bytes[*pos..*pos + len])
+                    .map_err(|_| "CBOR: invalid UTF-8")?
+                    .to_string();
+                *pos += len;
+                Ok(CborValue::Text(s))
+            }
+        }
+        4 => {
+            if ai == 31 {
+                let mut items = Vec::new();
+                while *pos < bytes.len() && bytes[*pos] != 0xff {
+                    if items.len() >= MAX_CBOR_ITEMS {
+                        return Err("CBOR: array exceeds item limit".into());
+                    }
+                    items.push(cbor_decode_value(bytes, pos, depth + 1)?);
+                }
+                if bytes.get(*pos) != Some(&0xff) {
+                    return Err("CBOR: unterminated indefinite array".into());
+                }
+                *pos += 1;
+                Ok(CborValue::Array(items))
+            } else {
+                let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
+                    .map_err(|_| "CBOR: array length overflow")?;
+                if len > MAX_CBOR_ITEMS {
+                    return Err("CBOR: array exceeds item limit".into());
+                }
+                let mut items = Vec::with_capacity(len.min(256));
+                for _ in 0..len {
+                    items.push(cbor_decode_value(bytes, pos, depth + 1)?);
+                }
+                Ok(CborValue::Array(items))
+            }
+        }
+        5 => {
+            if ai == 31 {
+                let mut pairs = Vec::new();
+                while *pos < bytes.len() && bytes[*pos] != 0xff {
+                    if pairs.len() >= MAX_CBOR_ITEMS {
+                        return Err("CBOR: map exceeds item limit".into());
+                    }
+                    let k = cbor_decode_value(bytes, pos, depth + 1)?;
+                    let v = cbor_decode_value(bytes, pos, depth + 1)?;
+                    pairs.push((k, v));
+                }
+                if bytes.get(*pos) != Some(&0xff) {
+                    return Err("CBOR: unterminated indefinite map".into());
+                }
+                *pos += 1;
+                Ok(CborValue::Map(pairs))
+            } else {
+                let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
+                    .map_err(|_| "CBOR: map length overflow")?;
+                if len > MAX_CBOR_ITEMS {
+                    return Err("CBOR: map exceeds item limit".into());
+                }
+                let mut pairs = Vec::with_capacity(len.min(64));
+                for _ in 0..len {
+                    let k = cbor_decode_value(bytes, pos, depth + 1)?;
+                    let v = cbor_decode_value(bytes, pos, depth + 1)?;
+                    pairs.push((k, v));
+                }
+                Ok(CborValue::Map(pairs))
+            }
+        }
+        6 => {
+            // Semantic tag: consume tag number and unwrap inner item
+            let _tag = read_cbor_arg(bytes, pos, ai)?;
+            cbor_decode_value(bytes, pos, depth + 1)
+        }
+        7 => match ai {
+            20 => Ok(CborValue::Bool(false)),
+            21 => Ok(CborValue::Bool(true)),
+            22 | 23 => Ok(CborValue::Null),
+            24 => {
+                // 1-byte simple value
+                *pos = pos.checked_add(1).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
+                Ok(CborValue::Null)
+            }
+            25 => {
+                *pos = pos.checked_add(2).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
+                Ok(CborValue::Null)
+            }
+            26 => {
+                *pos = pos.checked_add(4).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
+                Ok(CborValue::Null)
+            }
+            27 => {
+                *pos = pos.checked_add(8).filter(|&p| p <= bytes.len()).ok_or("CBOR: EOF")?;
+                Ok(CborValue::Null)
+            }
+            _ => Err(format!("CBOR: unsupported simple value {ai}")),
+        },
+        _ => Err("CBOR: invalid major type".into()),
+    }
+}
+
+pub fn cbor_encode_head(out: &mut Vec<u8>, major: u8, val: u64) {
+    let prefix = major << 5;
+    if val <= 23 {
+        out.push(prefix | (val as u8));
+    } else if val <= u64::from(u8::MAX) {
+        out.push(prefix | 24);
+        out.push(val as u8);
+    } else if val <= u64::from(u16::MAX) {
+        out.push(prefix | 25);
+        out.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= u64::from(u32::MAX) {
+        out.push(prefix | 26);
+        out.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        out.push(prefix | 27);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+pub fn cbor_encode(val: &CborValue, out: &mut Vec<u8>) {
+    match val {
+        CborValue::Unsigned(n) => cbor_encode_head(out, 0, *n),
+        CborValue::Negative(n) => {
+            let arg = (-1i128 - *n).max(0) as u64;
+            cbor_encode_head(out, 1, arg);
+        }
+        CborValue::Bytes(b) => {
+            cbor_encode_head(out, 2, b.len() as u64);
+            out.extend_from_slice(b);
+        }
+        CborValue::Text(s) => {
+            cbor_encode_head(out, 3, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        CborValue::Array(items) => {
+            cbor_encode_head(out, 4, items.len() as u64);
+            for item in items {
+                cbor_encode(item, out);
+            }
+        }
+        CborValue::Map(pairs) => {
+            cbor_encode_head(out, 5, pairs.len() as u64);
+            for (k, v) in pairs {
+                cbor_encode(k, out);
+                cbor_encode(v, out);
+            }
+        }
+        CborValue::Bool(false) => out.push(0xf4),
+        CborValue::Bool(true) => out.push(0xf5),
+        CborValue::Null => out.push(0xf6),
+    }
+}
+
+// ============================================================================
+// NUT-18 / NUT-26 Payment Request Types
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CashuTransportType {
+    #[serde(rename = "nostr")]
+    Nostr,
+    #[serde(rename = "post")]
+    HttpPost,
+}
+
+impl fmt::Display for CashuTransportType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nostr => f.write_str("nostr"),
+            Self::HttpPost => f.write_str("post"),
+        }
+    }
+}
+
+impl FromStr for CashuTransportType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "nostr" => Ok(Self::Nostr),
+            "post" => Ok(Self::HttpPost),
+            other => Err(format!("Unsupported transport type: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CashuTransport {
+    #[serde(rename = "t")]
+    pub _type: CashuTransportType,
+    #[serde(rename = "a")]
+    pub target: String,
+    #[serde(rename = "g", default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CashuSupportedMethod {
+    #[serde(rename = "mn")]
+    pub method: String,
+    #[serde(rename = "mf", default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CashuNut10SecretRequest {
+    #[serde(rename = "k")]
+    pub kind: String,
+    #[serde(rename = "d")]
+    pub data: String,
+    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<Vec<String>>>,
+}
+
+/// Pure-Rust NUT-18 / NUT-26 Cashu Payment Request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct CashuPaymentRequest {
+    #[serde(rename = "i")]
+    pub payment_id: Option<String>,
+    #[serde(rename = "a")]
+    pub amount: Option<u64>,
+    #[serde(rename = "u")]
+    pub unit: Option<String>,
+    #[serde(rename = "s")]
+    pub single_use: Option<bool>,
+    #[serde(rename = "m", default, skip_serializing_if = "Vec::is_empty")]
+    pub mints: Vec<String>,
+    #[serde(rename = "mp", default, skip_serializing_if = "Option::is_none")]
+    pub mint_preferred: Option<bool>,
+    #[serde(rename = "sm", default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_methods: Vec<CashuSupportedMethod>,
+    #[serde(rename = "d")]
+    pub description: Option<String>,
+    #[serde(rename = "t", default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<CashuTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nut10: Option<CashuNut10SecretRequest>,
+}
+
+impl CashuPaymentRequest {
+    /// Encode as NUT-18 `creqA…` (CBOR + URL-safe base64).
+    pub fn to_creqa_string(&self) -> String {
+        let mut pairs = Vec::new();
+        if let Some(ref id) = self.payment_id {
+            pairs.push((CborValue::Text("i".into()), CborValue::Text(id.clone())));
+        }
+        if let Some(amt) = self.amount {
+            pairs.push((CborValue::Text("a".into()), CborValue::Unsigned(amt)));
+        }
+        if let Some(ref unit) = self.unit {
+            pairs.push((CborValue::Text("u".into()), CborValue::Text(unit.clone())));
+        }
+        if let Some(single_use) = self.single_use {
+            pairs.push((CborValue::Text("s".into()), CborValue::Bool(single_use)));
+        }
+        if !self.mints.is_empty() {
+            pairs.push((
+                CborValue::Text("m".into()),
+                CborValue::Array(self.mints.iter().cloned().map(CborValue::Text).collect()),
+            ));
+        }
+        if let Some(mp) = self.mint_preferred {
+            pairs.push((CborValue::Text("mp".into()), CborValue::Bool(mp)));
+        }
+        if !self.supported_methods.is_empty() {
+            let sm = self
+                .supported_methods
+                .iter()
+                .map(|m| {
+                    let mut mp = vec![(CborValue::Text("mn".into()), CborValue::Text(m.method.clone()))];
+                    if let Some(fee) = m.fee {
+                        mp.push((CborValue::Text("mf".into()), CborValue::Unsigned(fee)));
+                    }
+                    CborValue::Map(mp)
+                })
+                .collect();
+            pairs.push((CborValue::Text("sm".into()), CborValue::Array(sm)));
+        }
+        if let Some(ref desc) = self.description {
+            pairs.push((CborValue::Text("d".into()), CborValue::Text(desc.clone())));
+        }
+        if !self.transports.is_empty() {
+            let ts = self
+                .transports
+                .iter()
+                .map(|t| {
+                    let mut tp = vec![
+                        (
+                            CborValue::Text("t".into()),
+                            CborValue::Text(t._type.to_string()),
+                        ),
+                        (
+                            CborValue::Text("a".into()),
+                            CborValue::Text(t.target.clone()),
+                        ),
+                    ];
+                    if !t.tags.is_empty() {
+                        let tags = t
+                            .tags
+                            .iter()
+                            .map(|row| {
+                                CborValue::Array(row.iter().cloned().map(CborValue::Text).collect())
+                            })
+                            .collect();
+                        tp.push((CborValue::Text("g".into()), CborValue::Array(tags)));
+                    }
+                    CborValue::Map(tp)
+                })
+                .collect();
+            pairs.push((CborValue::Text("t".into()), CborValue::Array(ts)));
+        }
+        if let Some(ref nut10) = self.nut10 {
+            let mut np = vec![
+                (CborValue::Text("k".into()), CborValue::Text(nut10.kind.clone())),
+                (CborValue::Text("d".into()), CborValue::Text(nut10.data.clone())),
+            ];
+            if let Some(ref tags) = nut10.tags {
+                let ts = tags
+                    .iter()
+                    .map(|row| CborValue::Array(row.iter().cloned().map(CborValue::Text).collect()))
+                    .collect();
+                np.push((CborValue::Text("t".into()), CborValue::Array(ts)));
+            }
+            pairs.push((CborValue::Text("nut10".into()), CborValue::Map(np)));
+        }
+
+        let mut cbor = Vec::new();
+        cbor_encode(&CborValue::Map(pairs), &mut cbor);
+        format!("{CREQ_A_PREFIX}{}", URL_SAFE.encode(cbor))
+    }
+
+    /// Encode as NUT-26 `CREQB1…` uppercase bech32m TLV string.
+    pub fn to_creqb_string(&self) -> Result<String, String> {
+        let mut buf = Vec::new();
+        if let Some(ref id) = self.payment_id {
+            write_tlv(&mut buf, 0x01, id.as_bytes())?;
+        }
+        if let Some(amt) = self.amount {
+            write_tlv(&mut buf, 0x02, &amt.to_be_bytes())?;
+        }
+        if let Some(ref unit) = self.unit {
+            if unit.eq_ignore_ascii_case("sat") {
+                write_tlv(&mut buf, 0x03, &[0])?;
+            } else {
+                write_tlv(&mut buf, 0x03, unit.as_bytes())?;
+            }
+        }
+        if let Some(single_use) = self.single_use {
+            write_tlv(&mut buf, 0x04, &[u8::from(single_use)])?;
+        }
+        for mint in &self.mints {
+            write_tlv(&mut buf, 0x05, mint.as_bytes())?;
+        }
+        if let Some(ref desc) = self.description {
+            write_tlv(&mut buf, 0x06, desc.as_bytes())?;
+        }
+        for t in &self.transports {
+            let sub = encode_nut26_transport(t)?;
+            write_tlv(&mut buf, 0x07, &sub)?;
+        }
+        if let Some(ref nut10) = self.nut10 {
+            let sub = encode_nut26_nut10(nut10)?;
+            write_tlv(&mut buf, 0x08, &sub)?;
+        }
+        if let Some(mp) = self.mint_preferred {
+            write_tlv(&mut buf, 0x09, &[u8::from(mp)])?;
+        }
+        for sm in &self.supported_methods {
+            let mut sub = Vec::new();
+            write_tlv(&mut sub, 0x01, sm.method.as_bytes())?;
+            if let Some(fee) = sm.fee {
+                write_tlv(&mut sub, 0x02, &fee.to_be_bytes())?;
+            }
+            write_tlv(&mut buf, 0x0a, &sub)?;
+        }
+        let hrp = Hrp::parse(CREQ_B_HRP).map_err(|e| format!("Invalid HRP: {e}"))?;
+        bech32::encode_upper::<Bech32m>(hrp, &buf).map_err(|e| format!("Bech32m encode failed: {e}"))
+    }
+
+    fn from_creqa_str(raw: &str) -> Result<Self, String> {
+        let payload = raw
+            .strip_prefix(CREQ_A_PREFIX)
+            .ok_or("Missing creqA prefix")?;
+        let cfg = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+        let decoded = GeneralPurpose::new(&alphabet::URL_SAFE, cfg)
+            .decode(payload)
+            .or_else(|_| GeneralPurpose::new(&alphabet::STANDARD, cfg).decode(payload))
+            .map_err(|e| format!("Invalid base64 in creqA: {e}"))?;
+        let cbor = cbor_decode(&decoded)?;
+        let Some(entries) = cbor.as_map() else {
+            return Err("creqA CBOR root must be a map".into());
+        };
+        let mut req = Self::default();
+        for (k, v) in entries {
+            let Some(key) = k.as_str() else { continue };
+            match key {
+                "i" => {
+                    if let Some(s) = v.as_str() {
+                        req.payment_id = Some(s.to_string());
+                    }
+                }
+                "a" => {
+                    if let Some(n) = v.as_u64() {
+                        req.amount = Some(n);
+                    }
+                }
+                "u" => {
+                    if let Some(s) = v.as_str() {
+                        req.unit = Some(s.to_ascii_lowercase());
+                    }
+                }
+                "s" => {
+                    if let Some(b) = v.as_bool() {
+                        req.single_use = Some(b);
+                    }
+                }
+                "m" => {
+                    if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            let s = item.as_str().ok_or("creqA mint must be string")?;
+                            req.mints.push(s.to_string());
+                        }
+                    }
+                }
+                "mp" => {
+                    if let Some(b) = v.as_bool() {
+                        req.mint_preferred = Some(b);
+                    }
+                }
+                "sm" => {
+                    if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            let method = item
+                                .map_get_str("mn")
+                                .and_then(CborValue::as_str)
+                                .ok_or("creqA supported_method missing mn")?
+                                .to_string();
+                            let fee = item.map_get_str("mf").and_then(CborValue::as_u64);
+                            req.supported_methods.push(CashuSupportedMethod { method, fee });
+                        }
+                    }
+                }
+                "d" => {
+                    if let Some(s) = v.as_str() {
+                        req.description = Some(s.to_string());
+                    }
+                }
+                "t" => {
+                    if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            let t_str = item
+                                .map_get_str("t")
+                                .and_then(CborValue::as_str)
+                                .ok_or("creqA transport missing t")?;
+                            let _type = CashuTransportType::from_str(t_str)?;
+                            let target = item
+                                .map_get_str("a")
+                                .and_then(CborValue::as_str)
+                                .ok_or("creqA transport missing a")?
+                                .to_string();
+                            let mut tags = Vec::new();
+                            if let Some(g_arr) = item.map_get_str("g").and_then(CborValue::as_array)
+                            {
+                                for row in g_arr {
+                                    if let Some(cells) = row.as_array() {
+                                        let mut r = Vec::with_capacity(cells.len());
+                                        for c in cells {
+                                            if let Some(cs) = c.as_str() {
+                                                r.push(cs.to_string());
+                                            }
+                                        }
+                                        tags.push(r);
+                                    }
+                                }
+                            }
+                            req.transports.push(CashuTransport {
+                                _type,
+                                target,
+                                tags,
+                            });
+                        }
+                    }
+                }
+                "nut10" if !matches!(v, CborValue::Null) => {
+                    let kind = v
+                        .map_get_str("k")
+                        .and_then(CborValue::as_str)
+                        .ok_or("creqA nut10 missing k")?
+                        .to_string();
+                    let data = v
+                        .map_get_str("d")
+                        .and_then(CborValue::as_str)
+                        .ok_or("creqA nut10 missing d")?
+                        .to_string();
+                    let tags = v.map_get_str("t").and_then(CborValue::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(CborValue::as_array)
+                            .map(|row| {
+                                row.iter()
+                                    .filter_map(CborValue::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .collect()
+                    });
+                    req.nut10 = Some(CashuNut10SecretRequest { kind, data, tags });
+                }
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+
+    fn from_creqb_str(raw: &str) -> Result<Self, String> {
+        let (hrp, data) = bech32::decode(raw).map_err(|e| format!("Invalid bech32m creqb: {e}"))?;
+        if !hrp.as_str().eq_ignore_ascii_case(CREQ_B_HRP) {
+            return Err("Invalid creqb HRP".into());
+        }
+        let mut pos = 0usize;
+        let mut req = Self::default();
+        while let Some((tag, value)) = read_tlv(&data, &mut pos)? {
+            match tag {
+                0x01 => {
+                    if req.payment_id.is_some() {
+                        return Err("Duplicate creqb id".into());
+                    }
+                    req.payment_id =
+                        Some(String::from_utf8(value).map_err(|_| "Invalid UTF-8 in creqb id")?);
+                }
+                0x02 => {
+                    if req.amount.is_some() || value.len() != 8 {
+                        return Err("Invalid creqb amount".into());
+                    }
+                    req.amount = Some(u64::from_be_bytes(
+                        value.try_into().map_err(|_| "Invalid amount bytes")?,
+                    ));
+                }
+                0x03 => {
+                    if req.unit.is_some() {
+                        return Err("Duplicate creqb unit".into());
+                    }
+                    if value.len() == 1 && value[0] == 0 {
+                        req.unit = Some("sat".to_string());
+                    } else {
+                        let s =
+                            String::from_utf8(value).map_err(|_| "Invalid UTF-8 in creqb unit")?;
+                        req.unit = Some(s.to_ascii_lowercase());
+                    }
+                }
+                0x04 => {
+                    if req.single_use.is_some() {
+                        return Err("Duplicate creqb single_use".into());
+                    }
+                    if !value.is_empty() {
+                        req.single_use = Some(value[0] != 0);
+                    }
+                }
+                0x05 => {
+                    let s = String::from_utf8(value).map_err(|_| "Invalid UTF-8 in creqb mint")?;
+                    url::Url::parse(&s).map_err(|_| "Invalid mint URL in creqb")?;
+                    req.mints.push(s);
+                }
+                0x06 => {
+                    if req.description.is_some() {
+                        return Err("Duplicate creqb description".into());
+                    }
+                    req.description = Some(
+                        String::from_utf8(value)
+                            .map_err(|_| "Invalid UTF-8 in creqb description")?,
+                    );
+                }
+                0x07 => {
+                    req.transports.push(decode_nut26_transport(&value)?);
+                }
+                0x08 => {
+                    if req.nut10.is_some() {
+                        return Err("Duplicate creqb nut10".into());
+                    }
+                    req.nut10 = Some(decode_nut26_nut10(&value)?);
+                }
+                0x09 => {
+                    if req.mint_preferred.is_some() || value.len() != 1 {
+                        return Err("Invalid creqb mint_preferred".into());
+                    }
+                    req.mint_preferred = match value[0] {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => return Err("Invalid creqb mint_preferred value".into()),
+                    };
+                }
+                0x0a => {
+                    req.supported_methods
+                        .push(decode_nut26_supported_method(&value)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(req)
+    }
+}
+
+impl fmt::Display for CashuPaymentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_creqa_string())
+    }
+}
+
+impl FromStr for CashuPaymentRequest {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.starts_with(CREQ_A_PREFIX) {
+            Self::from_creqa_str(trimmed)
+        } else if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("creqb1"))
+        {
+            Self::from_creqb_str(trimmed)
+        } else {
+            Err("Invalid Cashu payment request prefix (expected creqA or creqb1)".into())
+        }
+    }
+}
+
+fn read_tlv(data: &[u8], pos: &mut usize) -> Result<Option<(u8, Vec<u8>)>, String> {
+    if *pos + 3 > data.len() {
+        return Ok(None);
+    }
+    let tag = data[*pos];
+    let len = u16::from_be_bytes([data[*pos + 1], data[*pos + 2]]) as usize;
+    *pos += 3;
+    if *pos + len > data.len() {
+        return Err("Truncated NUT-26 TLV value".into());
+    }
+    let val = data[*pos..*pos + len].to_vec();
+    *pos += len;
+    Ok(Some((tag, val)))
+}
+
+fn write_tlv(out: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<(), String> {
+    let len = u16::try_from(value.len()).map_err(|_| "NUT-26 TLV value exceeds u16")?;
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn decode_tag_tuple(bytes: &[u8]) -> Result<(String, Vec<String>), String> {
+    if bytes.is_empty() {
+        return Err("Empty NUT-26 tag tuple".into());
+    }
+    let key_len = bytes[0] as usize;
+    if bytes.len() < 1 + key_len {
+        return Err("Truncated NUT-26 tag key".into());
+    }
+    let key = String::from_utf8(bytes[1..1 + key_len].to_vec())
+        .map_err(|_| "Invalid UTF-8 in tag key")?;
+    let mut values = Vec::new();
+    let mut pos = 1 + key_len;
+    while pos < bytes.len() {
+        let vlen = bytes[pos] as usize;
+        pos += 1;
+        if pos + vlen > bytes.len() {
+            return Err("Truncated NUT-26 tag value".into());
+        }
+        values.push(
+            String::from_utf8(bytes[pos..pos + vlen].to_vec())
+                .map_err(|_| "Invalid UTF-8 in tag value")?,
+        );
+        pos += vlen;
+    }
+    Ok((key, values))
+}
+
+fn encode_tag_tuple(tag: &[String]) -> Result<Vec<u8>, String> {
+    if tag.is_empty() {
+        return Err("Empty tag tuple".into());
+    }
+    let mut bytes = Vec::new();
+    for part in tag {
+        let len = u8::try_from(part.len()).map_err(|_| "Tag element exceeds 255 bytes")?;
+        bytes.push(len);
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    Ok(bytes)
+}
+
+fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
+    let mut pos = 0usize;
+    let mut kind: Option<u8> = None;
+    let mut pubkey: Option<Vec<u8>> = None;
+    let mut http_target: Option<String> = None;
+    let mut tags: Vec<(String, Vec<String>)> = Vec::new();
+
+    while let Some((tag, value)) = read_tlv(bytes, &mut pos)? {
+        match tag {
+            0x01 => {
+                if kind.is_some() || value.len() != 1 {
+                    return Err("Invalid NUT-26 transport kind".into());
+                }
+                kind = Some(value[0]);
+            }
+            0x02 => match kind {
+                Some(0x00) => {
+                    if value.len() != 32 {
+                        return Err("Invalid NUT-26 nostr pubkey length".into());
+                    }
+                    pubkey = Some(value);
+                }
+                Some(0x01) => {
+                    http_target = Some(
+                        String::from_utf8(value).map_err(|_| "Invalid UTF-8 in http target")?,
+                    );
+                }
+                _ => return Err("Invalid NUT-26 transport target".into()),
+            },
+            0x03 => tags.push(decode_tag_tuple(&value)?),
+            _ => {}
+        }
+    }
+
+    let transport_type = match kind.ok_or("Missing NUT-26 transport kind")? {
+        0x00 => CashuTransportType::Nostr,
+        0x01 => CashuTransportType::HttpPost,
+        _ => return Err("Unknown NUT-26 transport kind".into()),
+    };
+
+    match transport_type {
+        CashuTransportType::Nostr => {
+            let pk_bytes = pubkey.ok_or("Missing NUT-26 nostr pubkey")?;
+            let pk = NostrPublicKey::from_slice(&pk_bytes)
+                .map_err(|e| format!("Invalid nostr pubkey: {e}"))?;
+            let relays: Vec<RelayUrl> = tags
+                .iter()
+                .filter(|(k, _)| k == "r")
+                .flat_map(|(_, vals)| vals.iter())
+                .filter_map(|r| RelayUrl::parse(r).ok())
+                .collect();
+            let nprofile = Nip19Profile::new(pk, relays)
+                .to_bech32()
+                .map_err(|e| format!("Failed to encode nprofile: {e}"))?;
+            let out_tags: Vec<Vec<String>> = tags
+                .into_iter()
+                .filter(|(k, _)| k != "r")
+                .map(|(k, mut vals)| {
+                    let mut row = Vec::with_capacity(1 + vals.len());
+                    row.push(k);
+                    row.append(&mut vals);
+                    row
+                })
+                .collect();
+            Ok(CashuTransport {
+                _type: CashuTransportType::Nostr,
+                target: nprofile,
+                tags: out_tags,
+            })
+        }
+        CashuTransportType::HttpPost => {
+            let target = http_target.ok_or("Missing NUT-26 http target")?;
+            let out_tags = tags
+                .into_iter()
+                .map(|(k, mut vals)| {
+                    let mut row = Vec::with_capacity(1 + vals.len());
+                    row.push(k);
+                    row.append(&mut vals);
+                    row
+                })
+                .collect();
+            Ok(CashuTransport {
+                _type: CashuTransportType::HttpPost,
+                target,
+                tags: out_tags,
+            })
+        }
+    }
+}
+
+fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match t._type {
+        CashuTransportType::Nostr => {
+            write_tlv(&mut out, 0x01, &[0x00])?;
+            let profile = Nip19Profile::from_bech32(&t.target)
+                .map_err(|e| format!("Invalid nprofile target: {e}"))?;
+            write_tlv(&mut out, 0x02, profile.public_key.as_bytes())?;
+            let mut all_relays: Vec<String> =
+                profile.relays.into_iter().map(|r| r.to_string()).collect();
+            for tag in &t.tags {
+                if tag.is_empty() {
+                    continue;
+                }
+                if tag[0] == "relay" && tag.len() >= 2 {
+                    all_relays.push(tag[1].clone());
+                } else {
+                    write_tlv(&mut out, 0x03, &encode_tag_tuple(tag)?)?;
+                }
+            }
+            for relay in all_relays {
+                write_tlv(&mut out, 0x03, &encode_tag_tuple(&["r".into(), relay])?)?;
+            }
+        }
+        CashuTransportType::HttpPost => {
+            write_tlv(&mut out, 0x01, &[0x01])?;
+            write_tlv(&mut out, 0x02, t.target.as_bytes())?;
+            for tag in &t.tags {
+                if !tag.is_empty() {
+                    write_tlv(&mut out, 0x03, &encode_tag_tuple(tag)?)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_nut26_supported_method(bytes: &[u8]) -> Result<CashuSupportedMethod, String> {
+    let mut pos = 0usize;
+    let mut method: Option<String> = None;
+    let mut fee: Option<u64> = None;
+    while let Some((tag, value)) = read_tlv(bytes, &mut pos)? {
+        match tag {
+            0x01 => {
+                if method.is_some() {
+                    return Err("Duplicate supported_method name".into());
+                }
+                method = Some(String::from_utf8(value).map_err(|_| "Invalid UTF-8")?);
+            }
+            0x02 => {
+                if fee.is_some() || value.len() != 8 {
+                    return Err("Invalid supported_method fee".into());
+                }
+                fee = Some(u64::from_be_bytes(
+                    value.try_into().map_err(|_| "Invalid fee bytes")?,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(CashuSupportedMethod {
+        method: method.ok_or("Missing supported_method name")?,
+        fee,
+    })
+}
+
+fn decode_nut26_nut10(bytes: &[u8]) -> Result<CashuNut10SecretRequest, String> {
+    let mut pos = 0usize;
+    let mut kind: Option<u8> = None;
+    let mut data: Option<Vec<u8>> = None;
+    let mut tags: Vec<(String, Vec<String>)> = Vec::new();
+    while let Some((tag, value)) = read_tlv(bytes, &mut pos)? {
+        match tag {
+            0x01 => {
+                if kind.is_some() || value.len() != 1 {
+                    return Err("Invalid NUT-26 nut10 kind".into());
+                }
+                kind = Some(value[0]);
+            }
+            0x02 => {
+                if data.is_some() {
+                    return Err("Duplicate NUT-26 nut10 data".into());
+                }
+                data = Some(value);
+            }
+            0x03 => tags.push(decode_tag_tuple(&value)?),
+            _ => {}
+        }
+    }
+    let kind_str = match kind.ok_or("Missing NUT-26 nut10 kind")? {
+        0 => "P2PK".to_string(),
+        1 => "HTLC".to_string(),
+        other => return Err(format!("Unknown NUT-10 kind {other}")),
+    };
+    let data_str =
+        String::from_utf8(data.unwrap_or_default()).map_err(|_| "Invalid UTF-8 in nut10 data")?;
+    let tags_opt = if tags.is_empty() {
+        None
+    } else {
+        Some(
+            tags.into_iter()
+                .map(|(k, mut vals)| {
+                    let mut row = Vec::with_capacity(1 + vals.len());
+                    row.push(k);
+                    row.append(&mut vals);
+                    row
+                })
+                .collect(),
+        )
+    };
+    Ok(CashuNut10SecretRequest {
+        kind: kind_str,
+        data: data_str,
+        tags: tags_opt,
+    })
+}
+
+fn encode_nut26_nut10(nut10: &CashuNut10SecretRequest) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let kind_val = match nut10.kind.as_str() {
+        "P2PK" | "p2pk" => 0u8,
+        "HTLC" | "htlc" => 1u8,
+        other => return Err(format!("Unknown NUT-10 kind {other}")),
+    };
+    write_tlv(&mut out, 0x01, &[kind_val])?;
+    write_tlv(&mut out, 0x02, nut10.data.as_bytes())?;
+    if let Some(ref tags) = nut10.tags {
+        for tag in tags {
+            write_tlv(&mut out, 0x03, &encode_tag_tuple(tag)?)?;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_nut18_creqa_official_example() {
+        let req_str = "creqApWF0gaNhdGVub3N0cmFheKlucHJvZmlsZTFxeTI4d3VtbjhnaGo3dW45ZDNzaGp0bnl2OWtoMnVld2Q5aHN6OW1od2RlbjV0ZTB3ZmprY2N0ZTljdXJ4dmVuOWVlaHFjdHJ2NWhzenJ0aHdkZW41dGUwZGVoaHh0bnZkYWtxcWd5ZGFxeTdjdXJrNDM5eWtwdGt5c3Y3dWRoZGh1NjhzdWNtMjk1YWtxZWZkZWhrZjBkNDk1Y3d1bmw1YWeBgmFuYjE3YWloYjdhOTAxNzZhYQphdWNzYXRhbYF4Imh0dHBzOi8vbm9mZWVzLnRlc3RudXQuY2FzaHUuc3BhY2U=";
+        let parsed = CashuPaymentRequest::from_str(req_str).expect("parse creqA");
+        assert_eq!(parsed.amount, Some(10));
+        assert_eq!(parsed.unit.as_deref(), Some("sat"));
+        assert_eq!(parsed.mints, vec!["https://nofees.testnut.cashu.space"]);
+        assert_eq!(parsed.transports.len(), 1);
+        assert_eq!(parsed.transports[0]._type, CashuTransportType::Nostr);
+        assert_eq!(parsed.payment_id.as_deref(), Some("b7a90176"));
+
+        // Roundtrip through our encoder
+        let reencoded = parsed.to_creqa_string();
+        let reparsed = CashuPaymentRequest::from_str(&reencoded).expect("reparse creqA");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn decodes_nut26_creqb_official_example() {
+        let req_str = "CREQB1QYQQWER9D4HNZV3NQGQQSQQQQQQQQQQRAQPSQQGQQSQQZQG9QQVXSAR5WPEN5TE0D45KUAPWV4UXZMTSD3JJUCM0D5RQQRJRDANXVET9YPCXZ7TDV4H8GXHR3TQ";
+        let parsed = CashuPaymentRequest::from_str(req_str).expect("parse creqB");
+        assert_eq!(parsed.amount, Some(1000));
+        assert_eq!(parsed.unit.as_deref(), Some("sat"));
+        assert_eq!(parsed.mints, vec!["https://mint.example.com"]);
+
+        // Roundtrip through our bech32m encoder
+        let reencoded = parsed.to_creqb_string().expect("encode creqB");
+        let reparsed = CashuPaymentRequest::from_str(&reencoded).expect("reparse creqB");
+        assert_eq!(parsed, reparsed);
+    }
+}

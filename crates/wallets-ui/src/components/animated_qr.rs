@@ -10,7 +10,8 @@
 //! ~150 ms per frame, fragment size tuned for scanner reliability.
 
 use dioxus::prelude::*;
-use std::str::FromStr as _;
+use nostrblue_protocol::cashu_types::decode_cashu_token_offline;
+use nostrblue_protocol::nips::cashu_ur::{CashuTokenUrEncoder, DEFAULT_MAX_FRAGMENT_LENGTH};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::QrCodeSvg;
 
@@ -46,14 +47,10 @@ pub fn AnimatedQr(token: String) -> Element {
         fragment_count.set(0);
 
         spawn(async move {
-            let parsed = match cdk::nuts::Token::from_str(&token) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-            let mut encoder = match cdk::nuts::TokenUrEncoder::new(
-                &parsed,
-                cdk::nuts::nut16::DEFAULT_MAX_FRAGMENT_LENGTH,
-            ) {
+            if decode_cashu_token_offline(&token).is_err() {
+                return;
+            }
+            let mut encoder = match CashuTokenUrEncoder::new(&token, DEFAULT_MAX_FRAGMENT_LENGTH) {
                 Ok(e) => e,
                 Err(_) => return,
             };

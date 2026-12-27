@@ -4,11 +4,12 @@
 //! Supports both V3 (cashuA) and V4 (cashuB) token formats.
 use crate::components::icons::WalletIcon;
 use crate::stores::nostr_client::HAS_SIGNER;
-use cdk::nuts::CurrencyUnit;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{
+    decode_cashu_token_offline, CashuCurrencyUnit as CurrencyUnit,
+};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
-use std::str::FromStr;
 use std::time::Duration;
 /// State machine for token claim operations
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +30,6 @@ fn unit_display(unit: &CurrencyUnit) -> &'static str {
         CurrencyUnit::Eur => "EUR",
         CurrencyUnit::Auth => "auth",
         CurrencyUnit::Custom(_) => "tokens",
-        _ => "units",
     }
 }
 
@@ -54,15 +54,11 @@ struct ParsedTokenInfo {
 }
 /// Parse a Cashu token string
 fn parse_token(token: &str) -> Option<ParsedTokenInfo> {
-    use cdk::nuts::Token;
-    let parsed = Token::from_str(token).ok()?;
-    let amount = parsed.value().ok()?;
-    let mint_url = parsed.mint_url().ok()?.to_string();
-    let unit = parsed.unit().unwrap_or_default();
+    let parsed = decode_cashu_token_offline(token).ok()?;
     Some(ParsedTokenInfo {
-        amount: u64::from(amount),
-        mint_url,
-        unit,
+        amount: parsed.total_amount,
+        mint_url: parsed.mint_url,
+        unit: parsed.unit,
     })
 }
 /// Cashu Token Card Component

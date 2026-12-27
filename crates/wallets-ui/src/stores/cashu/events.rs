@@ -5,7 +5,7 @@
 //! and deletion events (kind 5).
 use nostrblue_protocol::CompactSortExt;
 use super::proofs::rebuild_proof_event_map;
-use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_TOKENS};
+use super::signals::{SYNC_STATE, WALLET_TOKENS};
 use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, ProofData, ProofState, SyncState, TokenData,
     TokenEventData, WalletTokensStoreStoreExt,
@@ -223,9 +223,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let localstore = SHARED_LOCALSTORE.read().clone();
-    let sync_state = if let Some(ref localstore) = localstore {
-        match localstore.load_sync_state().await {
+    let engine_ready = crate::stores::cashu_cdk_bridge::is_wallet_engine_ready();
+    let sync_state = if engine_ready {
+        match super::engine_client::load_extra_json::<SyncState>("sync_state").await {
             Ok(Some(state)) => {
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
@@ -419,46 +419,37 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 }
             }
             // Snapshot local non-unspent proof states (Reserved/Pending/PendingSpent)
-            // AND already-Spent secrets from `SHARED_LOCALSTORE` so relay sync never
+            // AND already-Spent secrets from the engine localstore so relay sync never
             // resets active saga proofs back to `ProofState::Unspent` and lagging
             // relays cannot resurrect proofs already confirmed `State::Spent` locally.
             let mut local_proof_states: std::collections::HashMap<String, ProofState> =
                 std::collections::HashMap::new();
             let mut local_spent_secrets: HashSet<String> = HashSet::new();
-            if let Some(ref ls) = localstore {
-                use cdk::nuts::State;
-                use cdk_common::database::WalletDatabase;
-                if let Ok(non_unspent) = ls
-                    .get_proofs(
-                        None,
-                        None,
-                        Some(vec![
-                            State::Reserved,
-                            State::Pending,
-                            State::PendingSpent,
-                            State::Spent,
-                        ]),
-                        None,
-                    )
-                    .await
+            if engine_ready {
+                use nostrblue_protocol::cashu_types::{
+                    CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
+                };
+                if let Ok(CashuWorkerResponse::LocalProofStates {
+                    non_unspent,
+                    spent_secrets,
+                }) = super::engine_client::call_cashu_engine_str(
+                    CashuWorkerRequest::GetLocalProofStates,
+                )
+                .await
                 {
-                    for pi in non_unspent {
-                        let sec = pi.proof.secret.to_string();
-                        match pi.state {
-                            State::Reserved => {
-                                local_proof_states.insert(sec, ProofState::Reserved);
-                            }
-                            State::Pending => {
-                                local_proof_states.insert(sec, ProofState::Pending);
-                            }
-                            State::PendingSpent => {
-                                local_proof_states.insert(sec, ProofState::PendingSpent);
-                            }
-                            State::Spent => {
-                                local_spent_secrets.insert(sec);
-                            }
-                            State::Unspent => {}
+                    for (sec, st) in non_unspent {
+                        let mapped = match st {
+                            CashuProofState::Reserved => Some(ProofState::Reserved),
+                            CashuProofState::Pending => Some(ProofState::Pending),
+                            CashuProofState::PendingSpent => Some(ProofState::PendingSpent),
+                            CashuProofState::Unspent | CashuProofState::Spent => None,
+                        };
+                        if let Some(ps) = mapped {
+                            local_proof_states.insert(sec, ps);
                         }
+                    }
+                    for sec in spent_secrets {
+                        local_spent_secrets.insert(sec);
                     }
                 }
             }
@@ -604,11 +595,12 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 known_token_event_ids: known_ids,
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
-            let save_localstore = SHARED_LOCALSTORE.read().clone();
-            if let Some(ref localstore) = save_localstore
-                && let Err(e) = localstore.save_sync_state(&new_sync_state).await {
-                    log::warn!("Failed to persist sync state to IndexedDB: {}", e);
-                }
+            if crate::stores::cashu_cdk_bridge::is_wallet_engine_ready()
+                && let Err(e) =
+                    super::engine_client::save_extra_json("sync_state", &new_sync_state).await
+            {
+                log::warn!("Failed to persist sync state to localstore: {}", e);
+            }
             rebuild_proof_event_map();
             Ok(())
         }

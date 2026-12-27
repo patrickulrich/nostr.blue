@@ -330,24 +330,26 @@ pub struct CashuDetails {
 }
 
 /// Decode a NUT-24 cashu payment request (`creqA…` CBOR+base64 or NUT-26
-/// `creqb1…` bech32m TLV — both formats are NUT-24 MUSTs) via cdk's
-/// NUT-18 `PaymentRequest::from_str`, which handles both encodings.
+/// `creqb1…` bech32m TLV — both formats are NUT-24 MUSTs) via our pure-Rust
+/// `nostrblue_protocol::nips::cashu_req` decoder.
 /// Only sat-denominated requests with an amount and a mint list are
 /// payable by this client.
 #[cfg(feature = "cashu")]
 pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
-    use cdk::nuts::CurrencyUnit;
+    use nostrblue_protocol::nips::cashu_req::CashuPaymentRequest;
     use std::str::FromStr;
 
-    let parsed = cdk::nuts::PaymentRequest::from_str(request.trim())
+    let parsed = CashuPaymentRequest::from_str(request.trim())
         .map_err(|e| format!("Invalid cashu payment request: {e}"))?;
-    let unit = parsed.unit.unwrap_or(CurrencyUnit::Sat);
-    if unit != CurrencyUnit::Sat {
+    let unit = parsed
+        .unit
+        .unwrap_or_else(|| "sat".to_string())
+        .to_ascii_lowercase();
+    if unit != "sat" {
         return Err(format!("Cashu payments in '{unit}' are not supported"));
     }
     let amount = parsed
         .amount
-        .map(|amount: cdk::Amount| amount.to_u64())
         .ok_or_else(|| "Cashu request has no amount".to_string())?;
     if amount == 0 {
         return Err("Cashu request amount must be positive".to_string());
@@ -357,14 +359,13 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
             "Payment of {amount} sats exceeds the {MAX_PAYMENT_SATS} sat safety cap"
         ));
     }
-    let mints: Vec<String> = parsed.mints.iter().map(|m| m.to_string()).collect();
-    if mints.is_empty() {
+    if parsed.mints.is_empty() {
         return Err("Cashu request lists no mints".to_string());
     }
     Ok(CashuDetails {
         amount,
-        unit: unit.to_string(),
-        mints,
+        unit,
+        mints: parsed.mints,
         description: parsed.description.as_deref().map(sanitize_server_text),
     })
 }

@@ -11,6 +11,7 @@ const ROOT_NETWORK_FIRST = new Set([
   '/qr-worker.js',
   '/marmot-worker.js',
   '/bch-worker.js',
+  '/cashu-worker.js',
   '/moq-nest.js',
   '/hls-manager.js',
   '/google-drive.js',
@@ -284,7 +285,8 @@ self.addEventListener('fetch', (event) => {
       pathname.startsWith('/spark-sdk/') ||
       pathname.startsWith('/qr-sdk/') ||
       pathname.startsWith('/marmot-sdk/') ||
-      pathname.startsWith('/bch-sdk/')) &&
+      pathname.startsWith('/bch-sdk/') ||
+      pathname.startsWith('/cashu-sdk/')) &&
       (pathname.endsWith('.css') ||
         pathname.endsWith('.js') ||
         pathname.endsWith('.mjs') ||

@@ -245,9 +245,12 @@ pub struct ActiveTransaction {
     pub updated_at: u64,
     pub history: Vec<TransactionStatusUpdate>,
 }
-pub use cdk::nuts::{MeltQuoteState, MintQuoteState};
+pub use nostrblue_protocol::cashu_types::{
+    CashuCurrencyUnit, CashuMeltQuoteDto, CashuMeltQuoteState as MeltQuoteState,
+    CashuMintQuoteDto, CashuMintQuoteState as MintQuoteState,
+};
 /// Mint quote information (lightning receive)
-/// Wraps CDK's quote response with mint_url context
+/// Wraps Cashu engine quote response with mint_url context
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MintQuoteInfo {
     pub quote_id: String,
@@ -257,19 +260,19 @@ pub struct MintQuoteInfo {
     pub mint_url: String,
 }
 impl MintQuoteInfo {
-    /// Create from CDK MintQuote response
-    pub fn from_cdk(quote: &cdk::wallet::MintQuote, mint_url: String) -> Self {
+    /// Create from Cashu engine `CashuMintQuoteDto`.
+    pub fn from_dto(quote: &CashuMintQuoteDto) -> Self {
         Self {
-            quote_id: quote.id.clone(),
-            invoice: quote.request.clone(),
-            amount: quote.amount.map(u64::from).unwrap_or(0),
+            quote_id: quote.quote_id.clone(),
+            invoice: quote.invoice.clone(),
+            amount: quote.amount.unwrap_or(0),
             expiry: Some(quote.expiry),
-            mint_url,
+            mint_url: quote.mint_url.clone(),
         }
     }
 }
 /// Melt quote information (lightning send)
-/// Wraps CDK's quote response with mint_url context
+/// Wraps Cashu engine quote response with mint_url context
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeltQuoteInfo {
     pub quote_id: String,
@@ -280,14 +283,14 @@ pub struct MeltQuoteInfo {
     pub expiry: Option<u64>,
 }
 impl MeltQuoteInfo {
-    /// Create from CDK MeltQuote response
-    pub fn from_cdk(quote: &cdk::wallet::MeltQuote, mint_url: String) -> Self {
+    /// Create from Cashu engine `CashuMeltQuoteDto`.
+    pub fn from_dto(quote: &CashuMeltQuoteDto) -> Self {
         Self {
-            quote_id: quote.id.clone(),
-            invoice: quote.request.clone(),
-            amount: u64::from(quote.amount),
-            fee_reserve: u64::from(quote.fee_reserve),
-            mint_url,
+            quote_id: quote.quote_id.clone(),
+            invoice: quote.invoice.clone(),
+            amount: quote.amount,
+            fee_reserve: quote.fee_reserve,
+            mint_url: quote.mint_url.clone(),
             expiry: Some(quote.expiry),
         }
     }
@@ -417,7 +420,7 @@ pub struct NostrPaymentWaitInfo {
     /// Normalized mint URLs accepted for this payment request
     pub accepted_mints: Vec<String>,
     /// Expected currency unit (currently Sat)
-    pub unit: cdk::nuts::CurrencyUnit,
+    pub unit: CashuCurrencyUnit,
 }
 /// Payment request progress
 #[derive(Clone, Debug, PartialEq)]

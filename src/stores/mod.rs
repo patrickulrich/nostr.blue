@@ -104,9 +104,6 @@ pub use nostrblue_core::stores::eose_tracker;
 pub use nostrblue_knowledge_base::stores::embedding_store;
 #[cfg(feature = "code_hosting")]
 pub use nostrblue_code::stores::grasp_servers;
-#[cfg(feature = "cashu")]
-#[allow(unused_imports)]
-pub use nostrblue_wallets_ui::stores::indexeddb_database;
 pub use nostrblue_core::stores::nostr_client;
 #[cfg(feature = "native")]
 pub use nostrblue_core::stores::ndb;
@@ -131,9 +128,6 @@ pub use nostrblue_core::stores::subscription_manager;
 pub use nostrblue_core::stores::sub_assembler;
 pub use nostrblue_core::stores::subscription_coordinator;
 pub use nostrblue_core::stores::memory_trim;
-#[cfg(feature = "cashu")]
-#[allow(unused_imports)]
-pub use nostrblue_wallets_ui::stores::wallet_database;
 #[cfg(feature = "weather")]
 pub use nostrblue_weather::stores as weather;
 pub mod webbookmarks;

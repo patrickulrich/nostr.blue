@@ -79,60 +79,22 @@ pub fn parse_payment_request(input: &str) -> Option<PaymentRequestInput> {
         return Some(PaymentRequestInput::Bolt11(invoice));
     }
 
-    // BOLT12 offers: bech32 with the lno1 (human-readable "lno") prefix.
-    // `cdk::invoice::decode_invoice` performs the real offer parse (bech32 +
-    // offer structure); on failure fall through to `None` so callers surface
-    // their invalid-input error, exactly as before.
+    // BOLT12 offers: pure-Rust unchecksummed bech32 + BigSize TLV decode
+    // (no `cdk` / `lightning` dependency in main Web WASM).
     let lower = trimmed.to_lowercase();
     if lower.starts_with("lno1") && trimmed.len() >= 20 {
         let valid = trimmed
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '='); // offers may end with '=' padding
-        if valid && cdk::invoice::decode_invoice(&lower).is_ok() {
+            .all(|c| c.is_ascii_alphanumeric() || c == '=');
+        if valid && nostrblue_protocol::nips::bolt12::decode_bolt12_offer(&lower).is_ok() {
             return Some(PaymentRequestInput::Bolt12Offer(lower));
         }
     }
     None
 }
 
-/// Amount classification for a BOLT12 offer input (NUT-25).
-///
-/// `cdk` prefers an explicit `amountless_msat` override over the offer's own
-/// amount, so the payer UI must distinguish the two offer shapes:
-/// - [`Bolt12Amount::Fixed`] — hide the amount input, pass `None` at pay
-///   time (the offer amount is authoritative);
-/// - [`Bolt12Amount::Amountless`] — truly amountless *or* fiat-denominated
-///   (`decode_invoice` yields `amount_msat: None` for both); show a required
-///   amount input and pass its value at pay time.
 #[cfg(feature = "cashu")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Bolt12Amount {
-    /// Offer carries a fixed BTC amount (millisatoshis).
-    Fixed(u64),
-    /// Offer is amountless or fiat-denominated — the payer must supply sats.
-    Amountless,
-    /// Not a decodable `lno1…` offer (invalid once other prefixes are ruled
-    /// out by the caller).
-    Undecodable,
-}
-
-/// Classify the amount of a `lno1…` BOLT12 offer via `cdk::invoice::decode_invoice`.
-#[cfg(feature = "cashu")]
-pub fn classify_bolt12_amount(input: &str) -> Bolt12Amount {
-    let lower = input.trim().to_lowercase();
-    if !lower.starts_with("lno1") {
-        return Bolt12Amount::Undecodable;
-    }
-    match cdk::invoice::decode_invoice(&lower) {
-        Ok(decoded) if decoded.payment_type == cdk::invoice::PaymentType::Bolt12 => {
-            match decoded.amount_msat {
-                Some(msat) => Bolt12Amount::Fixed(msat),
-                None => Bolt12Amount::Amountless,
-            }
-        }
-        _ => Bolt12Amount::Undecodable,
-    }
-}
+pub use nostrblue_protocol::nips::bolt12::{classify_bolt12_amount, Bolt12Amount};
 
 /// Minimal percent-decoding for URI query values.
 #[cfg(feature = "cashu")]

@@ -1,36 +1,34 @@
 //! Cross-mint transfers
 //!
 //! Functions for transferring tokens between mints via Lightning.
+use super::engine_client;
 use super::internal::{
-    build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
-    get_or_create_wallet, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    build_preserved_non_unspent_tokens, ensure_mint_in_engine, remove_melt_quote_from_db,
+    remove_mint_quote_from_db, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    MintNonSpentProofs,
 };
 use super::lightning::{melt_outcome, MeltOutcome};
 use super::mint_mgmt::get_mint_spendable_balance;
-use super::proofs::{
-    cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
-};
+use super::proofs::{dto_to_proof_data, proof_data_to_dto, register_proofs_in_event_map};
 use super::signals::{
     add_in_flight_melt_request, persist_in_flight_melt_requests, persist_single_in_flight_request,
     remove_in_flight_melt_request, try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS,
 };
 use super::types::{
-    InFlightMeltRequest, PendingMintQuotesStoreStoreExt, ProofData, TokenData, TransferProgress,
-    TransferResult, WalletTokensStoreStoreExt,
+    InFlightMeltRequest, MeltQuoteState, MintQuoteInfo, MintQuoteState,
+    PendingMintQuotesStoreStoreExt, ProofData, TokenData, TransferProgress, TransferResult,
+    WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
-/// Transfer tokens from one mint to another via Lightning
-///
-/// This performs a melt at the source mint and mint at the target mint,
-/// effectively moving tokens between mints via Lightning payment.
+use nostrblue_protocol::cashu_types::{CashuProofDto, CashuWorkerRequest, CashuWorkerResponse};
+
 pub async fn transfer_between_mints(
     source_mint: String,
     target_mint: String,
     amount: u64,
 ) -> Result<TransferResult, String> {
-    use cdk::Amount;
     let source_mint = normalize_mint_url(&source_mint);
     let target_mint = normalize_mint_url(&target_mint);
     log::info!(
@@ -63,8 +61,6 @@ pub async fn transfer_between_mints(
         });
         return Err(error);
     }
-    // Acquire per-mint locks in canonical sorted order so concurrent
-    // opposite-direction transfers do not fail spuriously.
     let (first_mint, second_mint) = if source_mint < target_mint {
         (&source_mint, &target_mint)
     } else {
@@ -86,23 +82,36 @@ pub async fn transfer_between_mints(
     })?;
     log::info!("Creating mint quote at target mint for {} sats", amount);
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMintQuote);
-    let target_wallet = get_or_create_wallet(&target_mint).await?;
-    let mint_quote = target_wallet
-        .mint_quote(cdk::nuts::PaymentMethod::BOLT11, Some(Amount::from(amount)), None, None)
-        .await
-        .map_err(|e| {
+    ensure_mint_in_engine(&target_mint).await?;
+    let mint_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMintQuote {
+        mint_url: target_mint.clone(),
+        amount,
+        description: None,
+    })
+    .await
+    {
+        Ok(CashuWorkerResponse::MintQuote { quote }) => quote,
+        Ok(other) => {
+            let error = format!("Unexpected response creating mint quote at target: {other:?}");
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+        Err(e) => {
             let error = format!("Failed to create mint quote at target: {}", e);
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                 error: error.clone(),
             });
-            error
-        })?;
+            return Err(error);
+        }
+    };
     let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)
         .inspect_err(|e| {
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed { error: e.clone() });
         })?;
     if let Err(e) =
-        crate::utils::bolt11::validate_invoice(&mint_quote.request, invoice_expectation)
+        crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
     {
         let error = format!("Target mint returned invalid invoice: {}", e);
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
@@ -110,49 +119,59 @@ pub async fn transfer_between_mints(
         });
         return Err(error);
     }
-    log::info!("Mint quote created: {}", mint_quote.id);
-    // Register target mint quote immediately so recovery can claim paid quotes
-    // if polling times out or the app crashes after source melt settles.
-    let pending_mint_quote = super::types::MintQuoteInfo::from_cdk(&mint_quote, target_mint.clone());
+    log::info!("Mint quote created: {}", mint_quote.quote_id);
+    let pending_mint_quote = MintQuoteInfo::from_dto(&mint_quote);
     super::signals::PENDING_MINT_QUOTES
         .resolve()
         .data()
         .write()
         .push(pending_mint_quote);
-    if let Err(e) = super::events::publish_quote_event(
-        &mint_quote.id,
-        &target_mint,
-        14,
-    )
-    .await
+    if let Err(e) = super::events::publish_quote_event(&mint_quote.quote_id, &target_mint, 14).await
     {
-        log::warn!("Failed to publish NIP-60 kind-7374 for transfer target quote: {}", e);
+        log::warn!(
+            "Failed to publish NIP-60 kind-7374 for transfer target quote: {}",
+            e
+        );
     }
     log::info!("Creating melt quote at source mint");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMeltQuote);
-    let source_wallet = get_or_create_wallet(&source_mint).await?;
-    let melt_quote = source_wallet
-        .melt_quote(cdk::nuts::PaymentMethod::BOLT11, mint_quote.request.clone(), None, None)
-        .await
-        .map_err(|e| {
+    ensure_mint_in_engine(&source_mint).await?;
+    let melt_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
+        mint_url: source_mint.clone(),
+        invoice: mint_quote.invoice.clone(),
+        is_bolt12: false,
+        amountless_msat: None,
+        mpp_amount_msat: None,
+    })
+    .await
+    {
+        Ok(CashuWorkerResponse::MeltQuote { quote }) => quote,
+        Ok(other) => {
+            let error = format!("Unexpected response creating melt quote at source: {other:?}");
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+        Err(e) => {
             let error = format!("Failed to create melt quote at source: {}", e);
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                 error: error.clone(),
             });
-            error
-        })?;
-    if u64::from(melt_quote.amount) != amount {
+            return Err(error);
+        }
+    };
+    if melt_quote.amount != amount {
         let error = format!(
             "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
-            amount,
-            u64::from(melt_quote.amount)
+            amount, melt_quote.amount
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
         return Err(error);
     }
-    let fee_estimate = u64::from(melt_quote.fee_reserve);
+    let fee_estimate = melt_quote.fee_reserve;
     let total_needed = amount.checked_add(fee_estimate).ok_or_else(|| {
         let error = "Transfer amount + fee overflow".to_string();
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
@@ -162,16 +181,13 @@ pub async fn transfer_between_mints(
     })?;
     log::info!(
         "Melt quote created: {}, fee reserve: {} sats",
-        melt_quote.id,
+        melt_quote.quote_id,
         fee_estimate
     );
     if source_balance < total_needed {
         let error = format!(
             "Insufficient balance including fees. Have: {} sats, need: {} sats (amount: {} + fee: {})",
-            source_balance,
-            total_needed,
-            amount,
-            fee_estimate,
+            source_balance, total_needed, amount, fee_estimate,
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
@@ -199,25 +215,27 @@ pub async fn transfer_between_mints(
             event_ids.push(token.event_id.clone());
             for proof in &token.proofs {
                 if proof.state == super::types::ProofState::Unspent {
-                    all_proofs.push(proof_data_to_cdk_proof(proof)?);
+                    all_proofs.push(proof.clone());
                 }
             }
         }
         (all_proofs, event_ids)
     };
-    // Persist crash-recovery record BEFORE `prepare_melt` reserves proofs.
     let tx_id = format!("transfer_melt_{}", uuid::Uuid::new_v4());
     let in_flight = InFlightMeltRequest {
         transaction_id: tx_id.clone(),
         mint_url: source_mint.clone(),
-        quote_id: melt_quote.id.clone(),
-        proofs_used: all_proofs.iter().map(cdk_proof_to_proof_data).collect(),
+        quote_id: melt_quote.quote_id.clone(),
+        proofs_used: all_proofs.clone(),
         amount,
         fee_reserve: fee_estimate,
         created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = persist_single_in_flight_request(&in_flight).await {
-        let error = format!("Cannot proceed with transfer: failed to persist recovery data: {}", e);
+        let error = format!(
+            "Cannot proceed with transfer: failed to persist recovery data: {}",
+            e
+        );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
@@ -225,52 +243,39 @@ pub async fn transfer_between_mints(
     }
     add_in_flight_melt_request(in_flight);
 
-    let wallet_with_proofs = match create_ephemeral_wallet(&source_mint, all_proofs).await {
-        Ok(w) => w,
-        Err(e) => {
-            remove_in_flight_melt_request(&tx_id);
-            let _ = persist_in_flight_melt_requests().await;
-            let error = format!("Failed to initialize source wallet: {}", e);
-            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-                error: error.clone(),
-            });
-            return Err(error);
-        }
-    };
-    let prepared = match wallet_with_proofs
-        .prepare_melt(&melt_quote.id, std::collections::HashMap::new())
-        .await
+    let proof_dtos: Vec<CashuProofDto> = all_proofs.iter().map(proof_data_to_dto).collect();
+    let outcome = match engine_client::call_cashu_engine_str(CashuWorkerRequest::ExecuteMelt {
+        mint_url: source_mint.clone(),
+        quote_id: melt_quote.quote_id.clone(),
+        proofs: proof_dtos,
+    })
+    .await
     {
-        Ok(p) => p,
-        Err(e) => {
-            remove_in_flight_melt_request(&tx_id);
-            let _ = persist_in_flight_melt_requests().await;
-            let error = format!("Transfer melt prepare failed: {}", e);
+        Ok(CashuWorkerResponse::MeltOutcome { outcome }) => outcome,
+        Ok(other) => {
+            let error = format!("Unexpected response executing transfer melt: {other:?}");
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                 error: error.clone(),
             });
             return Err(error);
         }
-    };
-    let finalized = match prepared.confirm().await {
-        Ok(f) => f,
         Err(e) => {
-            if melt_outcome(&source_mint, &melt_quote.id).await == MeltOutcome::Settled {
+            if melt_outcome(&source_mint, &melt_quote.quote_id).await == MeltOutcome::Settled {
                 remove_in_flight_melt_request(&tx_id);
                 let _ = persist_in_flight_melt_requests().await;
             }
-            let error = format!("Transfer melt confirm failed: {}", e);
+            let error = format!("Transfer melt failed: {}", e);
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                 error: error.clone(),
             });
             return Err(error);
         }
     };
-    let paid = finalized.state() == cdk::nuts::MeltQuoteState::Paid;
-    let fee_paid = u64::from(finalized.fee_paid());
+    let paid = outcome.state == MeltQuoteState::Paid;
+    let fee_paid = outcome.fee_paid;
     log::info!("Melt result: paid={}, fee_paid={} sats", paid, fee_paid);
     if !paid {
-        if melt_outcome(&source_mint, &melt_quote.id).await == MeltOutcome::Settled {
+        if melt_outcome(&source_mint, &melt_quote.quote_id).await == MeltOutcome::Settled {
             remove_in_flight_melt_request(&tx_id);
             let _ = persist_in_flight_melt_requests().await;
         }
@@ -280,22 +285,14 @@ pub async fn transfer_between_mints(
         });
         return Err(error);
     }
-    // Immediately reconcile source mint state (local + NIP-60) right after the
-    // source melt confirms, BEFORE polling target mint, so a polling timeout or
-    // transient error at the target never strands source change proofs or leaves
-    // spent source token events undeleted.
-    let source_non_spent =
-        get_non_spent_proofs_for_mint(&source_mint, cdk::nuts::CurrencyUnit::Sat).await?;
+
+    let source_non_spent = MintNonSpentProofs::from_partition(outcome.non_spent);
     let source_retained_secrets: std::collections::HashSet<String> = source_non_spent
         .unspent
         .iter()
-        .map(|p| p.secret.to_string())
+        .map(|p| p.secret.clone())
         .collect();
-    let source_unspent_data: Vec<ProofData> = source_non_spent
-        .unspent
-        .iter()
-        .map(cdk_proof_to_proof_data)
-        .collect();
+    let source_unspent_data = source_non_spent.unspent;
     let mut source_new_event_id: Option<String> = None;
     let mut source_replacement_published = false;
     if !source_unspent_data.is_empty() {
@@ -326,9 +323,6 @@ pub async fn transfer_between_mints(
     } else {
         source_replacement_published = true;
     }
-    // Never delete prior NIP-60 token events that still contain protected
-    // non-unspent proofs (e.g., pending sends), or retained proofs when
-    // replacement publication failed.
     let safe_source_deletions = safe_nip09_deletion_event_ids(
         &event_secrets_before,
         &source_retained_secrets,
@@ -349,12 +343,7 @@ pub async fn transfer_between_mints(
             );
         }
     }
-    let localstore = super::signals::SHARED_LOCALSTORE.peek().clone();
-    if let Some(ls) = localstore {
-        use cdk_common::database::WalletDatabase;
-        let _ = ls.remove_melt_quote(&melt_quote.id).await;
-    }
-    // Source melt reconciled; clear in-flight recovery record.
+    let _ = remove_melt_quote_from_db(&melt_quote.quote_id).await;
     remove_in_flight_melt_request(&tx_id);
     if let Err(persist_err) = persist_in_flight_melt_requests().await {
         log::warn!(
@@ -386,7 +375,10 @@ pub async fn transfer_between_mints(
         if let Err(e) =
             super::signals::atomic_token_replace(replacement_tokens, &event_ids_to_delete)
         {
-            log::error!("Failed to replace source WALLET_TOKENS after transfer melt: {}", e);
+            log::error!(
+                "Failed to replace source WALLET_TOKENS after transfer melt: {}",
+                e
+            );
         }
     }
     super::proofs::rebuild_proof_event_map();
@@ -420,14 +412,20 @@ pub async fn transfer_between_mints(
     let max_attempts = 60;
     let mut mint_quote_paid = false;
     for attempt in 0..max_attempts {
-        match target_wallet.check_mint_quote_status(&mint_quote.id).await {
-            Ok(state) => {
-                if state.state == cdk::nuts::MintQuoteState::Paid {
+        match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
+            mint_url: target_mint.clone(),
+            quote_id: mint_quote.quote_id.clone(),
+            key_search_method: None,
+        })
+        .await
+        {
+            Ok(CashuWorkerResponse::MintQuote { quote: state }) => {
+                if state.state == MintQuoteState::Paid {
                     mint_quote_paid = true;
                     log::info!("Mint quote is paid after {} attempts", attempt + 1);
                     break;
                 }
-                if state.state == cdk::nuts::MintQuoteState::Issued {
+                if state.state == MintQuoteState::Issued {
                     let error = "Mint quote was already issued".to_string();
                     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                         error: error.clone(),
@@ -435,12 +433,11 @@ pub async fn transfer_between_mints(
                     return Err(error);
                 }
             }
+            Ok(_) => {}
             Err(e) => {
-                // Tolerate transient poll errors after source melt has already paid
-                // so a temporary network hiccup never aborts minting at the target.
                 log::warn!(
                     "Transient error polling transfer target quote {} (attempt {}/{}): {}",
-                    mint_quote.id,
+                    mint_quote.quote_id,
                     attempt + 1,
                     max_attempts,
                     e
@@ -458,47 +455,61 @@ pub async fn transfer_between_mints(
     }
     log::info!("Minting tokens at target mint");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Minting);
-    let target_proofs = target_wallet
-        .mint(&mint_quote.id, cdk::amount::SplitTarget::default(), None)
-        .await
-        .map_err(|e| {
+    let target_dtos = match engine_client::call_cashu_engine_str(CashuWorkerRequest::MintFromQuote {
+        mint_url: target_mint.clone(),
+        quote_id: mint_quote.quote_id.clone(),
+    })
+    .await
+    {
+        Ok(CashuWorkerResponse::Proofs { proofs }) => proofs,
+        Ok(other) => {
+            let error = format!("Unexpected response minting tokens at target: {other:?}");
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+        Err(e) => {
             let error = format!("Failed to mint tokens at target: {}", e);
             *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
                 error: error.clone(),
             });
-            error
-        })?;
-    let amount_received: u64 = target_proofs
+            return Err(error);
+        }
+    };
+    let amount_received: u64 = target_dtos
         .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Amount overflow")?;
     log::info!(
         "Minted {} sats at target mint ({} proofs)",
         amount_received,
-        target_proofs.len()
+        target_dtos.len()
     );
-    let target_proof_data: Vec<ProofData> =
-        target_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    // Never abort after target proofs are minted; fall back to a `pending_*`
-    // placeholder so `WALLET_TOKENS` reflects the funds and orphan sync retries NIP-60.
-    let target_event_id: String =
-        match super::events::publish_token_event(&target_mint, "sat", &target_proof_data, vec![], None)
-            .await
-        {
-            Ok(event_id) => {
-                log::info!("Queued target token event: {}", event_id);
-                event_id
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to publish NIP-60 target token event after transfer mint ({} sats): {}. Recording pending placeholder for orphan sync.",
-                    amount_received,
-                    e
-                );
-                format!("pending_{}", uuid::Uuid::new_v4())
-            }
-        };
+    let target_proof_data: Vec<ProofData> = target_dtos.iter().map(dto_to_proof_data).collect();
+    let target_event_id: String = match super::events::publish_token_event(
+        &target_mint,
+        "sat",
+        &target_proof_data,
+        vec![],
+        None,
+    )
+    .await
+    {
+        Ok(event_id) => {
+            log::info!("Queued target token event: {}", event_id);
+            event_id
+        }
+        Err(e) => {
+            log::warn!(
+                "Failed to publish NIP-60 target token event after transfer mint ({} sats): {}. Recording pending placeholder for orphan sync.",
+                amount_received,
+                e
+            );
+            format!("pending_{}", uuid::Uuid::new_v4())
+        }
+    };
     {
         let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
@@ -512,16 +523,12 @@ pub async fn transfer_between_mints(
         });
         register_proofs_in_event_map(&target_event_id, &target_proof_data);
     }
-    let localstore = super::signals::SHARED_LOCALSTORE.peek().clone();
-    if let Some(ls) = localstore {
-        use cdk_common::database::WalletDatabase;
-        let _ = ls.remove_mint_quote(&mint_quote.id).await;
-    }
+    let _ = remove_mint_quote_from_db(&mint_quote.quote_id).await;
     super::signals::PENDING_MINT_QUOTES
         .resolve()
         .data()
         .write()
-        .retain(|q| q.quote_id != mint_quote.id);
+        .retain(|q| q.quote_id != mint_quote.quote_id);
     super::signals::update_wallet_balances();
     let _ = crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mints(&[
         source_mint.clone(),
@@ -559,16 +566,13 @@ pub async fn transfer_between_mints(
     });
     Ok(result)
 }
-/// Estimate fees for a cross-mint transfer
-///
-/// Creates quotes at both mints to determine the fee reserve that would be required.
-/// Returns (fee_estimate, amount).
+
+/// Estimate fees for a cross-mint transfer.
 pub async fn estimate_transfer_fees(
     source_mint: String,
     target_mint: String,
     amount: u64,
 ) -> Result<(u64, u64), String> {
-    use cdk::Amount;
     let source_mint = normalize_mint_url(&source_mint);
     let target_mint = normalize_mint_url(&target_mint);
     log::info!(
@@ -583,32 +587,42 @@ pub async fn estimate_transfer_fees(
     if amount == 0 {
         return Err("Amount must be greater than 0".to_string());
     }
-    let target_wallet = get_or_create_wallet(&target_mint).await?;
-    let mint_quote = target_wallet
-        .mint_quote(cdk::nuts::PaymentMethod::BOLT11, Some(Amount::from(amount)), None, None)
-        .await
-        .map_err(|e| format!("Failed to create mint quote: {}", e))?;
-    let localstore = super::signals::SHARED_LOCALSTORE.peek().clone();
+    ensure_mint_in_engine(&target_mint).await?;
+    let mint_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMintQuote {
+        mint_url: target_mint.clone(),
+        amount,
+        description: None,
+    })
+    .await
+    .map_err(|e| format!("Failed to create mint quote: {}", e))?
+    {
+        CashuWorkerResponse::MintQuote { quote } => quote,
+        other => return Err(format!("Unexpected response creating mint quote: {other:?}")),
+    };
     let estimate_res: Result<(u64, u64), String> = async {
         let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)?;
-        crate::utils::bolt11::validate_invoice(&mint_quote.request, invoice_expectation)
+        crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
             .map_err(|e| format!("Target mint returned invalid invoice: {}", e))?;
-        let source_wallet = get_or_create_wallet(&source_mint).await?;
-        let melt_quote = source_wallet
-            .melt_quote(
-                cdk::nuts::PaymentMethod::BOLT11,
-                mint_quote.request.clone(),
-                None,
-                None,
-            )
+        ensure_mint_in_engine(&source_mint).await?;
+        let melt_quote =
+            match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
+                mint_url: source_mint.clone(),
+                invoice: mint_quote.invoice.clone(),
+                is_bolt12: false,
+                amountless_msat: None,
+                mpp_amount_msat: None,
+            })
             .await
-            .map_err(|e| format!("Failed to create melt quote: {}", e))?;
-        let quote_amount = u64::from(melt_quote.amount);
-        let fee_estimate = u64::from(melt_quote.fee_reserve);
-        if let Some(ref ls) = localstore {
-            use cdk_common::database::WalletDatabase;
-            let _ = ls.remove_melt_quote(&melt_quote.id).await;
-        }
+            .map_err(|e| format!("Failed to create melt quote: {}", e))?
+            {
+                CashuWorkerResponse::MeltQuote { quote } => quote,
+                other => {
+                    return Err(format!("Unexpected response creating melt quote: {other:?}"));
+                }
+            };
+        let quote_amount = melt_quote.amount;
+        let fee_estimate = melt_quote.fee_reserve;
+        let _ = remove_melt_quote_from_db(&melt_quote.quote_id).await;
         if quote_amount != amount {
             return Err(format!(
                 "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
@@ -626,11 +640,6 @@ pub async fn estimate_transfer_fees(
         Ok((fee_estimate, amount))
     }
     .await;
-    // Always remove the throwaway preview mint quote from localstore so
-    // `mint_all_pending_quotes()` / recovery does not accumulate stale preview rows.
-    if let Some(ref ls) = localstore {
-        use cdk_common::database::WalletDatabase;
-        let _ = ls.remove_mint_quote(&mint_quote.id).await;
-    }
+    let _ = remove_mint_quote_from_db(&mint_quote.quote_id).await;
     estimate_res
 }

@@ -24,7 +24,7 @@ android_auto = ["nostrblue-core/android_auto", "nostrblue-platform/android_auto"
 direct_digital_payments = ["nostrblue-core/direct_digital_payments"]
 external_payment_uris = ["nostrblue-core/external_payment_uris", "nostrblue-platform/external_payment_uris"]
 e2e = ["nostrblue-core/e2e"]
-cashu = ["nostrblue-core/cashu", "dep:cdk"]
+cashu = ["nostrblue-core/cashu", "nostrblue-protocol/cashu"]
 scruple = ["nostrblue-core/scruple"]
 bch = ["nostrblue-core/bch"]
 spark = ["nostrblue-core/spark"]
@@ -96,7 +96,6 @@ tokio = { workspace = true, features = ["sync", "macros", "time"] }
 url = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true }
-cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
 
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }

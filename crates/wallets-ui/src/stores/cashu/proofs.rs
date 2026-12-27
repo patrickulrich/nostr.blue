@@ -196,78 +196,63 @@ pub fn get_pending_transactions() -> Vec<ActiveTransaction> {
         .cloned()
         .collect()
 }
-/// Convert ProofData to CDK Proof
-pub fn proof_data_to_cdk_proof(data: &ProofData) -> Result<cdk::nuts::Proof, String> {
-    use cdk::nuts::{Proof, PublicKey, SecretKey};
-    use cdk::secret::Secret;
-    use std::str::FromStr;
-    let keyset_id = cdk::nuts::Id::from_str(&data.id)
-        .map_err(|e| format!("Invalid keyset ID '{}': {}", data.id, e))?;
-    let secret = Secret::from_str(&data.secret).map_err(|e| format!("Invalid secret: {}", e))?;
-    let c = PublicKey::from_hex(&data.c).map_err(|e| format!("Invalid C point: {}", e))?;
-    let witness = if let Some(ref w) = data.witness {
-        Some(serde_json::from_str(w).map_err(|e| format!("Invalid witness JSON: {}", e))?)
-    } else {
-        None
-    };
-    let dleq = if let Some(ref d) = data.dleq {
-        Some(cdk::nuts::ProofDleq {
-            e: SecretKey::from_hex(&d.e).map_err(|e| format!("Invalid DLEQ e: {}", e))?,
-            s: SecretKey::from_hex(&d.s).map_err(|e| format!("Invalid DLEQ s: {}", e))?,
-            r: SecretKey::from_hex(&d.r).map_err(|e| format!("Invalid DLEQ r: {}", e))?,
-        })
-    } else {
-        None
-    };
-    let p2pk_e = match data.p2pk_e.as_deref() {
-        Some(hex_str) if !hex_str.is_empty() => {
-            Some(PublicKey::from_hex(hex_str).map_err(|e| format!("Invalid p2pk_e: {}", e))?)
-        }
-        _ => None,
-    };
-    Ok(Proof {
-        keyset_id,
-        amount: cdk::Amount::from(data.amount),
-        secret,
-        c,
-        witness,
-        dleq,
-        p2pk_e,
-    })
+/// Convert `ProofData` to wire `CashuProofDto`.
+pub fn proof_data_to_dto(data: &ProofData) -> nostrblue_protocol::cashu_types::CashuProofDto {
+    use nostrblue_protocol::cashu_types::{CashuDleqData, CashuProofDto, CashuProofState};
+    CashuProofDto {
+        id: data.id.clone(),
+        amount: data.amount,
+        secret: data.secret.clone(),
+        c: data.c.clone(),
+        witness: data.witness.clone(),
+        dleq: data.dleq.as_ref().map(|d| CashuDleqData {
+            e: d.e.clone(),
+            s: d.s.clone(),
+            r: d.r.clone(),
+        }),
+        p2pk_e: data.p2pk_e.clone(),
+        state: match data.state {
+            ProofState::Unspent => CashuProofState::Unspent,
+            ProofState::Pending => CashuProofState::Pending,
+            ProofState::Reserved => CashuProofState::Reserved,
+            ProofState::PendingSpent => CashuProofState::PendingSpent,
+            ProofState::Spent => CashuProofState::Spent,
+        },
+    }
 }
-/// Convert CDK Proof to ProofData (defaults to `ProofState::Unspent`).
-pub fn cdk_proof_to_proof_data(proof: &cdk::nuts::Proof) -> ProofData {
-    let witness = proof
-        .witness
-        .as_ref()
-        .and_then(|w| serde_json::to_string(w).ok());
-    let dleq = proof.dleq.as_ref().map(|d| DleqData {
-        e: d.e.to_secret_hex(),
-        s: d.s.to_secret_hex(),
-        r: d.r.to_secret_hex(),
-    });
+
+/// Convert wire `CashuProofDto` to `ProofData` (defaults to `ProofState::Unspent`).
+pub fn dto_to_proof_data(proof: &nostrblue_protocol::cashu_types::CashuProofDto) -> ProofData {
     ProofData {
-        id: proof.keyset_id.to_string(),
-        amount: u64::from(proof.amount),
-        secret: proof.secret.to_string(),
-        c: proof.c.to_hex(),
-        witness,
-        dleq,
-        p2pk_e: proof.p2pk_e.map(|pk| pk.to_hex()),
+        id: proof.id.clone(),
+        amount: proof.amount,
+        secret: proof.secret.clone(),
+        c: proof.c.clone(),
+        witness: proof.witness.clone(),
+        dleq: proof.dleq.as_ref().map(|d| DleqData {
+            e: d.e.clone(),
+            s: d.s.clone(),
+            r: d.r.clone(),
+        }),
+        p2pk_e: proof.p2pk_e.clone(),
         state: ProofState::Unspent,
         transaction_id: None,
         state_set_at: None,
     }
 }
-/// Convert CDK `ProofInfo` to `ProofData`, preserving the true `ProofState`.
-pub fn cdk_proof_info_to_proof_data(info: &cdk::types::ProofInfo) -> ProofData {
-    let mut data = cdk_proof_to_proof_data(&info.proof);
+
+/// Convert wire `CashuProofInfoDto` to `ProofData`, preserving the true `ProofState`.
+pub fn proof_info_dto_to_proof_data(
+    info: &nostrblue_protocol::cashu_types::CashuProofInfoDto,
+) -> ProofData {
+    use nostrblue_protocol::cashu_types::CashuProofState;
+    let mut data = dto_to_proof_data(&info.proof);
     data.state = match info.state {
-        cdk::nuts::State::Unspent => ProofState::Unspent,
-        cdk::nuts::State::Reserved => ProofState::Reserved,
-        cdk::nuts::State::Pending => ProofState::Pending,
-        cdk::nuts::State::PendingSpent => ProofState::PendingSpent,
-        cdk::nuts::State::Spent => ProofState::Spent,
+        CashuProofState::Unspent => ProofState::Unspent,
+        CashuProofState::Reserved => ProofState::Reserved,
+        CashuProofState::Pending => ProofState::Pending,
+        CashuProofState::PendingSpent => ProofState::PendingSpent,
+        CashuProofState::Spent => ProofState::Spent,
     };
     data
 }

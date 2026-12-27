@@ -2278,7 +2278,7 @@ fn RootLiveStreamRecipePanel(coord: String) -> Element {
 }
 
 #[cfg(all(feature = "mostro", feature = "cashu"))]
-pub(crate) fn xonly_hex_to_cdk_pubkey(xonly_hex: &str) -> Result<cdk::nuts::PublicKey, String> {
+pub(crate) fn xonly_hex_to_cashu_pubkey_hex(xonly_hex: &str) -> Result<String, String> {
     let trimmed = xonly_hex.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
@@ -2286,8 +2286,7 @@ pub(crate) fn xonly_hex_to_cdk_pubkey(xonly_hex: &str) -> Result<cdk::nuts::Publ
             trimmed.len()
         ));
     }
-    cdk::nuts::PublicKey::from_hex(format!("02{}", trimmed.to_ascii_lowercase()))
-        .map_err(|e| format!("Invalid Cashu pubkey: {e}"))
+    nostrblue_protocol::cashu_types::parse_cashu_p2pk_pubkey_hex(trimmed)
 }
 
 #[cfg(all(feature = "mostro", feature = "cashu"))]
@@ -2296,24 +2295,22 @@ pub(crate) fn build_2of3_escrow_conditions(
     seller_xonly_hex: &str,
     mostro_xonly_hex: &str,
     locktime_secs: u64,
-) -> Result<cdk::nuts::SpendingConditions, String> {
-    use cdk::nuts::{Conditions, SigFlag, SpendingConditions};
-    let p_b = xonly_hex_to_cdk_pubkey(buyer_xonly_hex)?;
-    let p_s = xonly_hex_to_cdk_pubkey(seller_xonly_hex)?;
-    let p_m = xonly_hex_to_cdk_pubkey(mostro_xonly_hex)?;
+) -> Result<nostrblue_protocol::cashu_types::CashuSpendingConditionsSpec, String> {
+    let p_b = xonly_hex_to_cashu_pubkey_hex(buyer_xonly_hex)?;
+    let p_s = xonly_hex_to_cashu_pubkey_hex(seller_xonly_hex)?;
+    let p_m = xonly_hex_to_cashu_pubkey_hex(mostro_xonly_hex)?;
     if p_b == p_s || p_b == p_m || p_s == p_m {
         return Err("Buyer, seller, and daemon pubkeys must be distinct.".to_string());
     }
-    let conditions = Conditions::new(
-        Some(locktime_secs),
-        Some(vec![p_s, p_m]),
-        Some(vec![p_s]),
-        Some(2),
-        Some(SigFlag::SigInputs),
-        Some(1),
-    )
-    .map_err(|e| format!("Invalid 2-of-3 Cashu escrow conditions: {e}"))?;
-    Ok(SpendingConditions::new_p2pk(p_b, Some(conditions)))
+    Ok(nostrblue_protocol::cashu_types::CashuSpendingConditionsSpec {
+        data_pubkey_hex: p_b,
+        locktime: Some(locktime_secs),
+        pubkeys_hex: Some(vec![p_s.clone(), p_m]),
+        refund_keys_hex: Some(vec![p_s]),
+        num_sigs: Some(2),
+        sig_all: false,
+        num_sigs_refund: Some(1),
+    })
 }
 
 #[cfg(feature = "mostro")]
@@ -2445,29 +2442,26 @@ impl lifecycle::MostroHostPort for RootMostroHostPort {
         trade_secret_hex: &str,
         mint_url_hint: Option<String>,
     ) -> Result<lifecycle::MostroCashuSignedBundle, String> {
-        use cdk::nuts::{SecretKey as CdkSecretKey, Token};
-        use std::str::FromStr;
+        use nostrblue_protocol::cashu_types::{
+            decode_cashu_token_offline, sign_cashu_message_schnorr,
+        };
 
-        let token = Token::from_str(token_str.trim())
+        let decoded = decode_cashu_token_offline(token_str.trim())
             .map_err(|e| format!("Invalid Cashu escrow token: {e}"))?;
-        let cdk_sk = CdkSecretKey::from_hex(trade_secret_hex)
-            .map_err(|e| format!("Invalid trade secret key: {e}"))?;
-        let secrets = token.token_secrets();
-        if secrets.is_empty() {
+        if decoded.secrets.is_empty() {
             return Err("Cashu escrow token contains no proofs.".to_string());
         }
-        let mut signatures = Vec::with_capacity(secrets.len());
-        for secret in secrets {
-            let sig = cdk_sk
-                .sign(&secret.to_bytes())
+        let mut signatures = Vec::with_capacity(decoded.secrets.len());
+        for secret in decoded.secrets {
+            let sig = sign_cashu_message_schnorr(trade_secret_hex, secret.as_bytes())
                 .map_err(|e| format!("Failed to sign Cashu proof secret: {e}"))?;
-            signatures.push((secret.to_string(), sig.to_string()));
+            signatures.push((secret, sig));
         }
-        let mint_url = token
-            .mint_url()
-            .ok()
-            .map(|u| u.to_string())
-            .or(mint_url_hint);
+        let mint_url = if decoded.mint_url.is_empty() {
+            mint_url_hint
+        } else {
+            Some(decoded.mint_url)
+        };
         Ok(lifecycle::MostroCashuSignedBundle {
             token: token_str.trim().to_string(),
             mint_url,
@@ -2484,62 +2478,11 @@ impl lifecycle::MostroHostPort for RootMostroHostPort {
         mint_url_hint: Option<String>,
     ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
         Box::pin(async move {
-            use cdk::nuts::{P2PKWitness, SecretKey as CdkSecretKey, Token, Witness};
-            use std::str::FromStr;
-
-            let token = Token::from_str(token_str.trim())
-                .map_err(|e| format!("Invalid Cashu token: {e}"))?;
-            let mint_url = token
-                .mint_url()
-                .map(|u| u.to_string())
-                .ok()
-                .or(mint_url_hint)
-                .ok_or("Could not determine Cashu mint URL from token.")?;
-
-            let norm_mint = crate::stores::cashu::normalize_mint_url(&mint_url);
-            if !crate::stores::cashu_cdk_bridge::has_mint(&norm_mint).await {
-                crate::stores::cashu::mint_mgmt::validate_mint_for_wallet(&norm_mint).await?;
-            }
-            let temp_wallet =
-                crate::stores::cashu::internal::create_ephemeral_wallet(&norm_mint, vec![])
-                    .await?;
-            let keysets = crate::stores::cashu::keyset::wallet_keyset_infos(&temp_wallet)
-                .await
-                .map_err(|e| format!("Failed to fetch mint keysets: {e}"))?;
-            let mut proofs = token
-                .proofs(&keysets)
-                .map_err(|e| format!("Failed to decode Cashu proofs from token: {e}"))?;
-            if proofs.is_empty() {
-                return Err("Cashu token contains no proofs.".to_string());
-            }
-
-            for proof in proofs.iter_mut() {
-                let secret_str = proof.secret.to_string();
-                let matching: Vec<String> = external_sigs
-                    .iter()
-                    .filter(|(sec, sig)| *sec == secret_str && !sig.trim().is_empty())
-                    .map(|(_, sig)| sig.trim().to_string())
-                    .collect();
-                if !matching.is_empty() {
-                    match proof.witness.as_mut() {
-                        Some(w) => w.add_signatures(matching),
-                        None => {
-                            proof.witness = Some(Witness::P2PKWitness(P2PKWitness {
-                                signatures: matching,
-                            }));
-                        }
-                    }
-                }
-            }
-
-            let my_cdk_sk = CdkSecretKey::from_hex(trade_secret_hex)
-                .map_err(|e| format!("Invalid trade secret key: {e}"))?;
-
-            crate::stores::cashu::receive::receive_proofs_with_extra_keys(
-                &norm_mint,
-                proofs,
-                vec![my_cdk_sk],
-                Some("Mostro Cashu 2-of-3 Escrow".to_string()),
+            crate::stores::cashu::receive::sweep_escrow_token(
+                token_str,
+                external_sigs,
+                trade_secret_hex,
+                mint_url_hint,
             )
             .await
         })
@@ -2603,7 +2546,6 @@ mod tests {
 
     #[test]
     fn build_2of3_escrow_conditions_matches_mostro_spec() {
-        use cdk::nuts::{SigFlag, SpendingConditions};
         let buyer = nostr::key::Keys::generate().public_key().to_hex();
         let seller = nostr::key::Keys::generate().public_key().to_hex();
         let daemon = nostr::key::Keys::generate().public_key().to_hex();
@@ -2611,25 +2553,19 @@ mod tests {
 
         let cond = build_2of3_escrow_conditions(&buyer, &seller, &daemon, locktime)
             .expect("valid 2-of-3 conditions");
-        match cond {
-            SpendingConditions::P2PKConditions { data, conditions } => {
-                let c = conditions.expect("must have conditions");
-                assert_eq!(data, xonly_hex_to_cdk_pubkey(&buyer).unwrap());
-                assert_eq!(c.num_sigs, Some(2));
-                assert_eq!(c.sig_flag, SigFlag::SigInputs);
-                assert_eq!(c.locktime, Some(locktime));
-                assert_eq!(c.num_sigs_refund, Some(1));
-                assert_eq!(
-                    c.refund_keys,
-                    Some(vec![xonly_hex_to_cdk_pubkey(&seller).unwrap()])
-                );
-                let extra = c.pubkeys.unwrap();
-                assert_eq!(extra.len(), 2);
-                assert!(extra.contains(&xonly_hex_to_cdk_pubkey(&seller).unwrap()));
-                assert!(extra.contains(&xonly_hex_to_cdk_pubkey(&daemon).unwrap()));
-            }
-            other => panic!("expected P2PKConditions, got {other:?}"),
-        }
+        assert_eq!(cond.data_pubkey_hex, xonly_hex_to_cashu_pubkey_hex(&buyer).unwrap());
+        assert_eq!(cond.num_sigs, Some(2));
+        assert!(!cond.sig_all);
+        assert_eq!(cond.locktime, Some(locktime));
+        assert_eq!(cond.num_sigs_refund, Some(1));
+        assert_eq!(
+            cond.refund_keys_hex,
+            Some(vec![xonly_hex_to_cashu_pubkey_hex(&seller).unwrap()])
+        );
+        let extra = cond.pubkeys_hex.unwrap();
+        assert_eq!(extra.len(), 2);
+        assert!(extra.contains(&xonly_hex_to_cashu_pubkey_hex(&seller).unwrap()));
+        assert!(extra.contains(&xonly_hex_to_cashu_pubkey_hex(&daemon).unwrap()));
 
         // Duplicate keys must be rejected
         assert!(build_2of3_escrow_conditions(&buyer, &buyer, &daemon, locktime).is_err());

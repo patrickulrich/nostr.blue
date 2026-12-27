@@ -25,7 +25,6 @@
 //! our prefs subscriptions and fetches filter by `d` server-side, so the
 //! two event families never interact.
 
-use cdk::mint_url::MintUrl;
 use dioxus::prelude::ReadableExt;
 use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
 use nostr::key::Keys;
@@ -51,14 +50,14 @@ const NUT27_ENTROPY_DOMAIN: &[u8] = b"nut27-mnemonic-entropy";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MintBackup {
     /// List of mint URLs.
-    pub mints: Vec<MintUrl>,
+    pub mints: Vec<String>,
     /// Unix timestamp of when the backup was created.
     pub timestamp: u64,
 }
 
 impl MintBackup {
     /// Create a new mint backup with the current timestamp.
-    pub fn new(mints: Vec<MintUrl>) -> Self {
+    pub fn new(mints: Vec<String>) -> Self {
         // Platform clock: `std::time::SystemTime` panics under WASM.
         let timestamp = crate::platform::timestamp::now_secs();
         Self { mints, timestamp }
@@ -171,7 +170,7 @@ pub async fn backup_mnemonic_words() -> Result<Vec<String>, String> {
 
 /// Build the signed kind-30078 mint-list backup event (NIP-44
 /// self-encrypted under the seed-derived keys).
-pub fn build_backup_event(seed: &[u8; 64], mints: Vec<MintUrl>) -> Result<Event, String> {
+pub fn build_backup_event(seed: &[u8; 64], mints: Vec<String>) -> Result<Event, String> {
     let keys = derive_backup_keys(seed)?;
     let backup = MintBackup::new(mints);
     let plaintext = serde_json::to_string(&backup).map_err(|e| e.to_string())?;
@@ -204,9 +203,9 @@ fn parse_backup_event(event: &Event, keys: &Keys) -> Result<MintBackup, String> 
 /// shared publish queue (pre-signed: the seed-derived keys, not the
 /// identity, sign the event).
 pub async fn publish_mint_backup() -> Result<String, String> {
-    let mints: Vec<MintUrl> = super::mint_mgmt::get_mints()
+    let mints: Vec<String> = super::mint_mgmt::get_mints()
         .into_iter()
-        .filter_map(|url| url.parse().ok())
+        .filter(|url| url::Url::parse(url).is_ok())
         .collect();
     if mints.is_empty() {
         return Err("No mints to back up".to_string());
@@ -297,10 +296,10 @@ pub async fn restore_mint_backup() -> Result<Option<Vec<String>>, String> {
 mod tests {
     use super::*;
 
-    fn test_mints() -> Vec<MintUrl> {
+    fn test_mints() -> Vec<String> {
         vec![
-            "https://mint.example.com".parse().unwrap(),
-            "https://other.example.com".parse().unwrap(),
+            "https://mint.example.com".to_string(),
+            "https://other.example.com".to_string(),
         ]
     }
 

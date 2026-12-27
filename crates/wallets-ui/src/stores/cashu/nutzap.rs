@@ -1,26 +1,12 @@
 //! NIP-61 Nutzap Implementation
-//!
-//! Nutzaps are P2PK-locked Cashu tokens sent via Nostr events, enabling
-//! privacy-preserving tips and payments.
-//!
-//! ## Event Kinds
-//! - Kind 10019: Nutzap Info - User's P2PK pubkey, accepted mints, relays
-//! - Kind 9321: Nutzap - Event containing P2PK-locked proofs with DLEQ
-//! - Kind 7376: History - Tag redeemed nutzaps with "redeemed" marker
-//!
-//! ## Protocol Flow
-//! 1. Recipient publishes kind:10019 declaring accepted mints and P2PK pubkey
-//! 2. Sender fetches recipient's kind:10019 to get P2PK pubkey and mint info
-//! 3. Sender creates P2PK-locked proofs and publishes kind:9321
-//! 4. Recipient receives kind:9321, validates P2PK lock, redeems tokens
-//! 5. Recipient creates kind:7376 history with "redeemed" tag
+use super::engine_client;
 use super::internal::{
-    build_preserved_non_unspent_tokens, collect_p2pk_signing_keys, create_ephemeral_wallet,
-    get_non_spent_proofs_for_mint, parse_cashu_p2pk_pubkey, rebind_send_saga_proof_operation,
-    safe_nip09_deletion_event_ids, snapshot_mint_event_secrets, MintNonSpentProofs,
+    build_preserved_non_unspent_tokens, collect_p2pk_signing_keys_hex, ensure_mint_in_engine,
+    parse_cashu_p2pk_pubkey, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    MintNonSpentProofs,
 };
 use super::nutzap_signals::*;
-use super::proofs::cdk_proof_to_proof_data;
+use super::proofs::{dto_to_proof_data, proof_data_to_dto};
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
 use super::types::{
     ProofData, TokenData, WalletHistoryStoreStoreExt, WalletTokensStoreStoreExt,
@@ -31,85 +17,63 @@ use crate::stores::subscription_manager::{subscribe_target_with_id, SubTarget};
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::SubscriptionId;
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Tag, Timestamp};
+use nostr_sdk::prelude::SubscriptionId;
+use nostrblue_protocol::cashu_types::{
+    derive_nutzap_p2pk_pubkey_hex, is_valid_compressed_secp256k1_pubkey_hex, CashuProofDto,
+    CashuProofInfoDto, CashuSpendingConditionsSpec, CashuWorkerRequest, CashuWorkerResponse,
+};
 use serde::{Deserialize, Serialize};
-/// User's nutzap configuration (from kind:10019)
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NutzapInfo {
-    /// User's Nostr pubkey
     pub pubkey: String,
-    /// P2PK pubkey for receiving nutzaps (02-prefixed hex)
     pub p2pk_pubkey: String,
-    /// Accepted mints with their units
     pub mints: Vec<NutzapMint>,
-    /// Relays for nutzap delivery
     pub relays: Vec<String>,
 }
-/// Mint info for nutzap configuration
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NutzapMint {
-    /// Mint URL
     pub url: String,
-    /// Accepted currency unit (typically "sat")
     pub unit: String,
 }
-/// Nutzap awaiting redemption
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingNutzap {
-    /// Event ID of the kind:9321 event
     pub event_id: String,
-    /// Sender's Nostr pubkey
     pub sender_pubkey: String,
-    /// Amount in sats
     pub amount: u64,
-    /// Mint URL
     pub mint_url: String,
-    /// Currency unit (e.g., "sat", "usd")
     pub unit: String,
-    /// Optional comment from sender
     pub comment: Option<String>,
-    /// Event being nutzapped (optional)
     pub target_event_id: Option<String>,
-    /// Target event kind (optional)
     pub target_kind: Option<u16>,
-    /// Proofs as JSON strings
     pub proofs_json: Vec<String>,
-    /// Current status
     pub status: NutzapStatus,
-    /// Timestamp received
     pub received_at: u64,
 }
-/// Nutzap processing status
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NutzapStatus {
-    /// Awaiting redemption
     Pending,
-    /// Currently being redeemed
     Redeeming,
-    /// Successfully redeemed
     Redeemed,
-    /// Redemption failed
     Failed(String),
 }
-/// Result of sending a nutzap
+
 #[derive(Clone, Debug)]
 pub struct NutzapSendResult {
-    /// Amount sent
     pub amount: u64,
-    /// Fee paid
     pub fee: u64,
 }
-/// Result of redeeming a nutzap
+
 #[derive(Clone, Debug)]
 pub struct NutzapRedeemResult {
-    /// Amount redeemed
     pub amount: u64,
 }
-/// Get the P2PK pubkey for receiving nutzaps
-///
-/// Uses the wallet's NIP-60 privkey with "02" prefix per NIP-61 requirement.
-/// The pubkey is formatted as 33-byte compressed secp256k1 (02 + 32-byte x).
+
+/// Get the P2PK pubkey for receiving nutzaps (`02` + 32-byte x-only hex).
 pub fn get_nutzap_p2pk_pubkey() -> Result<String, String> {
     let wallet_state = WALLET_STATE.read();
     let state = wallet_state.as_ref().ok_or("Wallet not initialized")?;
@@ -117,16 +81,9 @@ pub fn get_nutzap_p2pk_pubkey() -> Result<String, String> {
         .privkey
         .as_ref()
         .ok_or("Wallet private key not available")?;
-    let secret_key = cdk::nuts::SecretKey::from_hex(privkey)
-        .map_err(|e| format!("Invalid wallet privkey: {}", e))?;
-    let pubkey = secret_key.public_key();
-    let x_only = pubkey.x_only_public_key();
-    Ok(format!("02{}", hex::encode(x_only.serialize())))
+    derive_nutzap_p2pk_pubkey_hex(privkey)
 }
-/// Publish nutzap info event (kind:10019)
-///
-/// This declares the user's P2PK pubkey, accepted mints, and delivery relays
-/// so others can send them nutzaps.
+
 pub async fn publish_nutzap_info(
     mints: Vec<NutzapMint>,
     relays: Vec<String>,
@@ -142,13 +99,9 @@ pub async fn publish_nutzap_info(
         tags.push(Tag::custom("relay", [relay.as_str()]));
     }
     for mint in &mints {
-        tags.push(Tag::custom("mint",
-            [mint.url.as_str(), mint.unit.as_str()],
-        ));
+        tags.push(Tag::custom("mint", [mint.url.as_str(), mint.unit.as_str()]));
     }
-    tags.push(Tag::custom("pubkey",
-        [p2pk_pubkey.as_str()],
-    ));
+    tags.push(Tag::custom("pubkey", [p2pk_pubkey.as_str()]));
     let builder = nostr::event::EventBuilder::new(Kind::from(10019), "").tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
@@ -169,9 +122,7 @@ pub async fn publish_nutzap_info(
     cache_nutzap_info(pubkey_str, info);
     Ok(event_id)
 }
-/// Fetch nutzap info for a user (kind:10019)
-///
-/// Checks cache first, fetches from relays if not cached.
+
 pub async fn fetch_nutzap_info(pubkey: &str) -> Result<NutzapInfo, String> {
     if let Some(cached) = get_cached_nutzap_info(pubkey) {
         log::debug!("Using cached nutzap info for {}", pubkey);
@@ -198,13 +149,9 @@ pub async fn fetch_nutzap_info(pubkey: &str) -> Result<NutzapInfo, String> {
     let info = parse_nutzap_info_event(&event, pubkey).inspect(|info: &NutzapInfo| {
         cache_nutzap_info(pubkey.to_string(), info.clone());
     })?;
-    Ok(info.clone())
+    Ok(info)
 }
 
-/// Parse + validate a kind:10019 nutzap info event into a [`NutzapInfo`].
-///
-/// Verifies the signature and enforces the NIP-61 shape: one P2PK pubkey
-/// (66 hex chars), at least one mint, any number of relay hints.
 pub(crate) fn parse_nutzap_info_event(
     event: &nostr::event::Event,
     expected_pubkey: &str,
@@ -252,15 +199,10 @@ pub(crate) fn parse_nutzap_info_event(
     }
     let p2pk_pubkey = p2pk_pubkey
         .ok_or_else(|| format!("Nutzap info missing P2PK pubkey for {}", expected_pubkey))?;
-    if p2pk_pubkey.len() != 66
-        || !p2pk_pubkey.chars().all(|c| c.is_ascii_hexdigit())
-        || cdk::nuts::PublicKey::from_hex(&p2pk_pubkey).is_err()
-    {
+    if !is_valid_compressed_secp256k1_pubkey_hex(&p2pk_pubkey) {
         return Err(format!(
             "Invalid P2PK pubkey format for {}: expected 66 hex chars (02/03-prefixed compressed SEC1 key), got '{}' ({} chars)",
             expected_pubkey,
-            // Remote input: truncate on a char boundary (a raw slice here
-            // panicked when the tag held multibyte text).
             safe_slice(&p2pk_pubkey, 16),
             p2pk_pubkey.len(),
         ));
@@ -276,48 +218,30 @@ pub(crate) fn parse_nutzap_info_event(
     })
 }
 
-/// Restore nutzap receiving state at boot from the user's published
-/// kind:10019.
-///
-/// `MY_NUTZAP_INFO`/`NUTZAP_ENABLED` were only ever set by
-/// `publish_nutzap_info`, so after any reload/restart the live 9321
-/// subscription never started, every delivered nutzap was rejected
-/// ("Nutzap info not configured"), and the backfill returned early — a user
-/// who enabled receiving got zaps for exactly one session, with unclaimed
-/// funds and no UI signal. This runs after wallet init: read the latest
-/// own kind:10019 (SDK DB first for offline boots, then relays), rebuild
-/// the signals, restart the subscription, and backfill pending nutzaps
-/// (which re-derives `PENDING_NUTZAPS` from unredeemed 9321s — the list
-/// itself is intentionally memory-only).
-///
-/// Best-effort: any failure just logs; the settings modal's re-publish
-/// flow remains the manual recovery path.
 pub async fn restore_nutzap_state() {
     if MY_NUTZAP_INFO.read().is_some() {
-        return; // already restored (e.g. publish in this session)
+        return;
     }
     let Some(pubkey) = auth_store::get_pubkey() else {
         return;
     };
-
-    // Local DB first: the 10019 may already be ingested from a prior
-    // session's publish-queue echo or subscription — instant + offline.
     let mut info: Option<NutzapInfo> = None;
     if let Some(client) = nostr_client::get_client()
-        && let Ok(pubkey_parsed) = PublicKey::parse(&pubkey) {
-            let filter = Filter::new()
-                .author(pubkey_parsed)
-                .kind(Kind::from(10019))
-                .limit(5);
-            if let Ok(events) = client.database().query(filter).await
-                && let Some(event) = events.into_iter().max_by_key(|e| e.created_at) {
-                    match parse_nutzap_info_event(&event, &pubkey) {
-                        Ok(parsed) => info = Some(parsed),
-                        Err(e) => log::debug!("Boot 10019 DB parse failed: {e}"),
-                    }
-                }
+        && let Ok(pubkey_parsed) = PublicKey::parse(&pubkey)
+    {
+        let filter = Filter::new()
+            .author(pubkey_parsed)
+            .kind(Kind::from(10019))
+            .limit(5);
+        if let Ok(events) = client.database().query(filter).await
+            && let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
+        {
+            match parse_nutzap_info_event(&event, &pubkey) {
+                Ok(parsed) => info = Some(parsed),
+                Err(e) => log::debug!("Boot 10019 DB parse failed: {e}"),
+            }
         }
-
+    }
     if info.is_none() {
         match fetch_nutzap_info(&pubkey).await {
             Ok(fetched) => info = Some(fetched),
@@ -327,7 +251,6 @@ pub async fn restore_nutzap_state() {
             }
         }
     }
-
     let Some(info) = info else { return };
     log::info!(
         "Restoring nutzap receiving state from kind:10019 ({} mints)",
@@ -335,7 +258,6 @@ pub async fn restore_nutzap_state() {
     );
     *MY_NUTZAP_INFO.write() = Some(info);
     *NUTZAP_ENABLED.write() = true;
-
     if let Err(e) = start_nutzap_subscription().await {
         log::warn!("Failed to restart nutzap subscription after restore: {e}");
     }
@@ -344,22 +266,16 @@ pub async fn restore_nutzap_state() {
         _ => {}
     }
 }
-/// Validate that we can send a nutzap to a recipient
-///
-/// Checks that the recipient has nutzap info and we have a compatible mint+unit.
+
 pub async fn validate_nutzap_recipient(pubkey: &str) -> Result<NutzapMint, String> {
     let info = fetch_nutzap_info(pubkey).await?;
     validate_nutzap_recipient_with_info(&info)
 }
-/// Validate nutzap recipient using pre-fetched info (avoids duplicate network fetch),
-/// selecting the compatible shared mint+unit with the highest spendable balance.
-///
-/// CDK pattern: Always filter by unit when checking proof availability
+
 pub fn validate_nutzap_recipient_with_info(info: &NutzapInfo) -> Result<NutzapMint, String> {
     validate_nutzap_recipient_for_amount(info, 1)
 }
 
-/// Select the best compatible shared mint+unit with spendable balance >= `min_amount`.
 pub fn validate_nutzap_recipient_for_amount(
     info: &NutzapInfo,
     min_amount: u64,
@@ -369,7 +285,10 @@ pub fn validate_nutzap_recipient_for_amount(
     let mut best_shared: Option<(NutzapMint, u64)> = None;
     for their_mint in &info.mints {
         let their_url = normalize_mint_url(&their_mint.url);
-        if !our_mints.iter().any(|our_mint| mint_matches(our_mint, &their_url)) {
+        if !our_mints
+            .iter()
+            .any(|our_mint| mint_matches(our_mint, &their_url))
+        {
             continue;
         }
         let bal = super::mint_mgmt::get_mint_unit_spendable_balance(&their_url, &their_mint.unit);
@@ -403,9 +322,7 @@ pub fn validate_nutzap_recipient_for_amount(
             .collect::<Vec<_>>(),
     ))
 }
-/// Send a nutzap to a recipient
-///
-/// Creates P2PK-locked proofs via CDK `Wallet::prepare_send` and publishes a kind:9321 event.
+
 pub async fn send_nutzap(
     recipient_pubkey: &str,
     amount: u64,
@@ -416,10 +333,6 @@ pub async fn send_nutzap(
     if amount == 0 {
         return Err("Cannot send zero amount nutzap".to_string());
     }
-    use cdk::nuts::{CurrencyUnit, SpendingConditions};
-    use cdk::wallet::{SendKind, SendOptions};
-    use cdk::Amount;
-    use std::str::FromStr;
     log::info!(
         "Sending {} sat nutzap to {}",
         amount,
@@ -436,7 +349,7 @@ pub async fn send_nutzap(
     }
     let total_available: u64 = all_proofs
         .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .fold(0u64, |acc, v| acc.saturating_add(v));
     if total_available < amount {
         return Err(format!(
@@ -446,7 +359,15 @@ pub async fn send_nutzap(
     }
     let recipient_p2pk = parse_cashu_p2pk_pubkey(&recipient_info.p2pk_pubkey)
         .map_err(|e| format!("Invalid recipient P2PK pubkey: {}", e))?;
-    let spending_conditions = SpendingConditions::new_p2pk(recipient_p2pk, None);
+    let spending_conditions = CashuSpendingConditionsSpec {
+        data_pubkey_hex: recipient_p2pk,
+        locktime: None,
+        pubkeys_hex: None,
+        refund_keys_hex: None,
+        num_sigs: None,
+        sig_all: false,
+        num_sigs_refund: None,
+    };
     let _signer =
         crate::stores::signer::get_signer().ok_or("No signer available - cannot send nutzap")?;
     let _pubkey = auth_store::get_pubkey().ok_or("Not authenticated - cannot send nutzap")?;
@@ -455,51 +376,46 @@ pub async fn send_nutzap(
         .as_ref()
         .ok_or("Nostr client not initialized - cannot send nutzap")?
         .clone();
-    let p2pk_signing_keys = collect_p2pk_signing_keys().await;
-    let wallet = create_ephemeral_wallet(&mint_url, all_proofs).await?;
-    let prepared = wallet
-        .prepare_send(
-            Amount::from(amount),
-            SendOptions {
-                conditions: Some(spending_conditions),
-                include_fee: true,
-                send_kind: SendKind::OnlineExact,
-                p2pk_signing_keys,
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|e| format!("Failed to prepare nutzap send: {}", e))?;
-    let operation_id = prepared.operation_id();
-    let fee_u64 = u64::from(prepared.fee());
-    let token = prepared
-        .confirm(None)
-        .await
-        .map_err(|e| format!("Failed to confirm nutzap send: {}", e))?;
-    let keysets_info = super::keyset::wallet_keyset_infos(&wallet)
-        .await
-        .unwrap_or_default();
-    let send_proofs = token
-        .proofs(&keysets_info)
-        .map_err(|e| format!("Failed to extract nutzap proofs from token: {}", e))?;
-    if let Err(e) = rebind_send_saga_proof_operation(operation_id, &send_proofs).await {
-        log::warn!("Nutzap send saga PR #2830 rebind warning: {}", e);
-    }
-    let recovery_token = Some(token.to_string());
-    let send_secrets: std::collections::HashSet<String> =
-        send_proofs.iter().map(|p| p.secret.to_string()).collect();
-    let currency_unit = CurrencyUnit::from_str(&compatible_mint.unit).unwrap_or(CurrencyUnit::Sat);
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
+    let proof_dtos: Vec<CashuProofDto> = all_proofs.iter().map(proof_data_to_dto).collect();
+    let send_res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SendTokens {
+        mint_url: mint_url.clone(),
+        unit: compatible_mint.unit.clone(),
+        amount,
+        proofs: proof_dtos,
+        conditions: Some(spending_conditions),
+        signing_keys_hex,
+        use_p2bk: false,
+        include_fee: true,
+        exact_amount: true,
+        memo: None,
+        rebind_saga_operation: true,
+    })
+    .await
+    .map_err(|e| format!("Failed to send nutzap: {}", e))?
+    {
+        CashuWorkerResponse::SendResult { result } => result,
+        other => return Err(format!("Unexpected response sending nutzap: {other:?}")),
+    };
+    let operation_id = send_res.operation_id;
+    let fee_u64 = send_res.fee_sats;
+    let recovery_token = Some(send_res.token_string);
+    let send_secrets: std::collections::HashSet<String> = send_res
+        .sent_proofs
+        .iter()
+        .map(|p| p.secret.clone())
+        .collect();
     let MintNonSpentProofs {
         unspent,
         non_unspent,
         mut protected_secrets,
-    } = get_non_spent_proofs_for_mint(&mint_url, currency_unit).await?;
+    } = MintNonSpentProofs::from_partition(send_res.non_spent);
     for s in &send_secrets {
         protected_secrets.remove(s);
     }
-    let keep_proofs: Vec<cdk::nuts::Proof> = unspent
+    let keep_proofs: Vec<ProofData> = unspent
         .into_iter()
-        .filter(|p| !send_secrets.contains(&p.secret.to_string()))
+        .filter(|p| !send_secrets.contains(&p.secret))
         .collect();
     let event_secrets = snapshot_mint_event_secrets(&mint_url);
     let deleted_event_ids = update_local_state_after_nutzap_send(
@@ -512,49 +428,43 @@ pub async fn send_nutzap(
     )
     .await?;
     let mut tags = Vec::new();
-    for proof in &send_proofs {
-        let proof_json = serde_json::to_string(proof)
-            .map_err(|e| format!("Failed to serialize proof: {}", e))?;
+    for proof_json in &send_res.sent_proofs_json {
         tags.push(Tag::custom("proof", [proof_json.as_str()]));
     }
     tags.push(Tag::custom("u", [mint_url.as_str()]));
-    tags.push(Tag::custom("unit",
-        [compatible_mint.unit.as_str()],
-    ));
+    tags.push(Tag::custom("unit", [compatible_mint.unit.as_str()]));
     let recipient_nostr_pubkey = PublicKey::parse(recipient_pubkey)
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
     tags.push(Tag::public_key(recipient_nostr_pubkey));
     if let Some(target_id) = target_event_id
-        && let Ok(event_id) = EventId::from_hex(target_id) {
-            tags.push(Tag::event(event_id));
-            if let Some(kind) = target_kind {
-                tags.push(Tag::custom("k",
-                    [kind.to_string().as_str()],
-                ));
-            }
+        && let Ok(event_id) = EventId::from_hex(target_id)
+    {
+        tags.push(Tag::event(event_id));
+        if let Some(kind) = target_kind {
+            tags.push(Tag::custom("k", [kind.to_string().as_str()]));
         }
+    }
     let content = comment.unwrap_or("");
-    let builder = nostr::event::EventBuilder::new(Kind::from(9321), content).tags(tags.clone());
-    let signed_event = match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "Failed to sign kind-9321 nutzap after send saga {} ({}).",
-                operation_id,
-                e
-            );
-            let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
-            return Err(match recovery_token {
-                Some(tok) => format!(
-                    "Signing the nutzap event failed ({e}), but the {amount} sat locked token was preserved in your send history so funds were not lost. You can share this token directly with the recipient: {tok}"
-                ),
-                None => format!("Signing the nutzap event failed ({e})."),
-            });
-        }
-    };
-    let recipient_relay_urls: Vec<String> = recipient_info
-        .relays
-        .to_vec();
+    let builder = nostr::event::EventBuilder::new(Kind::from(9321), content).tags(tags);
+    let signed_event =
+        match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
+            Ok(e) => e,
+            Err(e) => {
+                log::error!(
+                    "Failed to sign kind-9321 nutzap after send saga {} ({}).",
+                    operation_id,
+                    e
+                );
+                let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;
+                return Err(match recovery_token {
+                    Some(tok) => format!(
+                        "Signing the nutzap event failed ({e}), but the {amount} sat locked token was preserved in your send history so funds were not lost. You can share this token directly with the recipient: {tok}"
+                    ),
+                    None => format!("Signing the nutzap event failed ({e})."),
+                });
+            }
+        };
+    let recipient_relay_urls: Vec<String> = recipient_info.relays.to_vec();
     let event_id = signed_event.id.to_hex();
     if !recipient_relay_urls.is_empty() {
         crate::stores::publish_queue::enqueue_targeted(
@@ -587,8 +497,7 @@ pub async fn send_nutzap(
         fee: fee_u64,
     })
 }
-/// RAII guard that clears subscription flag on drop
-/// Ensures cleanup regardless of how the subscription exits (normal, panic, early return)
+
 struct SubscriptionGuard;
 impl SubscriptionGuard {
     fn new() -> Self {
@@ -601,16 +510,7 @@ impl Drop for SubscriptionGuard {
         log::debug!("Nutzap subscription guard dropped, flag cleared");
     }
 }
-/// Error classification for retry logic
-///
-/// Categories (following nostr-sdk Error pattern):
-/// - NETWORK: Transient connectivity issues (retry)
-/// - VALIDATION: Permanent proof/token failures (don't retry)
-///
-/// CDK-specific error identifiers are normalized to lowercase.
-/// When CDK exposes structured error types, migrate to enum matching.
-///
-/// Network/connectivity errors - safe to retry
+
 const TRANSIENT_PATTERNS: &[&str] = &[
     "network",
     "timeout",
@@ -622,14 +522,7 @@ const TRANSIENT_PATTERNS: &[&str] = &[
     "fetch",
     "websocket",
 ];
-/// Validation/permanent errors - do NOT retry.
-///
-/// Only compound, unambiguous tokens: bare substrings like "invalid",
-/// "unknown", or "keyset" previously matched unrelated mint/http error
-/// strings ("unknown route", "Connection unknown", "invalid state"),
-/// stamping recoverable nutzaps as permanently Failed with no retry path.
-/// Both spaced ("already spent") and unspaced ("tokenalreadyspent") forms
-/// are covered by whitespace-stripping the input before matching.
+
 const PERMANENT_PATTERNS: &[&str] = &[
     "tokenalreadyspent",
     "invalidproofs",
@@ -638,11 +531,7 @@ const PERMANENT_PATTERNS: &[&str] = &[
     "expired",
     "malformed",
 ];
-/// Classify whether a redemption error is transient (retry-able) or permanent.
-///
-/// Unknown errors default to transient (retryable): a wrongly-retryable
-/// error costs one extra mint round-trip, while a wrongly-permanent one
-/// strands the nutzap with no retry button.
+
 fn is_transient_error(err: &str) -> bool {
     let normalized: String = err
         .to_lowercase()
@@ -657,9 +546,7 @@ fn is_transient_error(err: &str) -> bool {
     }
     true
 }
-/// Start subscription for incoming nutzaps
-///
-/// Subscribes to kind:9321 events tagged with our pubkey and accepted mints.
+
 pub async fn start_nutzap_subscription() -> Result<(), String> {
     let my_info = MY_NUTZAP_INFO
         .read()
@@ -717,9 +604,6 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
         } else {
             SubTarget::Targeted(targets)
         };
-        // The listener is registered before the REQ goes out, so no event
-        // is dropped for want of a subscriber. Events are then processed one
-        // at a time, in arrival order.
         let sub_id = SubscriptionId::generate();
         let Some((handle, mut events)) = DispatcherHandle::create(sub_id.clone()) else {
             log::error!("Nutzap subscription: notification dispatcher not available");
@@ -747,10 +631,7 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
     });
     Ok(())
 }
-/// Process an incoming nutzap event
-///
-/// Validates the P2PK lock and adds to pending nutzaps for redemption.
-/// Returns `Ok(true)` if newly added, `Ok(false)` if duplicate.
+
 pub async fn process_nutzap_event(event: &nostr::event::Event) -> Result<bool, String> {
     log::info!("Processing nutzap event: {}", event.id.to_hex());
     event
@@ -817,9 +698,10 @@ pub async fn process_nutzap_event(event: &nostr::event::Event) -> Result<bool, S
     let mut amount = 0u64;
     for proof_json in &proofs_json {
         if let Ok(proof) = serde_json::from_str::<serde_json::Value>(proof_json)
-            && let Some(amt) = proof.get("amount").and_then(|a| a.as_u64()) {
-                amount = amount.saturating_add(amt);
-            }
+            && let Some(amt) = proof.get("amount").and_then(|a| a.as_u64())
+        {
+            amount = amount.saturating_add(amt);
+        }
     }
     let my_p2pk = get_nutzap_p2pk_pubkey()?;
     validate_nutzap_p2pk(&proofs_json, &my_p2pk)?;
@@ -884,8 +766,14 @@ pub async fn process_nutzap_event(event: &nostr::event::Event) -> Result<bool, S
     }
     Ok(was_added)
 }
-/// Validate that proofs are P2PK-locked to our pubkey
+
 fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), String> {
+    let our_p2pk_lower = our_p2pk.to_lowercase();
+    if !is_valid_compressed_secp256k1_pubkey_hex(&our_p2pk_lower) {
+        return Err("Invalid local P2PK pubkey".to_string());
+    }
+    let our_xonly = &our_p2pk_lower[2..];
+
     for proof_json in proofs_json {
         let proof: serde_json::Value =
             serde_json::from_str(proof_json).map_err(|e| format!("Invalid proof JSON: {}", e))?;
@@ -916,28 +804,24 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
             .and_then(|d| d.as_str())
             .ok_or("P2PK secret missing pubkey data")?
             .to_lowercase();
-        let our_p2pk_lower = our_p2pk.to_lowercase();
         if locked_pubkey.len() != 66 {
             return Err(format!(
                 "Invalid pubkey length: {} (expected 66)",
                 locked_pubkey.len()
             ));
         }
-        if !locked_pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err("Invalid pubkey hex".to_string());
+        if !is_valid_compressed_secp256k1_pubkey_hex(&locked_pubkey) {
+            return Err(format!(
+                "Invalid compressed SEC1 P2PK pubkey '{}'",
+                &locked_pubkey[..2]
+            ));
         }
-        // Accept both 02 and 03 compressed SEC1 parity prefixes and match by
-        // BIP-340 x-only key (NUT-11 & NUT-28 both verify via x-only parity).
-        let locked_pk = cdk::nuts::PublicKey::from_hex(&locked_pubkey)
-            .map_err(|e| format!("Invalid compressed SEC1 P2PK pubkey '{}': {}", &locked_pubkey[..2], e))?;
-        let locked_xonly = locked_pk.x_only_public_key();
-        let our_pk = cdk::nuts::PublicKey::from_hex(&our_p2pk_lower)
-            .map_err(|e| format!("Invalid local P2PK pubkey: {}", e))?;
-        if locked_xonly != our_pk.x_only_public_key() {
+        let locked_xonly = &locked_pubkey[2..];
+        if locked_xonly != our_xonly {
             let matches_legacy = crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
                 .iter()
-                .filter_map(|hex_sk| cdk::nuts::SecretKey::from_hex(&hex_sk.0).ok())
-                .any(|sk| sk.public_key().x_only_public_key() == locked_xonly);
+                .filter_map(|hex_sk| derive_nutzap_p2pk_pubkey_hex(&hex_sk.0).ok())
+                .any(|pk| pk.len() == 66 && &pk[2..] == locked_xonly);
             if !matches_legacy {
                 return Err(format!(
                     "P2PK lock doesn't match our pubkey. Expected: {}, Got: {}",
@@ -945,32 +829,44 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
                 ));
             }
         }
-        // Inspect optional NUT-11 spending condition tags to reject unsafe
-        // conditions (multisig n_sigs > 1, SIG_ALL, or any unparseable/expired/
-        // imminent locktime — in NUT-10/11 a locktime with NO refund key becomes
-        // anyone-can-spend once expired!).
-        if let Some(tags) = secret.get(1).and_then(|obj| obj.get("tags")).and_then(|t| t.as_array()) {
+        if let Some(tags) = secret
+            .get(1)
+            .and_then(|obj| obj.get("tags"))
+            .and_then(|t| t.as_array())
+        {
             let mut has_locktime = false;
             let mut locktime_val: Option<u64> = None;
             let mut has_refund = false;
             for tag in tags {
                 let Some(arr) = tag.as_array() else { continue };
-                let Some(tag_name) = arr.first().and_then(|v| v.as_str()) else { continue };
+                let Some(tag_name) = arr.first().and_then(|v| v.as_str()) else {
+                    continue;
+                };
                 match tag_name {
                     "n_sigs" => {
-                        let n = arr.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+                        let n = arr
+                            .get(1)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(1);
                         if n > 1 {
                             return Err(format!("Unsupported P2PK n_sigs={n} (>1) on nutzap proof"));
                         }
                     }
                     "sigflag" => {
                         if arr.get(1).and_then(|v| v.as_str()) == Some("SIG_ALL") {
-                            return Err("Unsupported SIG_ALL spending condition on nutzap proof".to_string());
+                            return Err(
+                                "Unsupported SIG_ALL spending condition on nutzap proof"
+                                    .to_string(),
+                            );
                         }
                     }
                     "locktime" => {
                         has_locktime = true;
-                        locktime_val = arr.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok());
+                        locktime_val = arr
+                            .get(1)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok());
                     }
                     "refund" if arr.len() > 1 => {
                         has_refund = true;
@@ -981,7 +877,9 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
             if has_locktime {
                 let now = crate::platform::timestamp::now_secs();
                 if locktime_val.is_none_or(|lt| lt <= now.saturating_add(60)) {
-                    return Err("Nutzap proof has unparseable, expired, or imminent locktime".to_string());
+                    return Err(
+                        "Nutzap proof has unparseable, expired, or imminent locktime".to_string()
+                    );
                 }
             } else if has_refund {
                 return Err("Nutzap proof has refund tag without valid locktime".to_string());
@@ -990,75 +888,49 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
     }
     Ok(())
 }
-/// Internal redemption logic - extracted for proper error handling
+
 async fn redeem_nutzap_inner(
     pending: &PendingNutzap,
     event_id: &str,
 ) -> Result<NutzapRedeemResult, String> {
-    use cdk::nuts::Token;
-    use cdk::wallet::ReceiveOptions;
-    use std::str::FromStr;
     let mint_url = &pending.mint_url;
     let _lock_guard = try_acquire_mint_lock(mint_url)
-        .ok_or_else(|| format!("Another operation in progress for mint: {}", mint_url))?;
-    let mut cdk_proofs = Vec::new();
-    for proof_json in &pending.proofs_json {
-        let proof: cdk::nuts::Proof = serde_json::from_str(proof_json)
-            .map_err(|e| format!("Failed to parse proof: {}", e))?;
-        cdk_proofs.push(proof);
-    }
-    let wallet = create_ephemeral_wallet(mint_url, vec![]).await?;
-    let signing_keys = collect_p2pk_signing_keys().await;
-    if signing_keys.is_empty() {
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
+    if signing_keys_hex.is_empty() {
         return Err("No P2PK signing keys available - cannot redeem nutzap".to_string());
     }
-    let mint_url_parsed: cdk::mint_url::MintUrl = mint_url
-        .parse()
-        .map_err(|e| format!("Invalid mint URL: {}", e))?;
-    let currency_unit = cdk::nuts::CurrencyUnit::from_str(&pending.unit)
-        .unwrap_or_else(|_| cdk::nuts::CurrencyUnit::Custom(pending.unit.clone().into()));
-    let token = Token::new(mint_url_parsed, cdk_proofs, None, currency_unit);
-    let receive_opts = ReceiveOptions {
-        p2pk_signing_keys: signing_keys,
-        ..Default::default()
-    };
-    let pre_receive_secrets: std::collections::HashSet<String> = wallet
-        .get_unspent_proofs()
+    ensure_mint_in_engine(mint_url).await?;
+    let receive_res =
+        match engine_client::call_cashu_engine_str(CashuWorkerRequest::ReceiveProofsJson {
+            mint_url: normalize_mint_url(mint_url),
+            unit: pending.unit.clone(),
+            proofs_json: pending.proofs_json.clone(),
+            signing_keys_hex,
+            preimages: Vec::new(),
+            memo: None,
+        })
         .await
-        .map_err(|e| format!("Failed to get pre-receive proofs: {}", e))?
-        .iter()
-        .map(|p| p.secret.to_string())
-        .collect();
-    let amount_received = wallet
-        .receive(&token.to_string(), receive_opts)
-        .await
-        .map_err(|e| format!("Failed to receive nutzap: {}", e))?;
-    let amount = u64::from(amount_received);
+        .map_err(|e| format!("Failed to receive nutzap: {}", e))?
+        {
+            CashuWorkerResponse::ReceiveResult { result } => result,
+            other => return Err(format!("Unexpected response redeeming nutzap: {other:?}")),
+        };
+    let amount = receive_res.amount;
     log::info!("Received {} sats from nutzap", amount);
-    let all_proofs = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to get proofs: {}", e))?;
-    let new_proofs: Vec<_> = all_proofs
-        .into_iter()
-        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
+    let proof_data: Vec<ProofData> = receive_res
+        .new_proofs
+        .iter()
+        .map(dto_to_proof_data)
         .collect();
-    if new_proofs.is_empty() {
+    if proof_data.is_empty() {
         log::warn!(
             "Receive returned {} sats but no new proofs found in database",
             amount
         );
         return Err("Receive succeeded but no new proofs found".to_string());
     }
-    log::debug!(
-        "Filtered to {} new proofs (excluded {} pre-existing)",
-        new_proofs.len(),
-        pre_receive_secrets.len()
-    );
-    // Never abort after `wallet.receive()` succeeded: if NIP-60 publishing fails,
-    // record a local `pending_*` token event so funds are visible immediately and
-    // orphan sync retries NIP-60 without a subsequent retry hitting `TokenAlreadySpent`.
-    let new_event_id = match publish_redeemed_token_event(mint_url, &pending.unit, &new_proofs).await
+    let new_event_id = match publish_redeemed_token_event(mint_url, &pending.unit, &proof_data).await
     {
         Ok(id) => id,
         Err(e) => {
@@ -1070,7 +942,6 @@ async fn redeem_nutzap_inner(
             format!("pending_{}", uuid::Uuid::new_v4())
         }
     };
-    let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
     let token = TokenData {
         event_id: new_event_id.clone(),
         mint: mint_url.to_string(),
@@ -1107,13 +978,9 @@ async fn redeem_nutzap_inner(
     }
     Ok(NutzapRedeemResult { amount })
 }
-/// Redeem a pending nutzap
-///
-/// Receives the P2PK-locked proofs and creates a history event with "redeemed" tag.
+
 pub async fn redeem_nutzap(event_id: &str) -> Result<NutzapRedeemResult, String> {
     log::info!("Redeeming nutzap: {}", event_id);
-    // Atomically check & transition status to `Redeeming` so concurrent
-    // auto-redeem and manual clicks never race on the same nutzap.
     let pending = {
         let mut pending_list = PENDING_NUTZAPS.write();
         let Some(entry) = pending_list.iter_mut().find(|n| n.event_id == event_id) else {
@@ -1155,8 +1022,8 @@ pub async fn redeem_nutzap(event_id: &str) -> Result<NutzapRedeemResult, String>
         }
     }
 }
-/// Get CDK proofs for a specific mint and unit (only spendable proofs)
-fn get_proofs_for_mint(mint_url: &str, unit: &str) -> Result<Vec<cdk::nuts::Proof>, String> {
+
+fn get_proofs_for_mint(mint_url: &str, unit: &str) -> Result<Vec<ProofData>, String> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
@@ -1167,22 +1034,18 @@ fn get_proofs_for_mint(mint_url: &str, unit: &str) -> Result<Vec<cdk::nuts::Proo
     {
         for proof in &token.proofs {
             if proof.state == super::types::ProofState::Unspent {
-                all_proofs.push(super::proofs::proof_data_to_cdk_proof(proof)?);
+                all_proofs.push(proof.clone());
             }
         }
     }
     Ok(all_proofs)
 }
-/// Update local state after sending a nutzap
-///
-/// Uses the safer CDK pattern: local state first with pending_id, then publish.
-/// Preserves any protected non-unspent proofs with their true `ProofState` and
-/// returns the NIP-09 event IDs that were safely superseded.
+
 async fn update_local_state_after_nutzap_send(
     mint_url: &str,
     unit: &str,
-    keep_proofs: &[cdk::nuts::Proof],
-    non_unspent_proofs: &[cdk::types::ProofInfo],
+    keep_proofs: &[ProofData],
+    non_unspent_proofs: &[CashuProofInfoDto],
     event_secrets: &[(String, Vec<String>)],
     protected_secrets: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, String> {
@@ -1226,12 +1089,11 @@ async fn update_local_state_after_nutzap_send(
         return Ok(nip09_ids);
     }
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
-    let keep_proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
     let mut tokens_to_add = vec![TokenData {
         event_id: pending_event_id.clone(),
         mint: mint_url.to_string(),
         unit: unit.to_string(),
-        proofs: keep_proof_data.clone(),
+        proofs: keep_proofs.to_vec(),
         created_at: crate::platform::timestamp::now_secs(),
     }];
     tokens_to_add.extend(preserved_tokens);
@@ -1247,7 +1109,7 @@ async fn update_local_state_after_nutzap_send(
         }
         return Err(format!("Failed to update wallet tokens: {}", e));
     }
-    super::proofs::register_proofs_in_event_map(&pending_event_id, &keep_proof_data);
+    super::proofs::register_proofs_in_event_map(&pending_event_id, keep_proofs);
     let real_event_id =
         match publish_change_token_event(mint_url, unit, keep_proofs, &all_event_ids).await {
             Ok(id) => id,
@@ -1262,10 +1124,10 @@ async fn update_local_state_after_nutzap_send(
     let replacement_published = !real_event_id.starts_with("pending_");
     if real_event_id != pending_event_id {
         super::events::update_token_event_id(&pending_event_id, &real_event_id);
-        super::proofs::register_proofs_in_event_map(&real_event_id, &keep_proof_data);
+        super::proofs::register_proofs_in_event_map(&real_event_id, keep_proofs);
     }
     let retained_secrets: std::collections::HashSet<String> =
-        keep_proofs.iter().map(|p| p.secret.to_string()).collect();
+        keep_proofs.iter().map(|p| p.secret.clone()).collect();
     let nip09_ids = safe_nip09_deletion_event_ids(
         event_secrets,
         &retained_secrets,
@@ -1279,21 +1141,17 @@ async fn update_local_state_after_nutzap_send(
     }
     Ok(nip09_ids)
 }
-/// Publish a token event for change proofs after nutzap send
+
 async fn publish_change_token_event(
     mint_url: &str,
     unit: &str,
-    proofs: &[cdk::nuts::Proof],
+    proof_data: &[ProofData],
     event_ids_to_delete: &[String],
 ) -> Result<String, String> {
-    let proof_data: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    // Without a signer there is nothing to publish with; a signing that
-    // fails (a dismissed prompt) leaves a pending id, so the proofs stay
-    // tracked locally.
     let builder = super::events::token_event_builder(
         mint_url,
         unit,
-        &proof_data,
+        proof_data,
         event_ids_to_delete.to_vec(),
     )
     .await?;
@@ -1314,14 +1172,15 @@ async fn publish_change_token_event(
         }
     }
 }
-/// Publish a token event for redeemed nutzap proofs
+
 async fn publish_redeemed_token_event(
     mint_url: &str,
     unit: &str,
-    proofs: &[cdk::nuts::Proof],
+    proofs: &[ProofData],
 ) -> Result<String, String> {
     publish_change_token_event(mint_url, unit, proofs, &[]).await
 }
+
 fn redeemed_nutzaps_storage_key(pubkey_hex: &str) -> String {
     format!("nostr_blue_redeemed_nutzaps_{pubkey_hex}")
 }
@@ -1333,8 +1192,6 @@ fn load_redeemed_nutzap_ids(pubkey_hex: &str) -> std::collections::HashSet<Strin
     .unwrap_or_default()
     .into_iter()
     .collect();
-    // Also union with NIP-60 kind-7376 history "redeemed" tags already synced
-    // into WALLET_HISTORY so fresh logins skip already-redeemed nutzaps too.
     let history = super::signals::WALLET_HISTORY.resolve().data().read().clone();
     for item in history {
         for redeemed_id in item.redeemed_events {
@@ -1352,7 +1209,6 @@ fn record_redeemed_nutzap_id(event_id: &str) {
     let mut ids: Vec<String> = crate::platform::storage::get(&key).unwrap_or_default();
     if !ids.iter().any(|existing| existing == event_id) {
         ids.push(event_id.to_string());
-        // Bound persistence to latest 500 redeemed nutzap IDs
         if ids.len() > 500 {
             let drain = ids.len() - 500;
             ids.drain(0..drain);
@@ -1361,7 +1217,6 @@ fn record_redeemed_nutzap_id(event_id: &str) {
     }
 }
 
-/// Fetch existing nutzaps from relays (for initial load)
 pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
     let my_info = match MY_NUTZAP_INFO.read().clone() {
         Some(info) => info,
@@ -1418,71 +1273,43 @@ pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
     log::info!("Fetched {} new pending nutzaps", new_count);
     Ok(new_count)
 }
+
 #[cfg(test)]
 mod tests {
     use super::{is_transient_error, validate_nutzap_p2pk};
-    /// Test transient (network/connectivity) errors - safe to retry
-    /// CDK pattern: These map to temporary failures, not protocol violations
+    use nostrblue_protocol::cashu_types::derive_nutzap_p2pk_pubkey_hex;
+
     #[test]
     fn test_transient_errors_network() {
-        assert!(
-            is_transient_error("network error"),
-            "network should be transient"
-        );
-        assert!(
-            is_transient_error("connection refused"),
-            "connection should be transient",
-        );
-        assert!(
-            is_transient_error("request timeout"),
-            "timeout should be transient"
-        );
-        assert!(
-            is_transient_error("relay unavailable"),
-            "unavailable should be transient",
-        );
-        assert!(
-            is_transient_error("temporary failure"),
-            "temporary should be transient",
-        );
+        assert!(is_transient_error("network error"));
+        assert!(is_transient_error("connection refused"));
+        assert!(is_transient_error("request timeout"));
+        assert!(is_transient_error("relay unavailable"));
+        assert!(is_transient_error("temporary failure"));
     }
+
     #[test]
     fn test_transient_errors_protocol() {
         assert!(is_transient_error("http 503 service unavailable"));
         assert!(is_transient_error("websocket disconnected"));
         assert!(is_transient_error("fetch failed"));
     }
-    /// Test permanent (validation/state) errors - do NOT retry
-    /// CDK pattern: These map to error codes 10xxx (proofs) and 11xxx (state)
+
     #[test]
     fn test_permanent_errors_cdk() {
-        assert!(
-            !is_transient_error("TokenAlreadySpent"),
-            "already spent is permanent"
-        );
-        assert!(
-            !is_transient_error("token already spent"),
-            "already spent variant"
-        );
-        assert!(
-            !is_transient_error("InvalidProofs"),
-            "invalid proofs is permanent"
-        );
-        assert!(
-            !is_transient_error("KeysetNotFound"),
-            "unknown keyset is permanent"
-        );
+        assert!(!is_transient_error("TokenAlreadySpent"));
+        assert!(!is_transient_error("token already spent"));
+        assert!(!is_transient_error("InvalidProofs"));
+        assert!(!is_transient_error("KeysetNotFound"));
     }
+
     #[test]
     fn test_permanent_errors_validation() {
         assert!(!is_transient_error("keyset expired"));
         assert!(!is_transient_error("malformed token data"));
         assert!(!is_transient_error("keyset not found variant"));
     }
-    /// M2 regression: bare substrings ("invalid", "unknown", "keyset") must
-    /// NOT classify unrelated mint/http errors as permanent — a wrong
-    /// permanent stamp strands the nutzap with no retry path, while a wrong
-    /// transient stamp only costs one extra mint round-trip.
+
     #[test]
     fn test_bare_words_default_to_transient() {
         assert!(is_transient_error("unknown route"));
@@ -1492,8 +1319,7 @@ mod tests {
         assert!(is_transient_error("unknown mint"));
         assert!(is_transient_error("keyset version mismatch"));
     }
-    /// M2: whitespace normalization lets spaced and unspaced CDK error forms
-    /// both hit the compound permanent patterns.
+
     #[test]
     fn test_whitespace_insensitive_compound_match() {
         assert!(!is_transient_error("token already spent"));
@@ -1501,28 +1327,14 @@ mod tests {
         assert!(!is_transient_error("tokenalreadyspent"));
         assert!(!is_transient_error("keyset  not   found"));
     }
-    /// Test unknown errors default to transient (safer to retry)
-    /// CDK pattern: Unknown errors should be treated as potentially recoverable
+
     #[test]
     fn test_unknown_defaults_to_transient() {
-        assert!(
-            is_transient_error("some random error"),
-            "unknown should default transient",
-        );
-        assert!(
-            is_transient_error("unexpected failure"),
-            "unexpected should retry"
-        );
-        assert!(
-            is_transient_error("oops something went wrong"),
-            "generic errors retry"
-        );
+        assert!(is_transient_error("some random error"));
+        assert!(is_transient_error("unexpected failure"));
+        assert!(is_transient_error("oops something went wrong"));
     }
-    /// Permanent compound tokens take precedence over transient words
-    /// ("expired" is a permanent pattern even alongside "connection").
-    /// The former assertion — "network returned invalid response" as
-    /// permanent via bare "invalid" — was the M2 misclassification: a
-    /// network-layer error is retryable.
+
     #[test]
     fn test_pattern_precedence() {
         assert!(is_transient_error("network returned invalid response"));
@@ -1531,8 +1343,8 @@ mod tests {
 
     #[test]
     fn validate_nutzap_p2pk_rejects_unsafe_spending_conditions() {
-        let our_pk = format!("02{}", "ab".repeat(32));
-        let valid_c = format!("02{}", "cd".repeat(32));
+        let our_pk = derive_nutzap_p2pk_pubkey_hex(&"11".repeat(32)).unwrap();
+        let valid_c = derive_nutzap_p2pk_pubkey_hex(&"22".repeat(32)).unwrap();
         let make_proof = |secret: &str| {
             serde_json::json!({
                 "id": "00ad268c4d1f5826",
@@ -1543,11 +1355,9 @@ mod tests {
             .to_string()
         };
 
-        // Valid simple P2PK secret
         let ok_secret = serde_json::json!(["P2PK", { "data": our_pk, "nonce": "n1" }]).to_string();
         assert!(validate_nutzap_p2pk(&[make_proof(&ok_secret)], &our_pk).is_ok());
 
-        // Reject n_sigs > 1
         let multisig = serde_json::json!(["P2PK", {
             "data": our_pk,
             "nonce": "n2",
@@ -1556,7 +1366,6 @@ mod tests {
         .to_string();
         assert!(validate_nutzap_p2pk(&[make_proof(&multisig)], &our_pk).is_err());
 
-        // Reject SIG_ALL
         let sig_all = serde_json::json!(["P2PK", {
             "data": our_pk,
             "nonce": "n3",
@@ -1565,7 +1374,6 @@ mod tests {
         .to_string();
         assert!(validate_nutzap_p2pk(&[make_proof(&sig_all)], &our_pk).is_err());
 
-        // Reject expired refund locktime
         let expired_refund = serde_json::json!(["P2PK", {
             "data": our_pk,
             "nonce": "n4",

@@ -10,14 +10,12 @@ license = "MIT"
 [features]
 default = ["web", "cashu", "scruple", "bch", "spark"]
 cashu = [
-    "dep:cdk",
-    "dep:cdk-common",
     "nostr/nip60",
     "nostrblue-protocol/cashu",
     "nostrblue-core/cashu",
     "nostrblue-shared-ui/cashu",
 ]
-cashu_native = ["cashu", "dep:cdk-redb"]
+cashu_native = ["cashu", "dep:nostrblue-cashu-engine"]
 scruple = [
     "nostrblue-core/scruple",
     "nostrblue-shared-ui/scruple",
@@ -67,8 +65,6 @@ web = [
     "dep:wasm-bindgen-futures",
     "dep:js-sys",
     "dep:web-sys",
-    "dep:indexed_db_futures",
-    "dep:serde-wasm-bindgen",
     "chrono/wasmbind",
     "uuid/js",
     "getrandom/js",
@@ -109,10 +105,7 @@ nostrblue-ui = { path = "../ui" }
 nostrblue-scruple = { path = "../scruple", default-features = false, optional = true }
 nostrblue-bch = { path = "../bch", optional = true }
 nostrblue-spark = { path = "../spark", optional = true }
-
-cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
-cdk-redb = { version = "=0.18.8", optional = true }
+nostrblue-cashu-engine = { path = "../cashu-engine", default-features = false, features = ["native"], optional = true }
 
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 tokio-socks = { version = "0.5", optional = true }
@@ -143,7 +136,6 @@ reqwest = { workspace = true }
 secp256k1 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde-wasm-bindgen = { version = "0.6", optional = true }
 sha2 = { workspace = true }
 thiserror = "2.0"
 tokio = { workspace = true, features = ["sync", "macros", "time"] }
@@ -156,7 +148,6 @@ zeroize = { workspace = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 js-sys = { workspace = true, optional = true }
-indexed_db_futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = [
     "Window",
     "Document",
@@ -195,8 +186,6 @@ web-sys = { workspace = true, optional = true, features = [
 
 [dev-dependencies]
 nostrblue-core = { path = "../core", default-features = false, features = ["test-support"] }
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
-ciborium = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

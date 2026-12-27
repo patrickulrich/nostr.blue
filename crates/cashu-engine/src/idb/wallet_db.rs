@@ -1310,7 +1310,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         derivation_path: DerivationPath,
         derivation_index: u32,
     ) -> Result<(), database::Error> {
-        let now = crate::platform::timestamp::now_secs();
+        let now = crate::now_secs();
         let signing_key = P2PKSigningKey {
             pubkey: *pubkey,
             derivation_path,

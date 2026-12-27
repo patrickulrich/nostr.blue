@@ -464,7 +464,7 @@ async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
         .author(pubkey)
         .kind(Kind::from(17375))
         .limit(1);
-    if super::signals::SHARED_LOCALSTORE.peek().is_some()
+    if crate::stores::cashu_cdk_bridge::is_wallet_engine_ready()
         && let Err(e) = load_pending_events().await
     {
         log::warn!("Failed to load pending events: {}", e);
@@ -810,25 +810,21 @@ fn decode_seed_hex(seed_hex: &str) -> Result<[u8; 64], String> {
         .try_into()
         .map_err(|bytes: Vec<u8>| format!("expected 64 bytes, got {}", bytes.len()))
 }
-/// Load pending events from IndexedDB on startup
+/// Load pending events from engine localstore on startup
 async fn load_pending_events() -> Result<(), String> {
-    use super::signals::{PENDING_NOSTR_EVENTS, SHARED_LOCALSTORE};
-    log::info!("Loading pending events from IndexedDB...");
-    let localstore = SHARED_LOCALSTORE
-        .read()
-        .as_ref()
-        .ok_or("Localstore not initialized")?
-        .clone();
-    let pending_events = localstore
-        .get_all_pending_events()
-        .await
-        .map_err(|e| format!("Failed to load pending events: {}", e))?;
+    use super::signals::PENDING_NOSTR_EVENTS;
+    log::info!("Loading pending events from localstore...");
+    let pending_events: Vec<super::types::PendingNostrEvent> =
+        super::engine_client::load_extra_json("pending_events")
+            .await
+            .map_err(|e| format!("Failed to load pending events: {}", e))?
+            .unwrap_or_default();
     if pending_events.is_empty() {
-        log::debug!("No pending events found in IndexedDB");
+        log::debug!("No pending events found in localstore");
         return Ok(());
     }
     log::info!(
-        "Loaded {} pending events from IndexedDB",
+        "Loaded {} pending events from localstore",
         pending_events.len()
     );
     let mut events = PENDING_NOSTR_EVENTS.write();

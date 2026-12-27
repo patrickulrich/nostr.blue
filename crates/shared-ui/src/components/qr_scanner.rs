@@ -398,7 +398,7 @@ enum LiveFeed {
 )]
 struct LivePayloadTracker {
     #[cfg(feature = "cashu")]
-    ur_decoder: cdk::nuts::TokenUrDecoder,
+    ur_decoder: nostrblue_protocol::nips::cashu_ur::CashuTokenUrDecoder,
 }
 
 #[cfg(any(
@@ -413,7 +413,7 @@ impl LivePayloadTracker {
     fn new() -> Self {
         Self {
             #[cfg(feature = "cashu")]
-            ur_decoder: cdk::nuts::TokenUrDecoder::default(),
+            ur_decoder: nostrblue_protocol::nips::cashu_ur::CashuTokenUrDecoder::default(),
         }
     }
 
@@ -427,8 +427,8 @@ impl LivePayloadTracker {
                     .unwrap_or_default();
                 let total = Some(self.ur_decoder.fragment_count());
                 if self.ur_decoder.complete()
-                    && let Ok(Some(token)) = self.ur_decoder.token() {
-                        return LiveFeed::Complete(token.to_string());
+                    && let Ok(Some(token)) = self.ur_decoder.token_string() {
+                        return LiveFeed::Complete(token);
                     }
                 return LiveFeed::Fragment { resolved, total };
             }

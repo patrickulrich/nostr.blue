@@ -17,11 +17,7 @@ pub mod bch;
 pub mod cashu;
 #[cfg(feature = "cashu")]
 pub mod cashu_cdk_bridge;
-#[cfg(feature = "cashu")]
-pub mod indexeddb_database;
 #[cfg(feature = "scruple")]
 pub mod scruple;
 #[cfg(feature = "spark")]
 pub mod spark;
-#[cfg(feature = "cashu")]
-pub mod wallet_database;

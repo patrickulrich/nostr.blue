@@ -10,22 +10,10 @@
 //! - Dual persistence: IndexedDB cache + NIP-60 source of truth
 //! - Keyset helpers
 //! - Quote lifecycle management
-#[cfg(all(test, feature = "cashu_native"))]
-mod database_conformance;
-/// Browser-only sibling of `database_conformance` — runs the same harness
-/// against IndexedDB via `cargo test --target wasm32-unknown-unknown`
-/// (browser mode: WASM_BINDGEN_USE_BROWSER=1; see .cargo/config.toml).
-#[cfg(all(
-    test,
-    target_arch = "wasm32",
-    feature = "web",
-    not(feature = "native")
-))]
-mod database_conformance_wasm;
+pub mod engine_client;
 pub mod errors;
 pub mod events;
 pub mod history;
-pub mod idb;
 pub mod init;
 pub mod keyset;
 pub mod lightning;
@@ -105,7 +93,7 @@ pub use proof_recovery::{
     recover_reserved_proofs, run_full_recovery, ProofRecoveryResult,
 };
 #[allow(unused_imports)]
-pub use proofs::cdk_proof_to_proof_data;
+pub use proofs::{dto_to_proof_data, proof_data_to_dto};
 #[allow(unused_imports)]
 pub use receive::{
     parse_token_summary_offline, preview_token, receive_tokens, receive_tokens_with_options,

@@ -7117,11 +7117,7 @@ dependencies = [
  "bitcoin",
  "bitcoin_hashes 1.2.0",
  "bytes",
- "cdk",
- "cdk-common",
- "cdk-redb",
  "chrono",
- "ciborium",
  "console_error_panic_hook",
  "dioxus",
  "dioxus-stores",
@@ -7297,6 +7293,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nostrblue-cashu-engine"
+version = "0.8.24"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bitcoin",
+ "cdk",
+ "cdk-common",
+ "cdk-redb",
+ "futures",
+ "getrandom 0.2.17",
+ "hex",
+ "indexed_db_futures",
+ "js-sys",
+ "log",
+ "nostrblue-protocol",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "universal-time",
+ "url",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+ "zeroize",
+]
+
+[[package]]
 name = "nostrblue-chess"
 version = "0.8.24"
 dependencies = [
@@ -7361,7 +7388,6 @@ dependencies = [
  "bitcoin",
  "bitcoin_hashes 1.2.0",
  "bytes",
- "cdk",
  "chrono",
  "ciborium",
  "dioxus",
@@ -7692,6 +7718,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "ur",
  "url",
  "urlencoding",
  "zeroize",
@@ -7761,7 +7788,6 @@ version = "0.8.24"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
- "cdk",
  "chrono",
  "dioxus",
  "dioxus-core",
@@ -7924,18 +7950,13 @@ dependencies = [
  "bip39",
  "bitcoin",
  "bitcoin_hashes 1.2.0",
- "cdk",
- "cdk-common",
- "cdk-redb",
  "chrono",
- "ciborium",
  "dioxus",
  "dioxus-core",
  "dioxus-stores",
  "futures",
  "getrandom 0.2.17",
  "hex",
- "indexed_db_futures",
  "js-sys",
  "lightning-invoice 0.34.9",
  "log",
@@ -7944,6 +7965,7 @@ dependencies = [
  "nostr-blossom",
  "nostr-sdk",
  "nostrblue-bch",
+ "nostrblue-cashu-engine",
  "nostrblue-core",
  "nostrblue-icons",
  "nostrblue-platform",
@@ -7957,7 +7979,6 @@ dependencies = [
  "reqwest",
  "secp256k1 0.30.0",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "sha2 0.11.0",
  "thiserror 2.0.20",

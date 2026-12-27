@@ -9,7 +9,7 @@ license = "MIT"
 
 [features]
 default = ["chess"]
-cashu = []
+cashu = ["dep:ur"]
 chess = []
 
 [dependencies]
@@ -41,6 +41,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 url = { workspace = true }
+# MIT-licensed Uniform Resources (BC-UR) fountain codec for NUT-16 animated Cashu QR codes (verified in registry LICENSE).
+ur = { version = "0.5.2", optional = true }
 urlencoding = { workspace = true }
 zeroize = { workspace = true }
 

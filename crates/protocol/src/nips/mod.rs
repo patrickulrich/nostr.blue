@@ -1,5 +1,9 @@
 pub mod bch_tips;
 pub mod bch_uri;
+pub mod bolt12;
+pub mod cashu_req;
+#[cfg(feature = "cashu")]
+pub mod cashu_ur;
 pub mod chess;
 pub mod nip101e;
 pub mod nip15;

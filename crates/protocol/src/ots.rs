@@ -528,10 +528,7 @@ mod tests {
         );
 
         // Deep linear chain (> 64 ops) succeeds now that linear ops are separated from fork depth.
-        let mut deep_ops = Vec::new();
-        for _ in 0..80 {
-            deep_ops.push(0x08); // SHA-256
-        }
+        let mut deep_ops = vec![0x08; 80]; // SHA-256
         deep_ops.push(0x00);
         deep_ops.extend_from_slice(&ATTESTATION_BITCOIN_TAG);
         let mut deep_payload = Vec::new();

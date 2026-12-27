@@ -1,19 +1,12 @@
 //! Proof State Recovery
-//!
-//! Handles automatic recovery of proofs stuck in transient states.
-//! Implements timeout-based recovery for Reserved/PendingSpent proofs.
-//!
-//! SAFETY: This module checks with mints before recovering proofs to prevent
-//! fund loss from recovering proofs that are actually in-flight.
-use nostrblue_protocol::CompactSortExt;
+use super::engine_client;
 use super::internal::{
-    build_preserved_non_unspent_tokens, get_non_spent_proofs_for_mint, get_or_create_wallet,
+    build_preserved_non_unspent_tokens, ensure_mint_in_engine, get_non_spent_proofs_for_mint,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
 };
-use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};
+use super::proofs::proof_data_to_dto;
 use super::signals::{
-    try_acquire_mint_lock, IN_FLIGHT_MELT_REQUESTS, IN_FLIGHT_SEND_REQUESTS, SHARED_LOCALSTORE,
-    WALLET_TOKENS,
+    try_acquire_mint_lock, IN_FLIGHT_MELT_REQUESTS, IN_FLIGHT_SEND_REQUESTS, WALLET_TOKENS,
 };
 use super::types::{
     ProofData, ProofState, TokenData, WalletTokensStoreStoreExt, IN_FLIGHT_MELT_TIMEOUT_SECS,
@@ -21,26 +14,25 @@ use super::types::{
 };
 use super::utils::normalize_mint_url;
 use crate::platform::timestamp::now_secs;
+use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::{ReadableExt, WritableExt};
+use nostrblue_protocol::cashu_types::{
+    CashuCurrencyUnit, CashuProofDto, CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
+};
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
-/// Default timeout for Reserved proofs before checking mint state
-/// Uses the more aggressive timeout from types.rs for faster recovery
+
 pub const RESERVED_TIMEOUT_SECS: u64 = RESERVED_PROOF_TIMEOUT_SECS;
-/// Default timeout for PendingSpent proofs before checking mint state
 pub const PENDING_SPENT_TIMEOUT_DEFAULT: u64 = PENDING_SPENT_TIMEOUT_SECS;
-/// Short timeout for transactions (5 minutes) - for UI urgency display
 pub const TRANSACTION_TIMEOUT_SECS: u64 = IN_FLIGHT_MELT_TIMEOUT_SECS;
-/// Tracked proof state
+
 #[derive(Debug, Clone)]
 pub struct TrackedProofState {
-    /// Proof secret (unique identifier)
     pub secret: String,
-    /// Current state
     pub state: ProofState,
-    /// Mint URL
     pub mint_url: String,
 }
-/// Detect proofs that are stuck in transient states for longer than timeout_secs
+
 pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     let now = now_secs();
     let mut stuck_proofs = Vec::new();
@@ -66,7 +58,7 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     }
     stuck_proofs
 }
-/// Find proofs in PendingSpent state
+
 pub fn find_pending_spent_proofs() -> Vec<(String, ProofData)> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -81,37 +73,26 @@ pub fn find_pending_spent_proofs() -> Vec<(String, ProofData)> {
     }
     pending_spent
 }
-/// Recovery result
+
 #[derive(Debug, Clone, Default)]
 pub struct ProofRecoveryResult {
-    /// Number of proofs recovered
     pub recovered_count: usize,
-    /// Total value recovered
     pub recovered_value: u64,
-    /// Number of proofs confirmed spent
     pub spent_count: usize,
-    /// Value confirmed spent
     pub spent_value: u64,
-    /// Errors encountered
     pub errors: Vec<String>,
 }
-/// Urgency level for stuck proof display
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UrgencyLevel {
-    /// < 5 min (TRANSACTION_TIMEOUT_SECS = 300s)
     Normal,
-    /// 5-10 min (TRANSACTION_TIMEOUT_SECS to RESERVED_TIMEOUT_SECS)
     Warning,
-    /// 10-30 min (RESERVED_TIMEOUT_SECS to PENDING_SPENT_TIMEOUT_DEFAULT)
     High,
-    /// > 30 min (PENDING_SPENT_TIMEOUT_DEFAULT = 1800s)
     Critical,
 }
-/// Stuck proof info for UI display
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StuckProofInfo {
-    /// Hashed identifier for stable UI keys (not the actual secret)
-    /// CDK pattern: proofs are identified by y-value, not raw secret
     pub hashed_id: String,
     pub mint_url: String,
     pub amount: u64,
@@ -121,21 +102,14 @@ pub struct StuckProofInfo {
     pub urgency: UrgencyLevel,
     pub can_recover: bool,
 }
-/// Hash a proof secret for stable UI identification
-/// Uses truncated SHA-256 to avoid exposing raw secret in UI/logs
+
 fn hash_proof_id(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
     hex::encode(hasher.finalize())[..16].to_string()
 }
-/// Pending outbound send saga loaded from CDK's `SHARED_LOCALSTORE`.
-///
-/// Only bearer pending sends (`is_bearer == true`) can be revoked via
-/// `Wallet::revoke_send()`, because `cdk-0.18.8`'s `SendSaga::revoke()` executes
-/// an unsigned swap that cannot spend proofs P2PK-locked to another party's key.
-/// For P2PK / nutzap pending sends (`is_bearer == false`), UI exposes
-/// "Check Claim Status" (`Wallet::check_send_status()`).
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingSendInfo {
     pub operation_id: uuid::Uuid,
@@ -147,8 +121,6 @@ pub struct PendingSendInfo {
     pub is_bearer: bool,
 }
 
-/// Authoritative wallet health snapshot grounded in CDK's `SHARED_LOCALSTORE`
-/// saga and proof tables (`get_incomplete_sagas()` + `get_proofs(...)`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WalletHealthSnapshot {
     pub stats: WalletHealthStats,
@@ -156,96 +128,60 @@ pub struct WalletHealthSnapshot {
     pub incomplete_saga_count: usize,
 }
 
-/// Returns `true` strictly when a pending send's proofs have NO NUT-10 spending
-/// conditions (P2PK / HTLC), making it safe for `Wallet::revoke_send()`'s
-/// unsigned swap.
-pub(crate) fn is_send_saga_bearer(
-    reserved_proofs: &[cdk::types::ProofInfo],
-    saga_proofs: Option<&[cdk::nuts::Proof]>,
-) -> bool {
-    if reserved_proofs
-        .iter()
-        .any(|p| p.spending_condition.is_some())
-    {
-        return false;
-    }
-    if reserved_proofs
-        .iter()
-        .any(|p| cdk::nuts::nut10::Secret::try_from(p.proof.secret.clone()).is_ok())
-    {
-        return false;
-    }
-    if let Some(proofs) = saga_proofs
-        && proofs
-            .iter()
-            .any(|p| cdk::nuts::nut10::Secret::try_from(p.secret.clone()).is_ok())
-    {
-        return false;
-    }
-    true
-}
-
-/// Load authoritative wallet health stats and pending send sagas from CDK's
-/// `SHARED_LOCALSTORE`, using real `WalletSaga.created_at` timestamps instead
-/// of the legacy `ProofData.state_set_at` field.
+/// Load authoritative wallet health stats and pending send sagas from the Cashu engine.
 pub async fn load_wallet_health_snapshot() -> WalletHealthSnapshot {
-    use cdk::nuts::State;
-    use cdk_common::database::WalletDatabase;
-    use cdk_common::wallet::{OperationData, SendSagaState, WalletSagaState};
-
-    let spendable = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
-        .peek()
-        .available;
-    let Some(localstore) = SHARED_LOCALSTORE.peek().clone() else {
+    let spendable = cashu_cdk_bridge::WALLET_BALANCES.peek().available;
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
         return WalletHealthSnapshot {
             stats: get_wallet_health_stats(),
             pending_sends: Vec::new(),
             incomplete_saga_count: 0,
         };
+    }
+
+    let snapshot = match engine_client::call_cashu_engine_str(
+        CashuWorkerRequest::LoadWalletHealthSnapshot,
+    )
+    .await
+    {
+        Ok(CashuWorkerResponse::HealthSnapshot { snapshot }) => snapshot,
+        Ok(_) => {
+            return WalletHealthSnapshot {
+                stats: get_wallet_health_stats(),
+                pending_sends: Vec::new(),
+                incomplete_saga_count: 0,
+            };
+        }
+        Err(e) => {
+            log::warn!("WalletHealth: failed to load snapshot: {}", e);
+            return WalletHealthSnapshot {
+                stats: get_wallet_health_stats(),
+                pending_sends: Vec::new(),
+                incomplete_saga_count: 0,
+            };
+        }
     };
 
     let now = now_secs();
-    let sagas = match localstore.get_incomplete_sagas().await {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("WalletHealth: failed to load incomplete sagas: {}", e);
-            Vec::new()
-        }
-    };
-    let incomplete_saga_count = sagas.len();
-    let mut saga_created_at: HashMap<uuid::Uuid, u64> = HashMap::with_capacity(sagas.len());
-    let mut pending_sends: Vec<PendingSendInfo> = Vec::new();
-
-    for saga in &sagas {
-        saga_created_at.insert(saga.id, saga.created_at);
-        if matches!(
-            saga.state,
-            WalletSagaState::Send(SendSagaState::TokenCreated)
-        ) {
-            let reserved = localstore
-                .get_reserved_proofs(&saga.id)
-                .await
-                .unwrap_or_default();
-            let (memo, saga_proofs) = match &saga.data {
-                OperationData::Send(data) => (data.memo.clone(), data.proofs.as_deref()),
-                _ => (None, None),
-            };
-            let is_bearer = is_send_saga_bearer(&reserved, saga_proofs);
-            let age_secs = now.saturating_sub(saga.created_at);
-            pending_sends.push(PendingSendInfo {
-                operation_id: saga.id,
-                mint_url: normalize_mint_url(&saga.mint_url.to_string()),
-                amount_sats: u64::from(saga.amount),
-                memo,
-                created_at: saga.created_at,
-                age_secs,
-                is_bearer,
-            });
-        }
-    }
+    let incomplete_saga_count = snapshot.incomplete_saga_count;
+    let mut pending_sends: Vec<PendingSendInfo> = snapshot
+        .pending_sends
+        .into_iter()
+        .filter_map(|s| {
+            let op_id = uuid::Uuid::parse_str(&s.operation_id).ok()?;
+            Some(PendingSendInfo {
+                operation_id: op_id,
+                mint_url: normalize_mint_url(&s.mint_url),
+                amount_sats: s.amount_sats,
+                memo: s.memo,
+                created_at: s.created_at,
+                age_secs: now.saturating_sub(s.created_at),
+                is_bearer: s.is_bearer,
+            })
+        })
+        .collect();
     pending_sends.sort_compact_by_key(|a| std::cmp::Reverse(a.age_secs));
 
-    // Fall back to in-flight request timestamps for non-saga proofs.
     let mut in_flight_ts_by_secret: HashMap<String, u64> = HashMap::new();
     for req in IN_FLIGHT_MELT_REQUESTS.peek().iter() {
         for p in &req.proofs_used {
@@ -258,43 +194,24 @@ pub async fn load_wallet_health_snapshot() -> WalletHealthSnapshot {
         }
     }
 
-    let non_unspent = match localstore
-        .get_proofs(
-            None,
-            None,
-            Some(vec![State::Reserved, State::Pending, State::PendingSpent]),
-            None,
-        )
-        .await
-    {
-        Ok(ps) => ps,
-        Err(e) => {
-            log::warn!("WalletHealth: failed to load non-unspent proofs: {}", e);
-            return WalletHealthSnapshot {
-                stats: get_wallet_health_stats(),
-                pending_sends,
-                incomplete_saga_count,
-            };
-        }
-    };
-
     let mut pending_balance = 0u64;
     let mut pending_count = 0usize;
     let mut stuck_proofs = Vec::new();
 
-    for info in non_unspent {
+    for info in snapshot.non_unspent_proofs {
         let state = match info.state {
-            State::Reserved => ProofState::Reserved,
-            State::Pending => ProofState::Pending,
-            State::PendingSpent => ProofState::PendingSpent,
-            State::Unspent | State::Spent => continue,
+            CashuProofState::Reserved => ProofState::Reserved,
+            CashuProofState::Pending => ProofState::Pending,
+            CashuProofState::PendingSpent => ProofState::PendingSpent,
+            CashuProofState::Unspent | CashuProofState::Spent => continue,
         };
-        let secret = info.proof.secret.to_string();
-        let amount = u64::from(info.proof.amount);
-        let mint_url = normalize_mint_url(&info.mint_url.to_string());
+        let secret = info.proof.secret;
+        let amount = info.proof.amount;
+        let mint_url = normalize_mint_url(&info.mint_url);
         let created_ts = info
             .used_by_operation
-            .and_then(|op_id| saga_created_at.get(&op_id).copied())
+            .as_deref()
+            .and_then(|op_id| snapshot.saga_created_at.get(op_id).copied())
             .or_else(|| in_flight_ts_by_secret.get(&secret).copied());
         let orphaned_without_saga = info.used_by_operation.is_none()
             && created_ts.is_none()
@@ -348,68 +265,31 @@ pub async fn load_wallet_health_snapshot() -> WalletHealthSnapshot {
     }
 }
 
-/// Reclaim an unclaimed **bearer** pending send via `Wallet::revoke_send()`,
-/// then reconcile NIP-60 token events and `WALLET_TOKENS`.
-///
-/// Refuses P2PK / HTLC locked sends because `cdk-0.18.8`'s `SendSaga::revoke()`
-/// performs an unsigned swap.
+/// Reclaim an unclaimed bearer pending send via `RevokeSend`, then reconcile NIP-60.
 pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Result<u64, String> {
-    use cdk_common::database::WalletDatabase;
-    use cdk_common::wallet::{OperationData, SendSagaState, WalletSagaState};
-
     let norm_mint = normalize_mint_url(mint_url);
     let _lock_guard = try_acquire_mint_lock(&norm_mint)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", norm_mint))?;
-    let localstore = SHARED_LOCALSTORE
-        .peek()
-        .clone()
-        .ok_or_else(|| "Cashu localstore not initialized".to_string())?;
-    let saga = localstore
-        .get_saga(&operation_id)
-        .await
-        .map_err(|e| format!("Failed to read send saga: {}", e))?
-        .ok_or_else(|| "Pending send saga not found (may already be settled)".to_string())?;
-    if !matches!(
-        saga.state,
-        WalletSagaState::Send(SendSagaState::TokenCreated)
-    ) {
-        return Err("Operation is no longer a pending unclaimed send".to_string());
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err("Cashu localstore not initialized".to_string());
     }
-    let reserved = localstore
-        .get_reserved_proofs(&operation_id)
-        .await
-        .unwrap_or_default();
-    let saga_proofs = match &saga.data {
-        OperationData::Send(data) => data.proofs.as_deref(),
-        _ => None,
-    };
-    if !is_send_saga_bearer(&reserved, saga_proofs) {
-        return Err(
-            "P2PK/locked sends cannot be revoked automatically; check claim status instead."
-                .to_string(),
-        );
-    }
-
     let event_secrets_before = snapshot_mint_event_secrets(&norm_mint);
-    let wallet = crate::stores::cashu_cdk_bridge::get_wallet(&norm_mint).await?;
-    let reclaimed = wallet
-        .revoke_send(operation_id)
-        .await
-        .map_err(|e| format!("Failed to reclaim unclaimed send: {}", e))?;
-    let reclaimed_sats = u64::from(reclaimed);
+    let reclaimed_sats = match engine_client::call_cashu_engine_str(CashuWorkerRequest::RevokeSend {
+        mint_url: norm_mint.clone(),
+        operation_id: operation_id.to_string(),
+    })
+    .await?
+    {
+        CashuWorkerResponse::U64 { value } => value,
+        other => return Err(format!("Unexpected response revoking send: {other:?}")),
+    };
 
-    // Publish reclaimed unspent proofs to NIP-60 while keeping any other pending sends protected.
-    let unit_str = wallet.unit.to_string();
-    let non_spent = get_non_spent_proofs_for_mint(&norm_mint, wallet.unit.clone()).await?;
+    let unit_str = "sat".to_string();
+    let non_spent = get_non_spent_proofs_for_mint(&norm_mint, CashuCurrencyUnit::Sat).await?;
     let retained_secrets: std::collections::HashSet<String> = non_spent
         .unspent
         .iter()
-        .map(|p| p.secret.to_string())
-        .collect();
-    let unspent_proof_data: Vec<ProofData> = non_spent
-        .unspent
-        .iter()
-        .map(cdk_proof_to_proof_data)
+        .map(|p| p.secret.clone())
         .collect();
     let mut replacement_tokens = build_preserved_non_unspent_tokens(
         &norm_mint,
@@ -419,7 +299,7 @@ pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Re
         &non_spent.protected_secrets,
     );
     let mut replacement_published = false;
-    if !unspent_proof_data.is_empty() {
+    if !non_spent.unspent.is_empty() {
         let del_candidates = safe_nip09_deletion_event_ids(
             &event_secrets_before,
             &retained_secrets,
@@ -429,7 +309,7 @@ pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Re
         let event_id = match super::events::publish_token_event(
             &norm_mint,
             &unit_str,
-            &unspent_proof_data,
+            &non_spent.unspent,
             del_candidates,
             None,
         )
@@ -453,7 +333,7 @@ pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Re
             event_id,
             mint: norm_mint.clone(),
             unit: unit_str,
-            proofs: unspent_proof_data,
+            proofs: non_spent.unspent,
             created_at: now_secs(),
         });
     } else {
@@ -484,13 +364,12 @@ pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Re
     {
         log::warn!("Failed to queue deletion after send reclaim: {}", e);
     }
-    let _ = crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
     recalculate_balance();
     Ok(reclaimed_sats)
 }
 
-/// Check whether a pending send (bearer or P2PK/nutzap) has been claimed at the mint
-/// via `Wallet::check_send_status()`, reconciling wallet state if settled.
+/// Check whether a pending send has been claimed at the mint.
 pub async fn check_pending_send_claim_status(
     mint_url: &str,
     operation_id: uuid::Uuid,
@@ -498,17 +377,21 @@ pub async fn check_pending_send_claim_status(
     let norm_mint = normalize_mint_url(mint_url);
     let _lock_guard = try_acquire_mint_lock(&norm_mint)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", norm_mint))?;
-    let wallet = crate::stores::cashu_cdk_bridge::get_wallet(&norm_mint).await?;
-    let claimed = wallet
-        .check_send_status(operation_id)
-        .await
-        .map_err(|e| format!("Failed to check send status: {}", e))?;
-    let _ = crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+    let claimed = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckSendStatus {
+        mint_url: norm_mint.clone(),
+        operation_id: operation_id.to_string(),
+    })
+    .await
+    .map_err(|e| format!("Failed to check send status: {}", e))?
+    {
+        CashuWorkerResponse::SendClaimed { claimed } => claimed,
+        other => return Err(format!("Unexpected response checking send status: {other:?}")),
+    };
+    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
     recalculate_balance();
     Ok(claimed)
 }
 
-/// Health stats for UI display
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WalletHealthStats {
     pub spendable_balance: u64,
@@ -518,15 +401,7 @@ pub struct WalletHealthStats {
     pub stuck_count: usize,
     pub stuck_proofs: Vec<StuckProofInfo>,
 }
-/// Recover stuck Reserved proofs by checking with mint first
-///
-/// SAFETY: Only recovers proofs that are:
-/// 1. Older than RESERVED_TIMEOUT_SECS (10 minutes)
-/// 2. NOT in PENDING_BY_MINT_SECRETS (not actively being processed)
-/// 3. NOT part of an active transaction (checked via ACTIVE_OPERATIONS)
-/// 4. Confirmed unspent by the mint
-///
-/// This prevents fund loss from recovering proofs that are actually in-flight.
+
 pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     use super::signals::PENDING_BY_MINT_SECRETS;
     let stuck_proofs = detect_stuck_proofs(RESERVED_TIMEOUT_SECS);
@@ -584,12 +459,11 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
         safe_to_recover.len()
     );
     let mut result = ProofRecoveryResult::default();
-    let proof_data_by_mint: std::collections::HashMap<String, Vec<ProofData>> = {
+    let proof_data_by_mint: HashMap<String, Vec<ProofData>> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
-        let mut by_mint: std::collections::HashMap<String, Vec<ProofData>> =
-            std::collections::HashMap::new();
+        let mut by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
         for tracked in &safe_to_recover {
             for token in tokens.iter() {
                 if super::utils::mint_matches(&token.mint, &tracked.mint_url) {
@@ -620,8 +494,7 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
                 result.recovered_value += mint_result.recovered_value;
                 result.spent_count += mint_result.spent_count;
                 result.spent_value += mint_result.spent_value;
-                let _ =
-                    crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+                let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
             }
             Err(e) => {
                 result.errors.push(format!("{}: {}", norm_mint, e));
@@ -638,7 +511,7 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     }
     result
 }
-/// Check PendingSpent proofs with mint and recover or mark spent
+
 pub async fn recover_pending_spent_proofs() -> ProofRecoveryResult {
     let pending_spent = find_pending_spent_proofs();
     if pending_spent.is_empty() {
@@ -664,8 +537,7 @@ pub async fn recover_pending_spent_proofs() -> ProofRecoveryResult {
                 result.recovered_value += mint_result.recovered_value;
                 result.spent_count += mint_result.spent_count;
                 result.spent_value += mint_result.spent_value;
-                let _ =
-                    crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+                let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
             }
             Err(e) => {
                 result.errors.push(format!("{}: {}", norm_mint, e));
@@ -675,71 +547,50 @@ pub async fn recover_pending_spent_proofs() -> ProofRecoveryResult {
     recalculate_balance();
     result
 }
-/// Check proofs with mint and recover unspent ones
+
 async fn check_and_recover_proofs(
     mint_url: &str,
     proofs: Vec<ProofData>,
 ) -> Result<ProofRecoveryResult, String> {
-    let wallet = get_or_create_wallet(mint_url).await?;
-    let conversion_results: Vec<_> = proofs
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (idx, proof_data_to_cdk_proof(p)))
-        .collect();
-    let mut cdk_proofs = Vec::new();
-    let mut conversion_errors = 0usize;
-    for (idx, result) in conversion_results {
-        match result {
-            Ok(proof) => cdk_proofs.push(proof),
-            Err(e) => {
-                conversion_errors += 1;
-                log::warn!("Failed to convert proof {} for recovery: {}", idx, e);
-            }
-        }
-    }
-    if conversion_errors > 0 {
-        log::warn!(
-            "Skipped {} proofs due to conversion errors",
-            conversion_errors
-        );
-    }
-    if cdk_proofs.is_empty() {
+    if proofs.is_empty() {
         return Ok(ProofRecoveryResult::default());
     }
-    let states = wallet
-        .check_proofs_spent(cdk_proofs.clone())
-        .await
-        .map_err(|e| format!("Failed to check proof states: {}", e))?;
+    ensure_mint_in_engine(mint_url).await?;
+    let dtos: Vec<CashuProofDto> = proofs.iter().map(proof_data_to_dto).collect();
+    let states = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
+        mint_url: normalize_mint_url(mint_url),
+        proofs: dtos,
+        fallback_individual: false,
+    })
+    .await
+    .map_err(|e| format!("Failed to check proof states: {}", e))?
+    {
+        CashuWorkerResponse::ProofStates { states } => states,
+        other => return Err(format!("Unexpected response checking proof states: {other:?}")),
+    };
     let mut recovered_secrets = Vec::new();
     let mut spent_secrets = Vec::new();
     let mut recovered_value = 0u64;
     let mut spent_value = 0u64;
-    for (proof, state_opt) in super::utils::align_cdk_proof_states(&cdk_proofs, &states) {
+    for (proof, state_opt) in
+        super::utils::align_proof_states_by_y(&proofs, |p| p.secret.as_str(), &states)
+    {
         let Some(proof_state) = state_opt else {
             continue;
         };
-        let secret_str = proof.secret.to_string();
-        let amount = u64::from(proof.amount);
         match proof_state {
-            cdk::nuts::State::Unspent => {
-                recovered_secrets.push(secret_str);
-                recovered_value += amount;
+            CashuProofState::Unspent => {
+                recovered_secrets.push(proof.secret.clone());
+                recovered_value = recovered_value.saturating_add(proof.amount);
             }
-            cdk::nuts::State::Spent => {
-                spent_secrets.push(secret_str);
-                spent_value += amount;
+            CashuProofState::Spent => {
+                spent_secrets.push(proof.secret.clone());
+                spent_value = spent_value.saturating_add(proof.amount);
             }
-            cdk::nuts::State::Pending | cdk::nuts::State::PendingSpent => {}
-            cdk::nuts::State::Reserved => {
-                // Log only a short prefix: browser-console logs outlive the
-                // tab in some setups and get attached to bug reports — a
-                // full proof secret is a spendable credential for whoever
-                // holds it (recovery.rs already truncates the same way).
-                let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
-                log::warn!(
-                    "Proof {}… is reserved at mint",
-                    secret_prefix
-                );
+            CashuProofState::Pending | CashuProofState::PendingSpent => {}
+            CashuProofState::Reserved => {
+                let secret_prefix: String = proof.secret.chars().take(8).collect();
+                log::warn!("Proof {}… is reserved at mint", secret_prefix);
             }
         }
     }
@@ -776,13 +627,7 @@ async fn check_and_recover_proofs(
         errors: Vec::new(),
     })
 }
-/// Run full proof & saga recovery across CDK localstore and NIP-60.
-///
-/// 1. Drives CDK `recover_incomplete_sagas()` (and releases orphaned mint-quote reservations)
-/// 2. Checks all pending proofs at mints via CDK `check_all_pending_proofs()`
-/// 3. Publishes any orphaned CDK proofs back to NIP-60 (`sync_orphaned_cdk_proofs_to_nostr()`)
-/// 4. Runs legacy timeout-guarded reserved/pending-spent checks
-/// 5. Reconciles `WALLET_TOKENS` and `WALLET_BALANCES` via `sync_wallet_state()`
+
 pub async fn run_full_recovery() -> ProofRecoveryResult {
     log::info!("Running full proof and saga recovery");
     let saga_report = super::recovery::recover_cdk_sagas().await;
@@ -792,7 +637,7 @@ pub async fn run_full_recovery() -> ProofRecoveryResult {
         .unwrap_or_default();
     let reserved_result = recover_reserved_proofs().await;
     let pending_result = recover_pending_spent_proofs().await;
-    if let Err(e) = crate::stores::cashu_cdk_bridge::sync_wallet_state().await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync wallet state after full recovery: {}", e);
     }
     recalculate_balance();
@@ -834,17 +679,11 @@ pub async fn run_full_recovery() -> ProofRecoveryResult {
         errors,
     }
 }
-/// Recalculate and update wallet balance
+
 pub(crate) fn recalculate_balance() {
     super::signals::update_wallet_balances();
 }
-/// Calculate urgency level based on how long proof has been stuck
-///
-/// Thresholds (checked in descending order, inclusive boundaries):
-/// - >= 1800s (30 min, PENDING_SPENT_TIMEOUT_DEFAULT) = Critical
-/// - >= 600s (10 min, RESERVED_TIMEOUT_SECS) = High
-/// - >= 300s (5 min, TRANSACTION_TIMEOUT_SECS) = Warning
-/// - < 300s = Normal
+
 fn calculate_urgency(duration_secs: u64) -> UrgencyLevel {
     if duration_secs >= PENDING_SPENT_TIMEOUT_DEFAULT {
         UrgencyLevel::Critical
@@ -856,22 +695,17 @@ fn calculate_urgency(duration_secs: u64) -> UrgencyLevel {
         UrgencyLevel::Normal
     }
 }
-/// Determine if a proof can be recovered based on its state and duration
+
 fn can_recover_proof(state: ProofState, duration_secs: u64) -> bool {
     match state {
         ProofState::PendingSpent => duration_secs >= PENDING_SPENT_TIMEOUT_DEFAULT,
         _ => duration_secs >= RESERVED_TIMEOUT_SECS,
     }
 }
-/// Get comprehensive wallet health stats for UI
-///
-/// Returns stats about pending and stuck proofs, categorized by urgency.
-/// Proofs are considered "stuck" if they've been pending longer than TRANSACTION_TIMEOUT_SECS.
+
 pub fn get_wallet_health_stats() -> WalletHealthStats {
     let now = now_secs();
-    let spendable = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
-        .read()
-        .available;
+    let spendable = cashu_cdk_bridge::WALLET_BALANCES.read().available;
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
@@ -921,59 +755,15 @@ pub fn get_wallet_health_stats() -> WalletHealthStats {
         stuck_proofs,
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::str::FromStr;
 
     #[test]
     fn test_recovery_result_default() {
         let result = ProofRecoveryResult::default();
         assert_eq!(result.recovered_count, 0);
         assert_eq!(result.recovered_value, 0);
-    }
-
-    #[test]
-    fn send_saga_bearer_detection_distinguishes_bearer_from_p2pk() {
-        let mint_url = cdk::mint_url::MintUrl::from_str("https://mint.example.com").unwrap();
-        let keyset_id = cdk::nuts::Id::from_str("009a1f293253e41e").unwrap();
-        let c = cdk::nuts::PublicKey::from_hex(
-            "0203eaee4db749b0fc7c49870d082024b2c31d889f9bc3b32473d4f1dfa3625788",
-        )
-        .unwrap();
-
-        let bearer_proof = cdk::nuts::Proof::new(
-            cdk::Amount::from(10),
-            keyset_id,
-            cdk::secret::Secret::generate(),
-            c,
-        );
-        let bearer_info = cdk::types::ProofInfo::new(
-            bearer_proof.clone(),
-            mint_url.clone(),
-            cdk::nuts::State::PendingSpent,
-            cdk::nuts::CurrencyUnit::Sat,
-        )
-        .unwrap();
-        assert!(is_send_saga_bearer(&[bearer_info], Some(&[bearer_proof])));
-
-        let p2pk_nut10 = cdk::nuts::nut10::Secret::new(
-            cdk::nuts::nut10::Kind::P2PK,
-            cdk::nuts::nut10::SecretData::new(c.to_hex(), None::<Vec<Vec<String>>>),
-        );
-        let p2pk_secret: cdk::secret::Secret = p2pk_nut10.try_into().unwrap();
-        let p2pk_proof = cdk::nuts::Proof::new(cdk::Amount::from(10), keyset_id, p2pk_secret, c);
-        let p2pk_info = cdk::types::ProofInfo::new(
-            p2pk_proof.clone(),
-            mint_url,
-            cdk::nuts::State::PendingSpent,
-            cdk::nuts::CurrencyUnit::Sat,
-        )
-        .unwrap();
-        assert!(!is_send_saga_bearer(
-            &[p2pk_info],
-            Some(std::slice::from_ref(&p2pk_proof)),
-        ));
-        assert!(!is_send_saga_bearer(&[], Some(&[p2pk_proof])));
     }
 }

@@ -1,19 +1,23 @@
 //! Receive operations
 //!
 //! Functions for receiving ecash tokens with optional DLEQ verification.
+use super::engine_client;
 use super::internal::{
-    cleanup_spent_proofs_internal, collect_p2pk_signing_keys, create_ephemeral_wallet,
-    is_p2pk_unlock_error, is_token_already_spent_error, is_token_pending_error,
+    cleanup_spent_proofs_internal, collect_p2pk_signing_keys_hex, is_p2pk_unlock_error,
+    is_token_already_spent_error, is_token_pending_error, parse_cashu_p2pk_pubkey,
 };
-use super::proofs::{cdk_proof_to_proof_data, register_proofs_in_event_map};
+use super::proofs::{dto_to_proof_data, register_proofs_in_event_map};
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
 pub use super::types::ReceiveOptions as ReceiveTokensOptions;
-use super::types::{
-    ProofData, TokenData, WalletTokensStoreStoreExt,
-};
+use super::types::{ProofData, TokenData, WalletTokensStoreStoreExt};
 use super::utils::{normalize_mint_url, sanitize_and_validate_token};
 use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{
+    decode_cashu_token_offline, derive_cashu_compressed_pubkey_hex, derive_nutzap_p2pk_pubkey_hex,
+    CashuCurrencyUnit, CashuWorkerRequest, CashuWorkerResponse,
+};
+
 /// P2PK lock info extracted from token preview
 #[derive(Clone, Debug, Default)]
 pub struct P2PKLockInfo {
@@ -21,7 +25,8 @@ pub struct P2PKLockInfo {
     pub is_ours: bool,
     pub is_p2bk: bool,
 }
-/// Token preview data extracted using CDK's get_token_data()
+
+/// Token preview data extracted via the Cashu engine.
 #[derive(Clone, Debug)]
 pub struct TokenPreview {
     /// Mint URL
@@ -32,7 +37,7 @@ pub struct TokenPreview {
     pub unit: String,
     /// Optional memo from sender
     pub memo: Option<String>,
-    /// Estimated fee to redeem (if known, from CDK TokenData)
+    /// Estimated fee to redeem (if known)
     pub redeem_fee: Option<u64>,
     /// Number of proofs in token
     pub proof_count: usize,
@@ -41,71 +46,62 @@ pub struct TokenPreview {
     /// P2PK lock info if token is locked
     pub p2pk_locked: Option<P2PKLockInfo>,
 }
+
 /// Synchronous, strictly offline token summary parsed directly from a Cashu token string.
-///
-/// Used to enforce the unknown-mint trust prompt synchronously on submit (even
-/// before the debounced network preview finishes) and to capture accurate mint URL
-/// and amount when storing tokens for offline receive.
 ///
 /// Returns `(normalized_mint_url, gross_value_sats, unit_str, is_new_mint)`.
 pub fn parse_token_summary_offline(
     token_string: &str,
 ) -> Result<(String, u64, String, bool), String> {
-    use cdk::nuts::Token;
-    use std::str::FromStr;
     let sanitized = sanitize_and_validate_token(token_string)?;
-    let token =
-        Token::from_str(&sanitized).map_err(|e| format!("Invalid Cashu token format: {}", e))?;
-    let mint_url = normalize_mint_url(
-        &token
-            .mint_url()
-            .map_err(|e| format!("Token missing mint URL: {}", e))?
-            .to_string(),
-    );
-    let value = u64::from(
-        token
-            .value()
-            .map_err(|e| format!("Invalid token amount: {}", e))?,
-    );
-    let unit = token
-        .unit()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| "sat".to_string());
+    let decoded = decode_cashu_token_offline(&sanitized)
+        .map_err(|e| format!("Invalid Cashu token format: {}", e))?;
+    let mint_url = normalize_mint_url(&decoded.mint_url);
+    let unit = decoded.unit.as_str().to_string();
     let is_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
-    Ok((mint_url, value, unit, is_new_mint))
+    Ok((mint_url, decoded.total_amount, unit, is_new_mint))
 }
 
-/// Preview a token without receiving it
-///
-/// Uses CDK's get_token_data() to extract token information including:
-/// - Mint URL and value
-/// - Memo from sender
-/// - Estimated redemption fee
-///
-/// This allows showing token details to the user before they decide to receive.
+/// Preview a token without receiving it.
 pub async fn preview_token(token_string: String) -> Result<TokenPreview, String> {
-    use cdk::nuts::Token;
-    use std::str::FromStr;
     let token_string = sanitize_and_validate_token(&token_string)?;
-    let token =
-        Token::from_str(&token_string).map_err(|e| format!("Failed to parse token: {}", e))?;
-    let multi_wallet = cashu_cdk_bridge::MULTI_WALLET
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err("Wallet not initialized".to_string());
+    }
+    let mut our_pubkeys_hex: Vec<String> = Vec::new();
+    if let Some(pk) = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| parse_cashu_p2pk_pubkey(&pk).ok())
+    {
+        our_pubkeys_hex.push(pk);
+    }
+    if let Some(wallet_privkey) = super::signals::WALLET_STATE
         .read()
         .as_ref()
-        .ok_or("Wallet not initialized")?
-        .clone();
-    let token_data = multi_wallet
-        .get_token_data(&token)
-        .await
-        .map_err(|e| format!("Failed to get token data: {}", e))?;
-    let value: u64 = token_data.proofs.iter().map(|p| u64::from(p.amount)).sum();
-    let unit = token
-        .unit()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| "sat".to_string());
-    let memo = token_data.memo.map(|m| {
+        .and_then(|w| w.privkey.clone())
+    {
+        if let Ok(pk) = derive_cashu_compressed_pubkey_hex(&wallet_privkey) {
+            our_pubkeys_hex.push(pk);
+        }
+        if let Ok(pk02) = derive_nutzap_p2pk_pubkey_hex(&wallet_privkey)
+            && !our_pubkeys_hex.contains(&pk02)
+        {
+            our_pubkeys_hex.push(pk02);
+        }
+    }
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
+    let preview = match engine_client::call_cashu_engine_str(CashuWorkerRequest::PreviewToken {
+        token_str: token_string,
+        our_pubkeys_hex,
+        signing_keys_hex,
+    })
+    .await?
+    {
+        CashuWorkerResponse::TokenPreview { preview } => preview,
+        other => return Err(format!("Unexpected response previewing token: {other:?}")),
+    };
+    let memo = preview.memo.map(|m| {
         if m.len() > 256 {
             let mut end = 0;
             for (i, c) in m.char_indices() {
@@ -120,97 +116,32 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
             m
         }
     });
-    let mint_url_str = token_data.mint_url.to_string();
-    let is_new_mint = !cashu_cdk_bridge::has_mint(&mint_url_str).await;
-    let p2pk_locked = {
-        let mut our_pubkeys: Vec<cdk::nuts::PublicKey> = Vec::new();
-        if let Some(pk) = crate::stores::auth_store::get_pubkey()
-            .and_then(|pk| super::internal::nostr_pubkey_to_cdk_pubkey(&pk).ok())
-        {
-            our_pubkeys.push(pk);
-        }
-        if let Some(wallet_privkey) = super::signals::WALLET_STATE
-            .read()
-            .as_ref()
-            .and_then(|w| w.privkey.clone())
-            && let Ok(sk) = cdk::nuts::SecretKey::from_hex(&wallet_privkey) {
-                our_pubkeys.push(sk.public_key());
-            }
-        token_data
-            .proofs
-            .first()
-            .and_then(|proof| {
-                use cdk::nuts::SpendingConditions;
-                let conditions: Option<SpendingConditions> = (&proof.secret).try_into().ok();
-                let has_p2bk = proof.p2pk_e.is_some();
-                conditions.and_then(|c| {
-                    c.pubkeys()
-                        .and_then(|pks| pks.first().cloned())
-                        .map(|pk| {
-                            let pk_hex = pk.to_hex();
-                            let is_ours = our_pubkeys.iter().any(|ours| ours.to_hex() == pk_hex);
-                            P2PKLockInfo {
-                                lock_pubkey_hex: pk_hex,
-                                is_ours,
-                                is_p2bk: has_p2bk,
-                            }
-                        })
-                })
-            })
-    };
-    let p2pk_locked = match p2pk_locked {
-        Some(ref info) if !info.is_ours && info.is_p2bk => {
-            let signing_keys = collect_p2pk_signing_keys().await;
-            let blinded_pubkey = cdk::nuts::PublicKey::from_hex(&info.lock_pubkey_hex).ok();
-            let ephemeral_key = token_data.proofs.first().and_then(|p| p.p2pk_e);
-            let is_p2bk_ours = match (blinded_pubkey, ephemeral_key) {
-                (Some(bp), Some(ek)) => signing_keys.iter().any(|sk| {
-                    cdk::nuts::nut28::ecdh_kdf(sk, &ek, 0)
-                        .ok()
-                        .and_then(|r| cdk::nuts::nut28::blind_public_key(&sk.public_key(), &r).ok())
-                        .is_some_and(|computed| computed.to_hex() == bp.to_hex())
-                }),
-                _ => false,
-            };
-            if is_p2bk_ours {
-                Some(P2PKLockInfo {
-                    is_ours: true,
-                    ..info.clone()
-                })
-            } else {
-                p2pk_locked
-            }
-        }
-        _ => p2pk_locked,
-    };
     Ok(TokenPreview {
-        mint_url: mint_url_str,
-        value,
-        unit,
+        mint_url: preview.mint_url,
+        value: preview.value,
+        unit: preview.unit,
         memo,
-        redeem_fee: token_data.redeem_fee.map(u64::from),
-        proof_count: token_data.proofs.len(),
-        is_new_mint,
-        p2pk_locked,
+        redeem_fee: preview.redeem_fee,
+        proof_count: preview.proof_count,
+        is_new_mint: preview.is_new_mint,
+        p2pk_locked: preview.p2pk_locked.map(|p| P2PKLockInfo {
+            lock_pubkey_hex: p.lock_pubkey_hex,
+            is_ours: p.is_ours,
+            is_p2bk: p.is_p2bk,
+        }),
     })
 }
-/// Receive ecash from a token string (default options - no DLEQ verification)
+
+/// Receive ecash from a token string (default options - no DLEQ verification).
 pub async fn receive_tokens(token_string: String) -> Result<u64, String> {
     receive_tokens_with_options(token_string, ReceiveTokensOptions::default()).await
 }
-/// Receive ecash from a token string with options
-///
-/// DLEQ verification (NUT-12) is always attempted with soft-fail:
-/// - Valid signatures: logged, receive continues
-/// - No DLEQ proofs: logged, receive continues (mint may not support NUT-12)
-/// - Invalid signatures: receive is rejected (token may be tampered with)
+
+/// Receive ecash from a token string with options.
 pub async fn receive_tokens_with_options(
     token_string: String,
     options: ReceiveTokensOptions,
 ) -> Result<u64, String> {
-    use cdk::nuts::Token;
-    use cdk::wallet::ReceiveOptions;
-    use std::str::FromStr;
     log::info!("Receiving token...");
     let token_string = sanitize_and_validate_token(&token_string)?;
     log::info!(
@@ -229,74 +160,33 @@ pub async fn receive_tokens_with_options(
     } else {
         ""
     };
-    log::info!(
-        "Base64 portion length: {}, last 20 chars: {}",
-        base64_part.len(),
-        base64_part
-            .chars()
-            .rev()
-            .take(20)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect::<String>()
-    );
     let remainder = base64_part.len() % 4;
-    let token_to_parse = if remainder != 0 {
+    let token_to_parse = if remainder == 2 || remainder == 3 {
+        let padding_needed = 4 - remainder;
         log::warn!(
-            "Base64 portion length {} is not a multiple of 4. Remainder: {}",
-            base64_part.len(),
-            remainder
+            "Auto-correcting malformed token: adding {} padding character(s)",
+            padding_needed
         );
-        if remainder == 2 || remainder == 3 {
-            let padding_needed = 4 - remainder;
-            log::warn!(
-                "Auto-correcting malformed token: adding {} padding character(s)",
-                padding_needed
-            );
-            format!("{}{}", token_string, "=".repeat(padding_needed))
-        } else {
-            token_string.clone()
-        }
+        format!("{}{}", token_string, "=".repeat(padding_needed))
     } else {
         token_string.clone()
     };
-    let token = Token::from_str(&token_to_parse)
-        .map_err(|e| {
-            log::error!("Token parse error: {:?}", e);
-            let error_str = e.to_string();
-            if error_str.contains("6-bit remainder")
-                || error_str.contains("InvalidLength")
-            {
-                return format!(
-                    "Token appears to be incomplete or corrupted (base64 length: {}, remainder: {}). Please ensure you copied the entire token.",
-                    base64_part.len(),
-                    remainder,
-                );
-            } else if error_str.contains("InvalidByte") {
-                return "Token contains invalid characters. Please copy the token again carefully."
-                    .to_string();
-            }
-            format!("Invalid token format: {}", e)
-        })?;
-    if token_to_parse != token_string {
-        log::info!("Successfully parsed token after adding padding!");
-    }
-    let mint_url = normalize_mint_url(
-        &token
-            .mint_url()
-            .map_err(|e| format!("Failed to get mint URL: {}", e))?
-            .to_string(),
-    );
+    let decoded = decode_cashu_token_offline(&token_to_parse).map_err(|e| {
+        log::error!("Token parse error: {}", e);
+        if e.contains("6-bit remainder") || e.contains("InvalidLength") {
+            return format!(
+                "Token appears to be incomplete or corrupted (base64 length: {}, remainder: {}). Please ensure you copied the entire token.",
+                base64_part.len(),
+                remainder,
+            );
+        } else if e.contains("InvalidByte") {
+            return "Token contains invalid characters. Please copy the token again carefully."
+                .to_string();
+        }
+        format!("Invalid token format: {}", e)
+    })?;
+    let mint_url = normalize_mint_url(&decoded.mint_url);
     log::info!("Token from mint: {}", mint_url);
-    // Counterparty-chosen mint: the receive path is the one place where the
-    // SENDER picks the mint URL (via the token they hand us), so an unknown
-    // mint must pass the same checks as the manual add flow (HTTPS +
-    // NUT-04/05) before it enters the wallet. Validated here — at the entry,
-    // before `create_ephemeral_wallet` — because the validation fetch itself
-    // routes through `create_ephemeral_wallet` → `get_or_create_wallet`
-    // (validating there would recurse). Known mints were validated when
-    // first added; skip them so receives don't re-fetch mint info.
     let was_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
@@ -305,70 +195,29 @@ pub async fn receive_tokens_with_options(
     }
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
-    match super::keyset::wallet_keyset_infos(&wallet).await {
-        Ok(keysets) => {
-            if let Ok(proofs) = token.proofs(&keysets)
-                && let Some(first_proof) = proofs.first() {
-                    let keyset_id = first_proof.keyset_id;
-                    if let Some(keyset_info) = keysets.iter().find(|k| k.id == keyset_id) {
-                        if !keyset_info.active {
-                            log::info!(
-                                "Token uses inactive keyset {} - will be migrated to active keyset during receive",
-                                keyset_id
-                            );
-                        }
-                    } else {
-                        log::warn!("Keyset {} not found on mint {}", keyset_id, mint_url);
-                    }
-                }
-        }
-        Err(e) => {
-            log::debug!("Could not fetch keysets to verify status: {}", e);
-        }
-    }
-
-    let p2pk_signing_keys = collect_p2pk_signing_keys().await;
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
     log::debug!(
         "Using {} P2PK signing keys for receive",
-        p2pk_signing_keys.len()
+        signing_keys_hex.len()
     );
-    if log::log_enabled!(log::Level::Debug)
-        && let Ok(keysets) = super::keyset::wallet_keyset_infos(&wallet).await
-            && let Ok(proofs) = token.proofs(&keysets) {
-                for proof in &proofs {
-                    use cdk::nuts::SpendingConditions;
-                    let spending_conditions: Option<SpendingConditions> =
-                        (&proof.secret).try_into().ok();
-                    if let Some(conditions) = spending_conditions
-                        && let Some(pubkeys) = conditions.pubkeys() {
-                            for pubkey in pubkeys {
-                                log::debug!(
-                                    "Token P2PK locked to pubkey: {}",
-                                    hex::encode(pubkey.x_only_public_key().serialize())
-                                );
-                            }
-                        }
-                }
-            }
     if !options.preimages.is_empty() {
         log::info!(
             "Using {} HTLC preimages for receive (NUT-14)",
             options.preimages.len()
         );
     }
-    let pre_receive_secrets: std::collections::HashSet<String> = wallet
-        .get_unspent_proofs()
-        .await
-        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
-        .unwrap_or_default();
-    let receive_opts = ReceiveOptions {
-        p2pk_signing_keys,
+    let receive_result = match engine_client::call_cashu_engine(CashuWorkerRequest::ReceiveToken {
+        token_str: token_to_parse,
+        signing_keys_hex,
         preimages: options.preimages.clone(),
-        ..Default::default()
-    };
-    let amount_received = match wallet.receive(&token_to_parse, receive_opts).await {
-        Ok(amount) => amount,
+        verify_dleq: false,
+    })
+    .await
+    {
+        Ok(CashuWorkerResponse::ReceiveResult { result }) => result,
+        Ok(other) => {
+            return Err(format!("Unexpected response receiving token: {other:?}"));
+        }
         Err(e) => {
             if is_token_pending_error(&e) {
                 log::warn!("Token is currently pending at the mint: {}", e);
@@ -385,13 +234,10 @@ pub async fn receive_tokens_with_options(
                             cleaned_count,
                             cleaned_amount
                         );
-                        return Err(
-                            format!(
-                                "This token has already been spent. However, we cleaned up {} spent proofs ({} sats) from your wallet.",
-                                cleaned_count,
-                                cleaned_amount,
-                            ),
-                        );
+                        return Err(format!(
+                            "This token has already been spent. However, we cleaned up {} spent proofs ({} sats) from your wallet.",
+                            cleaned_count, cleaned_amount,
+                        ));
                     }
                     Ok(_) => {
                         return Err(
@@ -415,20 +261,8 @@ pub async fn receive_tokens_with_options(
             return Err(format!("Failed to receive token: {}", e));
         }
     };
-    log::info!("Received {} sats", u64::from(amount_received));
-    let all_unspent_proofs = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to get proofs: {}", e))?;
-    // Publish ONLY newly received proofs so we never duplicate pre-existing
-    // unspent proofs across multiple NIP-60 kind-7375 token events.
-    let new_proofs: Vec<_> = all_unspent_proofs
-        .into_iter()
-        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
-        .collect();
-    // If this token introduced a newly trusted mint, add it to WALLET_STATE.mints
-    // and publish an updated NIP-60 kind:17375 wallet snapshot so other devices
-    // discover the new mint too.
+    let amount = receive_result.amount;
+    log::info!("Received {} sats", amount);
     if was_new_mint
         && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
     {
@@ -438,10 +272,11 @@ pub async fn receive_tokens_with_options(
             e
         );
     }
-    let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    // Never abort after `wallet.receive()` already claimed the proofs at the mint:
-    // if NIP-60 publishing fails, record a local `pending_*` token event so balance
-    // updates immediately and orphan sync retries NIP-60 publication.
+    let proof_data: Vec<ProofData> = receive_result
+        .new_proofs
+        .iter()
+        .map(dto_to_proof_data)
+        .collect();
     let event_id = match super::events::publish_token_event(
         &mint_url,
         "sat",
@@ -458,7 +293,7 @@ pub async fn receive_tokens_with_options(
         Err(e) => {
             log::warn!(
                 "Received {} sats at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
-                u64::from(amount_received),
+                amount,
                 mint_url,
                 e
             );
@@ -480,7 +315,6 @@ pub async fn receive_tokens_with_options(
         super::signals::update_wallet_balances();
         log::info!("Updated balance after receive");
     }
-    let amount = u64::from(amount_received);
     if !event_id.starts_with("pending_")
         && let Err(e) =
             super::events::create_history_event("in", amount, vec![event_id.clone()], vec![]).await
@@ -493,18 +327,21 @@ pub async fn receive_tokens_with_options(
     Ok(amount)
 }
 
-/// Receive pre-witnessed CDK [`Proof`](cdk::nuts::Proof)s into the wallet using
-/// additional P2PK signing keys (e.g. a Mostro trade secret key to complete a
-/// 2-of-3 Cashu escrow swap alongside the counterparty's or daemon's witness
-/// signature, or post-locktime seller recovery).
+/// Sweep a 2-of-3 Cashu escrow token using counterparty/daemon witness signatures
+/// and the user's Mostro trade secret key.
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
-pub async fn receive_proofs_with_extra_keys(
-    mint_url: &str,
-    cdk_proofs: Vec<cdk::nuts::Proof>,
-    extra_signing_keys: Vec<cdk::nuts::SecretKey>,
-    memo: Option<String>,
+pub async fn sweep_escrow_token(
+    token_str: String,
+    external_sigs: Vec<(String, String)>,
+    trade_secret_hex: String,
+    mint_url_hint: Option<String>,
 ) -> Result<u64, String> {
-    let mint_url = normalize_mint_url(mint_url);
+    let decoded_mint = decode_cashu_token_offline(token_str.trim())
+        .ok()
+        .map(|d| d.mint_url)
+        .or_else(|| mint_url_hint.clone())
+        .ok_or("Could not determine Cashu mint URL from token.")?;
+    let mint_url = normalize_mint_url(&decoded_mint);
     let was_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
@@ -513,34 +350,21 @@ pub async fn receive_proofs_with_extra_keys(
     }
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
-    let pre_receive_secrets: std::collections::HashSet<String> = wallet
-        .get_unspent_proofs()
-        .await
-        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
-        .unwrap_or_default();
-
-    let mut p2pk_signing_keys = collect_p2pk_signing_keys().await;
-    p2pk_signing_keys.extend(extra_signing_keys);
-    let receive_opts = cdk::wallet::ReceiveOptions {
-        p2pk_signing_keys,
-        ..Default::default()
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
+    let res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SweepEscrowToken {
+        token_str,
+        external_sigs,
+        trade_secret_hex,
+        mint_url_hint: Some(mint_url.clone()),
+        signing_keys_hex,
+    })
+    .await?
+    {
+        CashuWorkerResponse::ReceiveResult { result } => result,
+        other => return Err(format!("Unexpected response sweeping escrow token: {other:?}")),
     };
-    let amount_received = wallet
-        .receive_proofs(cdk_proofs, receive_opts, memo, None)
-        .await
-        .map_err(|e| format!("Failed to sweep Cashu escrow proofs: {e}"))?;
-    let amount = u64::from(amount_received);
-
-    let all_unspent_proofs = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to read swept proofs: {e}"))?;
-    let new_proofs: Vec<ProofData> = all_unspent_proofs
-        .iter()
-        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
-        .map(cdk_proof_to_proof_data)
-        .collect();
+    let amount = res.amount;
+    let new_proofs: Vec<ProofData> = res.new_proofs.iter().map(dto_to_proof_data).collect();
     if was_new_mint
         && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
     {
@@ -612,35 +436,27 @@ pub fn validate_seller_cashu_token_meta(
     expected_sats: u64,
     accepted_mints: &[String],
 ) -> Result<(), String> {
-    use cdk::nuts::{CurrencyUnit, Token};
-    use std::str::FromStr;
-
     if accepted_mints.is_empty() {
         return Err("seller has no trusted Cashu mints configured".to_string());
     }
-    let token = Token::from_str(token_str).map_err(|e| format!("invalid Cashu token: {e}"))?;
-    let unit = token.unit().unwrap_or_default();
-    if unit != CurrencyUnit::Sat {
-        return Err(format!("unsupported Cashu unit '{unit}' (expected 'sat')"));
+    let decoded = decode_cashu_token_offline(token_str)
+        .map_err(|e| format!("invalid Cashu token: {e}"))?;
+    if decoded.unit != CashuCurrencyUnit::Sat {
+        return Err(format!(
+            "unsupported Cashu unit '{}' (expected 'sat')",
+            decoded.unit
+        ));
     }
-    let mint_url = token
-        .mint_url()
-        .map_err(|e| format!("missing mint URL in Cashu token: {e}"))?
-        .to_string();
     if !accepted_mints
         .iter()
-        .any(|m| super::mint_matches(m, &mint_url))
+        .any(|m| super::mint_matches(m, &decoded.mint_url))
     {
-        return Err(format!("untrusted Cashu mint '{mint_url}'"));
+        return Err(format!("untrusted Cashu mint '{}'", decoded.mint_url));
     }
-    let token_sats = u64::from(
-        token
-            .value()
-            .map_err(|e| format!("invalid Cashu token amount: {e}"))?,
-    );
-    if token_sats < expected_sats {
+    if decoded.total_amount < expected_sats {
         return Err(format!(
-            "underpaid Cashu token ({token_sats} < expected {expected_sats} sats); left unswapped"
+            "underpaid Cashu token ({} < expected {expected_sats} sats); left unswapped",
+            decoded.total_amount
         ));
     }
     Ok(())
@@ -649,33 +465,31 @@ pub fn validate_seller_cashu_token_meta(
 #[cfg(test)]
 mod seller_token_tests {
     use super::*;
+    use base64::Engine;
 
-    fn encode_test_cashu_token(
-        mint_url: &str,
-        unit: cdk::nuts::CurrencyUnit,
-        amount: u64,
-    ) -> String {
-        use cdk::nuts::{Id, Proof, SecretKey, Token};
-        use cdk::secret::Secret;
-        use cdk::Amount;
-        use std::str::FromStr;
-
-        let keyset_id = Id::from_str("009a1f293253e41e").expect("valid keyset id");
-        let c = SecretKey::generate().public_key();
-        let proof = Proof::new(Amount::from(amount), keyset_id, Secret::generate(), c);
-        let mint: cdk::mint_url::MintUrl = mint_url.parse().expect("valid mint url");
-        Token::new(mint, vec![proof], None, unit).to_string()
+    fn encode_test_cashu_token(mint_url: &str, unit: &str, amount: u64) -> String {
+        let json = serde_json::json!({
+            "token": [{
+                "mint": mint_url,
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": amount,
+                    "secret": "test-secret-seller-check",
+                    "C": format!("02{}", "11".repeat(32)),
+                }]
+            }],
+            "unit": unit,
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&json).unwrap());
+        format!("cashuA{encoded}")
     }
 
     #[test]
     fn cashu_shop_order_rejects_untrusted_mint_non_sat_unit_and_underpay() {
         let trusted = vec!["https://mint.example.com".to_string()];
 
-        let ok_tok = encode_test_cashu_token(
-            "https://mint.example.com/",
-            cdk::nuts::CurrencyUnit::Sat,
-            500,
-        );
+        let ok_tok = encode_test_cashu_token("https://mint.example.com/", "sat", 500);
         assert!(validate_seller_cashu_token_meta(&ok_tok, 500, &trusted).is_ok());
 
         let underpay_err = validate_seller_cashu_token_meta(&ok_tok, 501, &trusted).unwrap_err();
@@ -684,23 +498,22 @@ mod seller_token_tests {
             "unexpected error: {underpay_err}"
         );
 
-        let evil_tok = encode_test_cashu_token(
-            "https://evil-attacker-mint.example.net",
-            cdk::nuts::CurrencyUnit::Sat,
-            500,
-        );
+        let evil_tok =
+            encode_test_cashu_token("https://evil-attacker-mint.example.net", "sat", 500);
         let err = validate_seller_cashu_token_meta(&evil_tok, 500, &trusted).unwrap_err();
         assert!(err.contains("untrusted"), "unexpected error: {err}");
 
-        let msat_tok = encode_test_cashu_token(
-            "https://mint.example.com",
-            cdk::nuts::CurrencyUnit::Msat,
-            500,
-        );
+        let msat_tok = encode_test_cashu_token("https://mint.example.com", "msat", 500);
         let err = validate_seller_cashu_token_meta(&msat_tok, 500, &trusted).unwrap_err();
-        assert!(err.contains("unsupported Cashu unit"), "unexpected error: {err}");
+        assert!(
+            err.contains("unsupported Cashu unit"),
+            "unexpected error: {err}"
+        );
 
         let err = validate_seller_cashu_token_meta(&ok_tok, 500, &[]).unwrap_err();
-        assert!(err.contains("no trusted Cashu mints"), "unexpected error: {err}");
+        assert!(
+            err.contains("no trusted Cashu mints"),
+            "unexpected error: {err}"
+        );
     }
 }

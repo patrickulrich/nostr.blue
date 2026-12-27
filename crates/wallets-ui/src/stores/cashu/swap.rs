@@ -1,64 +1,33 @@
 //! Direct Swap Operations
-//!
-//! Exposes CDK's wallet.swap() for advanced use cases like:
-//! - Keyset migration
-//! - Proof consolidation
-//! - Denomination optimization
-//! - Atomic swaps between keysets
-//!
-//! # State Management
-//!
-//! `execute_swap_with_nip60()` provides full NIP-60 state management:
-//!
-//! The NIP-60 wrapper follows the pattern from send.rs:
-//! - Acquire mint lock to prevent concurrent operations
-//! - Execute CDK swap (has built-in try_proof_operation_or_reclaim)
-//! - IMMEDIATELY update WALLET_TOKENS with pending event ID
-//! - Attempt Nostr publish (safe to fail - local state already updated)
-//! - Create history event (kind 7376)
-//! - Sync CDK bridge state
-//!
-//! # Crash Recovery
-//!
-//! If the app crashes between CDK success and Nostr publish,
-//! `sync_orphaned_cdk_proofs_to_nostr()` runs on startup and recovers
-//! any proofs that exist in CDK but not in WALLET_TOKENS.
-//!
-//! Currently marked as dead_code - functions not yet wired to UI.
+use super::engine_client;
 use super::events::update_token_event_id;
 use super::internal::{
-    build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
-    safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    build_preserved_non_unspent_tokens, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    MintNonSpentProofs,
 };
-use super::proofs::{
-    cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
-};
-use super::signals::InFlightGuard;
-use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
-use super::types::{
-    InFlightSendRequest, ProofData, TokenData, WalletTokensStoreStoreExt,
-};
-use crate::platform::timestamp::now_secs;
+use super::proofs::{proof_data_to_dto, register_proofs_in_event_map};
+use super::signals::{try_acquire_mint_lock, InFlightGuard, WALLET_TOKENS};
+use super::types::{InFlightSendRequest, ProofData, TokenData, WalletTokensStoreStoreExt};
 use super::utils::{mint_matches, normalize_mint_url};
+use crate::platform::timestamp::now_secs;
 use crate::stores::{cashu_cdk_bridge, nostr_client};
-use cdk::nuts::SpendingConditions;
 use dioxus::prelude::ReadableExt;
 use nostr::prelude::EventId;
+use nostrblue_protocol::cashu_types::{
+    CashuProofDto, CashuSpendingConditionsSpec, CashuWorkerRequest, CashuWorkerResponse,
+};
+use std::collections::HashSet;
 
-/// Maximum number of proofs per mint swap batch (prevents mint payload limits).
 const BATCH_PROOF_SIZE: usize = 100;
-/// Options for swap operations
+
 #[derive(Debug, Clone, Default)]
 pub struct SwapOptions {
-    /// Target amount (None = swap all)
     pub amount: Option<u64>,
-    /// Spending conditions for output proofs
-    pub conditions: Option<SpendingConditions>,
-    /// Include fee in output (true = fee taken from input)
+    pub conditions: Option<CashuSpendingConditionsSpec>,
     pub include_fee: bool,
 }
+
 impl SwapOptions {
-    /// Create options for swapping all proofs
     pub fn all() -> Self {
         Self::default()
     }
@@ -75,34 +44,13 @@ enum SwapPublishOutcome {
     },
     RetryQueued,
 }
-/// Result of a swap operation
+
 #[derive(Debug, Clone)]
 pub struct SwapResult {
-    /// Total value of output proofs
     pub output_amount: u64,
-    /// Fee paid for the swap
     pub fee_paid: u64,
 }
-/// Execute a swap with full NIP-60 state management
-///
-/// This is the safe version that updates both CDK and Nostr state.
-/// Use this for UI-facing operations.
-///
-/// # Pattern (atomic local-first NIP-60 swap)
-///
-/// 1. Acquire mint lock
-/// 2. Get event IDs for input proofs (for del tags)
-/// 3. Call CDK swap() directly (has built-in try_proof_operation_or_reclaim)
-/// 4. IMMEDIATELY update WALLET_TOKENS with pending_event_id
-/// 5. Attempt Nostr publish (safe to fail - local state already updated)
-/// 6. If publish fails, queue for retry
-/// 7. Create history event
-///
-/// # NOTE
-///
-/// For amount=None swaps (refresh/consolidate), CDK stores all proofs
-/// internally and returns None. We must fetch the new proofs from CDK's
-/// localstore to publish to NIP-60.
+
 pub async fn execute_swap_with_nip60(
     mint_url: &str,
     input_proofs: Vec<ProofData>,
@@ -124,10 +72,8 @@ pub async fn execute_swap_with_nip60(
             mint_url,
         ));
     }
-    let input_secrets_set: std::collections::HashSet<_> =
-        input_proofs.iter().map(|p| &p.secret).collect();
-    let wallet_secrets: std::collections::HashSet<_> =
-        all_spendable.iter().map(|p| &p.secret).collect();
+    let input_secrets_set: HashSet<_> = input_proofs.iter().map(|p| &p.secret).collect();
+    let wallet_secrets: HashSet<_> = all_spendable.iter().map(|p| &p.secret).collect();
     if input_secrets_set != wallet_secrets {
         return Err(
             "Proof set mismatch: input proofs don't match wallet's spendable proofs. \
@@ -140,16 +86,12 @@ pub async fn execute_swap_with_nip60(
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    let cdk_proofs: Vec<cdk::nuts::Proof> = input_proofs
+    let input_value: u64 = input_proofs
         .iter()
-        .map(proof_data_to_cdk_proof)
-        .collect::<Result<Vec<_>, _>>()?;
-    let input_value: u64 = cdk_proofs
-        .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Input value overflow")?;
-    let input_count = cdk_proofs.len();
+    let input_count = input_proofs.len();
     log::info!(
         "Executing NIP-60 swap: {} proofs ({} sats) at {}",
         input_count,
@@ -157,7 +99,7 @@ pub async fn execute_swap_with_nip60(
         mint_url
     );
     let tx_id = format!("swap_{}", uuid::Uuid::new_v4());
-    let proof_secrets: Vec<String> = cdk_proofs.iter().map(|p| p.secret.to_string()).collect();
+    let proof_secrets: Vec<String> = input_proofs.iter().map(|p| p.secret.clone()).collect();
     let in_flight = InFlightSendRequest {
         transaction_id: tx_id.clone(),
         mint_url: mint_url.clone(),
@@ -168,49 +110,32 @@ pub async fn execute_swap_with_nip60(
     };
     super::signals::add_in_flight_send_request(in_flight);
     let mut in_flight_guard = InFlightGuard::new(tx_id.clone());
-    // Inject NIP-60 proofs into CDK localstore first so `wallet.swap` can reserve them.
-    let wallet = create_ephemeral_wallet(&mint_url, cdk_proofs.clone()).await?;
-    let amount = options.amount.map(cdk::Amount::from);
-    let split_target = cdk::amount::SplitTarget::default();
-    if amount.is_none() && options.conditions.is_none() && cdk_proofs.len() > BATCH_PROOF_SIZE {
-        for (idx, chunk) in cdk_proofs.chunks(BATCH_PROOF_SIZE).enumerate() {
-            wallet
-                .swap(
-                    None,
-                    split_target.clone(),
-                    chunk.to_vec(),
-                    None,
-                    options.include_fee,
-                    false,
-                )
-                .await
-                .map_err(|e| format!("Swap batch {} failed: {}", idx + 1, e))?;
-        }
-    } else {
-        wallet
-            .swap(
-                amount,
-                split_target,
-                cdk_proofs,
-                options.conditions.clone(),
-                options.include_fee,
-                false,
-            )
-            .await
-            .map_err(|e| format!("Swap failed: {}", e))?;
-    }
-    let non_spent = get_non_spent_proofs_for_mint(&mint_url, cdk::nuts::CurrencyUnit::Sat).await?;
+    let proof_dtos: Vec<CashuProofDto> = input_proofs.iter().map(proof_data_to_dto).collect();
+    let partition = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SwapProofs {
+        mint_url: mint_url.clone(),
+        unit: "sat".to_string(),
+        proofs: proof_dtos,
+        amount: options.amount,
+        conditions: options.conditions,
+        include_fee: options.include_fee,
+        batch_size: BATCH_PROOF_SIZE,
+        split_target_none: false,
+    })
+    .await?
+    {
+        CashuWorkerResponse::NonSpentPartition { partition } => partition,
+        other => return Err(format!("Unexpected response swapping proofs: {other:?}")),
+    };
+    let non_spent = MintNonSpentProofs::from_partition(partition);
     let output_proofs = non_spent.unspent;
     let output_value: u64 = output_proofs
         .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Output value overflow")?;
     let fee_paid = input_value.saturating_sub(output_value);
-    let retained_secrets: std::collections::HashSet<String> = output_proofs
-        .iter()
-        .map(|p| p.secret.to_string())
-        .collect();
+    let retained_secrets: HashSet<String> =
+        output_proofs.iter().map(|p| p.secret.clone()).collect();
     let preserved_non_unspent = build_preserved_non_unspent_tokens(
         &mint_url,
         "sat",
@@ -277,8 +202,6 @@ pub async fn execute_swap_with_nip60(
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
         .collect();
-    // Self-swaps/refreshes do not change net funds (aside from mint fees), so do
-    // not emit a misleading `"in"` spending-history event for the full balance.
     let publish_outcome = match publish_outcome {
         SwapPublishOutcome::Published { event_id } if !valid_destroyed.is_empty() => {
             if let Some(client) = nostr_client::get_client() {
@@ -327,30 +250,26 @@ pub async fn execute_swap_with_nip60(
         fee_paid,
     })
 }
-/// Update local state after swap using crash-safe atomic replacement
-///
-/// Uses add-before-delete pattern via atomic_token_replace: worst case on crash
-/// is duplicate tokens (recoverable), never lost tokens.
+
 fn update_local_state_after_swap(
     mint_url: &str,
-    output_proofs: &[cdk::nuts::Proof],
+    output_proofs: &[ProofData],
     mut preserved_tokens: Vec<TokenData>,
     event_ids_to_delete: &[String],
     new_event_id: &str,
 ) -> Result<(), String> {
     if !output_proofs.is_empty() {
-        let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
         preserved_tokens.push(TokenData {
             event_id: new_event_id.to_string(),
             mint: normalize_mint_url(mint_url),
             unit: "sat".to_string(),
-            proofs: proof_data.clone(),
+            proofs: output_proofs.to_vec(),
             created_at: now_secs(),
         });
         let new_balance =
             super::signals::atomic_token_replace(preserved_tokens, event_ids_to_delete)?;
         super::proofs::rebuild_proof_event_map();
-        register_proofs_in_event_map(new_event_id, &proof_data);
+        register_proofs_in_event_map(new_event_id, output_proofs);
         log::info!(
             "Local state updated after swap. Balance: {} sats",
             new_balance
@@ -366,10 +285,10 @@ fn update_local_state_after_swap(
     }
     Ok(())
 }
-/// Publish swap events to Nostr using nostr-sdk NIP-60 types
+
 async fn publish_swap_events(
     mint_url: &str,
-    output_proofs: &[cdk::nuts::Proof],
+    output_proofs: &[ProofData],
     event_ids_to_delete: &[String],
     pending_event_id: &str,
 ) -> Result<SwapPublishOutcome, String> {
@@ -381,7 +300,6 @@ async fn publish_swap_events(
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
     let valid_del_ids: Vec<String> = event_ids_to_delete
         .iter()
         .filter(|id| {
@@ -399,7 +317,7 @@ async fn publish_swap_events(
     let event_id_hex = super::events::publish_token_event(
         mint_url,
         "sat",
-        &proof_data,
+        output_proofs,
         valid_del_ids,
         Some(pending_event_id.to_string()),
     )
@@ -426,12 +344,7 @@ fn record_deletion_follow_up(
         Ok(())
     }
 }
-/// Publish deletion events for consumed token events
-///
-/// Note: Deletion events are only published AFTER the new token event is confirmed
-/// published to at least one relay. This prevents the race condition where deletions
-/// could be replayed before the token is accepted. If publishing fails, this function
-/// handles its own retry logic via queue_event_for_retry.
+
 async fn publish_deletion_events(
     _client: &nostr_sdk::client::Client,
     event_ids_to_delete: &[String],
@@ -454,9 +367,7 @@ async fn publish_deletion_events(
     }
     Ok(())
 }
-/// Swap all proofs to fresh ones (privacy enhancement)
-///
-/// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
+
 pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
     let all_proofs = get_proofs_for_mint(mint_url)?;
     if all_proofs.is_empty() {
@@ -465,7 +376,7 @@ pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
     let options = SwapOptions::all();
     execute_swap_with_nip60(mint_url, all_proofs, options).await
 }
-/// Get all proofs for a mint from local storage
+
 fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();

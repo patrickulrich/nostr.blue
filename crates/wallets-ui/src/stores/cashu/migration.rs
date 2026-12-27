@@ -26,10 +26,11 @@ use nostr::types::url::Url;
 
 use super::init::publish_wallet_snapshot_event;
 use super::internal::{
-    clear_seed_cache, derive_wallet_seed, get_or_create_wallet, init_multi_mint_wallet,
+    clear_seed_cache, derive_wallet_seed, ensure_mint_in_engine, init_multi_mint_wallet,
     inject_nip60_proofs_to_cdk, remember_wallet_seed,
 };
-use super::keyset::{nut02_fee_from_ppk, wallet_keyset_infos, wallet_keyset_infos_with_policy};
+use super::keyset::{fetch_mint_keysets, nut02_fee_from_ppk};
+use nostrblue_protocol::cashu_types::CashuKeysetInfoDto;
 use super::mint_backup::publish_mint_backup;
 use super::nutzap::{publish_nutzap_info, NutzapMint};
 use super::nutzap_signals::{MY_NUTZAP_INFO, NUTZAP_ENABLED};
@@ -181,14 +182,14 @@ fn spendable_proofs_by_mint() -> HashMap<String, Vec<ProofData>> {
 /// so unreachable or unknown-fee mints are never misclassified as zero-fee.
 fn compute_fee_from_keysets(
     proofs: &[ProofData],
-    keysets: &[cdk::nuts::KeySetInfo],
+    keysets: &[CashuKeysetInfoDto],
 ) -> Option<u64> {
     if proofs.is_empty() {
         return Some(0);
     }
     let fee_by_id: HashMap<String, u64> = keysets
         .iter()
-        .map(|ks| (ks.id.to_string(), ks.input_fee_ppk))
+        .map(|ks| (ks.id.clone(), ks.input_fee_ppk))
         .collect();
     let mut ppks = Vec::with_capacity(proofs.len());
     for proof in proofs {
@@ -198,24 +199,16 @@ fn compute_fee_from_keysets(
 }
 
 /// Compute NUT-02 exact swap fee (`ceil(sum(input_fee_ppk) / 1000)`) for a
-/// specific mint's proof slice, consulting the live CDK wallet keysets first
-/// and falling back to CDK's local cached keysets (`CacheOnly`).
-///
-/// Returns `None` when keyset fee metadata cannot be resolved, preventing
-/// unreachable fee-charging mints from being misclassified as zero-fee.
+/// specific mint's proof slice, consulting live keysets first and falling back
+/// to cached keysets (`cache_only = true`).
 async fn compute_mint_swap_fee(mint_url: &str, proofs: &[ProofData]) -> Option<u64> {
     if proofs.is_empty() {
         return Some(0);
     }
-    let wallet = get_or_create_wallet(mint_url).await.ok()?;
-    let keysets = match wallet_keyset_infos(&wallet).await {
+    ensure_mint_in_engine(mint_url).await.ok()?;
+    let keysets = match fetch_mint_keysets(mint_url, false, false).await {
         Ok(ks) => ks,
-        Err(_) => wallet_keyset_infos_with_policy(
-            &wallet,
-            cdk_common::wallet::KeysetLoadPolicy::CacheOnly,
-        )
-        .await
-        .ok()?,
+        Err(_) => fetch_mint_keysets(mint_url, false, true).await.ok()?,
     };
     compute_fee_from_keysets(proofs, &keysets)
 }
@@ -592,9 +585,9 @@ mod tests {
         };
         assert_eq!(compute_fee_from_keysets(std::slice::from_ref(&proof), &[]), None);
 
-        let ks_zero = cdk::nuts::KeySetInfo {
-            id: "00deadbeef000001".parse().unwrap(),
-            unit: cdk::nuts::CurrencyUnit::Sat,
+        let ks_zero = CashuKeysetInfoDto {
+            id: "00deadbeef000001".to_string(),
+            unit: "sat".to_string(),
             active: true,
             input_fee_ppk: 0,
             final_expiry: None,
@@ -604,9 +597,9 @@ mod tests {
             Some(0)
         );
 
-        let ks_fee = cdk::nuts::KeySetInfo {
-            id: "00deadbeef000001".parse().unwrap(),
-            unit: cdk::nuts::CurrencyUnit::Sat,
+        let ks_fee = CashuKeysetInfoDto {
+            id: "00deadbeef000001".to_string(),
+            unit: "sat".to_string(),
             active: true,
             input_fee_ppk: 100,
             final_expiry: None,

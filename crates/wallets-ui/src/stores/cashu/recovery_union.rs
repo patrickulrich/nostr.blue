@@ -1,36 +1,15 @@
-//! Dual-read union of app-level pending tracking and cdk's native ledger.
-//!
-//! nostr.blue tracks pending wallet operations in app-level signals
-//! (`PENDING_MINT_QUOTES`, `PENDING_MELT_QUOTES`, `IN_FLIGHT_*`) and an
-//! `ActiveTransaction` ledger, while cdk 0.18 persists its own durable
-//! `Transaction` ledger (written by every saga-driven operation). A crash
-//! between the wallet call and the signal write leaves the app-level view
-//! blind while the native ledger still knows — and vice versa on freshly
-//! restored wallets where sagas replay without our signals ever being set.
-//!
-//! Stage S2 of native-saga adoption: enumerate the UNION of both views,
-//! deduped by (mint, quote id), and act on the existing recovery primitives.
-//! Actions are unchanged — this only widens discovery. The merge itself is a
-//! pure function so the dedup semantics are unit-tested; the async collector
-//! feeds it real state.
+//! Dual-read union of app-level pending tracking and the Cashu engine's native ledger.
+use super::engine_client;
+use nostrblue_protocol::cashu_types::{CashuWorkerRequest, CashuWorkerResponse};
 
-use cdk_common::wallet::TransactionStatus;
-
-/// What kind of pending operation a source row describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingOpKind {
-    /// Mint quote awaiting payment + issuance (lightning receive / topup).
     Mint,
-    /// Melt quote awaiting payment / change recovery (lightning send).
     Melt,
-    /// Ecash send tracked at app level (no quote id).
     Send,
-    /// Native transaction without a quote id (saga-driven swap/receive/…);
-    /// `recover_cdk_sagas` owns those, the union only surfaces them.
     Other,
 }
 
-/// Which tracking surfaces know about a pending operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PendingSources(u8);
 
@@ -48,7 +27,6 @@ impl PendingSources {
     }
 }
 
-/// A pending operation merged from every tracking surface that knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingOperation {
     pub mint_url: String,
@@ -57,39 +35,26 @@ pub struct PendingOperation {
     pub sources: PendingSources,
 }
 
-/// Quote-bearing ref from the app-level signal lists
-/// (`PENDING_MINT_QUOTES` / `PENDING_MELT_QUOTES` / in-flight requests).
 #[derive(Debug, Clone)]
 pub struct SignalQuoteRef {
     pub mint_url: String,
     pub quote_id: String,
 }
 
-/// Ref from the app-level `ActiveTransaction` ledger.
 #[derive(Debug, Clone)]
 pub struct ActiveTxRef {
     pub mint_url: String,
     pub quote_id: Option<String>,
-    /// App-level type; quote-bearing Topup/Transfer map to Mint/Melt.
     pub kind: PendingOpKind,
 }
 
-/// Ref from cdk's native `Transaction` ledger (pending rows only).
 #[derive(Debug, Clone)]
 pub struct NativeTxRef {
     pub mint_url: String,
     pub quote_id: Option<String>,
-    /// Native rows have no kind field: direction Incoming + quote = mint,
-    /// Outgoing + quote = melt, anything else is saga-owned (Other).
     pub direction_incoming: bool,
 }
 
-/// Merge every tracking surface into one deduplicated pending list.
-///
-/// Dedup key: `(mint_url, quote_id)` for quote-bearing rows; quote-less rows
-/// (app-level `Send`, native saga transactions) never merge with anything —
-/// they have no stable shared identifier, and collapsing them by
-/// `(mint, None)` would silently drop distinct operations.
 pub fn merge_pending_operations(
     mint_quote_signals: &[SignalQuoteRef],
     melt_quote_signals: &[SignalQuoteRef],
@@ -98,8 +63,6 @@ pub fn merge_pending_operations(
 ) -> Vec<PendingOperation> {
     let mut merged: Vec<PendingOperation> = Vec::new();
 
-    // Quote-bearing entries merge by (mint, quote). Quote-less entries are
-    // appended as-is (keyed only by their own identity — see doc comment).
     fn upsert_quote(
         merged: &mut Vec<PendingOperation>,
         mint_url: &str,
@@ -123,10 +86,22 @@ pub fn merge_pending_operations(
     }
 
     for r in mint_quote_signals {
-        upsert_quote(&mut merged, &r.mint_url, &r.quote_id, PendingOpKind::Mint, PendingSources::SIGNALS);
+        upsert_quote(
+            &mut merged,
+            &r.mint_url,
+            &r.quote_id,
+            PendingOpKind::Mint,
+            PendingSources::SIGNALS,
+        );
     }
     for r in melt_quote_signals {
-        upsert_quote(&mut merged, &r.mint_url, &r.quote_id, PendingOpKind::Melt, PendingSources::SIGNALS);
+        upsert_quote(
+            &mut merged,
+            &r.mint_url,
+            &r.quote_id,
+            PendingOpKind::Melt,
+            PendingSources::SIGNALS,
+        );
     }
     for tx in active_txs {
         match &tx.quote_id {
@@ -171,9 +146,6 @@ pub fn merge_pending_operations(
     merged
 }
 
-/// Filter a merged list down to quote-bearing mint/melt operations that ONLY
-/// the native ledger knows about — the app-level recovery loops (driven by
-/// `ActiveTransaction`) would skip these without the dual-read.
 pub fn native_only_quote_ops(merged: &[PendingOperation]) -> Vec<&PendingOperation> {
     merged
         .iter()
@@ -185,14 +157,14 @@ pub fn native_only_quote_ops(merged: &[PendingOperation]) -> Vec<&PendingOperati
         .collect()
 }
 
-/// Collect the real union across signals, the active-transaction ledger and
-/// every wallet's native transaction ledger.
 pub async fn collect_pending_operations() -> Vec<PendingOperation> {
     use super::signals::{IN_FLIGHT_MELT_REQUESTS, PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
-    use super::types::{MeltQuoteInfo, MintQuoteInfo};
+    use super::types::{
+        MeltQuoteInfo, MintQuoteInfo, PendingMeltQuotesStoreStoreExt,
+        PendingMintQuotesStoreStoreExt,
+    };
     use crate::stores::cashu::proofs::get_pending_transactions;
     use dioxus::prelude::ReadableExt;
-    use super::types::{PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt};
 
     let mint_signals: Vec<SignalQuoteRef> = {
         let store = PENDING_MINT_QUOTES.resolve();
@@ -234,39 +206,28 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
         .collect();
 
     let mut native_txs: Vec<NativeTxRef> = Vec::new();
-    let multi_wallet = crate::stores::cashu_cdk_bridge::MULTI_WALLET.peek().clone();
-    if let Some(repo) = multi_wallet.as_ref() {
-        for wallet in repo.get_wallets().await {
-            // Pending native rows only — Completed/Failed rows are history.
-            match wallet.list_transactions(None).await {
-                Ok(txs) => {
-                    for tx in txs {
-                        if tx.status != TransactionStatus::Pending {
-                            continue;
-                        }
-                        native_txs.push(NativeTxRef {
-                            mint_url: wallet.mint_url.to_string(),
-                            quote_id: tx.quote_id,
-                            direction_incoming: tx.direction
-                                == cdk_common::wallet::TransactionDirection::Incoming,
-                        });
-                    }
+    if crate::stores::cashu_cdk_bridge::is_wallet_engine_ready() {
+        match engine_client::call_cashu_engine_str(
+            CashuWorkerRequest::ListPendingNativeTransactions,
+        )
+        .await
+        {
+            Ok(CashuWorkerResponse::PendingNativeTxs { txs }) => {
+                for tx in txs {
+                    native_txs.push(NativeTxRef {
+                        mint_url: tx.mint_url,
+                        quote_id: tx.quote_id,
+                        direction_incoming: tx.direction_incoming,
+                    });
                 }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to list native transactions for {}: {}",
-                        wallet.mint_url,
-                        e
-                    );
-                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("Failed to list pending native transactions: {}", e);
             }
         }
     }
 
-    // In-flight melts carry quote ids too — fold them into the signal side
-    // so native rows still being actively driven by our orchestration aren't
-    // treated as orphaned. (In-flight sends/swap requests are quote-less and
-    // surface through the ActiveTransaction arm above.)
     let mut all_melt_signals = melt_signals;
     for r in IN_FLIGHT_MELT_REQUESTS.read().iter() {
         all_melt_signals.push(SignalQuoteRef {
@@ -363,9 +324,6 @@ mod tests {
 
     #[test]
     fn kind_conflict_resolved_by_first_writer() {
-        // A mint signal and a native melt row share a quote id — the union
-        // keeps one entry with the first kind seen (signals win; native rows
-        // are the widest net, the app's typed view the authority).
         let merged = merge_pending_operations(
             &[sig("https://mint.a", "q9")],
             &[],
@@ -374,7 +332,6 @@ mod tests {
         );
         assert_eq!(merged.len(), 1);
         assert!(matches!(merged[0].kind, PendingOpKind::Mint));
-        // But the union is still marked as native-covered.
         assert!(merged[0].sources.contains(PendingSources::NATIVE));
     }
 
@@ -389,7 +346,6 @@ mod tests {
             ],
             &[native("https://mint.a", None, false)],
         );
-        // Two distinct app sends + one saga-owned native row: 3 entries.
         assert_eq!(merged.len(), 3);
         assert!(merged.iter().all(|op| op.quote_id.is_none()));
     }

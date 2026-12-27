@@ -18,7 +18,7 @@ use cdk_common::database::wallet::test;
 use indexed_db_futures::database::Database;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use crate::stores::indexeddb_database::IndexedDbDatabase;
+use crate::idb::IndexedDbDatabase;
 
 async fn fresh_db(tag: &str) -> (IndexedDbDatabase, String) {
     let name = format!("cashu-conf-{}-{}", tag, uuid::Uuid::new_v4());

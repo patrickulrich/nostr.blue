@@ -3,7 +3,7 @@
 //! Functions for fetching and creating transaction history events (NIP-60 kind 7376).
 //! Supports incremental sync to avoid re-fetching all events.
 use nostrblue_protocol::CompactSortExt;
-use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_HISTORY};
+use super::signals::{SYNC_STATE, WALLET_HISTORY};
 use super::types::{HistoryItem, SyncState, WalletHistoryStoreStoreExt};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -23,9 +23,8 @@ pub async fn fetch_history() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let localstore = SHARED_LOCALSTORE.read().clone();
-    let sync_state = if let Some(ref localstore) = localstore {
-        match localstore.load_sync_state().await {
+    let sync_state = if *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek() {
+        match super::engine_client::load_extra_json::<SyncState>("sync_state").await {
             Ok(Some(state)) => {
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
@@ -230,11 +229,12 @@ pub async fn fetch_history() -> Result<(), String> {
                     .unwrap_or_default(),
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
-            let localstore = SHARED_LOCALSTORE.peek().clone();
-            if let Some(localstore) = localstore
-                && let Err(e) = localstore.save_sync_state(&new_sync_state).await {
-                    log::warn!("Failed to persist sync state to IndexedDB: {}", e);
-                }
+            if *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek()
+                && let Err(e) =
+                    super::engine_client::save_extra_json("sync_state", &new_sync_state).await
+            {
+                log::warn!("Failed to persist sync state to Cashu localstore: {}", e);
+            }
             Ok(())
         }
         Err(e) => {

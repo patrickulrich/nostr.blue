@@ -1,8 +1,10 @@
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
-use cdk::nuts::{PaymentRequest, TransportType};
 use dioxus::prelude::*;
+use nostrblue_protocol::nips::cashu_req::{
+    CashuPaymentRequest as PaymentRequest, CashuTransportType as TransportType,
+};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 use crate::components::modal::DialogTitle;
@@ -11,7 +13,7 @@ use crate::components::modal::ModalSize;
 #[derive(Clone)]
 enum PayState {
     Input,
-    Parsed { request: PaymentRequest },
+    Parsed { request: Box<PaymentRequest> },
     Paying,
     Success { amount: u64 },
     Error { message: String },
@@ -61,7 +63,9 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
         }
         match cashu::parse_payment_request(&input) {
             Ok(request) => {
-                pay_state.set(PayState::Parsed { request });
+                pay_state.set(PayState::Parsed {
+                    request: Box::new(request),
+                });
             }
             Err(e) => {
                 pay_state.set(PayState::Error { message: e });
@@ -178,7 +182,7 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
                 },
                 PayState::Parsed { request } => {
                     let amount_specified = request.amount.is_some();
-                    let request_amount = request.amount.map(u64::from).unwrap_or(0);
+                    let request_amount = request.amount.unwrap_or(0);
                     let has_description = request.description.is_some();
                     let description = request.description.clone().unwrap_or_default();
                     // Use map_or for count (nostr pattern)
@@ -258,7 +262,7 @@ pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
                                 let unsupported_unit = request
                                     .unit
                                     .as_ref()
-                                    .is_some_and(|u| *u != cdk::nuts::CurrencyUnit::Sat);
+                                    .is_some_and(|u| !u.eq_ignore_ascii_case("sat"));
                                 let pay_amount = if amount_specified {
                                     request_amount
                                 } else {

@@ -590,7 +590,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "PENDING_NOSTR_EVENTS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "SEED_RECOVERY_IN_PROGRESS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "SEED_RECOVERY_STATUS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
-    ("crates/wallets-ui/src/stores/cashu/signals.rs", "SHARED_LOCALSTORE", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "SYNC_STATE", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "TERMS_ACCEPTED", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "TRANSFER_PROGRESS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
@@ -599,7 +598,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "WALLET_STATUS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "WALLET_TOKENS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/offline_receive.rs", "PENDING_OFFLINE_TOKENS", "crates/wallets-ui/src/stores/cashu/offline_receive.rs"),
-    ("crates/wallets-ui/src/stores/cashu_cdk_bridge.rs", "MULTI_WALLET", "crates/wallets-ui/src/stores/cashu_cdk_bridge.rs"),
+    ("crates/wallets-ui/src/stores/cashu_cdk_bridge.rs", "WALLET_ENGINE_READY", "crates/wallets-ui/src/stores/cashu_cdk_bridge.rs"),
     ("crates/wallets-ui/src/stores/cashu_cdk_bridge.rs", "WALLET_BALANCES", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/knowledge-base/src/stores/citation_store.rs", "CITATION_STORE_INITIALIZED", "crates/knowledge-base/src/stores/citation_store.rs"),
     ("crates/knowledge-base/src/stores/citation_store.rs", "USER_CITATIONS", "crates/knowledge-base/src/stores/citation_store.rs"),
@@ -2103,7 +2102,7 @@ mod tests {
                     pubkey: wait_keys.public_key(),
                     expected_amount: Some(100),
                     accepted_mints: vec!["https://mint.example".to_string()],
-                    unit: cdk::nuts::CurrencyUnit::Sat,
+                    unit: nostrblue_protocol::cashu_types::CashuCurrencyUnit::Sat,
                 },
             );
     }

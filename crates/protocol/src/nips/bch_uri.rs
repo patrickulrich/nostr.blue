@@ -270,9 +270,7 @@ mod tests {
             encoded.push(BASE58_ALPHABET[rem as usize]);
             num = next;
         }
-        for _ in 0..zeros {
-            encoded.push(b'1');
-        }
+        encoded.extend(std::iter::repeat_n(b'1', zeros));
         encoded.reverse();
         String::from_utf8(encoded).unwrap()
     }

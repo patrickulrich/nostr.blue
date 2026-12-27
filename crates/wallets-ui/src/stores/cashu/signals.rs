@@ -126,19 +126,15 @@ pub fn remove_in_flight_send_request(transaction_id: &str) {
 /// If persistence fails, the melt operation should be aborted to prevent
 /// potential fund loss from crash recovery inability.
 pub async fn persist_in_flight_melt_requests() -> Result<(), String> {
-    let localstore = match SHARED_LOCALSTORE.read().as_ref() {
-        Some(store) => store.clone(),
-        None => {
-            return Err("Localstore not initialized".to_string());
-        }
-    };
+    if !crate::stores::cashu_cdk_bridge::is_initialized() {
+        return Err("Cashu engine not initialized".to_string());
+    }
     let requests = IN_FLIGHT_MELT_REQUESTS.read().clone();
-    localstore
-        .save_in_flight_melt_requests(&requests)
+    super::engine_client::save_extra_json("in_flight_melt_requests", &requests)
         .await
         .map_err(|e| format!("Failed to persist in-flight melt requests: {}", e))?;
     log::debug!(
-        "Persisted {} in-flight melt requests to IndexedDB",
+        "Persisted {} in-flight melt requests to Cashu localstore",
         requests.len()
     );
     Ok(())
@@ -146,9 +142,9 @@ pub async fn persist_in_flight_melt_requests() -> Result<(), String> {
 /// Persist a single in-flight melt request atomically
 ///
 /// SAFETY: Uses Dioxus pattern - update in-memory signal first (instant, non-async),
-/// then persist to IndexedDB. This prevents race conditions in the load-append-save
+/// then persist to localstore. This prevents race conditions in the load-append-save
 /// pattern by making the in-memory signal the source of truth during execution.
-/// On crash/reload, IndexedDB provides the persistent copy for recovery.
+/// On crash/reload, localstore provides the persistent copy for recovery.
 pub async fn persist_single_in_flight_request(
     request: &super::types::InFlightMeltRequest,
 ) -> Result<(), String> {
@@ -169,13 +165,15 @@ pub async fn persist_single_in_flight_request(
     ACTIVE_OPERATIONS
         .write()
         .insert(request.transaction_id.clone());
-    let localstore = SHARED_LOCALSTORE
-        .read()
-        .as_ref()
-        .ok_or("Localstore not initialized")?
-        .clone();
+    if !crate::stores::cashu_cdk_bridge::is_initialized() {
+        let mut requests = IN_FLIGHT_MELT_REQUESTS.write();
+        requests.retain(|r| r.transaction_id != request.transaction_id);
+        ACTIVE_OPERATIONS.write().remove(&request.transaction_id);
+        return Err("Cashu engine not initialized".to_string());
+    }
     let requests = IN_FLIGHT_MELT_REQUESTS.read().clone();
-    if let Err(e) = localstore.save_in_flight_melt_requests(&requests).await {
+    if let Err(e) = super::engine_client::save_extra_json("in_flight_melt_requests", &requests).await
+    {
         {
             let mut requests = IN_FLIGHT_MELT_REQUESTS.write();
             requests.retain(|r| r.transaction_id != request.transaction_id);
@@ -278,14 +276,15 @@ pub fn update_wallet_balances() {
 ///
 /// Restores the in-flight melt state from the previous session for recovery.
 pub async fn load_in_flight_melt_requests() {
-    let localstore = match SHARED_LOCALSTORE.read().as_ref() {
-        Some(store) => store.clone(),
-        None => {
-            log::debug!("Skipping in-flight melt load: localstore not initialized");
-            return;
-        }
-    };
-    match localstore.load_in_flight_melt_requests().await {
+    if !crate::stores::cashu_cdk_bridge::is_initialized() {
+        log::debug!("Skipping in-flight melt load: Cashu engine not initialized");
+        return;
+    }
+    match super::engine_client::load_extra_json::<Vec<InFlightMeltRequest>>(
+        "in_flight_melt_requests",
+    )
+    .await
+    {
         Ok(Some(requests)) => {
             if !requests.is_empty() {
                 log::info!(
@@ -328,35 +327,34 @@ pub fn schedule_persist_pending_secrets() {
 }
 /// Internal implementation for persisting pending secrets
 async fn persist_pending_secrets_impl() {
-    let localstore = match SHARED_LOCALSTORE.peek().as_ref() {
-        Some(store) => store.clone(),
-        None => {
-            log::debug!("Skipping pending secrets persistence: localstore not initialized");
-            return;
-        }
-    };
+    if !*crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek() {
+        log::debug!("Skipping pending secrets persistence: Cashu engine not initialized");
+        return;
+    }
     let secrets = PENDING_BY_MINT_SECRETS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Err(e) = localstore.save_pending_mint_secrets(&secrets).await {
+    if let Err(e) = super::engine_client::save_extra_json("pending_mint_secrets", &secrets).await {
         log::warn!("Failed to persist pending secrets: {}", e);
     } else {
-        log::debug!("Persisted {} pending secrets to IndexedDB", secrets.len());
+        log::debug!(
+            "Persisted {} pending secrets to Cashu localstore",
+            secrets.len()
+        );
     }
 }
-/// Load pending secrets from IndexedDB (call on startup)
+/// Load pending secrets from localstore (call on startup)
 ///
 /// Restores the pending-at-mint state from the previous session.
 pub async fn load_pending_secrets() {
-    let localstore = match SHARED_LOCALSTORE.peek().as_ref() {
-        Some(store) => store.clone(),
-        None => {
-            log::debug!("Skipping pending secrets load: localstore not initialized");
-            return;
-        }
-    };
-    match localstore.load_pending_mint_secrets().await {
+    if !*crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.peek() {
+        log::debug!("Skipping pending secrets load: Cashu engine not initialized");
+        return;
+    }
+    match super::engine_client::load_extra_json::<HashMap<String, u64>>("pending_mint_secrets")
+        .await
+    {
         Ok(Some(secrets)) => {
             if !secrets.is_empty() {
                 log::info!("Loaded {} pending mint secrets from storage", secrets.len());
@@ -401,12 +399,6 @@ pub async fn cleanup_expired_pending_secrets() {
 /// Sync state for incremental Nostr event fetching
 /// Tracks last sync timestamps to avoid fetching all events every time
 pub static SYNC_STATE: GlobalSignal<Option<SyncState>> = Signal::global(|| None);
-/// Shared wallet localstore instance for all wallet operations
-/// (IndexedDB on wasm, cdk-redb on native). Using a single connection is
-/// more efficient than creating one per operation.
-pub static SHARED_LOCALSTORE: GlobalSignal<
-    Option<crate::stores::wallet_database::SharedLocalstore>,
-> = Signal::global(|| None);
 /// Pending Nostr events (offline queue)
 pub static PENDING_NOSTR_EVENTS: GlobalSignal<Vec<PendingNostrEvent>> = Signal::global(Vec::new);
 /// Global signal for pending mint quotes (lightning receive)
@@ -513,10 +505,11 @@ pub fn try_acquire_mint_lock(mint_url: &str) -> Option<MintOperationGuard> {
         Some(MintOperationGuard::new(mint_url.to_string()))
     }
 }
-/// Clear shared database connection (e.g., on logout)
+/// Clear shared Cashu engine connection (e.g., on logout)
 pub fn clear_shared_localstore() {
-    *SHARED_LOCALSTORE.write() = None;
-    log::info!("Cleared shared localstore");
+    *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.write() = false;
+    super::engine_client::shutdown_sync();
+    log::info!("Cleared Cashu engine state");
 }
 /// Reset all wallet state (for logout or wallet reset)
 pub fn reset_wallet_state() {

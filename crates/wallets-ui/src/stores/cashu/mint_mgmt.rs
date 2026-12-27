@@ -2,33 +2,34 @@
 //!
 //! Functions for adding, removing, and managing mints.
 //! Includes counter backup/restore for mint re-addition.
-use nostrblue_protocol::CompactSortExt;
+use super::engine_client;
 use super::errors::CashuResult;
 use super::internal::{
-    build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
+    build_preserved_non_unspent_tokens, get_non_spent_proofs_for_mint, inject_proofs_to_engine,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
 };
-use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};
+use super::proofs::proof_data_to_dto;
 use super::signals::{
-    try_acquire_mint_lock, COUNTER_BACKUPS, PENDING_NOSTR_EVENTS, SHARED_LOCALSTORE, WALLET_STATE,
+    try_acquire_mint_lock, InFlightGuard, COUNTER_BACKUPS, PENDING_NOSTR_EVENTS, WALLET_STATE,
     WALLET_TOKENS,
 };
 use super::types::{
     ConsolidationResult, CounterBackup, DiscoveredMint, InFlightSendRequest, MintInfoDisplay,
     MintRecommendation, OperationType, ProofData, ProofState, TokenData, WalletTokensStoreStoreExt,
 };
-use crate::platform::timestamp::now_secs;
 use super::utils::{mint_matches, normalize_mint_url};
-use crate::stores::nostr_client;
+use crate::platform::timestamp::now_secs;
+use crate::stores::{cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind};
+use nostrblue_protocol::cashu_types::{
+    CashuCurrencyUnit, CashuProofDto, CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
+};
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::OnceLock;
-/// Maximum number of proofs to swap in a single batch (CDK pattern)
-/// Mints may reject requests with too many input proofs
+
 const BATCH_PROOF_SIZE: usize = 100;
-use super::signals::InFlightGuard;
 static WALLET_SNAPSHOT_PUBLISH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn wallet_snapshot_publish_lock() -> &'static tokio::sync::Mutex<()> {
@@ -36,22 +37,21 @@ fn wallet_snapshot_publish_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 async fn publish_wallet_snapshot(privkey: &str, mints: &[String]) -> Result<Event, String> {
-    // Preserve the active 64-byte NUT-13 seed on every mint add/remove so
-    // kind-17375 replacements never wipe the persisted seed from relays.
-    let seed_hex: Option<zeroize::Zeroizing<String>> = match super::internal::derive_wallet_seed().await {
-        Ok(mut seed) => {
-            let encoded = zeroize::Zeroizing::new(hex::encode(seed));
-            zeroize::Zeroize::zeroize(&mut seed);
-            Some(encoded)
-        }
-        Err(e) => {
-            log::warn!(
-                "Could not read active wallet seed while updating kind-17375 snapshot: {}",
-                e
-            );
-            None
-        }
-    };
+    let seed_hex: Option<zeroize::Zeroizing<String>> =
+        match super::internal::derive_wallet_seed().await {
+            Ok(mut seed) => {
+                let encoded = zeroize::Zeroizing::new(hex::encode(seed));
+                zeroize::Zeroize::zeroize(&mut seed);
+                Some(encoded)
+            }
+            Err(e) => {
+                log::warn!(
+                    "Could not read active wallet seed while updating kind-17375 snapshot: {}",
+                    e
+                );
+                None
+            }
+        };
     let (event, _mint_urls) = super::init::build_wallet_snapshot_event(
         privkey,
         seed_hex.as_deref().map(String::as_str),
@@ -62,106 +62,33 @@ async fn publish_wallet_snapshot(privkey: &str, mints: &[String]) -> Result<Even
 }
 
 async fn publish_or_queue_wallet_snapshot(event: Event) -> Result<(), String> {
-    let metadata = std::collections::HashMap::new();
+    let metadata = HashMap::new();
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         metadata,
-    ).await;
+    )
+    .await;
     Ok(())
 }
 
-async fn queue_mint_deletion_event_durably(builder: nostr::event::EventBuilder) -> Result<(), String> {
-    super::events::enqueue_cashu_event(
-        builder,
-        None,
-        None,
-    )
-    .await
+async fn queue_mint_deletion_event_durably(
+    builder: nostr::event::EventBuilder,
+) -> Result<(), String> {
+    super::events::enqueue_cashu_event(builder, None, None).await
 }
-/// Result of keyset collision check
+
 #[derive(Debug, Clone)]
 pub struct KeysetCollision {
     pub keyset_id: String,
     pub existing_mint: String,
 }
-/// Build a read-only CDK HTTP client for inspecting an untrusted/unadded mint
-/// without mutating `WalletRepository` or persisting the mint into `SHARED_LOCALSTORE`.
-pub(crate) fn read_only_mint_http_client(
-    mint_url: &cdk::mint_url::MintUrl,
-) -> Result<cdk::wallet::HttpClient, String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(proxy_spec) = crate::stores::ui::settings_store::get_proxy_url() {
-        let trimmed = proxy_spec.trim();
-        if !trimmed.is_empty() {
-            let normalized = if let Some(rest) = trimmed.strip_prefix("onion://") {
-                format!("socks5h://{rest}")
-            } else if let Some(rest) = trimmed.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
-            } else if trimmed.contains("://") {
-                trimmed.to_string()
-            } else {
-                format!("socks5h://{trimmed}")
-            };
-            let parsed_proxy = url::Url::parse(&normalized).map_err(|e| {
-                format!("Invalid proxy URL '{trimmed}' for Cashu mint check (failing closed): {e}")
-            })?;
-            if parsed_proxy.host_str().is_none() || parsed_proxy.port().is_none() {
-                return Err(format!(
-                    "Invalid proxy URL '{trimmed}' for Cashu mint check (must include host and port)"
-                ));
-            }
-            return cdk::wallet::HttpClient::with_proxy(
-                mint_url.clone(),
-                parsed_proxy,
-                None,
-                false,
-            )
-            .map_err(|e| format!("Failed to configure proxied mint client: {}", e));
-        }
-    }
-    Ok(cdk::wallet::HttpClient::new(mint_url.clone(), None))
-}
 
-/// Check if a new mint has any keysets that collide with existing mints
-///
-/// Keyset IDs are supposed to be globally unique (derived from keyset pubkeys),
-/// but in theory two mints could have colliding IDs. This would cause proofs
-/// to be misattributed to the wrong mint.
-///
-/// Returns a list of collisions found (empty if no collisions).
+/// Check if a new mint has any keysets that collide with existing mints.
 pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetCollision>, String> {
-    use crate::stores::cashu_cdk_bridge;
     log::debug!("Checking for keyset collisions with {}", new_mint_url);
-    let mut existing_keyset_to_mint: HashMap<String, String> = HashMap::new();
-    let multi_wallet_opt = cashu_cdk_bridge::MULTI_WALLET.read().clone();
-    if let Some(ref multi_wallet) = multi_wallet_opt {
-        let wallets = multi_wallet.get_wallets().await;
-        let futures: Vec<_> = wallets
-            .iter()
-            .map(|wallet| {
-                let mint_url = wallet.mint_url.to_string();
-                let wallet = wallet.clone();
-                async move {
-                    match wallet.keysets(cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork).await {
-                        Ok(keysets) => Some((mint_url, keysets)),
-                        Err(e) => {
-                            log::warn!("Failed to get keysets for {}: {}", mint_url, e);
-                            None
-                        }
-                    }
-                }
-            })
-            .collect();
-        let results = futures::future::join_all(futures).await;
-        for result in results.into_iter().flatten() {
-            let (mint_url, keysets) = result;
-            for keyset in keysets {
-                existing_keyset_to_mint.insert(keyset.id.to_string(), mint_url.clone());
-            }
-        }
-    }
+    let mut extra_known_keysets: HashMap<String, String> = HashMap::new();
     {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
@@ -169,89 +96,71 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
         for token in tokens.iter() {
             for proof in &token.proofs {
                 if let Some(keyset_id) = extract_keyset_id_from_proof(proof) {
-                    existing_keyset_to_mint
+                    extra_known_keysets
                         .entry(keyset_id)
                         .or_insert_with(|| token.mint.clone());
                 }
             }
         }
     }
-    if existing_keyset_to_mint.is_empty() {
-        log::debug!("No existing keysets to check against");
-        return Ok(vec![]);
-    }
-    let mint_url_parsed = cdk::mint_url::MintUrl::from_str(new_mint_url)
-        .map_err(|e| format!("Invalid mint URL '{}': {}", new_mint_url, e))?;
-    // Fetch keysets read-only without adding the unchecked mint to WalletRepository or localstore.
-    let new_keyset_ids: Vec<String> = if let Some(ref multi_wallet) = multi_wallet_opt
-        && multi_wallet.has_mint(&mint_url_parsed).await
-        && let Ok(wallet) = cashu_cdk_bridge::get_wallet(new_mint_url).await
+    #[cfg(not(target_arch = "wasm32"))]
+    let proxy_url = crate::stores::ui::settings_store::get_proxy_url();
+    #[cfg(target_arch = "wasm32")]
+    let proxy_url = None;
+
+    let collisions = match engine_client::call_cashu_engine_str(
+        CashuWorkerRequest::CheckKeysetCollisions {
+            new_mint_url: normalize_mint_url(new_mint_url),
+            extra_known_keysets,
+            proxy_url,
+        },
+    )
+    .await?
     {
-        wallet
-            .keysets(cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork)
-            .await
-            .map_err(|e| format!("Failed to fetch keysets from {}: {}", new_mint_url, e))?
-            .into_iter()
-            .map(|ks| ks.id.to_string())
-            .collect()
-    } else {
-        use cdk::wallet::MintConnector;
-        let client = read_only_mint_http_client(&mint_url_parsed)?;
-        client
-            .get_mint_keysets()
-            .await
-            .map_err(|e| format!("Failed to fetch keysets from {}: {}", new_mint_url, e))?
-            .keysets
-            .into_iter()
-            .map(|ks| ks.id.to_string())
-            .collect()
+        CashuWorkerResponse::KeysetCollisions { collisions } => collisions,
+        other => {
+            return Err(format!(
+                "Unexpected response checking keyset collisions: {other:?}"
+            ));
+        }
     };
-    let mut collisions = Vec::new();
-    for keyset_id in new_keyset_ids {
-        if let Some(existing_mint) = existing_keyset_to_mint.get(&keyset_id)
-            && existing_mint != new_mint_url {
-                log::warn!(
-                    "Keyset collision detected! Keyset {} exists on both {} and {}",
-                    keyset_id,
-                    existing_mint,
-                    new_mint_url
-                );
-                collisions.push(KeysetCollision {
-                    keyset_id,
-                    existing_mint: existing_mint.clone(),
-                });
+    let result: Vec<KeysetCollision> = collisions
+        .into_iter()
+        .map(|(keyset_id, existing_mint)| {
+            log::warn!(
+                "Keyset collision detected! Keyset {} exists on both {} and {}",
+                keyset_id,
+                existing_mint,
+                new_mint_url
+            );
+            KeysetCollision {
+                keyset_id,
+                existing_mint,
             }
-    }
-    if collisions.is_empty() {
+        })
+        .collect();
+    if result.is_empty() {
         log::debug!("No keyset collisions found for {}", new_mint_url);
     }
-    Ok(collisions)
+    Ok(result)
 }
-/// Length of a version-1 keyset ID in CDK's string form (`00` + 14 hex chars)
+
 const KEYSET_ID_STRLEN_V1: usize = 16;
-/// Length of a version-2 keyset ID in CDK's string form (`01` + 64 hex chars)
 const KEYSET_ID_STRLEN_V2: usize = 66;
-/// Check whether `id` is shaped like a CDK keyset ID string.
-///
-/// `cashu::nuts::nut02::Id`'s string form is the two-character version prefix
-/// followed by the hex keyset ID: exactly 16 chars (v1) or 66 chars (v2). Its
-/// `TryFrom<String>` rejects any other length, and `proof_data_to_cdk_proof`
-/// round-trips through that conversion, so an id of any other length can never
-/// identify a spendable proof. The bare 14/64-char hex body without the version
-/// prefix is NOT a valid keyset ID string.
+
 fn is_valid_keyset_id(id: &str) -> bool {
     (id.len() == KEYSET_ID_STRLEN_V1 || id.len() == KEYSET_ID_STRLEN_V2)
         && !id.contains('_')
         && id.chars().all(|c| c.is_ascii_hexdigit())
 }
-/// Extract keyset ID from a proof's id field
+
 fn extract_keyset_id_from_proof(proof: &ProofData) -> Option<String> {
     if is_valid_keyset_id(&proof.id) {
         return Some(proof.id.clone());
     }
     None
 }
-/// Get mints list
+
 pub fn get_mints() -> Vec<String> {
     WALLET_STATE
         .read()
@@ -259,13 +168,11 @@ pub fn get_mints() -> Vec<String> {
         .map(|w| w.mints.clone())
         .unwrap_or_default()
 }
-/// Get spendable satoshi balance for a specific mint (only `Unspent` `"sat"` proofs).
-/// CDK pattern: filter by state and unit to exclude pending/reserved/spent and non-sat proofs.
+
 pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
     get_mint_unit_spendable_balance(mint_url, "sat")
 }
-/// Get spendable balance for a specific mint AND unit (CDK pattern)
-/// Filters by both mint URL and unit for multi-unit mint support
+
 pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -278,7 +185,7 @@ pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
         .map(|p| p.amount)
         .fold(0u64, |acc, amt| acc.saturating_add(amt))
 }
-/// Get spendable (`Unspent`) proof count for a specific mint
+
 pub fn get_mint_proof_count(mint_url: &str) -> usize {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -290,7 +197,7 @@ pub fn get_mint_proof_count(mint_url: &str) -> usize {
         .filter(|p| p.state == ProofState::Unspent)
         .count()
 }
-/// Get total spendable (`Unspent`) proof count across all mints
+
 pub fn get_total_proof_count() -> usize {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -301,121 +208,63 @@ pub fn get_total_proof_count() -> usize {
         .filter(|p| p.state == ProofState::Unspent)
         .count()
 }
-/// Get mint info by connecting to the mint and fetching its info endpoint.
-///
-/// Strictly read-only: uses `WalletRepository::fetch_mint_info()` (or a standalone
-/// `HttpClient` if `MULTI_WALLET` is not yet initialized) so inspecting or validating
-/// an unknown/rejected mint never persists it into `SHARED_LOCALSTORE` or `MULTI_WALLET`.
+
+/// Strictly read-only mint info fetch via the Cashu engine.
 pub async fn get_mint_info(mint_url: &str) -> Result<MintInfoDisplay, String> {
-    use cdk::wallet::MintConnector;
     log::info!("Fetching mint info for: {}", mint_url);
     let normalized = normalize_mint_url(mint_url);
-    let mint_url_parsed = cdk::mint_url::MintUrl::from_str(&normalized)
-        .map_err(|e| format!("Invalid mint URL '{}': {}", mint_url, e))?;
-    let multi_wallet_opt = crate::stores::cashu_cdk_bridge::MULTI_WALLET.read().clone();
-    let mint_info = if let Some(multi_wallet) = multi_wallet_opt {
-        multi_wallet
-            .fetch_mint_info(&mint_url_parsed)
-            .await
-            .map_err(|e| format!("Failed to fetch mint info: {}", e))?
-    } else {
-        let client = read_only_mint_http_client(&mint_url_parsed)?;
-        client
-            .get_mint_info()
-            .await
-            .map_err(|e| format!("Failed to fetch mint info: {}", e))?
+    #[cfg(not(target_arch = "wasm32"))]
+    let proxy_url = crate::stores::ui::settings_store::get_proxy_url();
+    #[cfg(target_arch = "wasm32")]
+    let proxy_url = None;
+
+    let mint_info = match engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintInfo {
+        mint_url: normalized,
+        read_only: true,
+        proxy_url,
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch mint info: {}", e))?
+    {
+        CashuWorkerResponse::MintInfo { info: Some(info) } => info,
+        CashuWorkerResponse::MintInfo { info: None } => {
+            return Err("Mint returned empty info".to_string());
+        }
+        other => return Err(format!("Unexpected response fetching mint info: {other:?}")),
     };
-    let mut supported_nuts: Vec<u8> = Vec::new();
-    if !mint_info.nuts.nut04.methods.is_empty() {
-        supported_nuts.push(4);
-    }
-    if !mint_info.nuts.nut05.methods.is_empty() {
-        supported_nuts.push(5);
-    }
-    if mint_info.nuts.nut07.supported {
-        supported_nuts.push(7);
-    }
-    if mint_info.nuts.nut08.supported {
-        supported_nuts.push(8);
-    }
-    if mint_info.nuts.nut09.supported {
-        supported_nuts.push(9);
-    }
-    if mint_info.nuts.nut10.supported {
-        supported_nuts.push(10);
-    }
-    if mint_info.nuts.nut11.supported {
-        supported_nuts.push(11);
-    }
-    if mint_info.nuts.nut12.supported {
-        supported_nuts.push(12);
-    }
-    if mint_info.nuts.nut14.supported {
-        supported_nuts.push(14);
-    }
-    if mint_info.nuts.nut20.supported {
-        supported_nuts.push(20);
-    }
-    supported_nuts.sort();
-    let contact: Vec<(String, String)> = mint_info
-        .contact
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c.method.to_string(), c.info))
-        .collect();
     Ok(MintInfoDisplay {
         name: mint_info.name,
         description: mint_info.description,
         description_long: mint_info.description_long,
-        supported_nuts,
-        contact,
+        supported_nuts: mint_info.supported_nuts,
+        contact: mint_info.contact,
         motd: mint_info.motd,
-        version: mint_info.version.map(|v| v.to_string()),
+        version: mint_info.version,
     })
 }
-/// Save keyset counters before removing a mint
-///
-/// When a mint is removed, its counters are backed up
-/// so they can be restored if the same mint is re-added. This prevents proof reuse.
+
+/// Save keyset counters before removing a mint.
 pub async fn backup_mint_counters(mint_url: &str) -> CashuResult<()> {
-    use crate::stores::cashu_cdk_bridge;
-    use cdk_common::database::WalletDatabase;
     log::info!("Backing up counters for mint: {}", mint_url);
-    let wallet = match cashu_cdk_bridge::get_wallet(mint_url).await {
-        Ok(w) => w,
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err(super::errors::CashuWalletError::Database(
+            "Localstore not initialized".to_string(),
+        ));
+    }
+    let counters = match engine_client::call_cashu_engine_str(
+        CashuWorkerRequest::BackupMintCounters {
+            mint_url: normalize_mint_url(mint_url),
+        },
+    )
+    .await
+    {
+        Ok(CashuWorkerResponse::Counters { counters }) => counters,
+        Ok(_) => Vec::new(),
         Err(e) => {
-            log::warn!("Cannot backup counters, failed to get wallet: {}", e);
+            log::warn!("Cannot backup counters for {}: {}", mint_url, e);
             return Ok(());
         }
     };
-    let keysets = match wallet.keysets(cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork).await {
-        Ok(ks) => ks,
-        Err(e) => {
-            log::warn!("Cannot backup counters, failed to get keysets: {}", e);
-            return Ok(());
-        }
-    };
-    if keysets.is_empty() {
-        log::debug!("No keysets to backup for mint {}", mint_url);
-        return Ok(());
-    }
-    let db = SHARED_LOCALSTORE.read().as_ref().cloned().ok_or_else(|| {
-        super::errors::CashuWalletError::Database("Localstore not initialized".to_string())
-    })?;
-    let mut counters = Vec::new();
-    for keyset in &keysets {
-        match db.increment_keyset_counter(&keyset.id, 0).await {
-            Ok(counter) => {
-                if counter > 0 {
-                    counters.push((keyset.id.to_string(), counter as u64));
-                    log::debug!("Backed up counter for keyset {}: {}", keyset.id, counter);
-                }
-            }
-            Err(e) => {
-                log::warn!("Failed to read counter for keyset {}: {}", keyset.id, e);
-            }
-        }
-    }
     if counters.is_empty() {
         log::debug!("No non-zero counters to backup for mint {}", mint_url);
         return Ok(());
@@ -423,7 +272,7 @@ pub async fn backup_mint_counters(mint_url: &str) -> CashuResult<()> {
     let backup = CounterBackup {
         mint_url: mint_url.to_string(),
         counters,
-        created_at: crate::platform::timestamp::now_secs(),
+        created_at: now_secs(),
     };
     let mut backups = COUNTER_BACKUPS.write();
     if let Some(existing) = backups.iter_mut().find(|b| b.mint_url == mint_url) {
@@ -435,89 +284,42 @@ pub async fn backup_mint_counters(mint_url: &str) -> CashuResult<()> {
     }
     Ok(())
 }
-/// Restore keyset counters after re-adding a mint
-///
-/// Called after a mint is added - if there's a backup, restores the counters.
-/// This ensures proof secret derivation continues from where it left off.
+
+/// Restore keyset counters after re-adding a mint.
 pub async fn restore_mint_counters(mint_url: &str) -> CashuResult<()> {
-    use cdk_common::database::WalletDatabase;
     let backup = {
         let backups = COUNTER_BACKUPS.read();
         backups.iter().find(|b| b.mint_url == mint_url).cloned()
     };
-    let backup = match backup {
-        Some(b) => b,
-        None => {
-            log::debug!("No counter backup found for mint {}", mint_url);
-            return Ok(());
-        }
+    let Some(backup) = backup else {
+        log::debug!("No counter backup found for mint {}", mint_url);
+        return Ok(());
     };
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err(super::errors::CashuWalletError::Database(
+            "Localstore not initialized".to_string(),
+        ));
+    }
     log::info!(
         "Restoring {} counter(s) for mint {}",
         backup.counters.len(),
         mint_url
     );
-    let db = SHARED_LOCALSTORE.read().as_ref().cloned().ok_or_else(|| {
-        super::errors::CashuWalletError::Database("Localstore not initialized".to_string())
-    })?;
-    for (keyset_id_str, target_value) in &backup.counters {
-        let keyset_id = match cdk::nuts::Id::from_str(keyset_id_str) {
-            Ok(id) => id,
-            Err(e) => {
-                log::warn!("Invalid keyset ID in backup '{}': {}", keyset_id_str, e);
-                continue;
-            }
-        };
-        let current = match db.increment_keyset_counter(&keyset_id, 0).await {
-            Ok(c) => c as u64,
-            Err(e) => {
-                log::warn!("Failed to read current counter for {}: {}", keyset_id, e);
-                continue;
-            }
-        };
-        if *target_value > current {
-            let increment = (*target_value - current) as u32;
-            match db.increment_keyset_counter(&keyset_id, increment).await {
-                Ok(new_val) => {
-                    log::info!(
-                        "Restored counter for keyset {}: {} → {}",
-                        keyset_id,
-                        current,
-                        new_val
-                    );
-                }
-                Err(e) => {
-                    log::error!("Failed to restore counter for keyset {}: {}", keyset_id, e);
-                }
-            }
-        } else {
-            log::debug!(
-                "Counter for keyset {} already at {} (backup was {})",
-                keyset_id,
-                current,
-                target_value
-            );
-        }
-    }
+    engine_client::call_cashu_engine_str(CashuWorkerRequest::RestoreMintCounters {
+        mint_url: normalize_mint_url(mint_url),
+        counters: backup.counters,
+    })
+    .await
+    .map_err(super::errors::CashuWalletError::Database)?;
     log::info!("Counter restore complete for mint {}", mint_url);
     Ok(())
 }
-/// Add a mint with counter restoration and automatic proof recovery
-///
-/// Validate a mint URL before it enters the wallet: HTTPS scheme (with an
-/// exact loopback-host exception for local testing) and NUT-04 (mint) +
-/// NUT-05 (melt) capability.
-///
-/// Shared by the manual add flow (`add_mint`) and the receive path's
-/// auto-add (`internal::get_or_create_wallet`) — the receive flow is the
-/// one place where a *counterparty* chooses the mint URL, so it must not
-/// bypass these checks.
+
+/// Validate a mint URL before it enters the wallet: HTTPS (or exact loopback) + NUT-04 & NUT-05.
 pub async fn validate_mint_for_wallet(mint_url: &str) -> Result<(), String> {
     use url::Url;
     let mint_url = normalize_mint_url(mint_url);
     let url = Url::parse(&mint_url).map_err(|e| format!("Invalid URL format: {}", e))?;
-    // Exact host match only: a substring check would let `localhost.attacker.com`
-    // (and `notlocalhost.example`) through as plain-HTTP mints.
     let is_loopback = matches!(
         url.host_str(),
         Some("localhost") | Some("127.0.0.1") | Some("::1")
@@ -537,12 +339,6 @@ pub async fn validate_mint_for_wallet(mint_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Full implementation that:
-/// 1. Validates URL and connectivity
-/// 2. Verifies NUT support
-/// 3. Updates wallet state and publishes to Nostr
-/// 4. Restores counters if we previously had this mint
-/// 5. Runs background proof restoration
 pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     let mint_url = normalize_mint_url(mint_url);
     log::info!("Adding mint: {}", mint_url);
@@ -558,8 +354,7 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     match check_keyset_collision(&mint_url).await {
         Ok(collisions) if !collisions.is_empty() => {
             log::warn!(
-                "Keyset collision warning for {}: {} collision(s) detected. \
-                This is extremely rare and could indicate a configuration issue.",
+                "Keyset collision warning for {}: {} collision(s) detected.",
                 mint_url,
                 collisions.len()
             );
@@ -639,10 +434,6 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Register a newly trusted mint in `WALLET_STATE.mints` and publish an updated
-/// NIP-60 `kind:17375` wallet snapshot after receiving ecash from it.
-///
-/// No-op if the mint is already present in `WALLET_STATE.mints`.
 pub(crate) async fn register_received_mint_in_wallet_state(mint_url: &str) -> Result<(), String> {
     let mint_url = normalize_mint_url(mint_url);
     let _wallet_snapshot_guard = wallet_snapshot_publish_lock().lock().await;
@@ -677,12 +468,7 @@ pub(crate) async fn register_received_mint_in_wallet_state(mint_url: &str) -> Re
     Ok(())
 }
 
-/// Restore proofs from a mint using CDK's restore function
-///
-/// Implements automatic restoration when adding a mint.
-/// It checks the mint for any proofs we might have derived but not recorded locally.
 pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
-    use crate::stores::cashu_cdk_bridge;
     let normalized_mint = normalize_mint_url(mint_url);
     let _lock_guard = try_acquire_mint_lock(&normalized_mint).ok_or_else(|| {
         super::errors::CashuWalletError::MintConnection {
@@ -691,13 +477,7 @@ pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
         }
     })?;
     log::info!("Starting proof restoration for mint: {}", normalized_mint);
-    let wallet = cashu_cdk_bridge::get_wallet(&normalized_mint).await.map_err(|e| {
-        super::errors::CashuWalletError::MintConnection {
-            mint_url: normalized_mint.clone(),
-            message: e,
-        }
-    })?;
-    match super::recovery::restore_wallet_proofs_locked(&wallet, &normalized_mint).await {
+    match super::recovery::restore_wallet_proofs_locked(&normalized_mint).await {
         Ok(restored_sats) => {
             if restored_sats > 0 {
                 log::info!("Restored {} sats from mint {}", restored_sats, normalized_mint);
@@ -712,19 +492,11 @@ pub async fn restore_proofs_from_mint(mint_url: &str) -> CashuResult<u64> {
         }
         Err(e) => {
             log::warn!("Restore failed for mint {}: {}", normalized_mint, e);
-            Err(super::errors::CashuWalletError::Cdk(e))
+            Err(super::errors::CashuWalletError::Engine(e))
         }
     }
 }
-/// Remove a mint with counter backup
-///
-/// Full implementation that:
-/// 1. Backs up counters before removal
-/// 2. Removes all tokens for the mint
-/// 3. Publishes deletion events
-/// 4. Updates wallet state
-///
-/// Returns (event_count, total_amount) on success.
+
 pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
     let normalized_mint_url = normalize_mint_url(mint_url);
     let _mint_lock_guard = try_acquire_mint_lock(&normalized_mint_url).ok_or_else(|| {
@@ -794,23 +566,26 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
             }
         }
         if !tags.is_empty() {
-            tags.push(nostr::event::Tag::custom("k",
-                ["7375"],
-            ));
+            tags.push(nostr::event::Tag::custom("k", ["7375"]));
             let deletion_builder = nostr::event::EventBuilder::new(
                 Kind::from(5),
                 format!("Removed mint: {}", normalized_mint_url),
             )
             .tags(tags);
             if let Some(_client) = client.as_ref() {
-                match crate::stores::publish_queue::signing::sign_event_builder(deletion_builder.clone()).await {
+                match crate::stores::publish_queue::signing::sign_event_builder(
+                    deletion_builder.clone(),
+                )
+                .await
+                {
                     Ok(signed_event) => {
                         crate::stores::publish_queue::enqueue(
                             signed_event,
                             crate::stores::publish_queue::types::QueueEventType::Cashu,
                             None,
-                            std::collections::HashMap::new(),
-    ).await;
+                            HashMap::new(),
+                        )
+                        .await;
                         log::info!(
                             "Queued deletion event for {} token events",
                             event_ids_to_delete.len()
@@ -852,73 +627,22 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
         })
         .map(|event| event.id.clone())
         .collect();
-    let localstore = SHARED_LOCALSTORE.peek().clone();
-    if let Some(ref localstore) = localstore {
+    if cashu_cdk_bridge::is_wallet_engine_ready() {
         for event_id in &pending_event_ids_to_remove {
-            localstore
-                .remove_pending_event(event_id)
+            engine_client::remove_pending_event(event_id)
                 .await
                 .map_err(|e| format!("Failed to remove pending mint event {}: {}", event_id, e))?;
         }
-    }
-    // Remove the mint's wallet from CDK's WalletRepository and clear its proofs + mint
-    // entry from SHARED_LOCALSTORE so `sync_wallet_state()` and future restarts cannot
-    // resurrect removed mint tokens or re-instantiate the deleted wallet.
-    if let Ok(mint_url_parsed) = cdk::mint_url::MintUrl::from_str(&normalized_mint_url) {
-        let multi_wallet = crate::stores::cashu_cdk_bridge::MULTI_WALLET.peek().clone();
-        if let Some(repo) = multi_wallet {
-            let matching_units: Vec<cdk::nuts::CurrencyUnit> = repo
-                .get_wallets()
-                .await
-                .into_iter()
-                .filter(|w| mint_matches(&w.mint_url.to_string(), &normalized_mint_url))
-                .map(|w| w.unit.clone())
-                .collect();
-            for unit in matching_units {
-                if let Err(e) = repo.remove_wallet(mint_url_parsed.clone(), unit.clone()).await {
-                    log::warn!(
-                        "Failed to remove wallet ({}, {}) from WalletRepository: {}",
-                        normalized_mint_url,
-                        unit,
-                        e
-                    );
-                }
-            }
-        }
-        if let Some(ref localstore) = localstore {
-            use cdk_common::database::WalletDatabase;
-            match localstore
-                .get_proofs(Some(mint_url_parsed.clone()), None, None, None)
-                .await
-            {
-                Ok(stored_proofs) => {
-                    let ys: Vec<cdk::nuts::PublicKey> =
-                        stored_proofs.into_iter().map(|p| p.y).collect();
-                    if !ys.is_empty()
-                        && let Err(e) = localstore.update_proofs(vec![], ys).await
-                    {
-                        log::warn!(
-                            "Failed to delete localstore proofs for removed mint {}: {}",
-                            normalized_mint_url,
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to read localstore proofs while removing mint {}: {}",
-                        normalized_mint_url,
-                        e
-                    );
-                }
-            }
-            if let Err(e) = localstore.remove_mint(mint_url_parsed).await {
-                log::warn!(
-                    "Failed to remove mint {} from localstore: {}",
-                    normalized_mint_url,
-                    e
-                );
-            }
+        if let Err(e) = engine_client::call_cashu_engine_str(CashuWorkerRequest::RemoveMint {
+            mint_url: normalized_mint_url.clone(),
+        })
+        .await
+        {
+            log::warn!(
+                "Failed to remove mint {} from Cashu engine: {}",
+                normalized_mint_url,
+                e
+            );
         }
     }
     {
@@ -949,12 +673,11 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
     );
     Ok((token_count, total_amount))
 }
-/// Reconcile `WALLET_TOKENS` and NIP-60 events after one or more consolidation swap batches
-/// have modified `SHARED_LOCALSTORE`.
+
 async fn reconcile_after_consolidation(
     mint_url: &str,
     unit_str: &str,
-    currency_unit: &cdk::nuts::CurrencyUnit,
+    currency_unit: &CashuCurrencyUnit,
     event_secrets_before: &[(String, Vec<String>)],
 ) -> Result<(usize, u64), String> {
     let non_spent = get_non_spent_proofs_for_mint(mint_url, currency_unit.clone()).await?;
@@ -962,17 +685,12 @@ async fn reconcile_after_consolidation(
     let after_amount: u64 = non_spent
         .unspent
         .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .fold(0u64, u64::saturating_add);
-    let unspent_proof_data: Vec<ProofData> = non_spent
-        .unspent
-        .iter()
-        .map(cdk_proof_to_proof_data)
-        .collect();
     let retained_secrets: std::collections::HashSet<String> = non_spent
         .unspent
         .iter()
-        .map(|p| p.secret.to_string())
+        .map(|p| p.secret.clone())
         .collect();
     let mut replacement_tokens = build_preserved_non_unspent_tokens(
         mint_url,
@@ -982,7 +700,7 @@ async fn reconcile_after_consolidation(
         &non_spent.protected_secrets,
     );
     let mut replacement_published = false;
-    if !unspent_proof_data.is_empty() {
+    if !non_spent.unspent.is_empty() {
         let del_candidates = safe_nip09_deletion_event_ids(
             event_secrets_before,
             &retained_secrets,
@@ -992,7 +710,7 @@ async fn reconcile_after_consolidation(
         let event_id = match super::events::publish_token_event(
             mint_url,
             unit_str,
-            &unspent_proof_data,
+            &non_spent.unspent,
             del_candidates,
             None,
         )
@@ -1016,7 +734,7 @@ async fn reconcile_after_consolidation(
             event_id,
             mint: mint_url.to_string(),
             unit: unit_str.to_string(),
-            proofs: unspent_proof_data,
+            proofs: non_spent.unspent,
             created_at: now_secs(),
         });
     } else {
@@ -1048,7 +766,7 @@ async fn reconcile_after_consolidation(
         log::error!("Failed to queue deletion event after consolidation: {}", e);
     }
     super::signals::update_wallet_balances();
-    if let Err(e) = crate::stores::cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await {
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await {
         log::warn!(
             "Failed to sync WalletRepository state after consolidation: {}",
             e
@@ -1057,23 +775,17 @@ async fn reconcile_after_consolidation(
     Ok((proofs_after, after_amount))
 }
 
-/// Consolidate proofs for a mint via swap
-///
-/// This reduces the number of proofs by swapping them for a smaller set
-/// with the same total value (minus any mint input fees). Useful for optimizing wallet size.
+/// Consolidate proofs for a mint via swap.
 pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult, String> {
-    use cdk::amount::SplitTarget;
     let mint_url = normalize_mint_url(&mint_url);
     log::info!("Consolidating proofs for mint: {}", mint_url);
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let _localstore = SHARED_LOCALSTORE
-        .read()
-        .as_ref()
-        .ok_or("Localstore not initialized - cannot safely persist proofs")?
-        .clone();
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return Err("Localstore not initialized - cannot safely persist proofs".to_string());
+    }
     let event_secrets_before = snapshot_mint_event_secrets(&mint_url);
-    let (ui_unspent_proofs, unit_str) = {
+    let (ui_unspent_dtos, unit_str) = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
@@ -1084,7 +796,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         if mint_tokens.is_empty() {
             return Err("No tokens found for this mint".to_string());
         }
-        let mut unspent_proofs = Vec::new();
+        let mut unspent_dtos = Vec::new();
         let mut detected_unit: Option<String> = None;
         for token in &mint_tokens {
             let token_unspent: Vec<&ProofData> = token
@@ -1106,19 +818,16 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
                 detected_unit = Some(token.unit.clone());
             }
             for proof in token_unspent {
-                unspent_proofs.push(proof_data_to_cdk_proof(proof)?);
+                unspent_dtos.push(proof_data_to_dto(proof));
             }
         }
         let unit = detected_unit.ok_or("No spendable proofs found to consolidate")?;
-        (unspent_proofs, unit)
+        (unspent_dtos, unit)
     };
-    let currency_unit = cdk::nuts::CurrencyUnit::from_str(&unit_str)
-        .unwrap_or_else(|_| cdk::nuts::CurrencyUnit::Custom(unit_str.clone().into()));
-    let wallet = create_ephemeral_wallet(&mint_url, ui_unspent_proofs).await?;
-    // Read authoritative `State::Unspent` proofs from CDK localstore so pending/reserved/spent
-    // proofs are never fed into a consolidation swap.
+    let currency_unit = CashuCurrencyUnit::from_unit_str(&unit_str);
+    inject_proofs_to_engine(&mint_url, &unit_str, ui_unspent_dtos, true).await?;
     let before_non_spent = get_non_spent_proofs_for_mint(&mint_url, currency_unit.clone()).await?;
-    let all_proofs: Vec<cdk::nuts::Proof> = before_non_spent.unspent;
+    let all_proofs: Vec<ProofData> = before_non_spent.unspent;
     let proofs_before = all_proofs.len();
     if proofs_before <= 8 {
         log::info!("Wallet already optimized with {} proofs", proofs_before);
@@ -1130,7 +839,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
     }
     let total_amount: u64 = all_proofs
         .iter()
-        .map(|p| u64::from(p.amount))
+        .map(|p| p.amount)
         .fold(0u64, |acc, amt| acc.saturating_add(amt));
     log::info!(
         "Consolidating {} unspent proofs worth {} sats",
@@ -1138,7 +847,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         total_amount
     );
     let tx_id = format!("swap_{}", uuid::Uuid::new_v4());
-    let proof_secrets: Vec<String> = all_proofs.iter().map(|p| p.secret.to_string()).collect();
+    let proof_secrets: Vec<String> = all_proofs.iter().map(|p| p.secret.clone()).collect();
     let in_flight = InFlightSendRequest {
         transaction_id: tx_id.clone(),
         mint_url: mint_url.clone(),
@@ -1153,7 +862,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
     for (batch_idx, proof_batch) in all_proofs.chunks(BATCH_PROOF_SIZE).enumerate() {
         let batch_amount: u64 = proof_batch
             .iter()
-            .map(|p| u64::from(p.amount))
+            .map(|p| p.amount)
             .fold(0u64, |acc, amt| acc.saturating_add(amt));
         log::debug!(
             "Swapping batch {}/{} with {} proofs ({} sats)",
@@ -1162,20 +871,18 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
             proof_batch.len(),
             batch_amount
         );
-        // Pass `amount = None` and `SplitTarget::None` so CDK deducts any keyset input fee
-        // automatically, chooses optimal power-of-two denominations, and persists the new
-        // `State::Unspent` proofs directly into `SHARED_LOCALSTORE` with `derivation_index`
-        // intact (while marking consumed input proofs `State::Spent`).
-        if let Err(e) = wallet
-            .swap(
-                None,
-                SplitTarget::None,
-                proof_batch.to_vec(),
-                None,
-                false,
-                false,
-            )
-            .await
+        let batch_dtos: Vec<CashuProofDto> = proof_batch.iter().map(proof_data_to_dto).collect();
+        if let Err(e) = engine_client::call_cashu_engine_str(CashuWorkerRequest::SwapProofs {
+            mint_url: mint_url.clone(),
+            unit: unit_str.clone(),
+            proofs: batch_dtos.clone(),
+            amount: None,
+            conditions: None,
+            include_fee: false,
+            batch_size: BATCH_PROOF_SIZE,
+            split_target_none: true,
+        })
+        .await
         {
             log::warn!(
                 "Swap failed on batch {}/{}, syncing proof states with mint: {}",
@@ -1184,13 +891,24 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
                 e
             );
             let mut has_spent = false;
-            match wallet.check_proofs_spent(proof_batch.to_vec()).await {
-                Ok(states) => {
-                    let aligned = super::utils::align_cdk_proof_states(proof_batch, &states);
+            match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
+                mint_url: mint_url.clone(),
+                proofs: batch_dtos,
+                fallback_individual: false,
+            })
+            .await
+            {
+                Ok(CashuWorkerResponse::ProofStates { states }) => {
+                    let aligned = super::utils::align_proof_states_by_y(
+                        proof_batch,
+                        |p| p.secret.as_str(),
+                        &states,
+                    );
                     has_spent = aligned
                         .iter()
-                        .any(|(_, s)| *s == Some(cdk::nuts::State::Spent));
+                        .any(|(_, s)| *s == Some(CashuProofState::Spent));
                 }
+                Ok(_) => {}
                 Err(sync_err) => {
                     log::warn!("NUT-07 check failed: {}", sync_err);
                 }
@@ -1245,7 +963,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         fee_paid,
     })
 }
-/// Consolidate proofs across all mints (parallel execution)
+
 pub async fn consolidate_all_mints() -> Result<Vec<(String, ConsolidationResult)>, String> {
     let mints = get_mints();
     if mints.is_empty() {
@@ -1271,7 +989,8 @@ pub async fn consolidate_all_mints() -> Result<Vec<(String, ConsolidationResult)
     }
     Ok(output)
 }
-/// Discover mints via NIP-87 announcements and recommendations
+
+/// Discover mints via NIP-87 announcements and recommendations.
 pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     log::info!("Discovering mints via NIP-87");
     let client = nostr_client::NOSTR_CLIENT
@@ -1280,8 +999,6 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
         .ok_or("Client not initialized")?
         .clone();
     nostr_client::ensure_relays_ready(&client).await;
-    // One multi-filter REQ for both discovery kinds (single round-trip,
-    // SDK-native dedup), partitioned client-side after the fetch.
     let mint_filter = Filter::new().kind(Kind::from(38172)).limit(50);
     let recommendation_filter = Filter::new()
         .kind(Kind::from(38000))
@@ -1289,20 +1006,11 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
         .limit(100);
     let mint_events = crate::stores::nostr_client::fetch_with_client(
         &client,
-        crate::stores::nostr_client::FetchTarget::Auto(vec![
-            mint_filter,
-            recommendation_filter,
-        ]),
-        // Discovery (not Std): these kinds have sparse, heterogeneous relay
-        // coverage — without the 3s min-collect floor, fast-EOSE empty
-        // relays satisfy the quorum before the few content-heavy relays
-        // finish streaming and truncate mint discovery.
+        crate::stores::nostr_client::FetchTarget::Auto(vec![mint_filter, recommendation_filter]),
         crate::stores::nostr_client::FetchProfile::Discovery,
     )
-    .await;
-    let mint_events = mint_events
-        .map_err(|e| format!("Failed to fetch mint events: {}", e))?;
-    // Partition the combined result back into the two kinds.
+    .await
+    .map_err(|e| format!("Failed to fetch mint events: {}", e))?;
     let recommendation_events: std::collections::BTreeSet<nostr::event::Event> = mint_events
         .iter()
         .filter(|e| e.kind.as_u16() == 38000)
@@ -1390,39 +1098,40 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
         for tag in event.tags.iter() {
             let values: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
             if values.first() == Some(&"u")
-                && let Some(url) = values.get(1) {
-                    let is_cashu = values.get(2).map(|t| *t == "cashu").unwrap_or(true);
-                    if is_cashu && url.starts_with("http") {
-                        let recommender = event.pubkey.to_hex();
-                        let recommendation = MintRecommendation {
-                            recommender: recommender.clone(),
-                            content: event.content.clone(),
-                        };
-                        if let Some(mint) = mints_by_url.get_mut(*url) {
-                            if !mint.recommenders.contains(&recommender) {
-                                mint.recommenders.push(recommender);
-                                mint.recommendation_count += 1;
-                                mint.recommendations.push(recommendation);
-                            }
-                        } else {
-                            mints_by_url.insert(
-                                url.to_string(),
-                                DiscoveredMint {
-                                    url: url.to_string(),
-                                    name: None,
-                                    description: None,
-                                    nuts: None,
-                                    network: Some("mainnet".to_string()),
-                                    mint_pubkey: None,
-                                    author_pubkey: String::new(),
-                                    recommendation_count: 1,
-                                    recommenders: vec![recommender],
-                                    recommendations: vec![recommendation],
-                                },
-                            );
+                && let Some(url) = values.get(1)
+            {
+                let is_cashu = values.get(2).map(|t| *t == "cashu").unwrap_or(true);
+                if is_cashu && url.starts_with("http") {
+                    let recommender = event.pubkey.to_hex();
+                    let recommendation = MintRecommendation {
+                        recommender: recommender.clone(),
+                        content: event.content.clone(),
+                    };
+                    if let Some(mint) = mints_by_url.get_mut(*url) {
+                        if !mint.recommenders.contains(&recommender) {
+                            mint.recommenders.push(recommender);
+                            mint.recommendation_count += 1;
+                            mint.recommendations.push(recommendation);
                         }
+                    } else {
+                        mints_by_url.insert(
+                            url.to_string(),
+                            DiscoveredMint {
+                                url: url.to_string(),
+                                name: None,
+                                description: None,
+                                nuts: None,
+                                network: Some("mainnet".to_string()),
+                                mint_pubkey: None,
+                                author_pubkey: String::new(),
+                                recommendation_count: 1,
+                                recommenders: vec![recommender],
+                                recommendations: vec![recommendation],
+                            },
+                        );
                     }
                 }
+            }
         }
     }
     let mut mints: Vec<DiscoveredMint> = mints_by_url.into_values().collect();
@@ -1435,7 +1144,6 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
 mod tests {
     use super::*;
 
-    /// Minimal `ProofData` carrying only the keyset id under test.
     fn proof_with_id(id: &str) -> ProofData {
         ProofData {
             id: id.to_string(),
@@ -1451,15 +1159,13 @@ mod tests {
         }
     }
 
-    // v1 keyset id as CDK renders it: version byte `00` + 14 hex chars = 16.
     const KEYSET_ID_V1: &str = "009a1f293253e41e";
-    // v2 keyset id as CDK renders it: version byte `01` + 64 hex chars = 66.
     const KEYSET_ID_V2: &str = "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035";
 
     #[test]
     fn accepts_keyset_ids_in_cdks_string_form() {
-        assert!(is_valid_keyset_id(KEYSET_ID_V1), "v1 id must be 16 chars");
-        assert!(is_valid_keyset_id(KEYSET_ID_V2), "v2 id must be 66 chars");
+        assert!(is_valid_keyset_id(KEYSET_ID_V1));
+        assert!(is_valid_keyset_id(KEYSET_ID_V2));
         assert_eq!(
             extract_keyset_id_from_proof(&proof_with_id(KEYSET_ID_V1)).as_deref(),
             Some(KEYSET_ID_V1)
@@ -1468,20 +1174,13 @@ mod tests {
             extract_keyset_id_from_proof(&proof_with_id(KEYSET_ID_V2)).as_deref(),
             Some(KEYSET_ID_V2)
         );
-        // Mixed case is still hex.
         assert!(is_valid_keyset_id(&KEYSET_ID_V1.to_uppercase()));
     }
 
     #[test]
     fn rejects_keyset_ids_without_the_version_prefix() {
-        // The bare hex body (14 / 64 chars) is what the old check accepted, but
-        // `cashu::nuts::nut02::Id::from_str` rejects it: no version byte.
-        assert_eq!(KEYSET_ID_V1.len(), 16);
-        assert_eq!(KEYSET_ID_V2.len(), 64 + 2);
         let v1_body = &KEYSET_ID_V1[2..];
         let v2_body = &KEYSET_ID_V2[2..];
-        assert_eq!(v1_body.len(), 14);
-        assert_eq!(v2_body.len(), 64);
         assert!(!is_valid_keyset_id(v1_body));
         assert!(!is_valid_keyset_id(v2_body));
         assert!(extract_keyset_id_from_proof(&proof_with_id(v1_body)).is_none());
@@ -1490,14 +1189,9 @@ mod tests {
 
     #[test]
     fn rejects_non_hex_and_wrong_length_keyset_ids() {
-        // Right length, wrong alphabet.
         assert!(!is_valid_keyset_id("009a1f293253e41z"));
         assert!(!is_valid_keyset_id("009a1f293253e41_"));
-        // Right length, non-ASCII (must not count as hex digits). `é` is two
-        // bytes, so this is 16 bytes with a multibyte character inside.
-        assert_eq!("009a1f293253e4é".len(), 16);
         assert!(!is_valid_keyset_id("009a1f293253e4é"));
-        // Off-by-one lengths, hex body.
         assert!(!is_valid_keyset_id("009a1f293253e4"));
         assert!(!is_valid_keyset_id("009a1f293253e41ee"));
         assert!(!is_valid_keyset_id(
@@ -1506,7 +1200,6 @@ mod tests {
         assert!(!is_valid_keyset_id(
             "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc0355"
         ));
-        // Degenerate inputs.
         assert!(!is_valid_keyset_id(""));
         assert!(extract_keyset_id_from_proof(&proof_with_id("")).is_none());
         assert!(extract_keyset_id_from_proof(&proof_with_id("009a1f293253e41z")).is_none());

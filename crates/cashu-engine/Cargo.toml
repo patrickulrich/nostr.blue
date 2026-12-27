@@ -1,0 +1,72 @@
+[package]
+name = "nostrblue-cashu-engine"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "CDK 0.18 Cashu wallet engine, IndexedDB/redb localstore, and RPC dispatcher shared by native nostr.blue and the lazy Cashu Web Worker"
+license = "MIT"
+
+[features]
+default = ["web"]
+native = [
+    "dep:cdk-redb",
+    "tokio/rt-multi-thread",
+    "tokio/fs",
+    "getrandom/std",
+]
+web = [
+    "dep:indexed_db_futures",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "uuid/js",
+    "getrandom/js",
+    "secp256k1/lowmemory",
+]
+
+[dependencies]
+nostrblue-protocol = { path = "../protocol", default-features = false, features = ["cashu"] }
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"] }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"] }
+cdk-redb = { version = "=0.18.8", optional = true }
+
+async-trait = "0.1"
+base64 = { workspace = true }
+bitcoin = "0.32"
+futures = { workspace = true, features = ["async-await"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+log = { workspace = true }
+secp256k1 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+universal-time = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+indexed_db_futures = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "IdbFactory",
+    "IdbDatabase",
+    "IdbOpenDbRequest",
+    "IdbObjectStore",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "IdbCursorWithValue",
+    "IdbKeyRange",
+] }
+
+[dev-dependencies]
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

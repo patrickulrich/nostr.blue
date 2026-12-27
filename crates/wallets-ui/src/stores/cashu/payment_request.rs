@@ -3,29 +3,30 @@
 //! Functions for creating and paying payment requests.
 //! Supports both Nostr transport (NIP-17 gift wrap) and HTTP transport.
 //!
-//! Uses CDK's native PaymentRequest types for NUT-18 compliance.
-use cdk::mint_url::MintUrl;
-use cdk::nuts::{
-    CurrencyUnit, PaymentRequest, PaymentRequestPayload as CdkPaymentRequestPayload, Transport,
-    TransportType,
-};
-use cdk::Amount;
+//! Uses `nostrblue_protocol`'s pure-Rust NUT-18/NUT-26 payment-request codec
+//! and dispatches proof swaps/sends to the Cashu engine sidecar.
 use dioxus::prelude::*;
 use nostr::prelude::{EventId, PublicKey};
+use nostrblue_protocol::cashu_types::{
+    CashuCurrencyUnit, CashuProofDto, CashuWorkerRequest, CashuWorkerResponse,
+};
+pub use nostrblue_protocol::nips::cashu_req::{
+    CashuPaymentRequest as PaymentRequest, CashuTransport as Transport,
+    CashuTransportType as TransportType,
+};
 use std::str::FromStr;
 
 use crate::platform::http::http_client;
 /// Error message returned when a payment request is cancelled by the user.
 /// This is NOT an error condition - it indicates a clean shutdown.
 pub const PAYMENT_CANCELLED_MSG: &str = "Payment request cancelled";
+use super::engine_client;
 use super::internal::{
-    build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
-    rebind_send_saga_proof_operation, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
+    build_preserved_non_unspent_tokens, collect_p2pk_signing_keys_hex, ensure_mint_in_engine,
+    get_non_spent_proofs_for_mint, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
 };
 use super::mint_mgmt::{get_mint_spendable_balance, get_mints};
-use super::proofs::{
-    cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
-};
+use super::proofs::{dto_to_proof_data, proof_data_to_dto, register_proofs_in_event_map};
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use super::signals::{
     try_acquire_mint_lock, PAYMENT_REQUEST_PROGRESS, PENDING_PAYMENT_REQUESTS, WALLET_TOKENS,
@@ -38,12 +39,22 @@ use super::utils::{mint_matches, normalize_mint_url};
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 
+/// NUT-18 payment request payload delivered over Nostr NIP-17 or HTTP POST.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PaymentRequestPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
+    mint: String,
+    unit: String,
+    proofs: Vec<serde_json::Value>,
+}
+
 /// Create a payment request (NUT-18)
 ///
 /// Returns the request string (creqA...) and optionally NostrPaymentWaitInfo
 /// if Nostr transport is enabled.
-///
-/// Uses CDK's PaymentRequest builder for NUT-18 compliance.
 pub async fn create_payment_request(
     amount: Option<u64>,
     description: Option<String>,
@@ -75,12 +86,11 @@ pub async fn create_payment_request(
             let nprofile_str = nprofile
                 .to_bech32()
                 .map_err(|e| format!("Failed to encode nprofile: {}", e))?;
-            let transport = Transport::builder()
-                .transport_type(TransportType::Nostr)
-                .target(nprofile_str)
-                .tags(vec![vec!["n".to_string(), "17".to_string()]])
-                .build()
-                .map_err(|e| format!("Failed to build transport: {}", e))?;
+            let transport = Transport {
+                _type: TransportType::Nostr,
+                target: nprofile_str,
+                tags: vec![vec!["n".to_string(), "17".to_string()]],
+            };
             let wait_info = NostrPaymentWaitInfo {
                 request_id: request_id.clone(),
                 secret_key: keys.secret_key().clone(),
@@ -88,31 +98,25 @@ pub async fn create_payment_request(
                 pubkey: keys.public_key(),
                 expected_amount: amount,
                 accepted_mints: mints.iter().map(|m| normalize_mint_url(m)).collect(),
-                unit: CurrencyUnit::Sat,
+                unit: CashuCurrencyUnit::Sat,
             };
             (vec![transport], Some(wait_info))
         } else {
             (vec![], None)
         };
-    let mint_urls: Vec<MintUrl> = mints
-        .iter()
-        .filter_map(|m| MintUrl::from_str(m).ok())
-        .collect();
-    let mut builder = PaymentRequest::builder()
-        .payment_id(&request_id)
-        .unit(CurrencyUnit::Sat)
-        .single_use(true)
-        .mints(mint_urls);
-    if let Some(amt) = amount {
-        builder = builder.amount(Amount::from(amt));
-    }
-    if let Some(desc) = description {
-        builder = builder.description(desc);
-    }
-    if !transports.is_empty() {
-        builder = builder.transports(transports);
-    }
-    let request = builder.build();
+    let mint_urls: Vec<String> = mints.iter().map(|m| normalize_mint_url(m)).collect();
+    let request = PaymentRequest {
+        payment_id: Some(request_id.clone()),
+        amount,
+        unit: Some("sat".to_string()),
+        single_use: Some(true),
+        mints: mint_urls,
+        mint_preferred: None,
+        supported_methods: Vec::new(),
+        description,
+        transports,
+        nut10: None,
+    };
     let request_string = request.to_string();
     if let Some(ref info) = nostr_info {
         PENDING_PAYMENT_REQUESTS
@@ -126,9 +130,7 @@ pub async fn create_payment_request(
     );
     Ok((request_string, nostr_info))
 }
-/// Parse a payment request string (creqA...)
-///
-/// Uses CDK's PaymentRequest FromStr implementation for NUT-18 compliance.
+/// Parse a payment request string (`creqA...` or `creqb1...`).
 pub fn parse_payment_request(request_string: &str) -> Result<PaymentRequest, String> {
     let request_string = request_string.trim();
     PaymentRequest::from_str(request_string)
@@ -171,9 +173,9 @@ fn payment_transport_url_error(target: &str) -> Option<String> {
 /// Validate an incoming NUT-18 payment payload against the active request's
 /// expectations (`id`, `unit`, `accepted_mints`, non-empty `proofs`, gross amount).
 fn validate_incoming_payment_payload(
-    payload: &CdkPaymentRequestPayload,
+    payload: &PaymentRequestPayload,
     expected_request_id: &str,
-    expected_unit: &CurrencyUnit,
+    expected_unit: &CashuCurrencyUnit,
     expected_amount: Option<u64>,
     accepted_mints: &[String],
 ) -> Result<u64, String> {
@@ -184,7 +186,8 @@ fn validate_incoming_payment_payload(
             payload.id
         ));
     }
-    if &payload.unit != expected_unit {
+    let payload_unit = CashuCurrencyUnit::from_unit_str(&payload.unit);
+    if &payload_unit != expected_unit {
         return Err(format!(
             "Payment payload unit mismatch: expected {}, got {}",
             expected_unit, payload.unit
@@ -193,21 +196,24 @@ fn validate_incoming_payment_payload(
     if payload.proofs.is_empty() {
         return Err("Payment payload contains no proofs".to_string());
     }
-    let mint_str = payload.mint.to_string();
     if !accepted_mints.is_empty()
-        && !accepted_mints.iter().any(|m| mint_matches(m, &mint_str))
+        && !accepted_mints.iter().any(|m| mint_matches(m, &payload.mint))
     {
         return Err(format!(
             "Payment payload mint {} is not in the accepted mints list",
-            mint_str
+            payload.mint
         ));
     }
-    let gross_amount: u64 = payload
-        .proofs
-        .iter()
-        .map(|p| u64::from(p.amount))
-        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-        .ok_or_else(|| "Payment payload amount overflow".to_string())?;
+    let mut gross_amount = 0u64;
+    for proof in &payload.proofs {
+        let amt = proof
+            .get("amount")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Payment payload proof missing numeric amount".to_string())?;
+        gross_amount = gross_amount
+            .checked_add(amt)
+            .ok_or_else(|| "Payment payload amount overflow".to_string())?;
+    }
     if let Some(min_sats) = expected_amount
         && gross_amount < min_sats
     {
@@ -235,7 +241,6 @@ fn build_payment_rumor(payload_json: String, sender: PublicKey) -> nostr::event:
 /// Pay a payment request
 ///
 /// Parses the request, prepares tokens, and sends via the appropriate transport.
-/// Uses CDK's PaymentRequest type for NUT-18 compliance.
 pub async fn pay_payment_request(
     request_string: String,
     custom_amount: Option<u64>,
@@ -245,7 +250,7 @@ pub async fn pay_payment_request(
     log::info!("Paying payment request");
     let request = parse_payment_request(&request_string)?;
     if let Some(ref unit) = request.unit
-        && *unit != CurrencyUnit::Sat
+        && !unit.eq_ignore_ascii_case("sat")
     {
         return Err(format!(
             "Unsupported payment request unit '{}': only 'sat' is supported",
@@ -258,7 +263,7 @@ pub async fn pay_payment_request(
         );
     }
     let amount: u64 = match (request.amount, custom_amount) {
-        (Some(amt), _) => u64::from(amt),
+        (Some(amt), _) => amt,
         (None, Some(amt)) => amt,
         (None, None) => {
             return Err("Amount required but not specified in request or provided".to_string());
@@ -347,7 +352,7 @@ pub async fn pay_payment_request(
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    let all_proofs = {
+    let all_proofs: Vec<CashuProofDto> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
@@ -358,58 +363,69 @@ pub async fn pay_payment_request(
         {
             for proof in &token.proofs {
                 if proof.state == super::types::ProofState::Unspent {
-                    all_proofs.push(proof_data_to_cdk_proof(proof)?);
+                    all_proofs.push(proof_data_to_dto(proof));
                 }
             }
         }
         all_proofs
     };
-    let wallet = create_ephemeral_wallet(&mint_url, all_proofs).await?;
-    let prepared = wallet
-        .prepare_send(
-            cdk::Amount::from(amount),
-            cdk::wallet::SendOptions {
-                include_fee: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|e| format!("Failed to prepare send: {}", e))?;
-    let operation_id = prepared.operation_id();
-    let token = prepared
-        .confirm(None)
-        .await
-        .map_err(|e| format!("Failed to confirm send: {}", e))?;
+    ensure_mint_in_engine(&mint_url).await?;
+    let send_res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SendTokens {
+        mint_url: mint_url.clone(),
+        unit: "sat".to_string(),
+        amount,
+        proofs: all_proofs,
+        conditions: None,
+        signing_keys_hex: vec![],
+        use_p2bk: false,
+        include_fee: true,
+        exact_amount: false,
+        memo: None,
+        rebind_saga_operation: true,
+    })
+    .await?
+    {
+        CashuWorkerResponse::SendResult { result } => result,
+        other => return Err(format!("Unexpected response preparing payment send: {other:?}")),
+    };
+    let operation_id = send_res.operation_id;
 
-    // Every step after `confirm()` MUST route failures through `revoke_send` +
+    // Every step after `SendTokens` MUST route failures through `RevokeSend` +
     // NIP-60/WALLET_TOKENS reconciliation so proofs are never stranded in
     // `PendingSpent` or diverged from `WALLET_TOKENS`.
     let mut registered_pending_secrets: Vec<String> = Vec::new();
     let delivery_result: Result<Vec<String>, String> = async {
-        let keysets_info = super::keyset::wallet_keyset_infos(&wallet)
-            .await
-            .map_err(|e| format!("Failed to get keysets: {}", e))?;
-        let proofs = token
-            .proofs(&keysets_info)
-            .map_err(|e| format!("Failed to extract proofs from token: {}", e))?;
-        if let Err(e) = rebind_send_saga_proof_operation(operation_id, &proofs).await {
-            log::warn!(
-                "Failed to rebind payment-request send saga operation_id {}: {}",
-                operation_id,
-                e
-            );
-        }
-        let mint_url_parsed =
-            MintUrl::from_str(&mint_url).map_err(|e| format!("Invalid mint URL: {}", e))?;
-        let payload = CdkPaymentRequestPayload {
+        let payload_proofs: Vec<serde_json::Value> = if !send_res.sent_proofs_json.is_empty() {
+            send_res
+                .sent_proofs_json
+                .iter()
+                .map(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .map_err(|e| format!("Failed to parse sent proof JSON: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            send_res
+                .sent_proofs
+                .iter()
+                .map(|p| {
+                    serde_json::to_value(p)
+                        .map_err(|e| format!("Failed to encode sent proof JSON: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let payload = PaymentRequestPayload {
             id: request.payment_id.clone(),
             memo: None,
-            mint: mint_url_parsed,
-            unit: CurrencyUnit::Sat,
-            proofs: proofs.clone(),
+            mint: mint_url.clone(),
+            unit: "sat".to_string(),
+            proofs: payload_proofs,
         };
-        let token_proof_secrets: Vec<String> =
-            proofs.iter().map(|p| p.secret.to_string()).collect();
+        let token_proof_secrets: Vec<String> = send_res
+            .sent_proofs
+            .iter()
+            .map(|p| p.secret.clone())
+            .collect();
         super::proofs::register_proofs_pending_at_mint(&token_proof_secrets);
         registered_pending_secrets = token_proof_secrets.clone();
         match &validated_transport {
@@ -495,19 +511,31 @@ pub async fn pay_payment_request(
         }
         Err(err) => {
             log::warn!(
-                "Payment request delivery failed ({}); attempting wallet.revoke_send({})",
+                "Payment request delivery failed ({}); attempting revoke_send({})",
                 err,
                 operation_id
             );
-            match wallet.revoke_send(operation_id).await {
-                Ok(reclaimed) => {
+            match engine_client::call_cashu_engine_str(CashuWorkerRequest::RevokeSend {
+                mint_url: mint_url.clone(),
+                operation_id: operation_id.clone(),
+            })
+            .await
+            {
+                Ok(CashuWorkerResponse::U64 { value: reclaimed }) => {
                     log::info!(
                         "Reclaimed {} sats via revoke_send after failed payment transport",
-                        u64::from(reclaimed)
+                        reclaimed
                     );
                     if !registered_pending_secrets.is_empty() {
                         super::proofs::remove_from_pending_at_mint(&registered_pending_secrets);
                     }
+                }
+                Ok(other) => {
+                    log::warn!(
+                        "Unexpected revoke_send({}) response ({:?}); reconciling remaining unspent proofs",
+                        operation_id,
+                        other
+                    );
                 }
                 Err(revoke_err) => {
                     log::warn!(
@@ -522,20 +550,16 @@ pub async fn pay_payment_request(
     };
 
     // Reconcile `WALLET_TOKENS` and NIP-60 from `get_non_spent_proofs_for_mint` on
-    // BOTH success and revoke/failure paths (`confirm()` created change proofs and
-    // `revoke_send()` swaps reclaimed proofs into brand-new unspent secrets), while
+    // BOTH success and revoke/failure paths (`SendTokens` created change proofs and
+    // `RevokeSend` swaps reclaimed proofs into brand-new unspent secrets), while
     // preserving any non-unspent proofs and never NIP-09 deleting protected events.
-    let non_spent = get_non_spent_proofs_for_mint(&mint_url, CurrencyUnit::Sat).await?;
+    let non_spent = get_non_spent_proofs_for_mint(&mint_url, CashuCurrencyUnit::Sat).await?;
     let retained_secrets: std::collections::HashSet<String> = non_spent
         .unspent
         .iter()
-        .map(|p| p.secret.to_string())
+        .map(|p| p.secret.clone())
         .collect();
-    let keep_proof_data: Vec<ProofData> = non_spent
-        .unspent
-        .iter()
-        .map(cdk_proof_to_proof_data)
-        .collect();
+    let keep_proof_data: Vec<ProofData> = non_spent.unspent;
     let mut new_event_id: Option<String> = None;
     let mut publish_succeeded = false;
     if !keep_proof_data.is_empty() {
@@ -713,7 +737,7 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                     match crate::stores::signer::unwrap_gift_wrap_typed(&keys, &event, true).await {
                         Ok(unwrapped) => {
                             let rumor = unwrapped.rumor;
-                            match serde_json::from_str::<CdkPaymentRequestPayload>(&rumor.content) {
+                            match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
                                 Ok(payload) => {
                                     if let Err(reason) = validate_incoming_payment_payload(
                                         &payload,
@@ -729,9 +753,8 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                                         "Received payment payload: {} proofs",
                                         payload.proofs.len()
                                     );
-                                    let mint_str = payload.mint.to_string();
                                     match receive_payment_proofs(
-                                        &mint_str,
+                                        &payload.mint,
                                         payload.proofs,
                                         payload.memo,
                                     )
@@ -802,45 +825,44 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
         }
     }
 }
-/// Receive proofs from a payment request payload via `wallet.receive_proofs`.
+/// Receive proofs from a payment request payload via the Cashu engine.
 ///
-/// Passes `vec![]` to `create_ephemeral_wallet` so untrusted sender proofs are
-/// never pre-injected into `SHARED_LOCALSTORE` as `State::Unspent` before the
-/// mint validates and swaps them into fresh proofs.
+/// Untrusted sender proofs are swapped directly inside the engine without
+/// pre-injecting them as local `Unspent` proofs.
 async fn receive_payment_proofs(
     mint_url: &str,
-    cdk_proofs: Vec<cdk::nuts::Proof>,
+    raw_proofs: Vec<serde_json::Value>,
     memo: Option<String>,
 ) -> Result<u64, String> {
     let mint_url = normalize_mint_url(mint_url);
-    log::info!("Receiving {} proofs from {}", cdk_proofs.len(), mint_url);
+    log::info!("Receiving {} proofs from {}", raw_proofs.len(), mint_url);
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
-    let pre_receive_secrets: std::collections::HashSet<String> = wallet
-        .get_unspent_proofs()
-        .await
-        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
-        .unwrap_or_default();
-    let p2pk_signing_keys = super::internal::collect_p2pk_signing_keys().await;
-    let receive_opts = cdk::wallet::ReceiveOptions {
-        p2pk_signing_keys,
-        ..Default::default()
-    };
-    let amount_received = wallet
-        .receive_proofs(cdk_proofs, receive_opts, memo, None)
-        .await
-        .map_err(|e| format!("Failed to receive payment proofs: {}", e))?;
-    let net_sats = u64::from(amount_received);
-    let all_unspent = wallet
-        .get_unspent_proofs()
-        .await
-        .map_err(|e| format!("Failed to read received proofs from localstore: {}", e))?;
-    let new_proofs: Vec<ProofData> = all_unspent
+    ensure_mint_in_engine(&mint_url).await?;
+    let proofs_json: Vec<String> = raw_proofs
         .iter()
-        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
-        .map(cdk_proof_to_proof_data)
-        .collect();
+        .map(|p| serde_json::to_string(p).map_err(|e| format!("Failed to encode proof JSON: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let signing_keys_hex = collect_p2pk_signing_keys_hex();
+    let res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::ReceiveProofsJson {
+        mint_url: mint_url.clone(),
+        unit: "sat".to_string(),
+        proofs_json,
+        signing_keys_hex,
+        preimages: vec![],
+        memo,
+    })
+    .await?
+    {
+        CashuWorkerResponse::ReceiveResult { result } => result,
+        other => {
+            return Err(format!(
+                "Unexpected response receiving payment proofs: {other:?}"
+            ));
+        }
+    };
+    let net_sats = res.amount;
+    let new_proofs: Vec<ProofData> = res.new_proofs.iter().map(dto_to_proof_data).collect();
     if !new_proofs.is_empty() {
         let event_id = match super::events::publish_token_event(
             &mint_url,

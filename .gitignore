@@ -84,6 +84,9 @@ crates/marmot-wasm/target/
 /public/bch-worker.js
 /public/bch-sdk/
 crates/bch-wasm/target/
+/public/cashu-worker.js
+/public/cashu-sdk/
+crates/cashu-wasm/target/
 crates/spark-wasm/target/
 vendor/ndk-context/target/
 scripts/cldr-cache/

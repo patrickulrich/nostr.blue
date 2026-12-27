@@ -1,132 +1,133 @@
-//! CDK Bridge Module
+//! Cashu Engine Bridge Module
 //!
-//! This module bridges CDK's WalletRepository with Dioxus reactive signals.
-//! It provides synchronization between CDK's internal state and Dioxus GlobalSignals
-//! for UI reactivity.
-use super::cashu::{
-    DleqData, ProofData, ProofState, TokenData, WalletStatus, WalletTokensStoreStoreExt,
-    WALLET_STATE, WALLET_STATUS, WALLET_TOKENS,
-};
-use cdk::nuts::{CurrencyUnit, State};
-use cdk::wallet::{WalletRepository, WalletRepositoryBuilder};
-use cdk_common::database::WalletDatabase;
+//! Bridges the platform Cashu CDK engine (in-process `nostrblue-cashu-engine`
+//! on native Desktop/Android, lazy `/cashu-worker.js` WASM sidecar on Web) with
+//! Dioxus reactive signals for UI reactivity.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use dioxus::prelude::*;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-/// Global WalletRepository instance
-/// Replaces the previous WALLET_CACHE HashMap approach
-pub static MULTI_WALLET: GlobalSignal<Option<Arc<WalletRepository>>> = Signal::global(|| None);
-/// Balance breakdown for UI display
+use nostrblue_protocol::cashu_types::{CashuWorkerRequest, CashuWorkerResponse};
+use zeroize::Zeroize;
+
+use super::cashu::engine_client;
+use super::cashu::proofs::proof_info_dto_to_proof_data;
+use super::cashu::{
+    ProofData, TokenData, WalletStatus, WalletTokensStoreStoreExt, WALLET_STATE, WALLET_STATUS,
+    WALLET_TOKENS,
+};
+
+#[cfg_attr(feature = "cashu_native", allow(dead_code))]
+const LEGACY_CLAIMED_GLOBAL_MARKER: &str = "nostr.blue/cashu_db_legacy_claimed_v1";
+#[cfg_attr(feature = "cashu_native", allow(dead_code))]
+const LEGACY_IMPORT_MARKER: &str = "nostr.blue/cashu_db_imported/";
+
+/// Whether the Cashu CDK engine (native host or Web Worker) is initialized.
+pub static WALLET_ENGINE_READY: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Non-reactive check for whether the Cashu engine is initialized and ready.
+pub fn is_wallet_engine_ready() -> bool {
+    *WALLET_ENGINE_READY.peek()
+}
+
+/// Balance breakdown for UI display.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WalletBalances {
     pub total: u64,
     pub available: u64,
     pub pending: u64,
 }
-/// Global signal for balance breakdown
-pub static WALLET_BALANCES: GlobalSignal<WalletBalances> = Signal::global(WalletBalances::default);
-/// Build per-mint `WalletConfig`.
-///
-/// On `wasm32`, `cdk-common 0.18.8`'s persisted `TokenBucket::ensure_started()`
-/// spawns a background writer via `tokio::task::spawn_local` (even when rate
-/// limiting is disabled), which panics under Dioxus WASM's
-/// `wasm_bindgen_futures` executor (`spawn_local called from outside of a
-/// task::LocalSet`). Supplying plain `HttpClient` / `AuthHttpClient` connectors
-/// bypasses `RateLimitedTransport` completely so no Tokio `LocalSet` is needed.
-fn wallet_config_for_mint(mint_url: &cdk::mint_url::MintUrl) -> cdk::wallet::WalletConfig {
-    let config = cdk::wallet::WalletConfig::new()
-        .with_target_proof_count(5)
-        .with_metadata_cache_ttl(Some(std::time::Duration::from_secs(3600)));
-    #[cfg(target_arch = "wasm32")]
-    let config = config
-        .with_mint_connector(Arc::new(cdk::wallet::HttpClient::new(
-            mint_url.clone(),
-            None,
-        )))
-        .with_auth_connector(Arc::new(cdk::wallet::AuthHttpClient::new(
-            mint_url.clone(),
-            None,
-        )));
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = mint_url;
-    config
-}
 
-/// Initialize the WalletRepository with the given seed and localstore
+/// Global signal for balance breakdown.
+pub static WALLET_BALANCES: GlobalSignal<WalletBalances> = Signal::global(WalletBalances::default);
+
+/// Initialize the Cashu engine with the given 64-byte seed and initial mint list.
 pub async fn init_multi_wallet(
-    localstore: super::wallet_database::SharedLocalstore,
-    seed: [u8; 64],
-) -> Result<Arc<WalletRepository>, String> {
-    log::info!("Initializing WalletRepository");
-    let mut builder = WalletRepositoryBuilder::new()
-        .localstore(localstore.erased())
-        .seed(seed);
-    #[cfg(target_arch = "wasm32")]
-    {
-        builder = builder.with_rate_limiting_disabled();
-    }
+    mut seed: [u8; 64],
+    initial_mints: Vec<String>,
+) -> Result<(), String> {
+    log::info!(
+        "Initializing Cashu engine with {} initial mint(s)",
+        initial_mints.len()
+    );
+    let seed_hex = hex::encode(seed);
+    seed.zeroize();
+
+    let account_pubkey_hex = crate::stores::auth_store::get_pubkey()
+        .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok());
+    let seed_tag = super::cashu::internal::active_seed_db_tag();
+
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(proxy_spec) = crate::stores::ui::settings_store::get_proxy_url() {
-        let trimmed = proxy_spec.trim();
-        if !trimmed.is_empty() {
-            let normalized = if let Some(rest) = trimmed.strip_prefix("onion://") {
-                format!("socks5h://{rest}")
-            } else if let Some(rest) = trimmed.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
-            } else if trimmed.contains("://") {
-                trimmed.to_string()
-            } else {
-                format!("socks5h://{trimmed}")
-            };
-            let parsed_proxy = url::Url::parse(&normalized).map_err(|e| {
-                format!("Invalid proxy URL '{trimmed}' for Cashu WalletRepository (failing closed): {e}")
-            })?;
-            if parsed_proxy.host_str().is_none() || parsed_proxy.port().is_none() {
-                return Err(format!(
-                    "Invalid proxy URL '{trimmed}' for Cashu WalletRepository (must include host and port)"
-                ));
-            }
-            log::info!("Configuring Cashu WalletRepository with native proxy");
-            builder = builder.proxy_url(parsed_proxy);
+    let proxy_url = crate::stores::ui::settings_store::get_proxy_url();
+    #[cfg(target_arch = "wasm32")]
+    let proxy_url = None;
+
+    #[cfg(feature = "cashu_native")]
+    let data_dir = Some(
+        crate::platform::storage::data_dir()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    #[cfg(not(feature = "cashu_native"))]
+    let data_dir = None;
+
+    let prefix_opt = account_pubkey_hex
+        .as_deref()
+        .and_then(|h| h.get(..16))
+        .map(str::to_string);
+    #[cfg(not(feature = "cashu_native"))]
+    let legacy_claimed_on_host =
+        crate::platform::storage::get::<String>(LEGACY_CLAIMED_GLOBAL_MARKER).is_ok();
+    #[cfg(feature = "cashu_native")]
+    let legacy_claimed_on_host = false;
+
+    #[cfg(not(feature = "cashu_native"))]
+    let legacy_per_account_claimed_on_host = prefix_opt
+        .as_deref()
+        .is_some_and(|p| {
+            crate::platform::storage::get::<String>(&format!("{LEGACY_IMPORT_MARKER}{p}")).is_ok()
+        });
+    #[cfg(feature = "cashu_native")]
+    let legacy_per_account_claimed_on_host = false;
+
+    let resp = engine_client::call_cashu_engine_str(CashuWorkerRequest::Init {
+        seed_hex,
+        account_pubkey_hex,
+        seed_tag,
+        initial_mints,
+        proxy_url,
+        data_dir,
+        legacy_claimed_on_host,
+        legacy_per_account_claimed_on_host,
+    })
+    .await?;
+
+    #[cfg(not(feature = "cashu_native"))]
+    if let CashuWorkerResponse::InitOutcome {
+        legacy_claim_stamp: Some(stamp),
+    } = resp
+    {
+        let _ = crate::platform::storage::set(LEGACY_CLAIMED_GLOBAL_MARKER, &stamp);
+        if let Some(ref prefix) = prefix_opt {
+            let _ = crate::platform::storage::set(&format!("{LEGACY_IMPORT_MARKER}{prefix}"), &stamp);
         }
     }
-    let repo = builder
-        .build()
-        .await
-        .map_err(|e| format!("Failed to create WalletRepository: {}", e))?;
-    // `WalletRepositoryBuilder::build` pre-loads persisted mints via
-    // `load_wallets()` with `config = None`, which attaches CDK's default
-    // `RateLimitedHttpClient`. On WASM, re-bind every pre-loaded wallet to
-    // plain `HttpClient` / `AuthHttpClient` so mint HTTP calls never invoke
-    // `cdk_common::task::spawn` (`tokio::task::spawn_local`) outside a LocalSet.
-    #[cfg(target_arch = "wasm32")]
-    for existing in repo.get_wallets().await {
-        let cfg = wallet_config_for_mint(&existing.mint_url);
-        repo.set_mint_config(existing.mint_url.clone(), existing.unit.clone(), cfg)
-            .await
-            .map_err(|e| {
-                format!(
-                    "Failed to configure WASM HTTP connector for {}: {}",
-                    existing.mint_url, e
-                )
-            })?;
-    }
-    let repo_arc = Arc::new(repo);
-    *MULTI_WALLET.write() = Some(repo_arc.clone());
-    log::info!("WalletRepository initialized successfully");
-    Ok(repo_arc)
+    #[cfg(feature = "cashu_native")]
+    let _ = (resp, prefix_opt);
+
+    *WALLET_ENGINE_READY.write() = true;
+    log::info!("Cashu engine initialized successfully");
+    Ok(())
 }
 
-/// Rebuild the active `WalletRepository` so a newly changed native proxy URL
-/// takes effect immediately on all mint connections (including mints added later,
-/// since `WalletRepository.proxy_config` is immutable after construction in CDK 0.18).
-/// No-op if the Cashu wallet has not been initialized yet.
+/// Rebuild the active native `WalletRepository` so a newly changed proxy URL
+/// takes effect immediately on all mint connections.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn reapply_proxy() -> Result<(), String> {
-    let Some(repo) = MULTI_WALLET.peek().clone() else {
+    if !*WALLET_ENGINE_READY.peek() {
         return Ok(());
-    };
-    let mut seen = std::collections::HashSet::new();
+    }
+    let mut seen = HashSet::new();
     let mut mints: Vec<nostr::types::url::Url> = Vec::new();
     if let Some(state) = WALLET_STATE.peek().as_ref() {
         for m in &state.mints {
@@ -137,149 +138,110 @@ pub async fn reapply_proxy() -> Result<(), String> {
             }
         }
     }
-    for existing in repo.get_wallets().await {
-        if let Ok(u) = nostr::types::url::Url::parse(&existing.mint_url.to_string())
+    for existing in list_mints().await {
+        if let Ok(u) = nostr::types::url::Url::parse(&existing)
             && seen.insert(u.as_str().trim_end_matches('/').to_ascii_lowercase())
         {
             mints.push(u);
         }
     }
-    // Always rebuild even when `mints` is empty so future `add_mint()` calls
-    // inherit the new `proxy_config` instead of an unproxied repository.
     super::cashu::internal::init_multi_mint_wallet(&mints).await?;
     let _ = sync_wallet_state().await;
     Ok(())
 }
-/// Add a mint to the WalletRepository without triggering a full state sync
-/// (used when registering a batch of mints during startup before NIP-60 proofs
-/// are fetched and injected).
+
+/// Add a mint to the Cashu engine without triggering a full state sync.
 pub async fn add_mint_without_sync(mint_url: &str) -> Result<(), String> {
-    let repo = MULTI_WALLET
-        .read()
-        .as_ref()
-        .ok_or("WalletRepository not initialized")?
-        .clone();
-    let mint_url = mint_url
-        .parse()
-        .map_err(|e| format!("Invalid mint URL: {}", e))?;
-    let config = wallet_config_for_mint(&mint_url);
-    repo.add_wallet_with_config(mint_url, Some(config))
-        .await
-        .map_err(|e| format!("Failed to add mint: {}", e))?;
+    if !*WALLET_ENGINE_READY.peek() {
+        return Err("WalletRepository not initialized".to_string());
+    }
+    let _ = engine_client::call_cashu_engine_str(CashuWorkerRequest::AddMint {
+        mint_url: mint_url.to_string(),
+    })
+    .await?;
     Ok(())
 }
-/// Add a mint to the WalletRepository and sync wallet state
+
+/// Add a mint to the Cashu engine and sync wallet state.
 pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     add_mint_without_sync(mint_url).await?;
     sync_wallet_state().await?;
     Ok(())
 }
-/// Get a wallet for a specific mint
-pub async fn get_wallet(mint_url: &str) -> Result<cdk::Wallet, String> {
-    let repo = MULTI_WALLET
-        .read()
-        .as_ref()
-        .ok_or("WalletRepository not initialized")?
-        .clone();
-    let mint_url = mint_url
-        .parse()
-        .map_err(|e| format!("Invalid mint URL: {}", e))?;
-    repo.get_wallet(&mint_url, &CurrencyUnit::Sat)
-        .await
-        .map_err(|e| format!("Mint not found {}: {}", mint_url, e))
-}
-/// Check if a mint exists in the wallet
+
+/// Check if a mint exists in the Cashu engine.
 pub async fn has_mint(mint_url: &str) -> bool {
-    let repo = match MULTI_WALLET.read().as_ref() {
-        Some(w) => w.clone(),
-        None => return false,
-    };
-    let mint_url = match mint_url.parse() {
-        Ok(url) => url,
-        Err(_) => return false,
-    };
-    repo.has_mint(&mint_url).await
+    if !*WALLET_ENGINE_READY.peek() {
+        return false;
+    }
+    matches!(
+        engine_client::call_cashu_engine_str(CashuWorkerRequest::HasMint {
+            mint_url: mint_url.to_string(),
+        })
+        .await,
+        Ok(CashuWorkerResponse::Bool { value: true })
+    )
 }
-fn should_skip_locked_mint(
-    mint_norm: &str,
-    allowed_locked_mints: &std::collections::HashSet<String>,
-) -> bool {
+
+/// List all mint URLs currently loaded in the Cashu engine.
+pub async fn list_mints() -> Vec<String> {
+    if !*WALLET_ENGINE_READY.peek() {
+        return Vec::new();
+    }
+    match engine_client::call_cashu_engine_str(CashuWorkerRequest::ListMints).await {
+        Ok(CashuWorkerResponse::Strings { values }) => values,
+        _ => Vec::new(),
+    }
+}
+
+fn should_skip_locked_mint(mint_norm: &str, allowed_locked_mints: &HashSet<String>) -> bool {
     !allowed_locked_mints.contains(mint_norm) && super::cashu::signals::is_mint_locked(mint_norm)
 }
 
-/// Sync CDK state to Dioxus signals
-///
-/// Scopes reconciliation per unlocked mint against `SHARED_LOCALSTORE` so:
-/// 1. Mints currently holding an active `MintOperationGuard` owned by ANOTHER
-///    task keep their in-flight `WALLET_TOKENS` entries untouched (preventing
-///    sync races from clobbering active sends/melts).
-/// 2. All non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
-///    are retained with their true `ProofState` (CDK's `WalletRepository::list_proofs()`
-///    only returns `State::Unspent`).
-/// 3. Local `pending_*` entries not yet confirmed on relays are preserved.
+/// Sync Cashu engine localstore state to Dioxus signals.
 pub async fn sync_wallet_state() -> Result<(), String> {
-    sync_wallet_state_inner(&std::collections::HashSet::new()).await
+    sync_wallet_state_inner(&HashSet::new()).await
 }
 
-/// Sync CDK state to Dioxus signals while reconciling `mint_url` even though
-/// the calling operation currently holds its `MintOperationGuard`.
+/// Sync Cashu engine state while reconciling `mint_url` even though the caller
+/// currently holds its `MintOperationGuard`.
 pub async fn sync_wallet_state_for_mint(mint_url: &str) -> Result<(), String> {
-    let mut allowed = std::collections::HashSet::with_capacity(1);
+    let mut allowed = HashSet::with_capacity(1);
     allowed.insert(super::cashu::normalize_mint_url(mint_url));
     sync_wallet_state_inner(&allowed).await
 }
 
-/// Sync CDK state to Dioxus signals while reconciling all `mint_urls` whose
-/// `MintOperationGuard`s are currently held by the caller (e.g. multi-mint MPP
-/// or cross-mint transfers).
+/// Sync Cashu engine state while reconciling all `mint_urls` whose locks are
+/// held by the caller.
 pub async fn sync_wallet_state_for_mints(mint_urls: &[String]) -> Result<(), String> {
-    let allowed: std::collections::HashSet<String> = mint_urls
+    let allowed: HashSet<String> = mint_urls
         .iter()
         .map(|m| super::cashu::normalize_mint_url(m))
         .collect();
     sync_wallet_state_inner(&allowed).await
 }
 
-async fn sync_wallet_state_inner(
-    allowed_locked_mints: &std::collections::HashSet<String>,
-) -> Result<(), String> {
-    let repo = match MULTI_WALLET.read().as_ref() {
-        Some(w) => w.clone(),
-        None => {
-            log::debug!("sync_wallet_state: WalletRepository not initialized");
-            return Ok(());
-        }
-    };
-    let localstore = match super::cashu::signals::SHARED_LOCALSTORE.read().clone() {
-        Some(ls) => ls,
-        None => {
-            log::debug!("sync_wallet_state: SHARED_LOCALSTORE not initialized");
-            return Ok(());
-        }
-    };
-    let all_non_spent = localstore
-        .get_proofs(
-            None,
-            None,
-            Some(vec![
-                State::Unspent,
-                State::Reserved,
-                State::Pending,
-                State::PendingSpent,
-            ]),
-            None,
-        )
-        .await
-        .map_err(|e| format!("Failed to list non-spent proofs from localstore: {}", e))?;
+async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Result<(), String> {
+    if !*WALLET_ENGINE_READY.peek() {
+        log::debug!("sync_wallet_state: Cashu engine not initialized");
+        return Ok(());
+    }
+    let all_non_spent =
+        match engine_client::call_cashu_engine_str(CashuWorkerRequest::ListAllNonSpentProofs)
+            .await?
+        {
+            CashuWorkerResponse::ProofInfos { proofs } => proofs,
+            other => {
+                return Err(format!(
+                    "Unexpected ListAllNonSpentProofs response: {other:?}"
+                ));
+            }
+        };
 
     let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
-    // Preserve every TokenData entry belonging to a mint locked by another task,
-    // and collect secret -> (event_id, created_at) metadata for mints we reconcile.
-    let mut secret_to_owner: std::collections::HashMap<String, (String, u64)> =
-        std::collections::HashMap::new();
+    let mut secret_to_owner: HashMap<String, (String, u64)> = HashMap::new();
     let mut tokens: Vec<TokenData> = Vec::new();
-    let mut preserved_locked_mints: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut preserved_locked_mints: HashSet<String> = HashSet::new();
     for existing in &existing_tokens {
         let mint_norm = super::cashu::normalize_mint_url(&existing.mint);
         if should_skip_locked_mint(&mint_norm, allowed_locked_mints) {
@@ -298,65 +260,31 @@ async fn sync_wallet_state_inner(
     }
 
     type GroupedMintProofs = BTreeMap<(String, String), BTreeMap<(String, u64), Vec<ProofData>>>;
-    // Group reconciled non-spent proofs by (mint_url, unit) -> (event_id, created_at).
     let mut by_mint_unit: GroupedMintProofs = BTreeMap::new();
-    let mut synced_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut synced_secrets: HashSet<String> = HashSet::new();
     for info in all_non_spent {
-        let mint_str = super::cashu::normalize_mint_url(&info.mint_url.to_string());
+        let mint_str = super::cashu::normalize_mint_url(&info.mint_url);
         if preserved_locked_mints.contains(&mint_str)
             || should_skip_locked_mint(&mint_str, allowed_locked_mints)
         {
             continue;
         }
-        let unit_str = info.unit.to_string();
-        let p = &info.proof;
-        let secret_str = p.secret.to_string();
-        synced_secrets.insert(secret_str.clone());
+        let unit_str = info.unit.clone();
+        let proof_data = proof_info_dto_to_proof_data(&info);
+        if proof_data.state == super::cashu::ProofState::Spent {
+            continue;
+        }
+        synced_secrets.insert(proof_data.secret.clone());
         let owner = secret_to_owner
-            .get(&secret_str)
+            .get(&proof_data.secret)
             .cloned()
             .unwrap_or_else(|| (String::new(), 0));
-        let proof_state = match info.state {
-            State::Unspent => ProofState::Unspent,
-            State::Reserved => ProofState::Reserved,
-            State::Pending => ProofState::Pending,
-            State::PendingSpent => ProofState::PendingSpent,
-            State::Spent => continue,
-        };
         by_mint_unit
             .entry((mint_str, unit_str))
             .or_default()
             .entry(owner)
             .or_default()
-            .push(ProofData {
-                id: p.keyset_id.to_string(),
-                amount: u64::from(p.amount),
-                secret: secret_str,
-                c: p.c.to_string(),
-                witness: p
-                    .witness
-                    .as_ref()
-                    .and_then(|w| match serde_json::to_string(w) {
-                        Ok(s) => Some(s),
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to serialize witness for proof {}: {}",
-                                p.keyset_id,
-                                e
-                            );
-                            None
-                        }
-                    }),
-                dleq: p.dleq.as_ref().map(|d| DleqData {
-                    e: d.e.to_secret_hex(),
-                    s: d.s.to_secret_hex(),
-                    r: d.r.to_secret_hex(),
-                }),
-                p2pk_e: p.p2pk_e.map(|pk| pk.to_hex()),
-                state: proof_state,
-                transaction_id: None,
-                state_set_at: None,
-            });
+            .push(proof_data);
     }
 
     for ((mint_str, unit_str), grouped) in by_mint_unit {
@@ -397,7 +325,6 @@ async fn sync_wallet_state_inner(
         }
     }
 
-    let _ = repo;
     *WALLET_TOKENS.resolve().data().write() = tokens;
     super::cashu::proofs::rebuild_proof_event_map();
     super::cashu::signals::update_wallet_balances();
@@ -407,18 +334,21 @@ async fn sync_wallet_state_inner(
     log::debug!("Synced wallet state: {} sats available", balance);
     Ok(())
 }
-/// Clear the WalletRepository and all related UI signals (for logout)
+
+/// Clear the Cashu engine and all related UI signals (for logout).
 pub fn clear_multi_wallet() {
-    *MULTI_WALLET.write() = None;
+    *WALLET_ENGINE_READY.write() = false;
+    engine_client::shutdown_sync();
     *WALLET_BALANCES.write() = WalletBalances::default();
     *WALLET_TOKENS.resolve().data().write() = Vec::new();
     *WALLET_STATUS.write() = WalletStatus::Uninitialized;
     *WALLET_STATE.write() = None;
-    log::info!("Cleared WalletRepository and all wallet signals");
+    log::info!("Cleared Cashu engine and all wallet signals");
 }
-/// Check if WalletRepository is initialized
+
+/// Check if the Cashu engine is initialized.
 pub fn is_initialized() -> bool {
-    MULTI_WALLET.read().is_some()
+    *WALLET_ENGINE_READY.read()
 }
 
 #[cfg(test)]

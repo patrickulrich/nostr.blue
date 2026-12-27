@@ -27,7 +27,7 @@ direct_digital_payments = []
 external_payment_uris = ["nostrblue-platform/external_payment_uris"]
 e2e = []
 test-support = []
-cashu = ["dep:cdk", "nostr/nip60", "nostrblue-protocol/cashu"]
+cashu = ["nostr/nip60", "nostrblue-protocol/cashu"]
 scruple = []
 bch = []
 spark = []
@@ -127,8 +127,6 @@ nwc = "0.45.3"
 nostr-ndb = { version = "0.45.2", optional = true }
 nostrdb = { version = "0.9.0", optional = true }
 universal-time = { workspace = true }
-
-cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
 
 sha2 = { workspace = true }
 bitcoin = "0.32"

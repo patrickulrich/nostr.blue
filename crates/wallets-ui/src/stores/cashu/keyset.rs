@@ -1,34 +1,31 @@
 //! Keyset helpers and NUT-02 input fee computation.
 
-/// Fetch all of a wallet's keysets as `KeySetInfo`s.
-///
-/// cdk 0.18's `Wallet::keysets()` returns full `KeySet`s (keys included,
-/// `active: Option<bool>`, keysets whose keys were never persisted are
-/// dropped). Several call sites — notably `Token::proofs(&[KeySetInfo])` —
-/// still consume plain infos, so centralize the conversion here.
-pub async fn wallet_keyset_infos(
-    wallet: &cdk::wallet::Wallet,
-) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
-    wallet_keyset_infos_with_policy(wallet, cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork)
-        .await
-}
+use nostrblue_protocol::cashu_types::{
+    CashuKeysetInfoDto, CashuWorkerRequest, CashuWorkerResponse,
+};
 
-pub(crate) async fn wallet_keyset_infos_with_policy(
-    wallet: &cdk::wallet::Wallet,
-    policy: cdk_common::wallet::KeysetLoadPolicy,
-) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
-    Ok(wallet
-        .keysets(policy)
-        .await?
-        .into_iter()
-        .map(|k| cdk::nuts::KeySetInfo {
-            id: k.id,
-            unit: k.unit,
-            active: k.active.unwrap_or(false),
-            input_fee_ppk: k.input_fee_ppk,
-            final_expiry: k.final_expiry,
-        })
-        .collect())
+/// Fetch keyset metadata for a mint via the Cashu engine.
+pub async fn fetch_mint_keysets(
+    mint_url: &str,
+    read_only: bool,
+    cache_only: bool,
+) -> Result<Vec<CashuKeysetInfoDto>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let proxy_url = crate::stores::ui::settings_store::get_proxy_url();
+    #[cfg(target_arch = "wasm32")]
+    let proxy_url = None;
+
+    match super::engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintKeysets {
+        mint_url: mint_url.to_string(),
+        read_only,
+        cache_only,
+        proxy_url,
+    })
+    .await?
+    {
+        CashuWorkerResponse::Keysets { keysets } => Ok(keysets),
+        other => Err(format!("Unexpected FetchMintKeysets response: {other:?}")),
+    }
 }
 
 /// Compute the NUT-02 input fee in base units from per-proof `input_fee_ppk` values:

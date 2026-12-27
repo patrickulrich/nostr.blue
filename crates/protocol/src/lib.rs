@@ -6,6 +6,7 @@ pub mod article_meta;
 pub mod attestations;
 pub mod audio;
 pub mod bch_types;
+pub mod cashu_types;
 pub mod close_friends;
 pub mod code_diff;
 pub mod code_highlight;

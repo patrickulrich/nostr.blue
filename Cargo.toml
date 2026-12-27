@@ -28,6 +28,7 @@ members = [
     "crates/social-spaces",
     "crates/events-places",
     "crates/wallets-ui",
+    "crates/cashu-engine",
 ]
 exclude = [
     "vendor/*",
@@ -36,6 +37,7 @@ exclude = [
     "crates/qr-wasm",
     "crates/marmot-wasm",
     "crates/bch-wasm",
+    "crates/cashu-wasm",
 ]
 
 [workspace.dependencies]
@@ -144,8 +146,8 @@ external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
 e2e = ["nostrblue-core/e2e", "nostrblue-shared-ui/e2e"]
-cashu = ["dep:cdk", "dep:cdk-common", "dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/cashu", "nostr/nip60", "nostrblue-protocol/cashu", "nostrblue-core/cashu", "nostrblue-shared-ui/cashu", "nostrblue-ai-chat?/cashu", "nostrblue-shop?/cashu", "nostrblue-audio/cashu", "nostrblue-code?/cashu", "nostrblue-mostro-ui?/cashu", "nostrblue-events-places/cashu"]
-cashu_native = ["cashu", "dep:cdk-redb", "nostrblue-wallets-ui/cashu_native"]
+cashu = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/cashu", "nostr/nip60", "nostrblue-protocol/cashu", "nostrblue-core/cashu", "nostrblue-shared-ui/cashu", "nostrblue-ai-chat?/cashu", "nostrblue-shop?/cashu", "nostrblue-audio/cashu", "nostrblue-code?/cashu", "nostrblue-mostro-ui?/cashu", "nostrblue-events-places/cashu"]
+cashu_native = ["cashu", "nostrblue-wallets-ui/cashu_native"]
 scruple = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/scruple", "nostrblue-core/scruple", "nostrblue-shared-ui/scruple", "nostrblue-shop?/scruple", "nostrblue-mostro-ui?/scruple"]
 scruple_native = ["scruple", "nostrblue-wallets-ui/scruple_native", "dep:tokio-tungstenite", "dep:tokio-socks"]
 bch = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/bch", "nostrblue-core/bch", "nostrblue-shared-ui/bch", "nostrblue-shop?/bch", "nostrblue-mostro-ui?/bch"]
@@ -245,13 +247,6 @@ native = [
 [dev-dependencies]
 nostrblue-core = { path = "crates/core", default-features = false, features = ["test-support"] }
 nostrblue-social-spaces = { path = "crates/social-spaces", default-features = false, features = ["test-support"] }
-# cdk-redb 0.17 leaked `cdk-common/test` through a regular dependency (which
-# is how the wallet-database conformance harness used to resolve); 0.18 moved
-# it to cdk-redb's dev-deps, so enable it ourselves for test builds.
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
-# CBOR codec for NUT-24 `creqA` test vectors (blossom_payment.rs unit tests).
-# Apache-2.0 (verified in registry LICENSE); already in the graph via cdk.
-ciborium = "0.2"
 
 # MockRelay/LocalRelay for integration tests (quorum-EOSE, ReqTarget routing,
 # send/ack paths). Unifies with the normal nostr-sdk dep for tests.
@@ -348,22 +343,6 @@ nostr-ndb = { version = "0.45.2", optional = true }
 # damus-io/nostrdb-rs#62). All compiled C deps are permissive (MIT/OpenLDAP/
 # Apache-2.0/ISC/CC0/BSD-MIT); LGPL ccan/htable is never compiled.
 nostrdb = { version = "0.9.0", optional = true }
-
-# Cashu ecash protocol (optional, gated by "cashu" feature)
-# NOTE: cdk-sqlite (all cdk releases) pins rusqlite ^0.31 which conflicts with
-# nostr-sqlite's rusqlite 0.38 via the `links = "sqlite3"` uniqueness rule.
-# Desktop therefore uses cdk-redb (pure Rust, no links conflict). Wallet state
-# recovery across the backend switch is provided by NIP-60 nostr events, the
-# designed source of truth for the cashu store.
-# FLOOR 0.18.8, pinned EXACTLY (`=`): do not float to a newer 0.18.x without
-# re-auditing — main (post-0.18.x) has already removed the shared wallet trait
-# and wallet/websocket.rs. 0.18.8 carries critical v0.18.x wallet fixes over
-# 0.18.3 (Android WS bundled TLS roots for NUT-17, melt-change unblinding with
-# blanks' keyset, keyset ID verification against mint keys, duplicate spending
-# condition tag rejection, BOLT12 amount validation).
-cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
-cdk-redb = { version = "=0.18.8", optional = true }
 
 # Hashing & crypto primitives
 sha2 = { workspace = true }

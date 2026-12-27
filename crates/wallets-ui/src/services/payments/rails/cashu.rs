@@ -287,13 +287,9 @@ pub async fn pay_direct(
 }
 
 async fn discard_unexecuted_melt_quote(quote_id: &str) {
-    use cdk_common::database::WalletDatabase;
     use crate::stores::cashu::PendingMeltQuotesStoreStoreExt;
-    use dioxus::prelude::{ReadableExt, WritableExt};
-    let localstore = crate::stores::cashu::SHARED_LOCALSTORE.peek().clone();
-    if let Some(ls) = localstore {
-        let _ = ls.remove_melt_quote(quote_id).await;
-    }
+    use dioxus::prelude::WritableExt;
+    let _ = crate::stores::cashu::internal::remove_melt_quote_from_db(quote_id).await;
     crate::stores::cashu::PENDING_MELT_QUOTES
         .resolve()
         .data()

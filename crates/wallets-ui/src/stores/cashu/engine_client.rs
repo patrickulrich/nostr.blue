@@ -1,0 +1,442 @@
+//! Platform-dispatched Cashu CDK 0.18 engine client:
+//! - Desktop & FOSS Android (`feature = "cashu_native"`): invokes
+//!   `nostrblue_cashu_engine::host::CashuEngineHost` directly in-process
+//!   (backed by `cdk-redb` + native TLS/Tor + `ws_native`).
+//! - Web WASM (`target_arch = "wasm32"`): lazily spawns `/cashu-worker.js`
+//!   which loads `/cashu-sdk/nostrblue_cashu_wasm_bg.wasm` on demand and runs
+//!   CDK + `IndexedDbDatabase` inside the Dedicated Web Worker, keeping `cdk`,
+//!   `cdk-common`, `cashu`, `ciborium`, and `lightning` out of the main bundle.
+//! - Host non-native test builds (`--no-default-features --features web` on Linux):
+//!   cleanly returns a typed error if invoked outside a browser worker.
+
+use nostrblue_protocol::cashu_types::{
+    CashuEngineError, CashuWorkerOutcome, CashuWorkerRequest, CashuWorkerResponse,
+};
+use serde::{de::DeserializeOwned, Serialize};
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const CASHU_WORKER_ACTION_WARMUP: &str = "warmup";
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const CASHU_WORKER_FIELD_PAYLOAD: &str = "payloadJson";
+
+/// Non-blocking pre-warm of the lazy Web Worker Cashu WASM sidecar.
+#[allow(dead_code)]
+pub fn warmup_worker() {
+    imp::warmup_worker();
+}
+
+/// Immediately tear down the active Cashu engine (or terminate the Web Worker) on logout.
+pub fn shutdown_sync() {
+    imp::shutdown_sync();
+}
+
+/// Execute one [`CashuWorkerRequest`] and preserve typed [`CashuEngineError`] kinds.
+pub async fn call_cashu_engine(
+    req: CashuWorkerRequest,
+) -> Result<CashuWorkerResponse, CashuEngineError> {
+    match imp::call(req).await {
+        CashuWorkerOutcome::Ok { response } => Ok(response),
+        CashuWorkerOutcome::Err { error } => Err(error),
+    }
+}
+
+/// Execute one [`CashuWorkerRequest`] and flatten errors to `String`.
+pub async fn call_cashu_engine_str(req: CashuWorkerRequest) -> Result<CashuWorkerResponse, String> {
+    call_cashu_engine(req).await.map_err(|e| e.message)
+}
+
+/// Load a JSON-serialized nostr.blue persistence extra slot from the active Cashu localstore.
+pub async fn load_extra_json<T: DeserializeOwned>(slot: &str) -> Result<Option<T>, String> {
+    match call_cashu_engine_str(CashuWorkerRequest::LoadExtraJson {
+        slot: slot.to_string(),
+    })
+    .await?
+    {
+        CashuWorkerResponse::StringOpt { value: Some(json) } => serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|e| format!("Failed parsing Cashu localstore extra '{slot}': {e}")),
+        CashuWorkerResponse::StringOpt { value: None } => Ok(None),
+        other => Err(format!("Unexpected response loading extra '{slot}': {other:?}")),
+    }
+}
+
+/// Save a JSON-serialized nostr.blue persistence extra slot into the active Cashu localstore.
+pub async fn save_extra_json<T: Serialize + ?Sized>(slot: &str, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string(value)
+        .map_err(|e| format!("Failed serializing Cashu localstore extra '{slot}': {e}"))?;
+    let _ = call_cashu_engine_str(CashuWorkerRequest::SaveExtraJson {
+        slot: slot.to_string(),
+        json,
+    })
+    .await?;
+    Ok(())
+}
+
+/// Remove a legacy pending event from the active Cashu localstore.
+pub async fn remove_pending_event(event_id: &str) -> Result<(), String> {
+    let _ = call_cashu_engine_str(CashuWorkerRequest::RemovePendingEvent {
+        event_id: event_id.to_string(),
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "cashu_native")]
+pub use imp::{subscribe_proof_states_native, subscribe_quote_native};
+
+#[cfg(feature = "cashu_native")]
+mod imp {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::LazyLock;
+
+    use nostrblue_cashu_engine::host::CashuEngineHost;
+    use nostrblue_cashu_engine::ws_native::NativeQuoteNotification;
+    use nostrblue_protocol::cashu_types::{
+        CashuProofStateEntry, CashuWorkerOutcome, CashuWorkerRequest,
+    };
+    use tokio::sync::{mpsc, oneshot, Mutex};
+
+    static HOST: LazyLock<Mutex<CashuEngineHost>> =
+        LazyLock::new(|| Mutex::new(CashuEngineHost::new()));
+    static HOST_GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub fn warmup_worker() {}
+
+    pub fn shutdown_sync() {
+        let clear_gen = HOST_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = HOST.try_lock() {
+            *guard = CashuEngineHost::new();
+        } else {
+            crate::platform::spawn::spawn_cleanup_catch_unwind("cashu_clear_host", async move {
+                let mut guard = HOST.lock().await;
+                if HOST_GEN.load(Ordering::SeqCst) == clear_gen {
+                    *guard = CashuEngineHost::new();
+                }
+            });
+        }
+    }
+
+    pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
+        if matches!(req, CashuWorkerRequest::Init { .. }) {
+            HOST_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut guard = HOST.lock().await;
+        guard.dispatch(req).await
+    }
+
+    pub async fn subscribe_quote_native(
+        mint_url: &str,
+        quote_id: String,
+        is_mint_quote: bool,
+    ) -> Result<(mpsc::Receiver<NativeQuoteNotification>, oneshot::Sender<()>), String> {
+        let repo = {
+            let guard = HOST.lock().await;
+            guard
+                .wallet_repo()
+                .ok_or_else(|| "WalletRepository not initialized".to_string())?
+        };
+        nostrblue_cashu_engine::ws_native::subscribe_quote_native(
+            repo,
+            mint_url,
+            quote_id,
+            is_mint_quote,
+        )
+        .await
+    }
+
+    pub async fn subscribe_proof_states_native(
+        mint_url: &str,
+        y_values: Vec<String>,
+    ) -> Result<(mpsc::Receiver<CashuProofStateEntry>, oneshot::Sender<()>), String> {
+        let repo = {
+            let guard = HOST.lock().await;
+            guard
+                .wallet_repo()
+                .ok_or_else(|| "WalletRepository not initialized".to_string())?
+        };
+        nostrblue_cashu_engine::ws_native::subscribe_proof_states_native(repo, mint_url, y_values)
+            .await
+    }
+}
+
+#[cfg(all(not(feature = "cashu_native"), target_arch = "wasm32"))]
+mod imp {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use futures::channel::oneshot;
+    use futures::FutureExt;
+    use js_sys::{Object, Reflect};
+    use nostrblue_protocol::cashu_types::{
+        CashuEngineError, CashuErrorKind, CashuWorkerOutcome, CashuWorkerRequest,
+        CashuWorkerResponse,
+    };
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
+    use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
+
+    const DEFAULT_WORKER_TIMEOUT_SECS: u64 = 120;
+    const RESTORE_WORKER_TIMEOUT_SECS: u64 = 360;
+
+    struct WorkerState {
+        worker: Worker,
+        next_id: u64,
+        pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
+        _on_message: Closure<dyn FnMut(MessageEvent)>,
+        _on_error: Closure<dyn FnMut(ErrorEvent)>,
+    }
+
+    thread_local! {
+        static CASHU_WORKER: RefCell<Option<WorkerState>> = const { RefCell::new(None) };
+    }
+
+    fn terminate_and_reset_worker(reason: &str) {
+        let drained: Vec<oneshot::Sender<Result<String, String>>> = CASHU_WORKER.with(|c| {
+            let mut slot = c.borrow_mut();
+            let txs = slot
+                .as_mut()
+                .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
+                .unwrap_or_default();
+            if let Some(st) = slot.take() {
+                st.worker.terminate();
+            }
+            txs
+        });
+        for tx in drained {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+
+    fn ensure_worker() -> Result<(), CashuEngineError> {
+        CASHU_WORKER.with(|cell| {
+            if cell.borrow().is_some() {
+                return Ok(());
+            }
+            let opts = WorkerOptions::new();
+            opts.set_type(WorkerType::Module);
+            let worker = Worker::new_with_options("/cashu-worker.js", &opts).map_err(|e| {
+                CashuEngineError::generic(format!("Failed to start /cashu-worker.js: {e:?}"))
+            })?;
+
+            let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
+                let data = ev.data();
+                let id = Reflect::get(&data, &JsValue::from_str("id"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as u64);
+                let ok = Reflect::get(&data, &JsValue::from_str("ok"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let result_str = Reflect::get(&data, &JsValue::from_str("result"))
+                    .ok()
+                    .and_then(|v| v.as_string());
+                let error_str = Reflect::get(&data, &JsValue::from_str("error"))
+                    .ok()
+                    .and_then(|v| v.as_string());
+
+                if let Some(req_id) = id {
+                    let tx = CASHU_WORKER.with(|c| {
+                        c.borrow_mut()
+                            .as_mut()
+                            .and_then(|st| st.pending.remove(&req_id))
+                    });
+                    if let Some(tx) = tx {
+                        let res = if ok {
+                            Ok(result_str.unwrap_or_default())
+                        } else {
+                            Err(error_str.unwrap_or_else(|| "Cashu worker error".into()))
+                        };
+                        let _ = tx.send(res);
+                    }
+                }
+            }) as Box<dyn FnMut(MessageEvent)>);
+
+            let on_error = Closure::wrap(Box::new(move |ev: ErrorEvent| {
+                let msg = ev.message();
+                terminate_and_reset_worker(&format!("Cashu worker crashed: {msg}"));
+            }) as Box<dyn FnMut(ErrorEvent)>);
+
+            worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+            worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+            *cell.borrow_mut() = Some(WorkerState {
+                worker,
+                next_id: 1,
+                pending: HashMap::new(),
+                _on_message: on_message,
+                _on_error: on_error,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn warmup_worker() {
+        if ensure_worker().is_err() {
+            return;
+        }
+        CASHU_WORKER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(st) = slot.as_mut() else {
+                return;
+            };
+            let id = st.next_id;
+            st.next_id = st.next_id.wrapping_add(1).max(1);
+            let msg = Object::new();
+            let _ = Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(id as f64));
+            let _ = Reflect::set(
+                &msg,
+                &JsValue::from_str("action"),
+                &JsValue::from_str(super::CASHU_WORKER_ACTION_WARMUP),
+            );
+            let _ = st.worker.post_message(&msg);
+        });
+    }
+
+    pub fn shutdown_sync() {
+        terminate_and_reset_worker("Cashu wallet shut down");
+    }
+
+    pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
+        if matches!(req, CashuWorkerRequest::Close) {
+            shutdown_sync();
+            return CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::Unit,
+            };
+        }
+
+        let timeout_secs = match req {
+            CashuWorkerRequest::RestoreWalletProofs { .. }
+            | CashuWorkerRequest::Init { .. } => RESTORE_WORKER_TIMEOUT_SECS,
+            _ => DEFAULT_WORKER_TIMEOUT_SECS,
+        };
+
+        if let Err(error) = ensure_worker() {
+            return CashuWorkerOutcome::Err { error };
+        }
+        let payload_json = match serde_json::to_string(&req) {
+            Ok(s) => s,
+            Err(e) => {
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::generic(format!(
+                        "Failed to serialize Cashu worker request: {e}"
+                    )),
+                };
+            }
+        };
+
+        let (tx, rx) = oneshot::channel();
+        let req_id = match CASHU_WORKER.with(|cell| -> Result<u64, CashuEngineError> {
+            let mut slot = cell.borrow_mut();
+            let st = slot
+                .as_mut()
+                .ok_or_else(|| CashuEngineError::generic("Cashu worker unavailable"))?;
+            let id = st.next_id;
+            st.next_id = st.next_id.wrapping_add(1).max(1);
+            st.pending.insert(id, tx);
+
+            let msg = Object::new();
+            let _ = Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(id as f64));
+            let _ = Reflect::set(
+                &msg,
+                &JsValue::from_str(super::CASHU_WORKER_FIELD_PAYLOAD),
+                &JsValue::from_str(&payload_json),
+            );
+            st.worker.post_message(&msg).map_err(|e| {
+                st.pending.remove(&id);
+                CashuEngineError::generic(format!("postMessage to Cashu worker failed: {e:?}"))
+            })?;
+            Ok(id)
+        }) {
+            Ok(id) => id,
+            Err(error) => return CashuWorkerOutcome::Err { error },
+        };
+
+        let mut rx_fut = rx.fuse();
+        let mut timeout_fut =
+            Box::pin(crate::platform::timer::sleep(Duration::from_secs(timeout_secs))).fuse();
+
+        let raw_result = futures::select_biased! {
+            res = rx_fut => {
+                match res {
+                    Ok(Ok(json)) => json,
+                    Ok(Err(msg)) => {
+                        return CashuWorkerOutcome::Err {
+                            error: CashuEngineError::generic(msg),
+                        };
+                    }
+                    Err(_) => {
+                        terminate_and_reset_worker("Cashu worker dropped response channel");
+                        return CashuWorkerOutcome::Err {
+                            error: CashuEngineError::generic("Cashu worker dropped response channel"),
+                        };
+                    }
+                }
+            }
+            _ = timeout_fut => {
+                let msg = format!(
+                    "Cashu worker timed out after {timeout_secs}s (request #{req_id}); worker terminated and reset"
+                );
+                terminate_and_reset_worker(&msg);
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::new(CashuErrorKind::MintConnection, msg),
+                };
+            }
+        };
+
+        serde_json::from_str::<CashuWorkerOutcome>(&raw_result).unwrap_or_else(|e| {
+            CashuWorkerOutcome::Err {
+                error: CashuEngineError::generic(format!(
+                    "Invalid Cashu worker response JSON: {e}"
+                )),
+            }
+        })
+    }
+}
+
+#[cfg(all(not(feature = "cashu_native"), not(target_arch = "wasm32")))]
+mod imp {
+    use nostrblue_protocol::cashu_types::{
+        CashuEngineError, CashuErrorKind, CashuWorkerOutcome, CashuWorkerRequest,
+    };
+
+    pub fn warmup_worker() {}
+    pub fn shutdown_sync() {}
+
+    pub async fn call(_req: CashuWorkerRequest) -> CashuWorkerOutcome {
+        CashuWorkerOutcome::Err {
+            error: CashuEngineError::new(
+                CashuErrorKind::NotInitialized,
+                "Cashu Web Worker sidecar requires wasm32 browser runtime or cashu_native",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CASHU_WORKER_ACTION_WARMUP, CASHU_WORKER_FIELD_PAYLOAD};
+
+    #[test]
+    fn cashu_worker_ipc_contract_matches_js_worker() {
+        let js_src = include_str!("../../../../../src/js/cashu-worker.js");
+        assert!(
+            js_src.contains(&format!("'{CASHU_WORKER_ACTION_WARMUP}'"))
+                || js_src.contains(&format!("\"{CASHU_WORKER_ACTION_WARMUP}\"")),
+            "JS worker missing warmup action constant"
+        );
+        assert!(
+            js_src.contains(CASHU_WORKER_FIELD_PAYLOAD),
+            "JS worker missing payload field {CASHU_WORKER_FIELD_PAYLOAD}"
+        );
+        assert!(
+            js_src.contains("/cashu-sdk/nostrblue_cashu_wasm.js"),
+            "JS worker must load /cashu-sdk/nostrblue_cashu_wasm.js"
+        );
+        assert!(
+            js_src.contains("cashu_wasm_init") && js_src.contains("cashu_wasm_call"),
+            "JS worker must call cashu_wasm_init and cashu_wasm_call"
+        );
+    }
+}
