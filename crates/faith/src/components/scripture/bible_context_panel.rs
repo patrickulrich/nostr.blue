@@ -6,7 +6,8 @@
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
 use crate::hooks::use_stale_guard;
-use crate::routes::{MapQuery, Route};
+use crate::map_query::MapQuery;
+use crate::route_paths;
 use nostrblue_protocol::places::Point;
 use crate::services::bible_api::{
     bible_book_display_name, format_biblical_year, normalize_bible_book_id,
@@ -175,7 +176,7 @@ pub fn BibleContextPanel(
                                         if mapped > 0 {
                                             Link {
                                                 class: "text-xs font-medium text-primary hover:underline",
-                                                to: Route::Maps { query: MapQuery::scripture(&translation, &book, chapter, None) },
+                                                to: route_paths::maps_with_query(&MapQuery::scripture(&translation, &book, chapter, None)),
                                                 "Map all ({mapped})"
                                             }
                                         }
@@ -210,9 +211,7 @@ pub fn BibleContextPanel(
                                                             div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
                                                                 span { class: "font-mono", "{lat:.3}°, {lon:.3}°" }
                                                                 Link {
-                                                                    to: Route::Maps {
-                                                                        query: MapQuery::scripture(&translation, &book, chapter, Some((point, &place.name))),
-                                                                    },
+                                                                    to: route_paths::maps_with_query(&MapQuery::scripture(&translation, &book, chapter, Some((point, &place.name)))),
                                                                     class: "text-primary hover:underline",
                                                                     "Open in Maps"
                                                                 }
@@ -509,12 +508,12 @@ fn VerseRefsSection(
                         rsx! {
                             Link {
                                 key: "{canonical}-{vref.chapter}-{vref.verse}",
-                                to: Route::FaithBibleChapter {
-                                    translation: translation.clone(),
-                                    book: canonical,
-                                    chapter: vref.chapter,
-                                    verse: Some(vref.verse),
-                                },
+                                to: route_paths::faith_bible_chapter(
+                                    &translation,
+                                    &canonical,
+                                    vref.chapter,
+                                    Some(vref.verse),
+                                ),
                                 onclick: move |_| on_close.call(()),
                                 class: "px-2 py-1 rounded-md bg-muted/60 hover:bg-primary/15 hover:text-primary text-xs transition",
                                 "{label}"

@@ -844,6 +844,15 @@ pub fn maps() -> RoutePath {
     RoutePath("/maps".to_string())
 }
 
+pub fn maps_with_query(query: &crate::map_query::MapQuery) -> RoutePath {
+    let qs = query.to_string();
+    if qs.is_empty() {
+        RoutePath("/maps".to_string())
+    } else {
+        RoutePath(format!("/maps?{qs}"))
+    }
+}
+
 pub fn places_home() -> RoutePath {
     RoutePath("/places".to_string())
 }

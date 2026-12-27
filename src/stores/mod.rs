@@ -72,11 +72,11 @@ pub mod account_reset;
 pub use nostrblue_core::stores::account_roster;
 pub use nostrblue_core::stores::auth_store;
 #[cfg(feature = "scripture")]
-pub mod bible_store;
+pub use nostrblue_faith::stores::bible_store;
 #[cfg(feature = "scripture")]
-pub mod faith_store;
+pub use nostrblue_faith::stores::faith_store;
 #[cfg(feature = "scripture")]
-pub mod quran_store;
+pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
 pub mod calendar_store;
 pub mod close_friends_store;

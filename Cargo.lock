@@ -7152,6 +7152,7 @@ dependencies = [
  "nostrblue-bch",
  "nostrblue-chess",
  "nostrblue-core",
+ "nostrblue-faith",
  "nostrblue-icons",
  "nostrblue-marmot",
  "nostrblue-mostro",
@@ -7295,6 +7296,30 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zeroize",
+]
+
+[[package]]
+name = "nostrblue-faith"
+version = "0.8.24"
+dependencies = [
+ "dioxus",
+ "dioxus-stores",
+ "futures",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-services-api",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "urlencoding",
 ]
 
 [[package]]

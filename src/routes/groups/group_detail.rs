@@ -21,7 +21,7 @@ use crate::components::icons::{
     ShareIcon, ShieldIcon, TrashIcon, UsersIcon, VideoIcon, VolumeXIcon,
 };
 use crate::components::{
-    ActionMenuPanel, ActionMenuTrigger, ClientInitializing, ConfirmModal, ShareModal, ShareTarget,
+    ActionMenuPanel, ActionMenuTrigger, ClientInitializing, ConfirmModal, ShareModal,
     Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle,
 };
 use crate::hooks::{use_relay_subscription_to, use_stale_guard};
@@ -1408,7 +1408,7 @@ pub fn GroupWorkspace(
                 && let Some(ref g) = cur_group
             {
                 ShareModal {
-                    target: ShareTarget::group(g),
+                    target: crate::components::share_modal::share_target_for_group(g),
                     on_close: move |_| show_share.set(false),
                 }
             }

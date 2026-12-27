@@ -1,7 +1,7 @@
 //! Bible Cross-References Panel — powered by OpenBible `open-cross-ref`
 //! (344,799 scored cross-references) with direct verse-jump links into `/faith`.
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::route_paths::{self, RoutePath};
 use crate::services::bible_api::{
     bible_book_display_name, fetch_cross_references, normalize_bible_book_id,
     CrossRefChapterResponse,
@@ -17,14 +17,9 @@ fn format_ref(book: &str, chapter: u32, verse: u32, end_verse: Option<u32>) -> S
     }
 }
 
-fn ref_to_route(translation: &str, book: &str, chapter: u32, verse: u32) -> Route {
+fn ref_to_route(translation: &str, book: &str, chapter: u32, verse: u32) -> RoutePath {
     let canonical_book = normalize_bible_book_id(book).unwrap_or(book);
-    Route::FaithBibleChapter {
-        translation: translation.to_string(),
-        book: canonical_book.to_string(),
-        chapter,
-        verse: Some(verse),
-    }
+    route_paths::faith_bible_chapter(translation, canonical_book, chapter, Some(verse))
 }
 
 #[component]

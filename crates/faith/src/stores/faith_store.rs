@@ -11,7 +11,6 @@
 //!    geo-places, and verse-level Audio Timings.
 //! 3. **1-click promotion** of a private note to a public NIP-84 (`kind: 9802`)
 //!    highlight (with optional Home feed quote note).
-#![cfg(feature = "scripture")]
 
 use nostrblue_protocol::CompactSortExt;
 use crate::platform::{storage, timestamp};

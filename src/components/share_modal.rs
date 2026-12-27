@@ -7,7 +7,6 @@
 //! is composed on a second page, with the link, the thing's own Nostr
 //! reference, its media and its passage one button away.
 
-use crate::utils::event::{first_tag_value, imeta_fields, imeta_tags};
 use crate::components::icons::{
     ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, ImageAltIcon,
     Link2Icon, MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon, XIcon,
@@ -21,223 +20,37 @@ use crate::stores::{dms, nostr_client};
 use crate::utils::custom_emoji::{build_custom_emoji_tags, EmojiSelection};
 use crate::utils::text::utf16_to_utf8_index;
 use dioxus::prelude::*;
-use nostr::nips::nip19::ToBech32;
-use nostr_sdk::prelude::{Event as NostrEvent, EventBuilder, Kind, PublicKey};
+use nostr_sdk::prelude::{EventBuilder, Kind, PublicKey};
+pub use nostrblue_shared_ui::ports::{PendingImageAttachment, ShareKind, ShareTarget};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Counts the dialogs, so that two open at once do not share an element id.
 static NEXT_TEXTAREA_ID: AtomicU32 = AtomicU32::new(0);
 
-/// What kind of thing is being shared. The words around it depend on it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
-pub enum ShareKind {
-    Podcast,
-    PodcastEpisode,
-    MusicAlbum,
-    MusicTrack,
-    RadioStation,
-    BibleVerse,
-    QuranAyah,
-    /// A group on a relay.
-    Group,
-    /// A repository.
-    Repository,
-    /// Anything that is a Nostr event, called what `route_for_kind` calls it.
-    Event(&'static str),
-}
-
-impl ShareKind {
-    /// What it is called in a sentence.
-    fn label(self) -> &'static str {
-        match self {
-            Self::Podcast => "Podcast",
-            Self::PodcastEpisode => "Episode",
-            Self::MusicAlbum => "Album",
-            Self::MusicTrack => "Track",
-            Self::RadioStation => "Station",
-            Self::BibleVerse => "Bible",
-            Self::QuranAyah => "Quran",
-            Self::Group => "Group",
-            Self::Repository => "Repository",
-            Self::Event(label) => label,
+fn share_kind_icon(kind: ShareKind) -> Element {
+    match kind {
+        ShareKind::Podcast | ShareKind::PodcastEpisode => {
+            rsx! { RssIcon { class: "w-6 h-6 text-white" } }
         }
-    }
-
-    /// The dialog's name on its first page.
-    fn title(self) -> String {
-        match self {
-            Self::BibleVerse => "Share Verses".to_string(),
-            Self::QuranAyah => "Share Ayahs".to_string(),
-            _ => format!("Share {}", self.label()),
+        ShareKind::MusicAlbum | ShareKind::MusicTrack | ShareKind::RadioStation => {
+            rsx! { MusicIcon { class: "w-6 h-6 text-white" } }
         }
-    }
-
-    fn placeholder(self) -> String {
-        match self {
-            Self::BibleVerse => "Share your thoughts about these verses...".to_string(),
-            Self::QuranAyah => "Share your thoughts about these ayahs...".to_string(),
-            _ => format!("Share your thoughts about this {}...", self.label().to_lowercase()),
-        }
-    }
-
-    /// The passage button's name, for the kinds that carry a passage.
-    fn passage_button(self) -> Option<&'static str> {
-        match self {
-            Self::BibleVerse => Some("Add Verse"),
-            Self::QuranAyah => Some("Add Ayahs"),
-            _ => None,
-        }
-    }
-
-    fn dm_message(self, url: &str) -> String {
-        match self {
-            Self::BibleVerse => format!("Check out this Bible passage on nostr.blue: {url}"),
-            Self::QuranAyah => format!("Check out this Quran passage on nostr.blue: {url}"),
-            _ => format!(
-                "Check out this {} on nostr.blue: {url}",
-                self.label().to_lowercase()
-            ),
-        }
-    }
-
-    /// What stands in for a picture.
-    fn icon(self) -> Element {
-        match self {
-            Self::Podcast | Self::PodcastEpisode => rsx! { RssIcon { class: "w-6 h-6 text-white" } },
-            Self::MusicAlbum | Self::MusicTrack | Self::RadioStation => {
-                rsx! { MusicIcon { class: "w-6 h-6 text-white" } }
-            }
-            Self::BibleVerse => rsx! { BookOpenIcon { class: "w-6 h-6 text-white" } },
-            Self::QuranAyah => rsx! { QuranIcon { class: "w-6 h-6 text-white".to_string() } },
-            Self::Group | Self::Repository | Self::Event(_) => {
-                rsx! { ShareIcon { class: "w-6 h-6 text-white" } }
-            }
+        ShareKind::BibleVerse => rsx! { BookOpenIcon { class: "w-6 h-6 text-white" } },
+        ShareKind::QuranAyah => rsx! { QuranIcon { class: "w-6 h-6 text-white".to_string() } },
+        ShareKind::Group | ShareKind::Repository | ShareKind::Event(_) => {
+            rsx! { ShareIcon { class: "w-6 h-6 text-white" } }
         }
     }
 }
 
-/// Raw image bytes (e.g. a generated SVG verse card) ready to upload to the
-/// user's Blossom server on demand when inserted into a Nostr post or sent via DM.
-#[derive(Clone, PartialEq)]
-pub struct PendingImageAttachment {
-    pub bytes: Vec<u8>,
-    pub content_type: String,
-    pub alt: Option<String>,
-    pub dim: Option<(u32, u32)>,
-}
-
-/// What is being shared.
-#[derive(Clone, PartialEq)]
-pub struct ShareTarget {
-    /// Its name, as shown.
-    pub title: String,
-    /// The page that shows it.
-    pub url: String,
-    pub kind: ShareKind,
-    /// A picture of it.
-    pub image_url: Option<String>,
-    /// A passage to quote: the text of the verses or the ayahs.
-    pub text: Option<String>,
-    /// The thing's own reference on Nostr (`nostr:…`), when it has one: it
-    /// goes into a post with a button, and is offered beside the link.
-    pub nostr_uri: Option<String>,
-    /// A media file behind it, to put into a post.
-    pub media_url: Option<String>,
-    /// Optional generated image bytes to upload via Blossom when the user
-    /// clicks "Add Image" or sends the card via DM.
-    pub pending_image_attachment: Option<PendingImageAttachment>,
-}
-
-impl ShareTarget {
-    fn new(title: String, url: String, kind: ShareKind, image_url: Option<String>) -> Self {
-        Self {
-            title,
-            url,
-            kind,
-            image_url,
-            text: None,
-            nostr_uri: None,
-            media_url: None,
-            pending_image_attachment: None,
-        }
-    }
-
-    /// Attach generated image bytes (e.g. an SVG verse card) that can be
-    /// uploaded to Blossom and inserted via "Add Image" or sent via DM.
-    #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
-    pub fn with_pending_image(mut self, attachment: PendingImageAttachment) -> Self {
-        self.pending_image_attachment = Some(attachment);
-        self
-    }
-
-    /// An event. Its title, its page, its Nostr reference and its media are
-    /// read off the event; `web_url` is its page, for the routes that build
-    /// it themselves.
-    pub fn event(event: &NostrEvent, web_url: Option<String>) -> Self {
-        let tag_value = |name: &str| first_tag_value(&event.tags, name);
-        // The address in the first `imeta`: `url <address>` within it.
-        let media_url = imeta_tags(event)
-            .flat_map(imeta_fields)
-            .find_map(|(key, url)| (key == "url").then(|| url.to_string()));
-        let reference = if event.kind.is_addressable() {
-            event
-                .coordinate()
-                .and_then(|coordinate| coordinate.to_bech32().ok())
-                .or_else(|| event.id.to_bech32().ok())
-        } else {
-            event.id.to_bech32().ok()
-        };
-        Self {
-            title: tag_value("title").unwrap_or_else(|| "Check out this content".to_string()),
-            url: web_url.unwrap_or_else(|| {
-                crate::utils::route_for_kind::share_url_for_event(event)
-            }),
-            kind: ShareKind::Event(crate::utils::route_for_kind::content_label_for_event(event)),
-            image_url: tag_value("image"),
-            text: None,
-            nostr_uri: reference.map(|reference| format!("nostr:{reference}")),
-            media_url,
-            pending_image_attachment: None,
-        }
-    }
-
-    /// Something with a page of its own — a podcast, an episode, a track, a
-    /// passage — of which the caller already knows everything. `text` is the
-    /// passage.
-    pub fn content(
-        title: String,
-        url: String,
-        kind: ShareKind,
-        image_url: Option<String>,
-        text: Option<String>,
-    ) -> Self {
-        Self {
-            text,
-            ..Self::new(title, url, kind, image_url)
-        }
-    }
-
-    /// A repository: its page on nostr.blue, and its `naddr` as the Nostr
-    /// link offered beside it.
-    #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
-    pub fn repository(name: String, naddr: String) -> Self {
-        let origin = crate::stores::settings_store::get_canonical_external_origin();
-        Self {
-            nostr_uri: Some(format!("nostr:{naddr}")),
-            ..Self::new(name, format!("{origin}/code/repo/{naddr}"), ShareKind::Repository, None)
-        }
-    }
-
-    /// A group: its `naddr` link is the link, as it has no page of its own.
-    pub fn group(group: &crate::stores::social::group_store::Group) -> Self {
-        Self::new(
-            group.name.clone().unwrap_or_else(|| group.id.clone()),
-            crate::stores::social::group_store::share_uri(group).unwrap_or_default(),
-            ShareKind::Group,
-            group.picture.clone(),
-        )
-    }
+/// Build a `ShareTarget` for a NIP-29 group.
+pub fn share_target_for_group(group: &crate::stores::social::group_store::Group) -> ShareTarget {
+    ShareTarget::new(
+        group.name.clone().unwrap_or_else(|| group.id.clone()),
+        crate::stores::social::group_store::share_uri(group).unwrap_or_default(),
+        ShareKind::Group,
+        group.picture.clone(),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,7 +451,7 @@ pub fn ShareModal(
                                 }
                             } else {
                                 div { class: "w-12 h-12 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center shrink-0",
-                                    {target.kind.icon()}
+                                    {share_kind_icon(target.kind)}
                                 }
                             }
                             div { class: "flex-1 min-w-0",

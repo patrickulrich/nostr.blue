@@ -3,7 +3,7 @@
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::services::bible_api::{verse_to_plain_text, ChapterContent};
 use crate::stores::bible_store::{
     self, DOWNLOADED_TRANSLATIONS, FAVORITE_TRANSLATIONS, RECOMMENDED_TRANSLATIONS,
@@ -148,12 +148,12 @@ pub fn ParallelCompareModal(
                                         }
                                         if !is_current {
                                             Link {
-                                                to: Route::FaithBibleChapter {
-                                                    translation: row.translation_id.clone(),
-                                                    book: book.clone(),
+                                                to: route_paths::faith_bible_chapter(
+                                                    &row.translation_id,
+                                                    &book,
                                                     chapter,
-                                                    verse: first_v,
-                                                },
+                                                    first_v,
+                                                ),
                                                 onclick: move |_| on_close.call(()),
                                                 class: "text-xs font-medium text-primary hover:underline shrink-0",
                                                 "Read in {row.translation_id} →"

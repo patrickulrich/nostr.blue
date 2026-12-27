@@ -9,76 +9,7 @@
 use crate::routes::Route;
 use crate::stores::ai_chat_store::{PersistedAiContext, PersistedChatMessage};
 use dioxus::prelude::*;
-use serde::{Deserialize, Serialize};
-
-/// Category of surface supplying contextual grounding to AI Chat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AiContextKind {
-    Note,
-    Article,
-    Bible,
-    Quran,
-    WebBookmark,
-    Poll,
-    Weather,
-    CodeRepo,
-    CodeFile,
-    CodePullRequest,
-    CodeIssue,
-    CodeSnippet,
-    Spec,
-    Wiki,
-    Publication,
-    Highlight,
-    Game,
-    Product,
-    #[allow(dead_code)]
-    Custom,
-}
-
-impl AiContextKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Note => "Nostr Note",
-            Self::Article => "Article",
-            Self::Bible => "Bible",
-            Self::Quran => "Quran",
-            Self::WebBookmark => "Web Bookmark",
-            Self::Poll => "Poll",
-            Self::Weather => "Weather",
-            Self::CodeRepo => "Repository",
-            Self::CodeFile => "Source File",
-            Self::CodePullRequest => "Pull Request",
-            Self::CodeIssue => "Issue",
-            Self::CodeSnippet => "Code Snippet",
-            Self::Spec => "Protocol Spec",
-            Self::Wiki => "Wiki Article",
-            Self::Publication => "Publication",
-            Self::Highlight => "Highlight",
-            Self::Game => "Game",
-            Self::Product => "Product Listing",
-            Self::Custom => "Context",
-        }
-    }
-}
-
-/// A 1-tap contextual prompt chip offered inside `QuickAiDrawer` and pinned
-/// context cards in `/ai-chat`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AiQuickPrompt {
-    pub label: String,
-    pub prompt: String,
-}
-
-impl AiQuickPrompt {
-    pub fn new(label: impl Into<String>, prompt: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            prompt: prompt.into(),
-        }
-    }
-}
+pub use nostrblue_core::lifecycle::{AiContextKind, AiQuickPrompt};
 
 /// Structured cross-app AI handoff payload.
 ///

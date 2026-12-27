@@ -5,7 +5,7 @@
 //! 2. Offline downloaded editions + cached surahs + Al Quran Cloud API fallback
 use crate::components::scripture::{HighlightedSnippet, ScriptureSearchLayout};
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::services::quran_api::parse_quran_reference;
 use crate::stores::quran_store::{
     self, cached_surah_count, QuranSearchResult, CURRENT_TRANSLATION, DOWNLOADED_EDITIONS,
@@ -69,7 +69,7 @@ pub fn FaithQuranSearch() -> Element {
     rsx! {
         ScriptureSearchLayout {
             title: "Search Quran".to_string(),
-            back_to: Route::FaithHome { tab: None },
+            back_to: route_paths::faith_home(None),
             placeholder: "Jump to \"2:255\" or search ayahs (min 3 chars)...".to_string(),
             query,
             on_search,
@@ -87,10 +87,7 @@ pub fn FaithQuranSearch() -> Element {
                             };
                             rsx! {
                                 Link {
-                                    to: Route::FaithQuranSurah {
-                                        surah: parsed.surah,
-                                        ayah: parsed.ayah,
-                                    },
+                                    to: route_paths::faith_quran_surah(parsed.surah, parsed.ayah),
                                     class: "flex items-center justify-between gap-3 p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/30 hover:bg-emerald-500/20 transition text-foreground",
                                     div {
                                         p { class: "text-[11px] uppercase tracking-wide font-semibold text-emerald-800 dark:text-emerald-300",
@@ -144,10 +141,7 @@ pub fn FaithQuranSearch() -> Element {
 fn SearchResultCard(result: QuranSearchResult, query: String) -> Element {
     rsx! {
         Link {
-            to: Route::FaithQuranSurah {
-                surah: result.surah,
-                ayah: Some(result.ayah_in_surah),
-            },
+            to: route_paths::faith_quran_surah(result.surah, Some(result.ayah_in_surah)),
             class: "block p-4 bg-card border border-border rounded-xl hover:border-emerald-500/50 hover:bg-accent/30 transition",
             div { class: "flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300 mb-1",
                 span { "{result.surah_name}" }

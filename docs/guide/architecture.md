@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **15 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **16 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,7 +28,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 15 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 16 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
@@ -46,6 +46,7 @@ crates/                   # 15 workspace library crates + standalone lazy WASM s
 ├── core/                 # nostrblue-core: shared Nostr runtime foundation (nostr_client, relay, auth_store, publish_queue, ndb, profiles, event_cache, blossom_store, WoT/lists/bookmarks/NWC/settings/theme/i18n/emoji stores, payment coordinator types/port, NIP-19/57/58/84/89/98/A3 utils, core hooks, RoutePath URL constructors, lifecycle hook registries & cross-vertical service ports)
 ├── shared-ui/            # nostrblue-shared-ui: reusable Nostr UI widgets (UserAvatar, AuthorHeader, ResilientImage, MarkdownEditor, MarkdownToolbar, ArticleContent, SanitizedMarkdown, MediaUploader, BlossomLibraryPicker, EmojiPicker, LightningInvoicePanel, QrCodeSvg, QrScanner, zero-Route ComposerShell & ViewerShell, Shared Reader Kit, NostrEntityEmbedRegistry & RichContent/NostrUriRenderer ports)
 ├── nests-audio/          # nostrblue-nests-audio: NIP-53 Nests MoQ audio engine (web/mobile JS interop, desktop moq-lite+cpal+opus, Android foreground JNI)
+├── faith/                # nostrblue-faith: Faith & Scripture vertical (Bible & Quran readers, search, journal, highlights, audio via PlaybackCommandPort, VerseCardModal; feature `scripture`)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
@@ -92,7 +93,7 @@ android/
 | Games / Chess (`chess` only gates chess routes) | `/games`, `/games/view/:naddr`, `/games/submit`, `/games/chess` | `routes/games/`, `stores/games/`, `crates/protocol/src/games.rs`, `crates/chess/` |
 | NIP-5A Sites & NIP-5D Napplets | `/sites`, `/sites/new`, `/sites/open/:address` | `routes/sites/`, `stores/nsite/`, `services/nsite/`, `crates/protocol/src/nsite.rs`, `public/{sw,nsite-shim,nsite-host-bridge}.js` |
 | Blossom Media Storage (BUD-01–BUD-13 + Local Cache) | `/blossom` | `routes/blossom/`, `stores/media/blossom_store/`, `components/{blossom_server_manager,blossom_library_picker,blossom_payment_modal}.rs`, `routes/settings/settings_media.rs` |
-| Bible & Quran (`scripture`) | `/bible`, `/quran` | `routes/{bible,quran}/`, `stores/{bible,quran}_store.rs` |
+| Bible & Quran (`scripture`) | `/faith`, `/faith/bible`, `/faith/quran` | `crates/faith/` (`stores/{faith,bible,quran}_store`, `components/scripture/`, `routes/`) |
 | Weather (`weather`) / Places & Maps (`places`) | `/weather`, `/places` | `crates/weather/`, `routes/places/`, `components/map/` |
 | AI Chat & MCP (`ai_chat`) | `/ai-chat` | `routes/ai_chat/`, `services/ai_chat.rs`, `services/ai_tools.rs` |
 | Attestations & Trusted Lists | `/attestations` | `routes/attestations.rs`, `components/attestations/`, `stores/social/attestation_store.rs` |

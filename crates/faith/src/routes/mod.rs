@@ -23,7 +23,7 @@ use crate::components::icons::{
     SparklesIcon,
 };
 use crate::components::PublishQueueIndicator;
-use crate::routes::MobileMenuAvatarTrigger;
+use nostrblue_shared_ui::ports::MobileMenuAvatarTrigger;
 use crate::components::scripture::{
     ChipStanding, ScriptureHighlightDraft, ScriptureHighlightModal, TranslationChip,
     TranslationChipGroup, VerseCardModal,
@@ -32,7 +32,7 @@ use crate::components::quran_edition_picker_modal::QuranEditionPickerModal;
 use crate::components::translation_picker_modal::TranslationPickerModal;
 use crate::components::HighlightCard;
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::services::bible_api::{
     bible_book_display_name, parse_bible_reference, verse_to_plain_text, VerseCategoryDetail,
     VerseOfTheDayPick,
@@ -206,9 +206,9 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
     };
 
     let search_route = if quran_only {
-        Route::FaithQuranSearch {}
+        route_paths::faith_quran_search()
     } else {
-        Route::FaithBibleSearch {}
+        route_paths::faith_bible_search()
     };
 
     rsx! {
@@ -350,17 +350,17 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                                 move |evt: KeyboardEvent| {
                                     if evt.key() == Key::Enter {
                                         if let Some(ref b) = pb {
-                                            nav.push(Route::FaithBibleChapter {
-                                                translation: bt.clone(),
-                                                book: b.book_id.to_string(),
-                                                chapter: b.chapter,
-                                                verse: b.verse,
-                                            });
+                                            nav.push(route_paths::faith_bible_chapter(
+                                                &bt,
+                                                b.book_id,
+                                                b.chapter,
+                                                b.verse,
+                                            ));
                                         } else if let Some(ref q) = pq {
-                                            nav.push(Route::FaithQuranSurah {
-                                                surah: q.surah,
-                                                ayah: q.ayah,
-                                            });
+                                            nav.push(route_paths::faith_quran_surah(
+                                                q.surah,
+                                                q.ayah,
+                                            ));
                                         }
                                     }
                                 }
@@ -368,21 +368,18 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                         }
                         if let Some(ref b) = parsed_bible {
                             Link {
-                                to: Route::FaithBibleChapter {
-                                    translation: current_bible_trans.clone(),
-                                    book: b.book_id.to_string(),
-                                    chapter: b.chapter,
-                                    verse: b.verse,
-                                },
+                                to: route_paths::faith_bible_chapter(
+                                    &current_bible_trans,
+                                    b.book_id,
+                                    b.chapter,
+                                    b.verse,
+                                ),
                                 class: "absolute right-1.5 top-1/2 -translate-y-1/2 px-2 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-semibold hover:bg-amber-700 transition",
                                 "Go: {b.display()}"
                             }
                         } else if let Some(ref q) = parsed_quran {
                             Link {
-                                to: Route::FaithQuranSurah {
-                                    surah: q.surah,
-                                    ayah: q.ayah,
-                                },
+                                to: route_paths::faith_quran_surah(q.surah, q.ayah),
                                 class: "absolute right-1.5 top-1/2 -translate-y-1/2 px-2 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 transition",
                                 if let Some(a) = q.ayah {
                                     "Go: {q.surah}:{a}"
@@ -401,7 +398,7 @@ pub fn FaithHome(#[props(default)] tab: Option<String>) -> Element {
                     }
                     if has_both {
                         Link {
-                            to: Route::FaithQuranSearch {},
+                            to: route_paths::faith_quran_search(),
                             class: "px-3 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 transition text-xs font-semibold shrink-0",
                             "Quran Search"
                         }
@@ -710,12 +707,7 @@ fn FaithTodayPanel(
 
                             div { class: "flex flex-wrap items-center gap-2 pt-2",
                                 Link {
-                                    to: Route::FaithBibleChapter {
-                                        translation: trans.clone(),
-                                        book: book_id.clone(),
-                                        chapter: ch,
-                                        verse: Some(first_v),
-                                    },
+                                    to: route_paths::faith_bible_chapter(&trans, &book_id, ch, Some(first_v)),
                                     class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-semibold transition",
                                     BookOpenIcon { class: "w-4 h-4".to_string() }
                                     "Read Chapter"
@@ -831,10 +823,7 @@ fn FaithTodayPanel(
 
                             div { class: "flex flex-wrap items-center gap-2 pt-2",
                                 Link {
-                                    to: Route::FaithQuranSurah {
-                                        surah: surah_num,
-                                        ayah: Some(first_a),
-                                    },
+                                    to: route_paths::faith_quran_surah(surah_num, Some(first_a)),
                                     class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold transition",
                                     BookOpenIcon { class: "w-4 h-4".to_string() }
                                     "Read Surah"
@@ -947,12 +936,12 @@ fn FaithTodayPanel(
                                                     }
                                                     div { class: "flex items-center gap-1.5 shrink-0",
                                                         Link {
-                                                            to: Route::FaithBibleChapter {
-                                                                translation: pos.translation.clone(),
-                                                                book: pos.book.clone(),
-                                                                chapter: pos.chapter,
-                                                                verse: None,
-                                                            },
+                                                            to: route_paths::faith_bible_chapter(
+                                                                &pos.translation,
+                                                                &pos.book,
+                                                                pos.chapter,
+                                                                None,
+                                                            ),
                                                             class: "px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition",
                                                             "Resume"
                                                         }
@@ -989,10 +978,7 @@ fn FaithTodayPanel(
                                                     }
                                                     div { class: "flex items-center gap-1.5 shrink-0",
                                                         Link {
-                                                            to: Route::FaithQuranSurah {
-                                                                surah: surah_num,
-                                                                ayah: None,
-                                                            },
+                                                            to: route_paths::faith_quran_surah(surah_num, None),
                                                             class: "px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition",
                                                             "Resume"
                                                         }
@@ -1383,12 +1369,7 @@ fn BookCard(book: Book, translation: String) -> Element {
                                 rsx! {
                                     Link {
                                         key: "{ch}",
-                                        to: Route::FaithBibleChapter {
-                                            translation: trans,
-                                            book: book_id,
-                                            chapter: ch,
-                                            verse: None,
-                                        },
+                                        to: route_paths::faith_bible_chapter(&trans, &book_id, ch, None),
                                         class: "w-8 h-8 flex items-center justify-center text-xs rounded-lg hover:bg-amber-600 hover:text-white transition",
                                         "{ch}"
                                     }
@@ -1541,10 +1522,7 @@ fn quran_chip_label(name: &str) -> String {
 fn SurahCard(surah: crate::services::quran_api::SurahRef) -> Element {
     rsx! {
         Link {
-            to: Route::FaithQuranSurah {
-                surah: surah.number,
-                ayah: None,
-            },
+            to: route_paths::faith_quran_surah(surah.number, None),
             class: "w-full p-3 bg-card border border-border rounded-xl hover:border-emerald-500/50 hover:bg-accent/40 transition text-left",
             div { class: "flex items-start justify-between",
                 span { class: "text-xs font-semibold text-emerald-700 dark:text-emerald-400",
@@ -1576,10 +1554,7 @@ fn JuzCard(juz: u32) -> Element {
     let label = first_surah.unwrap_or_else(|| format!("Juz {juz}"));
     rsx! {
         Link {
-            to: Route::FaithQuranSurah {
-                surah: surah_info.first().map(|s| s.0).unwrap_or(1),
-                ayah: None,
-            },
+            to: route_paths::faith_quran_surah(surah_info.first().map(|s| s.0).unwrap_or(1), None),
             class: "w-full p-3 bg-card border border-border rounded-xl hover:border-emerald-500/50 hover:bg-accent/40 transition text-left",
             div { class: "text-xs font-semibold text-emerald-700 dark:text-emerald-400",
                 "Juz {juz}"
@@ -1702,12 +1677,12 @@ fn BibleTopicsPanel(accent_pill: &'static str) -> Element {
                                 rsx! {
                                     Link {
                                         key: "{detail.id}-{idx}",
-                                        to: Route::FaithBibleChapter {
-                                            translation: current_trans.clone(),
-                                            book: v.book.clone(),
-                                            chapter: v.chapter,
-                                            verse: Some(v.verse),
-                                        },
+                                        to: route_paths::faith_bible_chapter(
+                                            &current_trans,
+                                            &v.book,
+                                            v.chapter,
+                                            Some(v.verse),
+                                        ),
                                         class: "p-3.5 rounded-xl bg-card border border-border hover:border-amber-500/50 hover:bg-accent/30 transition flex items-center justify-between gap-2",
                                         div {
                                             p { class: "font-semibold text-sm text-foreground",

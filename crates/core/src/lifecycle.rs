@@ -13,10 +13,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use dioxus::prelude::*;
+use dioxus_stores::{GlobalStore, Store};
 use nostr::event::EventId;
 use nostr::key::PublicKey;
 use nostr_blossom::client::BlossomPaymentProof;
+use serde::{Deserialize, Serialize};
 
+use crate::route_paths::RoutePath;
 use crate::stores::memory_trim::TrimLevel;
 
 /// Boxed `!Send` future matching Dioxus's single-threaded runtime on Web WASM
@@ -447,7 +451,35 @@ pub fn active_room_relay_urls() -> HashSet<String> {
 
 // ─── 8. Cross-Vertical Service Ports ────────────────────────────────────
 
-/// Lightweight playback command port allowing non-audio verticals (e.g.
+/// Metadata classifying the audio source for playback auto-advance & highlighting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AudioSourceMeta {
+    #[default]
+    Generic,
+    Bible {
+        translation: String,
+        book: String,
+        chapter: u32,
+        reader: String,
+    },
+    Quran {
+        surah: u32,
+        ayah: u32,
+        reciter: String,
+    },
+}
+
+/// Chapter or verse timing marker fed into the global audio player.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackMarker {
+    pub start_time: f64,
+    pub title: String,
+    pub img: Option<String>,
+    pub url: Option<String>,
+    pub is_verse: bool,
+}
+
+/// Lightweight playback request allowing non-audio verticals (e.g.
 /// `crates/faith` Bible/Quran audio, `crates/nests`, `downloads`) to drive the
 /// global audio player without statically importing `crates/audio`.
 #[derive(Clone, Debug, PartialEq)]
@@ -455,14 +487,56 @@ pub struct AudioTrackRequest {
     pub id: String,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
     pub audio_url: String,
     pub cover_url: Option<String>,
     pub duration_secs: Option<f64>,
     pub source_label: Option<String>,
+    pub source: AudioSourceMeta,
+    pub is_podcast: bool,
 }
+
+/// Reactive field-granular snapshot of global audio playback mirrored by
+/// `music_player` so verticals like `crates/faith` can highlight the active
+/// verse/ayah and auto-advance chapters without importing `crates/audio` or
+/// subscribing root views to 4 Hz `current_time` ticks.
+#[derive(Clone, Debug, Default, PartialEq, Store)]
+pub struct PlaybackSnapshot {
+    pub current_track_id: Option<String>,
+    pub current_source: AudioSourceMeta,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub current_time: f64,
+    pub duration: f64,
+}
+
+pub static PLAYBACK_SNAPSHOT: GlobalStore<PlaybackSnapshot> =
+    Global::new(PlaybackSnapshot::default);
 
 pub trait PlaybackCommandPort: Send + Sync {
     fn play_track(&self, req: AudioTrackRequest);
+    fn play_track_at(
+        &self,
+        req: AudioTrackRequest,
+        queue: Option<Vec<AudioTrackRequest>>,
+        start_index: Option<usize>,
+        start_secs: f64,
+    );
+    fn play_or_toggle(
+        &self,
+        req: AudioTrackRequest,
+        queue: Option<Vec<AudioTrackRequest>>,
+        start_index: Option<usize>,
+    );
+    fn play_track_with_queue(
+        &self,
+        req: AudioTrackRequest,
+        queue: Option<Vec<AudioTrackRequest>>,
+        start_index: Option<usize>,
+    );
+    fn append_to_queue(&self, tracks: Vec<AudioTrackRequest>);
+    fn set_active_markers(&self, track_id: String, markers: Vec<PlaybackMarker>);
+    fn set_stop_at_end(&self, stop_at_end: bool);
     fn pause(&self);
     fn toggle_play_pause(&self);
     fn seek_to(&self, position_secs: f64);
@@ -478,6 +552,103 @@ pub fn register_playback_port(port: Arc<dyn PlaybackCommandPort>) {
 
 pub fn playback_port() -> Option<Arc<dyn PlaybackCommandPort>> {
     PLAYBACK_PORT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Category of surface supplying contextual grounding to AI Chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiContextKind {
+    Note,
+    Article,
+    Bible,
+    Quran,
+    WebBookmark,
+    Poll,
+    Weather,
+    CodeRepo,
+    CodeFile,
+    CodePullRequest,
+    CodeIssue,
+    CodeSnippet,
+    Spec,
+    Wiki,
+    Publication,
+    Highlight,
+    Game,
+    Product,
+    Custom,
+}
+
+impl AiContextKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "Nostr Note",
+            Self::Article => "Article",
+            Self::Bible => "Bible",
+            Self::Quran => "Quran",
+            Self::WebBookmark => "Web Bookmark",
+            Self::Poll => "Poll",
+            Self::Weather => "Weather",
+            Self::CodeRepo => "Repository",
+            Self::CodeFile => "Source File",
+            Self::CodePullRequest => "Pull Request",
+            Self::CodeIssue => "Issue",
+            Self::CodeSnippet => "Code Snippet",
+            Self::Spec => "Protocol Spec",
+            Self::Wiki => "Wiki Article",
+            Self::Publication => "Publication",
+            Self::Highlight => "Highlight",
+            Self::Game => "Game",
+            Self::Product => "Product Listing",
+            Self::Custom => "Context",
+        }
+    }
+}
+
+/// A 1-tap contextual prompt chip offered inside `QuickAiDrawer` and pinned
+/// context cards in `/ai-chat`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AiQuickPrompt {
+    pub label: String,
+    pub prompt: String,
+}
+
+impl AiQuickPrompt {
+    pub fn new(label: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            prompt: prompt.into(),
+        }
+    }
+}
+
+/// Zero-`Route` structured cross-app AI handoff payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuickAiPayload {
+    pub kind: AiContextKind,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub excerpt: String,
+    pub system_context: String,
+    pub source_path: Option<RoutePath>,
+    pub suggested_prompts: Vec<AiQuickPrompt>,
+    pub auto_prompt: Option<String>,
+}
+
+type QuickAiOpener = fn(QuickAiPayload);
+
+static QUICK_AI_OPENER: LazyLock<Mutex<Option<QuickAiOpener>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_quick_ai_opener(opener: QuickAiOpener) {
+    *QUICK_AI_OPENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(opener);
+}
+
+pub fn open_quick_ai_payload(payload: QuickAiPayload) {
+    let opener = *QUICK_AI_OPENER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = opener {
+        f(payload);
+    }
 }
 
 /// Lightweight AI prompt port allowing non-AI verticals (e.g. Recipe Kitchen,

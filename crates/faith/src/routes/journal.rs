@@ -13,7 +13,7 @@ use crate::components::scripture::{
     ScriptureHighlightDraft, ScriptureHighlightModal, VerseCardModal,
 };
 use crate::components::HighlightCard;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::stores::faith_store::{self, PrivateHighlight};
 use crate::stores::settings_store::FaithSettings;
 use crate::stores::{auth_store, bible_store, nostr_client, quran_store};
@@ -348,17 +348,17 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
                                     )
                                 };
                                 let read_route = if priv_h.tradition == "bible" {
-                                    Route::FaithBibleChapter {
-                                        translation: priv_h.translation.clone(),
-                                        book: priv_h.book_or_surah.clone(),
-                                        chapter: priv_h.chapter_num,
-                                        verse: priv_h.verses.first().copied(),
-                                    }
+                                    route_paths::faith_bible_chapter(
+                                        &priv_h.translation,
+                                        &priv_h.book_or_surah,
+                                        priv_h.chapter_num,
+                                        priv_h.verses.first().copied(),
+                                    )
                                 } else {
-                                    Route::FaithQuranSurah {
-                                        surah: priv_h.chapter_num,
-                                        ayah: priv_h.verses.first().copied(),
-                                    }
+                                    route_paths::faith_quran_surah(
+                                        priv_h.chapter_num,
+                                        priv_h.verses.first().copied(),
+                                    )
                                 };
                                 rsx! {
                                     article {

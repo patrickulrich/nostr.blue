@@ -77,6 +77,73 @@ pub fn register_all() {
                 crate::components::rich_content::NostrUriRenderer { uri }
             }
         });
+        nostrblue_shared_ui::register_share_modal_renderer(|props| {
+            rsx! {
+                crate::components::ShareModal {
+                    target: props.target,
+                    show_qr: props.show_qr,
+                    on_close: props.on_close,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_mobile_menu_trigger_renderer(|| {
+            rsx! {
+                crate::routes::MobileMenuAvatarTrigger {}
+            }
+        });
+        nostrblue_shared_ui::register_highlight_card_renderer(
+            |props| {
+                rsx! {
+                    crate::components::HighlightCard {
+                        event: props.event,
+                        compact_context: props.compact_context,
+                        show_wot_cue: props.show_wot_cue,
+                        show_report_banner: props.show_report_banner,
+                        replies_count: props.replies_count,
+                        on_comment_created: props.on_comment_created,
+                        on_deleted: props.on_deleted,
+                    }
+                }
+            },
+            || {
+                rsx! {
+                    crate::components::HighlightCardSkeleton {}
+                }
+            },
+        );
+        nostrblue_shared_ui::register_mini_map_renderer(|props| {
+            rsx! {
+                crate::components::map::MiniMap {
+                    point: props.point,
+                    label: props.label,
+                    query: props.query,
+                }
+            }
+        });
+
+        lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
+
+        #[cfg(feature = "ai_chat")]
+        lifecycle::register_quick_ai_opener(|payload| {
+            let source_route = payload
+                .source_path
+                .and_then(|p| p.as_str().parse::<crate::routes::Route>().ok());
+            crate::stores::ai_chat_seed_store::open_quick_ai(
+                crate::stores::ai_chat_seed_store::AiContextPayload {
+                    kind: payload.kind,
+                    title: payload.title,
+                    subtitle: payload.subtitle,
+                    excerpt: payload.excerpt,
+                    system_context: payload.system_context,
+                    source_route,
+                    suggested_prompts: payload.suggested_prompts,
+                    auto_prompt: payload.auto_prompt,
+                },
+            );
+        });
+
+        #[cfg(feature = "scripture")]
+        nostrblue_faith::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -439,4 +506,161 @@ fn cashu_blossom_pay(
             proof: token,
         })
     })
+}
+
+struct RootPlaybackPort;
+
+fn audio_req_to_music_track(
+    req: lifecycle::AudioTrackRequest,
+) -> crate::stores::audio::music_player::MusicTrack {
+    use crate::stores::audio::nostr_music::TrackSource;
+    let source = match req.source {
+        lifecycle::AudioSourceMeta::Bible {
+            translation,
+            book,
+            chapter,
+            reader,
+        } => TrackSource::Bible {
+            translation,
+            book,
+            chapter,
+            reader,
+        },
+        lifecycle::AudioSourceMeta::Quran {
+            surah,
+            ayah,
+            reciter,
+        } => TrackSource::Quran {
+            reciter,
+            surah,
+            ayah: Some(ayah),
+        },
+        lifecycle::AudioSourceMeta::Generic => TrackSource::RssMusic {
+            feed_id: 0,
+            feed_url: req.audio_url.clone(),
+            episode_id: req.id.parse::<u64>().unwrap_or(0),
+            album_title: req.album.clone().unwrap_or_default(),
+            artist: Some(req.artist.clone()),
+        },
+    };
+    crate::stores::audio::music_player::MusicTrack {
+        id: req.id,
+        title: req.title,
+        artist: req.artist,
+        album: req.album,
+        media_url: req.audio_url,
+        album_art_url: req.cover_url,
+        artist_art_url: None,
+        duration: req.duration_secs.map(|d| d as u32),
+        artist_id: None,
+        album_id: None,
+        artist_npub: None,
+        source,
+        msat_total: None,
+        created_at: None,
+        is_podcast: req.is_podcast,
+        is_live_stream: false,
+        value_block: None,
+        chapters_url: None,
+        transcripts: Vec::new(),
+        description: None,
+        alternate_enclosures: Vec::new(),
+    }
+}
+
+impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
+    fn play_track(&self, req: lifecycle::AudioTrackRequest) {
+        crate::stores::audio::music_player::play_track(audio_req_to_music_track(req), None, None);
+    }
+
+    fn play_track_at(
+        &self,
+        req: lifecycle::AudioTrackRequest,
+        queue: Option<Vec<lifecycle::AudioTrackRequest>>,
+        start_index: Option<usize>,
+        start_secs: f64,
+    ) {
+        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
+        crate::stores::audio::music_player::play_track_at(
+            audio_req_to_music_track(req),
+            q,
+            start_index,
+            start_secs,
+        );
+    }
+
+    fn play_or_toggle(
+        &self,
+        req: lifecycle::AudioTrackRequest,
+        queue: Option<Vec<lifecycle::AudioTrackRequest>>,
+        start_index: Option<usize>,
+    ) {
+        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
+        crate::stores::audio::music_player::play_or_toggle_track(
+            audio_req_to_music_track(req),
+            q,
+            start_index,
+        );
+    }
+
+    fn play_track_with_queue(
+        &self,
+        req: lifecycle::AudioTrackRequest,
+        queue: Option<Vec<lifecycle::AudioTrackRequest>>,
+        start_index: Option<usize>,
+    ) {
+        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
+        crate::stores::audio::music_player::play_track(
+            audio_req_to_music_track(req),
+            q,
+            start_index,
+        );
+    }
+
+    fn append_to_queue(&self, tracks: Vec<lifecycle::AudioTrackRequest>) {
+        crate::stores::audio::music_player::append_to_playlist(
+            tracks.into_iter().map(audio_req_to_music_track).collect(),
+        );
+    }
+
+    fn set_active_markers(&self, track_id: String, markers: Vec<lifecycle::PlaybackMarker>) {
+        let converted = markers
+            .into_iter()
+            .map(|m| crate::stores::audio::music_player::PlayerMarker {
+                start_time: m.start_time,
+                title: m.title,
+                img: m.img,
+                url: m.url,
+                is_verse: m.is_verse,
+            })
+            .collect();
+        crate::stores::audio::music_player::set_active_markers(track_id, converted);
+    }
+
+    fn set_stop_at_end(&self, stop_at_end: bool) {
+        crate::stores::audio::music_player::MUSIC_PLAYER
+            .write()
+            .stop_at_end = stop_at_end;
+    }
+
+    fn pause(&self) {
+        crate::stores::audio::music_player::pause_if_playing();
+    }
+
+    fn toggle_play_pause(&self) {
+        crate::stores::audio::music_player::toggle_play();
+    }
+
+    fn seek_to(&self, position_secs: f64) {
+        crate::stores::audio::music_player::seek_to(position_secs);
+    }
+
+    fn is_playing_id(&self, id: &str) -> bool {
+        let state = crate::stores::audio::music_player::MUSIC_PLAYER.peek();
+        state.is_playing
+            && state
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.id == id)
+    }
 }

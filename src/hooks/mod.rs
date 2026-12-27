@@ -16,8 +16,6 @@ pub mod use_composer_editor;
 pub mod use_global_interaction;
 pub mod use_lists;
 pub mod payto_targets;
-#[cfg(feature = "ai_chat")]
-pub mod use_passage_actions;
 pub mod use_profile_typeahead;
 pub mod use_reaction;
 pub mod use_viewport_engagement;
@@ -71,5 +69,6 @@ pub use use_mostro_chat_channel::{
 };
 #[cfg(feature = "ai_chat")]
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
-#[cfg(feature = "ai_chat")]
-pub use use_passage_actions::{use_passage_actions, PassageActions};
+#[cfg(all(feature = "scripture", feature = "ai_chat"))]
+#[allow(unused_imports)]
+pub use nostrblue_faith::hooks::{use_passage_actions, PassageActions};

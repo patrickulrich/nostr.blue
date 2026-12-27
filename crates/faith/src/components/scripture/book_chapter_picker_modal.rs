@@ -1,7 +1,7 @@
 //! Fast in-header Book/Chapter (Bible) & Surah (Quran) Jump Modals.
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::services::bible_api::parse_bible_reference;
 use crate::services::quran_api::parse_quran_reference;
 use crate::stores::bible_store::{self, split_books_by_testament, CURRENT_BOOKS};
@@ -78,12 +78,12 @@ pub fn BibleJumpModal(
                 }
                 if let Some(ref pref) = parsed_ref {
                     {
-                        let target = Route::FaithBibleChapter {
-                            translation: translation.clone(),
-                            book: pref.book_id.to_string(),
-                            chapter: pref.chapter,
-                            verse: pref.verse,
-                        };
+                        let target = route_paths::faith_bible_chapter(
+                            &translation,
+                            pref.book_id,
+                            pref.chapter,
+                            pref.verse,
+                        );
                         let label = pref.display();
                         rsx! {
                             button {
@@ -161,12 +161,12 @@ pub fn BibleJumpModal(
                             for ch in 1..=book.number_of_chapters {
                                 Link {
                                     key: "{book.id}-{ch}",
-                                    to: Route::FaithBibleChapter {
-                                        translation: translation.clone(),
-                                        book: book.id.clone(),
-                                        chapter: ch,
-                                        verse: None,
-                                    },
+                                    to: route_paths::faith_bible_chapter(
+                                        &translation,
+                                        &book.id,
+                                        ch,
+                                        None,
+                                    ),
                                     onclick: move |_| on_close.call(()),
                                     class: "h-9 flex items-center justify-center rounded-lg bg-muted/60 hover:bg-primary hover:text-primary-foreground text-sm font-medium transition",
                                     "{ch}"
@@ -233,10 +233,7 @@ pub fn QuranJumpModal(
                 }
                 if let Some(ref pref) = parsed_ref {
                     {
-                        let target = Route::FaithQuranSurah {
-                            surah: pref.surah,
-                            ayah: pref.ayah,
-                        };
+                        let target = route_paths::faith_quran_surah(pref.surah, pref.ayah);
                         let label = pref.display();
                         rsx! {
                             button {
@@ -260,7 +257,7 @@ pub fn QuranJumpModal(
                         rsx! {
                             Link {
                                 key: "{s.number}",
-                                to: Route::FaithQuranSurah { surah: s.number, ayah: None },
+                                to: route_paths::faith_quran_surah(s.number, None),
                                 onclick: move |_| on_close.call(()),
                                 class: if is_cur {
                                     "flex items-center justify-between px-3 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold transition"

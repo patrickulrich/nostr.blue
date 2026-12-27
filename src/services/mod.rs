@@ -23,6 +23,7 @@ pub use nostrblue_services_api::{
 #[cfg(feature = "code_hosting")]
 pub use nostrblue_services_api::git_types;
 #[cfg(feature = "scripture")]
+#[allow(unused_imports)]
 pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
 #[cfg(feature = "ai_chat")]
 pub use nostrblue_services_api::{mcp_client, ppq, routstr};

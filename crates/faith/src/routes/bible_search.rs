@@ -5,7 +5,7 @@
 //! 2. Full-Bible offline search across downloaded translations + in-memory cached chapters
 use crate::components::scripture::{HighlightedSnippet, ScriptureSearchLayout};
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::route_paths;
 use crate::services::bible_api::parse_bible_reference;
 use crate::stores::bible_store::{
     self, cached_chapter_count, BibleSearchResult, CURRENT_TRANSLATION, DOWNLOADED_TRANSLATIONS,
@@ -57,7 +57,7 @@ pub fn FaithBibleSearch() -> Element {
     rsx! {
         ScriptureSearchLayout {
             title: "Search Bible".to_string(),
-            back_to: Route::FaithHome { tab: None },
+            back_to: route_paths::faith_home(None),
             placeholder: "Jump to \"John 3:16\" or search verses (min 3 chars)...".to_string(),
             query,
             on_search,
@@ -65,12 +65,12 @@ pub fn FaithBibleSearch() -> Element {
                 div { class: "space-y-2.5",
                     if let Some(ref parsed) = parsed_ref {
                         Link {
-                            to: Route::FaithBibleChapter {
-                                translation: current_translation.clone(),
-                                book: parsed.book_id.to_string(),
-                                chapter: parsed.chapter,
-                                verse: parsed.verse,
-                            },
+                            to: route_paths::faith_bible_chapter(
+                                &current_translation,
+                                parsed.book_id,
+                                parsed.chapter,
+                                parsed.verse,
+                            ),
                             class: "flex items-center justify-between gap-3 p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 hover:bg-amber-500/20 transition text-foreground",
                             div {
                                 p { class: "text-[11px] uppercase tracking-wide font-semibold text-amber-800 dark:text-amber-300",
@@ -150,12 +150,12 @@ fn SearchResultCard(result: BibleSearchResult, query: String) -> Element {
     );
     rsx! {
         Link {
-            to: Route::FaithBibleChapter {
-                translation: result.translation.clone(),
-                book: result.book.clone(),
-                chapter: result.chapter,
-                verse: Some(result.verse),
-            },
+            to: route_paths::faith_bible_chapter(
+                &result.translation,
+                &result.book,
+                result.chapter,
+                Some(result.verse),
+            ),
             class: "block p-4 bg-card border border-border rounded-xl hover:border-amber-500/50 transition",
             p { class: "font-semibold text-sm text-amber-800 dark:text-amber-300 mb-1",
                 "{reference}"

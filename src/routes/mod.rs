@@ -19,7 +19,7 @@ pub mod attestations;
 pub mod badges;
 pub mod blossom;
 #[cfg(feature = "scripture")]
-pub mod faith;
+pub use nostrblue_faith::routes as faith;
 pub mod bookmarks;
 #[cfg(feature = "cashu")]
 pub mod cashu_wallet;

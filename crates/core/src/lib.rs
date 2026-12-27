@@ -10,6 +10,7 @@ pub mod error;
 pub mod feed_definition;
 pub mod hooks;
 pub mod lifecycle;
+pub mod map_query;
 pub mod prefs_types;
 pub mod route_paths;
 pub mod services;
@@ -17,4 +18,5 @@ pub mod stores;
 pub mod utils;
 
 pub use error::{NostrBlueError, Result};
+pub use map_query::{MapQuery, Parameters};
 pub use route_paths::RoutePath;

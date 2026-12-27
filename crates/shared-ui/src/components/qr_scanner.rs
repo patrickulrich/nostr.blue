@@ -747,6 +747,7 @@ const LIVE_SCAN_INTERVAL_MS: u32 = 120;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 async fn run_live_scan(
     status: &mut Signal<String>,
+    #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
     progress: &mut Signal<Option<(usize, Option<usize>)>>,
     done: &mut Signal<bool>,
     camera_stream: &mut Signal<Option<web_sys::MediaStream>>,

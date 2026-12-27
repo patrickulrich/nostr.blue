@@ -19,7 +19,7 @@ use crate::components::icons::SparklesIcon;
 #[cfg(feature = "scripture")]
 use crate::components::icons::{BookOpenIcon, ImageAltIcon};
 #[cfg(feature = "scripture")]
-use crate::components::scripture::VerseCardModal;
+use nostrblue_shared_ui::ports::VerseCardModal;
 use crate::components::{
     ActionMenuPanel, ActionMenuTrigger, AuthorHeader, ConfirmModal, NoteFollowReportBanner,
     PinSaveButton, ReactionButton, ReplyComposer, ReportModal, SensitiveContent, ShareModal,

@@ -138,9 +138,11 @@ pub mod nip_card;
 pub mod supported_spec_card;
 pub mod note_card;
 #[cfg(feature = "scripture")]
-pub mod bible_commentary_panel;
+#[allow(unused_imports)]
+pub use nostrblue_faith::components::bible_commentary_panel;
 #[cfg(feature = "scripture")]
-pub mod bible_cross_ref_panel;
+#[allow(unused_imports)]
+pub use nostrblue_faith::components::bible_cross_ref_panel;
 pub mod note_composer;
 pub mod note_menu;
 pub mod nsite_card;
@@ -193,7 +195,8 @@ pub mod right_discovery_sidebar;
 pub use nostrblue_shared_ui::components::sanitized_markdown;
 pub use sanitized_markdown::SanitizedMarkdown;
 #[cfg(feature = "scripture")]
-pub mod scripture;
+#[allow(unused_imports)]
+pub use nostrblue_faith::components::scripture;
 pub mod search_input;
 pub mod share_modal;
 pub use nostrblue_shared_ui::components::sensitive_content;
@@ -210,9 +213,11 @@ pub mod token_list;
 #[cfg(feature = "cashu")]
 pub mod transaction_history;
 #[cfg(feature = "scripture")]
-pub mod quran_edition_picker_modal;
+#[allow(unused_imports)]
+pub use nostrblue_faith::components::quran_edition_picker_modal;
 #[cfg(feature = "scripture")]
-pub mod translation_picker_modal;
+#[allow(unused_imports)]
+pub use nostrblue_faith::components::translation_picker_modal;
 pub mod video;
 pub mod video_card;
 pub mod wallet_selector;
@@ -340,6 +345,7 @@ pub mod sidebar_customizer_modal;
 pub use gif_picker::GifPicker;
 pub use mention_autocomplete::MentionAutocomplete;
 #[cfg(feature = "scripture")]
+#[allow(unused_imports)]
 pub use share_modal::PendingImageAttachment;
 pub use share_modal::{ShareKind, ShareModal, ShareTarget};
 pub use sidebar_customizer_modal::SidebarCustomizerModal;

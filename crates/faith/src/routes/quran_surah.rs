@@ -17,10 +17,11 @@ use crate::components::scripture::{
 };
 use crate::components::{HighlightCard, ShareKind, ShareTarget};
 use crate::hooks::{use_passage_actions, use_stale_guard};
-use crate::routes::Route;
+use crate::lifecycle::{
+    self, AudioSourceMeta, AudioTrackRequest, PlaybackSnapshotStoreExt, PLAYBACK_SNAPSHOT,
+};
+use crate::route_paths;
 use crate::services::quran_api::{format_ayah_reference, get_audio_url};
-use crate::stores::audio::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
-use crate::stores::audio::nostr_music::TrackSource;
 use crate::stores::quran_store::{self, CachedSurah};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
@@ -38,7 +39,7 @@ fn build_quran_track(
     surah_name: &str,
     reciter: &str,
     ayah: &crate::services::quran_api::Ayah,
-) -> MusicTrack {
+) -> AudioTrackRequest {
     let url = ayah
         .audio
         .as_deref()
@@ -51,32 +52,21 @@ fn build_quran_track(
                 .cloned()
         })
         .unwrap_or_else(|| get_audio_url(reciter, ayah.number));
-    MusicTrack {
+    AudioTrackRequest {
         id: format!("quran-{surah}-{reciter}-{}", ayah.number),
         title: format!("{surah_name} {surah}:{}", ayah.number_in_surah),
         artist: reciter.to_string(),
         album: Some(format!("Surah {surah_name}")),
-        media_url: url,
-        album_art_url: None,
-        artist_art_url: None,
-        duration: None,
-        artist_id: None,
-        album_id: None,
-        artist_npub: None,
-        source: TrackSource::Quran {
+        audio_url: url,
+        cover_url: None,
+        duration_secs: None,
+        source_label: None,
+        source: AudioSourceMeta::Quran {
             reciter: reciter.to_string(),
             surah,
-            ayah: Some(ayah.number_in_surah),
+            ayah: ayah.number_in_surah,
         },
-        msat_total: None,
-        created_at: None,
         is_podcast: true,
-        is_live_stream: false,
-        value_block: None,
-        chapters_url: None,
-        transcripts: Vec::new(),
-        description: None,
-        alternate_enclosures: Vec::new(),
     }
 }
 
@@ -100,19 +90,18 @@ fn play_quran_surah_from_ayah(
         return;
     }
     let idx = start_index.min(ayahs.len() - 1);
-    let queue: Vec<MusicTrack> = ayahs
+    let queue: Vec<AudioTrackRequest> = ayahs
         .iter()
         .map(|a| build_quran_track(surah, surah_name, reciter, a))
         .collect();
     let target = queue[idx].clone();
-    {
-        let mut state = music_player::MUSIC_PLAYER.write();
-        state.stop_at_end = true;
-    }
-    if idx == 0 {
-        music_player::play_or_toggle_track(target, Some(queue), Some(0));
-    } else {
-        music_player::play_track(target, Some(queue), Some(idx));
+    if let Some(port) = lifecycle::playback_port() {
+        port.set_stop_at_end(true);
+        if idx == 0 {
+            port.play_or_toggle(target, Some(queue), Some(0));
+        } else {
+            port.play_track_with_queue(target, Some(queue), Some(idx));
+        }
     }
 }
 
@@ -280,7 +269,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                     "Surah {surah} does not exist. There are 114 surahs in the Quran."
                 }
                 Link {
-                    to: Route::FaithHome { tab: None },
+                    to: route_paths::faith_home(None),
                     class: "px-4 py-2.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium",
                     "Back to Faith"
                 }
@@ -293,20 +282,15 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
     let edition_label = quran_store::CURRENT_TRANSLATION.read().clone();
 
     // Active recited ayah highlight & auto-follow (subscribes only to track switches, never 4 Hz time).
-    let player_store = music_player::MUSIC_PLAYER.resolve();
-    let current_track = player_store.current_track().cloned();
+    let player_store = PLAYBACK_SNAPSHOT.resolve();
+    let current_source = player_store.current_source().cloned();
     let is_playing_audio = *player_store.is_playing().read();
-    let active_audio_ayah: Option<u32> = current_track.as_ref().and_then(|t| {
-        if let TrackSource::Quran {
+    let active_audio_ayah: Option<u32> = match &current_source {
+        AudioSourceMeta::Quran {
             surah: s, ayah: a, ..
-        } = &t.source
-            && *s == surah
-        {
-            *a
-        } else {
-            None
-        }
-    });
+        } if *s == surah => Some(*a),
+        _ => None,
+    };
     let mut last_auto_scrolled_ayah = use_signal(|| None::<u32>);
     use_effect(use_reactive(
         (&active_audio_ayah, &reader_prefs.auto_follow_audio, &is_playing_audio),
@@ -413,7 +397,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                 div { class: "max-w-4xl mx-auto px-3 sm:px-4 py-2.5",
                     div { class: "flex items-center justify-between gap-2",
                         Link {
-                            to: Route::FaithHome { tab: None },
+                            to: route_paths::faith_home(None),
                             class: "p-2 hover:bg-muted rounded-lg transition shrink-0",
                             title: "Back to Faith",
                             ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
@@ -460,10 +444,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                             }
                             if surah > 1 {
                                 Link {
-                                    to: Route::FaithQuranSurah {
-                                        surah: surah - 1,
-                                        ayah: None,
-                                    },
+                                    to: route_paths::faith_quran_surah(surah - 1, None),
                                     class: "p-1.5 hover:bg-muted rounded-lg transition",
                                     aria_label: "Previous surah",
                                     ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
@@ -471,10 +452,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                             }
                             if surah < 114 {
                                 Link {
-                                    to: Route::FaithQuranSurah {
-                                        surah: surah + 1,
-                                        ayah: None,
-                                    },
+                                    to: route_paths::faith_quran_surah(surah + 1, None),
                                     class: "p-1.5 hover:bg-muted rounded-lg transition",
                                     aria_label: "Next surah",
                                     ChevronRightAltIcon { class: "w-5 h-5".to_string() }
@@ -717,10 +695,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                     div { class: "mt-10 pt-6 border-t border-border flex items-center justify-between gap-3",
                                         if surah > 1 {
                                             Link {
-                                                to: Route::FaithQuranSurah {
-                                                    surah: surah - 1,
-                                                    ayah: None,
-                                                },
+                                                to: route_paths::faith_quran_surah(surah - 1, None),
                                                 class: "inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-muted/60 hover:bg-muted text-sm font-medium transition",
                                                 ChevronLeftAlt2Icon { class: "w-4 h-4".to_string() }
                                                 "Previous Surah"
@@ -730,10 +705,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                         }
                                         if surah < 114 {
                                             Link {
-                                                to: Route::FaithQuranSurah {
-                                                    surah: surah + 1,
-                                                    ayah: None,
-                                                },
+                                                to: route_paths::faith_quran_surah(surah + 1, None),
                                                 class: "inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-muted/60 hover:bg-muted text-sm font-medium transition",
                                                 "Next Surah"
                                                 ChevronRightAltIcon { class: "w-4 h-4".to_string() }
@@ -797,10 +769,10 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                             text
                                         },
                                         system_context,
-                                        source_route: Some(Route::FaithQuranSurah {
+                                        source_path: Some(route_paths::faith_quran_surah(
                                             surah,
-                                            ayah: selected.first().copied(),
-                                        }),
+                                            selected.first().copied(),
+                                        )),
                                         suggested_prompts: vec![
                                             crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
                                                 "Tafsir & context",

@@ -23,14 +23,16 @@ use crate::components::scripture::{
 use crate::components::translation_picker_modal::TranslationPickerModal;
 use crate::components::{HighlightCard, ShareKind, ShareTarget};
 use crate::hooks::{use_passage_actions, use_stale_guard};
-use crate::routes::Route;
+use crate::lifecycle::{
+    self, AudioSourceMeta, AudioTrackRequest, PlaybackMarker, PlaybackSnapshotStoreExt,
+    PLAYBACK_SNAPSHOT,
+};
+use crate::route_paths;
 use crate::services::bible_api::{
     active_verse_for_time_with_numbers, format_selected_verses_reference, start_time_for_verse,
     verse_to_plain_text, AudioTimingsSource,
     AudioTimingsResponse, ChapterResponse,
 };
-use crate::stores::audio::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
-use crate::stores::audio::nostr_music::TrackSource;
 use crate::stores::bible_store::{self, ChapterContent, VerseContent};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
@@ -226,26 +228,25 @@ pub fn FaithBibleChapter(
     ));
 
     // Watch active audio track without subscribing the whole chapter root to 4 Hz `current_time` ticks.
-    let player_store = music_player::MUSIC_PLAYER.resolve();
-    let current_track = player_store.current_track().cloned();
+    let player_store = PLAYBACK_SNAPSHOT.resolve();
+    let current_track_id = player_store.current_track_id().cloned();
+    let current_source = player_store.current_source().cloned();
     let is_playing_audio = *player_store.is_playing().read();
 
-    let playing_this_chapter_reader: Option<String> = current_track.as_ref().and_then(|t| {
-        if let TrackSource::Bible {
+    let playing_this_chapter_reader: Option<String> = match &current_source {
+        AudioSourceMeta::Bible {
             translation: tr,
             book: bk,
             chapter: ch,
             reader,
-        } = &t.source
-            && tr.eq_ignore_ascii_case(&translation)
+        } if tr.eq_ignore_ascii_case(&translation)
             && bk.eq_ignore_ascii_case(&book)
-            && *ch == chapter
+            && *ch == chapter =>
         {
             Some(reader.clone())
-        } else {
-            None
         }
-    });
+        _ => None,
+    };
 
     // Ordered chapter verse numbers so audio timings index matches actual verses even when verses are omitted.
     let chapter_verse_numbers: Vec<u32> = if let Some(Ok(ref data)) = *chapter_data.read() {
@@ -359,7 +360,7 @@ pub fn FaithBibleChapter(
         let active_r = active_reader_sig.read().clone()?;
         let t_read = audio_timings.read();
         let (_, timings) = t_read.as_ref().filter(|(r, _)| r == &active_r)?;
-        let player_time = *music_player::MUSIC_PLAYER.resolve().current_time().read();
+        let player_time = *PLAYBACK_SNAPSHOT.resolve().current_time().read();
         let nums = verse_numbers_sig.read();
         active_verse_for_time_with_numbers(&timings.verses, &nums, player_time)
     });
@@ -371,7 +372,7 @@ pub fn FaithBibleChapter(
     // Feed Bible verse timings into the global player's unified chapter/marker layer
     // so PlayerBar & PlayerExpanded display "John 3 · Verse 16 · Hays" and verse ticks.
     {
-        let active_track_id = current_track.as_ref().map(|t| t.id.clone());
+        let active_track_id = current_track_id.clone();
         let timings_snapshot = audio_timings.read().clone();
         let nums_snapshot = chapter_verse_numbers.clone();
         use_effect(use_reactive(
@@ -385,7 +386,7 @@ pub fn FaithBibleChapter(
                 if timings_r != active_r || resp.verses.is_empty() {
                     return;
                 }
-                let markers: Vec<music_player::PlayerMarker> = resp
+                let markers: Vec<PlaybackMarker> = resp
                     .verses
                     .iter()
                     .enumerate()
@@ -394,7 +395,7 @@ pub fn FaithBibleChapter(
                             return None;
                         }
                         let v_num = nums.get(i).copied().unwrap_or((i + 1) as u32);
-                        Some(music_player::PlayerMarker {
+                        Some(PlaybackMarker {
                             start_time: start,
                             title: format!("Verse {v_num}"),
                             img: None,
@@ -403,8 +404,10 @@ pub fn FaithBibleChapter(
                         })
                     })
                     .collect();
-                if !markers.is_empty() {
-                    music_player::set_active_markers(track_id, markers);
+                if !markers.is_empty()
+                    && let Some(port) = lifecycle::playback_port()
+                {
+                    port.set_active_markers(track_id, markers);
                 }
             },
         ));
@@ -416,28 +419,24 @@ pub fn FaithBibleChapter(
         let cur_bk = book.clone();
         let auto_adv = reader_prefs.auto_advance_reader_with_audio;
         use_effect(use_reactive(
-            (&current_track, &is_playing_audio, &auto_adv),
-            move |(track_opt, playing, enabled)| {
+            (&current_source, &is_playing_audio, &auto_adv),
+            move |(source, playing, enabled)| {
                 if !enabled || !playing {
                     return;
                 }
-                if let Some(track) = track_opt
-                    && let TrackSource::Bible {
-                        translation: next_tr,
-                        book: next_bk,
-                        chapter: next_ch,
-                        ..
-                    } = track.source
+                if let AudioSourceMeta::Bible {
+                    translation: next_tr,
+                    book: next_bk,
+                    chapter: next_ch,
+                    ..
+                } = source
                     && (!next_tr.eq_ignore_ascii_case(&cur_tr)
                         || !next_bk.eq_ignore_ascii_case(&cur_bk)
                         || next_ch != chapter)
                 {
-                    navigator.replace(Route::FaithBibleChapter {
-                        translation: next_tr,
-                        book: next_bk,
-                        chapter: next_ch,
-                        verse: None,
-                    });
+                    navigator.replace(route_paths::faith_bible_chapter(
+                        &next_tr, &next_bk, next_ch, None,
+                    ));
                 }
             },
         ));
@@ -561,7 +560,7 @@ pub fn FaithBibleChapter(
                     div { class: "flex items-center justify-between gap-2",
                         // Back to /faith
                         Link {
-                            to: Route::FaithHome { tab: None },
+                            to: route_paths::faith_home(None),
                             class: "p-2 hover:bg-muted rounded-lg transition shrink-0",
                             title: "Back to Faith",
                             ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
@@ -630,12 +629,12 @@ pub fn FaithBibleChapter(
                                         parse_chapter_api_link(prev_link)
                                     {
                                         Link {
-                                            to: Route::FaithBibleChapter {
-                                                translation: prev_trans,
-                                                book: prev_book,
-                                                chapter: prev_ch,
-                                                verse: None,
-                                            },
+                                            to: route_paths::faith_bible_chapter(
+                                                &prev_trans,
+                                                &prev_book,
+                                                prev_ch,
+                                                None,
+                                            ),
                                             class: "p-1.5 hover:bg-muted rounded-lg transition",
                                             title: "Previous chapter",
                                             ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
@@ -647,12 +646,12 @@ pub fn FaithBibleChapter(
                                         parse_chapter_api_link(next_link)
                                     {
                                         Link {
-                                            to: Route::FaithBibleChapter {
-                                                translation: next_trans,
-                                                book: next_book,
-                                                chapter: next_ch,
-                                                verse: None,
-                                            },
+                                            to: route_paths::faith_bible_chapter(
+                                                &next_trans,
+                                                &next_book,
+                                                next_ch,
+                                                None,
+                                            ),
                                             class: "p-1.5 hover:bg-muted rounded-lg transition",
                                             title: "Next chapter",
                                             ChevronRightAltIcon { class: "w-5 h-5".to_string() }
@@ -961,12 +960,12 @@ pub fn FaithBibleChapter(
                                                 parse_chapter_api_link(prev_link)
                                             {
                                                 Link {
-                                                    to: Route::FaithBibleChapter {
-                                                        translation: prev_trans,
-                                                        book: prev_book,
-                                                        chapter: prev_ch,
-                                                        verse: None,
-                                                    },
+                                                    to: route_paths::faith_bible_chapter(
+                                                        &prev_trans,
+                                                        &prev_book,
+                                                        prev_ch,
+                                                        None,
+                                                    ),
                                                     class: "inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-muted/60 hover:bg-muted text-sm font-medium transition",
                                                     ChevronLeftAlt2Icon { class: "w-4 h-4".to_string() }
                                                     "Previous Chapter"
@@ -980,12 +979,12 @@ pub fn FaithBibleChapter(
                                                 parse_chapter_api_link(next_link)
                                             {
                                                 Link {
-                                                    to: Route::FaithBibleChapter {
-                                                        translation: next_trans,
-                                                        book: next_book,
-                                                        chapter: next_ch,
-                                                        verse: None,
-                                                    },
+                                                    to: route_paths::faith_bible_chapter(
+                                                        &next_trans,
+                                                        &next_book,
+                                                        next_ch,
+                                                        None,
+                                                    ),
                                                     class: "inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-muted/60 hover:bg-muted text-sm font-medium transition",
                                                     "Next Chapter"
                                                     ChevronRightAltIcon { class: "w-4 h-4".to_string() }
@@ -1129,12 +1128,12 @@ pub fn FaithBibleChapter(
                                             excerpt
                                         },
                                         system_context,
-                                        source_route: Some(Route::FaithBibleChapter {
-                                            translation: trans_ai.clone(),
-                                            book: book_ai.clone(),
+                                        source_path: Some(route_paths::faith_bible_chapter(
+                                            &trans_ai,
+                                            &book_ai,
                                             chapter,
-                                            verse: verses.first().copied(),
-                                        }),
+                                            verses.first().copied(),
+                                        )),
                                         suggested_prompts: vec![
                                             crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
                                                 "Historical context",
@@ -1212,7 +1211,9 @@ pub fn FaithBibleChapter(
                             playing_this_chapter_reader.as_deref() == Some(reader.as_str());
                         EventHandler::new(move |_| {
                             if already_playing_same {
-                                music_player::seek_to(start_secs);
+                                if let Some(port) = lifecycle::playback_port() {
+                                    port.seek_to(start_secs);
+                                }
                             } else {
                                 play_chapter_audio_at(
                                     chapter_data,
@@ -1301,12 +1302,12 @@ pub fn FaithBibleChapter(
                         let mut sig = show_translation_picker;
                         sig.set(false);
                         if next_trans != trans_for_picker {
-                            navigator.replace(Route::FaithBibleChapter {
-                                translation: next_trans,
-                                book: book_for_picker.clone(),
+                            navigator.replace(route_paths::faith_bible_chapter(
+                                &next_trans,
+                                &book_for_picker,
                                 chapter,
-                                verse: selected_verses.peek().first().copied().or(verse),
-                            });
+                                selected_verses.peek().first().copied().or(verse),
+                            ));
                         }
                     },
                 }
@@ -1494,14 +1495,13 @@ fn play_chapter_audio_at(
         reader,
         &url,
     );
-    {
-        let mut state = music_player::MUSIC_PLAYER.write();
-        state.stop_at_end = true;
-    }
-    if let Some(secs) = start_secs {
-        music_player::play_track_at(track, None, None, secs);
-    } else {
-        music_player::play_or_toggle_track(track, None, None);
+    if let Some(port) = lifecycle::playback_port() {
+        port.set_stop_at_end(true);
+        if let Some(secs) = start_secs {
+            port.play_track_at(track, None, None, secs);
+        } else {
+            port.play_or_toggle(track, None, None);
+        }
     }
     if let Some(next_link) = data.next_chapter_api_link.clone() {
         spawn_prefetch_bible_audio(next_link, reader.to_string(), translation.to_string(), 3);
@@ -1515,34 +1515,23 @@ fn build_bible_track(
     chapter: u32,
     reader: &str,
     url: &str,
-) -> MusicTrack {
-    MusicTrack {
+) -> AudioTrackRequest {
+    AudioTrackRequest {
         id: format!("bible-{translation}-{book_id}-{chapter}-{reader}"),
         title: format!("{book_name} {chapter}"),
         artist: reader.to_string(),
         album: None,
-        media_url: url.to_string(),
-        album_art_url: None,
-        artist_art_url: None,
-        duration: None,
-        artist_id: None,
-        album_id: None,
-        artist_npub: None,
-        source: TrackSource::Bible {
+        audio_url: url.to_string(),
+        cover_url: None,
+        duration_secs: None,
+        source_label: None,
+        source: AudioSourceMeta::Bible {
             translation: translation.to_string(),
             book: book_id.to_string(),
             chapter,
             reader: reader.to_string(),
         },
-        msat_total: None,
-        created_at: None,
         is_podcast: true,
-        is_live_stream: false,
-        value_block: None,
-        chapters_url: None,
-        transcripts: Vec::new(),
-        description: None,
-        alternate_enclosures: Vec::new(),
     }
 }
 
@@ -1575,7 +1564,9 @@ fn spawn_prefetch_bible_audio(
                             &reader,
                             mp3_url,
                         );
-                        music_player::append_to_playlist(vec![track]);
+                        if let Some(port) = lifecycle::playback_port() {
+                            port.append_to_queue(vec![track]);
+                        }
                         if let Some(ref next_link) = data.next_chapter_api_link {
                             spawn_prefetch_bible_audio(
                                 next_link.clone(),

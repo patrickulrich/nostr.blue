@@ -8,6 +8,9 @@ pub use nostrblue_ui::modal::{DialogTitle, Modal, ModalAnchor, ModalSize};
 pub use nostrblue_ui::overlay;
 pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 pub use nostrblue_ui::sheet;
+pub use nostrblue_ui::sheet::{
+    Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide, SheetTitle,
+};
 pub use nostrblue_ui::toast;
 
 pub mod article_content;
@@ -24,6 +27,7 @@ pub mod emoji_picker;
 pub mod error_boundary;
 pub mod feed_type_dropdown;
 pub mod hidden_post_banner;
+pub mod highlight_modal;
 pub mod lightning_invoice_panel;
 pub mod link_preview;
 pub mod load_more_notice;
@@ -72,6 +76,7 @@ pub use emoji_picker::EmojiPicker;
 pub use error_boundary::{CardErrorBoundary, PanelErrorBoundary};
 pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub use hidden_post_banner::HiddenPostBanner;
+pub use highlight_modal::HighlightModal;
 pub use lightning_invoice_panel::LightningInvoicePanel;
 pub use link_preview::LinkPreview;
 pub use load_more_notice::LoadMoreNotice;

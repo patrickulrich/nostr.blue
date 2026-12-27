@@ -9,7 +9,9 @@ pub mod list_encryption;
 pub mod nips;
 pub mod profile_prefetch;
 pub mod relay;
+pub mod route_for_kind;
 pub mod sdk_compat;
+pub mod self_encrypt;
 pub mod time;
 pub mod validation;
 

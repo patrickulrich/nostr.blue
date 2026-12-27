@@ -106,6 +106,69 @@ pub fn PersistentMusicPlayer() -> Element {
     let mut last_synced_time = use_signal(|| 0.0f64);
     let audio_id: &'static str = "global-music-player-audio";
 
+    // Mirror field-granular playback state into `nostrblue_core::lifecycle::PLAYBACK_SNAPSHOT`
+    // so non-audio verticals (e.g. `crates/faith`) can follow active verses/ayahs
+    // without importing `music_player` or subscribing root views to 4 Hz time ticks.
+    {
+        let track_id = current_track.as_ref().map(|t| t.id.clone());
+        let source_meta = match current_track.as_ref().map(|t| &t.source) {
+            Some(crate::stores::audio::nostr_music::TrackSource::Bible {
+                translation,
+                book,
+                chapter,
+                reader,
+            }) => nostrblue_core::lifecycle::AudioSourceMeta::Bible {
+                translation: translation.clone(),
+                book: book.clone(),
+                chapter: *chapter,
+                reader: reader.clone(),
+            },
+            Some(crate::stores::audio::nostr_music::TrackSource::Quran {
+                surah,
+                ayah,
+                reciter,
+            }) => nostrblue_core::lifecycle::AudioSourceMeta::Quran {
+                surah: *surah,
+                ayah: ayah.unwrap_or(1),
+                reciter: reciter.clone(),
+            },
+            _ => nostrblue_core::lifecycle::AudioSourceMeta::Generic,
+        };
+        let playing = *store.is_playing().read();
+        let buffering = *store.is_buffering().read();
+        let dur = *store.duration().read();
+        use_effect(use_reactive(
+            (&track_id, &source_meta, &playing, &buffering, &dur),
+            move |(tid, src, is_p, is_b, d)| {
+                use nostrblue_core::lifecycle::{PlaybackSnapshotStoreExt, PLAYBACK_SNAPSHOT};
+                let snap = PLAYBACK_SNAPSHOT.resolve();
+                if *snap.current_track_id().peek() != tid {
+                    snap.current_track_id().set(tid);
+                }
+                if *snap.current_source().peek() != src {
+                    snap.current_source().set(src);
+                }
+                if *snap.is_playing().peek() != is_p {
+                    snap.is_playing().set(is_p);
+                }
+                if *snap.is_buffering().peek() != is_b {
+                    snap.is_buffering().set(is_b);
+                }
+                if (*snap.duration().peek() - d).abs() > f64::EPSILON {
+                    snap.duration().set(d);
+                }
+            },
+        ));
+    }
+    use_effect(move || {
+        use nostrblue_core::lifecycle::{PlaybackSnapshotStoreExt, PLAYBACK_SNAPSHOT};
+        let t = *MUSIC_PLAYER.resolve().current_time().read();
+        let mut snap_time = PLAYBACK_SNAPSHOT.resolve().current_time();
+        if (*snap_time.peek() - t).abs() > f64::EPSILON {
+            snap_time.set(t);
+        }
+    });
+
     {
         use_future(move || async move {
             let mut last_flushed_gen = 0u64;

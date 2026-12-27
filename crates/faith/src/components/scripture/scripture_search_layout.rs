@@ -3,7 +3,7 @@
 
 use crate::components::icons::{ArrowLeftIcon, SearchIcon};
 use crate::components::PublishQueueIndicator;
-use crate::routes::Route;
+use crate::route_paths::RoutePath;
 use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 
@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 #[component]
 pub fn ScriptureSearchLayout(
     title: String,
-    back_to: Route,
+    back_to: RoutePath,
     placeholder: String,
     query: Signal<String>,
     on_search: EventHandler<()>,
