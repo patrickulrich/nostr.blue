@@ -1,0 +1,118 @@
+[package]
+name = "nostrblue-events-places"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "NIP-52 Calendar Events, Places, DeFlock, and Maps vertical for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web", "places"]
+places = [
+    "nostrblue-services-api/places",
+    "nostrblue-core/places",
+    "nostrblue-shared-ui/places",
+]
+weather = []
+scripture = []
+cashu = []
+marketplace = []
+nests = []
+test-support = []
+external_payment_uris = [
+    "nostrblue-core/external_payment_uris",
+    "nostrblue-shared-ui/external_payment_uris",
+    "nostrblue-platform/external_payment_uris",
+]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+    "nostrblue-services-api/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
+    "dioxus/web",
+    "chrono/wasmbind",
+    "uuid/js",
+    "getrandom/js",
+    "external_payment_uris",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
+    "dep:rusqlite",
+    "tokio/rt-multi-thread",
+    "tokio/fs",
+    "tokio/io-util",
+    "getrandom/std",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "nostrblue-services-api/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "nostrblue-services-api/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-core/playstore",
+    "nostrblue-shared-ui/playstore",
+    "nostrblue-platform/playstore",
+    "nostrblue-services-api/playstore",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-services-api = { path = "../services-api", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-core = { workspace = true }
+dioxus-stores = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true, features = ["clock", "std"] }
+futures = { workspace = true }
+geohash = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+universal-time = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+nostrblue-core = { path = "../core", default-features = false, features = ["test-support"] }

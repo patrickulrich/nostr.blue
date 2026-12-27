@@ -490,7 +490,7 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "crates/shared-ui/src/components/publish_confirm_dialog.rs",
     "components/rich_content/embeds.rs",
     "crates/shared-ui/src/components/sanitized_markdown.rs",
-    "components/viewers/calendar_event_viewer/details.rs",
+    "crates/events-places/src/components/viewers/calendar_event_viewer/details.rs",
     "crates/audio/src/components/viewers/podcast_episode_viewer.rs",
     "crates/ai-chat/src/routes/mod.rs",
     "crates/audio/src/routes/music/rss_album.rs",

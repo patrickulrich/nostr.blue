@@ -922,6 +922,10 @@ pub fn pinboards_home() -> RoutePath {
     RoutePath("/pinboards".to_string())
 }
 
+pub fn pinboard_new() -> RoutePath {
+    RoutePath("/pinboards/new".to_string())
+}
+
 pub fn pinboard_detail(naddr: &str) -> RoutePath {
     RoutePath(format!("/pinboards/{}", enc(naddr)))
 }

@@ -82,7 +82,7 @@ pub use nostrblue_faith::stores::faith_store;
 #[cfg(feature = "scripture")]
 pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
-pub mod calendar_store;
+pub use nostrblue_events_places::stores::calendar_store;
 pub mod close_friends_store;
 #[cfg(feature = "cashu")]
 pub mod cashu;
@@ -125,7 +125,7 @@ pub use nostrblue_core::stores::notification_dispatcher;
 pub mod notification_event_cache;
 pub use nostrblue_core::stores::publish_queue;
 pub use nostrblue_core::stores::replaceable_publish;
-pub mod trip_companion_store;
+pub use nostrblue_events_places::stores::trip_companion_store;
 pub use nostrblue_core::stores::subscription_manager;
 pub use nostrblue_core::stores::sub_assembler;
 pub use nostrblue_core::stores::subscription_coordinator;
@@ -138,13 +138,15 @@ pub mod webbookmarks;
 pub mod workout_template_cache;
 pub use nostrblue_core::stores::payto_targets_cache;
 #[cfg(feature = "places")]
-pub mod places_store;
-#[cfg(feature="places")]
-pub mod map_cache;
+pub use nostrblue_events_places::stores::places_store;
 #[cfg(feature = "places")]
-pub mod deflock_store;
+#[allow(unused_imports)]
+pub use nostrblue_events_places::stores::map_cache;
 #[cfg(feature = "places")]
-pub mod deflock_cache_db;
+pub use nostrblue_events_places::stores::deflock_store;
+#[cfg(feature = "places")]
+#[allow(unused_imports)]
+pub use nostrblue_events_places::stores::deflock_cache_db;
 
 #[cfg(feature = "mostro")]
 #[allow(unused_imports)]

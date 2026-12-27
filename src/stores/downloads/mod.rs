@@ -14,7 +14,7 @@
 //! - `sync`      — podcast library sync + auto-download + Android Auto mirrors (native only)
 //! - `web_media` — browser OPFS manual download bridge (web only)
 
-pub mod maps;
+pub use nostrblue_events_places::stores::downloads::maps;
 #[allow(unused_imports)]
 pub use nostrblue_audio::stores::downloads::{identity, model, progress, store};
 

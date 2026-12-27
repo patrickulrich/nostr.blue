@@ -186,7 +186,7 @@ pub fn CreateLauncherOverlay() -> Element {
         back_navigation::CreateModalIntent::DirectMessage,
     ]
     .into_iter()
-    .find(|intent| intent.matches_route(&current_route));
+    .find(|intent| back_navigation::intent_matches_route(*intent, &current_route));
 
     let launch_action = move |action: CreateAction| {
         back_navigation::close_create_launcher();

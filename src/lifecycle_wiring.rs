@@ -120,15 +120,6 @@ pub fn register_all() {
                 }
             },
         );
-        nostrblue_shared_ui::register_mini_map_renderer(|props| {
-            rsx! {
-                crate::components::map::MiniMap {
-                    point: props.point,
-                    label: props.label,
-                    query: props.query,
-                }
-            }
-        });
         nostrblue_shared_ui::register_login_modal_renderer(|props| {
             rsx! {
                 crate::components::LoginModal {
@@ -456,10 +447,70 @@ pub fn register_all() {
                 }
             }
         });
+        nostrblue_shared_ui::register_dinner_party_menu_section_renderer(|props| {
+            rsx! {
+                crate::components::recipe::DinnerPartyMenuSection {
+                    event_coordinate: props.event_coordinate,
+                    event_author: props.event_author,
+                    event_kind: props.event_kind,
+                    event_d_tag: props.event_d_tag,
+                }
+            }
+        });
+        #[cfg(feature = "cashu")]
+        nostrblue_shared_ui::register_cashu_send_lightning_modal_renderer(|props| {
+            rsx! {
+                crate::components::CashuSendLightningModal {
+                    initial_invoice: Some(props.initial_invoice),
+                    on_close: props.on_close,
+                }
+            }
+        });
+        #[cfg(feature = "weather")]
+        nostrblue_shared_ui::register_weather_radar_controls_renderer(|props| {
+            rsx! {
+                RootWeatherRadarControls {
+                    handle: props.handle,
+                    center: props.center,
+                    server: props.server,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_entity_rating_summary_renderer(|props| {
+            rsx! {
+                crate::components::EntityRatingSummary {
+                    mark: props.mark,
+                    target: props.target,
+                    target_title: props.target_title,
+                    target_event_id: props.target_event_id,
+                    target_kind: props.target_kind,
+                    target_author_pubkey: props.target_author_pubkey,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_entity_ratings_list_renderer(|props| {
+            rsx! {
+                crate::components::EntityRatingsList {
+                    mark: props.mark,
+                    target: props.target,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_note_card_renderer(|props| {
+            rsx! {
+                crate::components::NoteCard {
+                    event: props.event,
+                    collapsible: props.collapsible,
+                }
+            }
+        });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
+        lifecycle::register_marmot_group_port(Arc::new(RootMarmotGroupPort));
+        lifecycle::register_calendar_os_alert_hook(calendar_os_alert_hook);
+        lifecycle::register_pinboard_query_port(Arc::new(RootPinboardQueryPort));
         #[cfg(feature = "marketplace")]
         lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
         lifecycle::register_engagement_port(Arc::new(RootEngagementPort));
@@ -490,6 +541,7 @@ pub fn register_all() {
 
         nostrblue_video_live::init();
         nostrblue_social_spaces::init();
+        nostrblue_events_places::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -1236,6 +1288,175 @@ impl lifecycle::DmsActionPort for RootDmsActionPort {
                 .map(|u| u.to_string())
                 .collect()
         })
+    }
+
+    fn send_dm(
+        &self,
+        recipient_pubkey: String,
+        content: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let res = crate::stores::social::dms::send_dm(recipient_pubkey, content).await?;
+            Ok(res.event_id)
+        })
+    }
+}
+
+struct RootMarmotGroupPort;
+
+impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
+    fn list_groups_reactive(&self) -> Vec<lifecycle::MarmotGroupSummary> {
+        crate::stores::social::marmot_store::MARMOT_GROUPS
+            .read()
+            .iter()
+            .map(|g| lifecycle::MarmotGroupSummary {
+                mls_group_id_hex: g.mls_group_id_hex.clone(),
+                name: g.name.clone(),
+                member_count: g.members.len(),
+            })
+            .collect()
+    }
+
+    fn group_messages_tracked(
+        &self,
+        mls_group_id_hex: &str,
+    ) -> Vec<lifecycle::MarmotAppEventSummary> {
+        crate::stores::social::marmot_store::get_group_messages_tracked(mls_group_id_hex)
+            .into_iter()
+            .map(|m| lifecycle::MarmotAppEventSummary {
+                event_id: m.event_id,
+                sender_pubkey_hex: m.sender_pubkey_hex,
+                kind: m.kind,
+                created_at: m.created_at,
+                content: m.content,
+                tags: m.tags,
+            })
+            .collect()
+    }
+
+    fn send_text_message(
+        &self,
+        mls_group_id_hex: String,
+        body: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let msg =
+                crate::stores::social::marmot_store::send_message(&mls_group_id_hex, &body).await?;
+            Ok(msg.event_id)
+        })
+    }
+
+    fn send_app_event(
+        &self,
+        mls_group_id_hex: String,
+        kind: u16,
+        content: String,
+        tags: Vec<Vec<String>>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let msg = crate::stores::social::marmot_store::send_app_event(
+                &mls_group_id_hex,
+                kind,
+                &content,
+                tags,
+            )
+            .await?;
+            Ok(msg.event_id)
+        })
+    }
+}
+
+fn calendar_os_alert_hook(
+    dedup_key: &str,
+    now_secs: u64,
+    title: &str,
+    body: &str,
+    target_path: &str,
+) {
+    crate::stores::ui::notifications::dispatch_category_os_alert(
+        nostrblue_protocol::notification_policy::AlertCategory::Calendar,
+        crate::platform::os_notify::NotifyKind::Calendar,
+        dedup_key,
+        None,
+        Some(dedup_key),
+        now_secs,
+        None,
+        title,
+        body,
+        Some(target_path),
+        true,
+        true,
+        false,
+    );
+}
+
+struct RootPinboardQueryPort;
+
+impl lifecycle::PinboardQueryPort for RootPinboardQueryPort {
+    fn fetch_pinboards_by_domain(
+        &self,
+        domain: nostrblue_protocol::pinboards::BoardDomainId,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Vec<lifecycle::PinboardSummary>, String>> {
+        Box::pin(async move {
+            let boards =
+                crate::stores::pin_boards_store::fetch_pinboards_by_domain(domain, limit).await?;
+            Ok(boards
+                .into_iter()
+                .map(|b| lifecycle::PinboardSummary {
+                    title: b.display_title().to_string(),
+                    a_tag: b.a_tag,
+                    naddr: b.naddr,
+                    description: b.description,
+                    image: b.image,
+                    collaborative: b.collaborative,
+                    tags: b.tags,
+                })
+                .collect())
+        })
+    }
+}
+
+#[cfg(feature = "weather")]
+#[component]
+fn RootWeatherRadarControls(
+    handle: nostrblue_platform::map::MapHandle,
+    center: nostrblue_protocol::places::Point,
+    server: String,
+) -> Element {
+    let nav = use_navigator();
+    rsx! {
+        nostrblue_weather::components::weather_radar::RadarControls {
+            handle,
+            point: center,
+            server,
+        }
+        button {
+            class: "text-xs text-primary px-3 pb-2",
+            onclick: move |_| {
+                use nostrblue_weather::stores::location_store::*;
+                let nostrblue_protocol::places::Point { lat, lon } = center;
+                add_location(SavedLocation {
+                    id: format!("map-{lat}-{lon}"),
+                    name: format!("{lat:.3}, {lon:.3}"),
+                    lat,
+                    lon,
+                    timezone: None,
+                    country: None,
+                    admin1: None,
+                    is_current_gps: false,
+                });
+                let idx = LOCATIONS
+                    .peek()
+                    .iter()
+                    .position(|l| (l.lat - lat).abs() < 0.01 && (l.lon - lon).abs() < 0.01);
+                if let Some(idx) = idx {
+                    select_location(idx)
+                }
+                nav.push(crate::routes::Route::WeatherHome {});
+            },
+            "Forecast at map center ↗"
+        }
     }
 }
 

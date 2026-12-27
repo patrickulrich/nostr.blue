@@ -904,6 +904,11 @@ pub trait DmsActionPort: Send + Sync {
     fn get_dm_draft_peek(&self, pubkey: &str) -> String;
     fn set_dm_draft(&self, pubkey: &str, draft: String);
     fn inbox_relay_urls_for(&self, pubkey: PublicKey) -> LocalBoxFuture<'static, Vec<String>>;
+    fn send_dm(
+        &self,
+        recipient_pubkey: String,
+        content: String,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
 }
 
 static DMS_ACTION_PORT: LazyLock<Mutex<Option<Arc<dyn DmsActionPort>>>> =
@@ -1338,6 +1343,184 @@ pub fn register_mostro_host_port(port: Arc<dyn MostroHostPort>) {
 
 pub fn mostro_host_port() -> Option<Arc<dyn MostroHostPort>> {
     MOSTRO_HOST_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// ─── 14. Marmot MLS Group Port (for Calendar/Events E2EE) ───────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarmotGroupSummary {
+    pub mls_group_id_hex: String,
+    pub name: String,
+    pub member_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarmotAppEventSummary {
+    pub event_id: String,
+    pub sender_pubkey_hex: String,
+    pub kind: u16,
+    pub created_at: u64,
+    pub content: String,
+    pub tags: Vec<Vec<String>>,
+}
+
+pub trait MarmotGroupPort: Send + Sync {
+    fn list_groups_reactive(&self) -> Vec<MarmotGroupSummary>;
+    fn group_messages_tracked(&self, mls_group_id_hex: &str) -> Vec<MarmotAppEventSummary>;
+    fn send_text_message(
+        &self,
+        mls_group_id_hex: String,
+        body: String,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn send_app_event(
+        &self,
+        mls_group_id_hex: String,
+        kind: u16,
+        content: String,
+        tags: Vec<Vec<String>>,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
+}
+
+static MARMOT_GROUP_PORT: LazyLock<Mutex<Option<Arc<dyn MarmotGroupPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_marmot_group_port(port: Arc<dyn MarmotGroupPort>) {
+    *MARMOT_GROUP_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn marmot_group_port() -> Option<Arc<dyn MarmotGroupPort>> {
+    MARMOT_GROUP_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// ─── 15. Calendar OS Alert Hook ─────────────────────────────────────────
+
+pub type CalendarOsAlertHook = fn(&str, u64, &str, &str, &str);
+
+static CALENDAR_OS_ALERT_HOOK: LazyLock<Mutex<Option<CalendarOsAlertHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_calendar_os_alert_hook(hook: CalendarOsAlertHook) {
+    *CALENDAR_OS_ALERT_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub fn dispatch_calendar_os_alert(
+    dedup_key: &str,
+    now_secs: u64,
+    title: &str,
+    body: &str,
+    target_path: &str,
+) {
+    if let Some(hook) = *CALENDAR_OS_ALERT_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        hook(dedup_key, now_secs, title, body, target_path);
+    }
+}
+
+// ─── 16. Scripture Places Port (for `/maps` Scripture Layer) ──────────────
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScripturePlaceSummary {
+    pub id: String,
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub verses: Vec<u32>,
+}
+
+pub trait ScripturePlacesPort: Send + Sync {
+    fn load_chapter_places(
+        &self,
+        book: String,
+        chapter: u32,
+    ) -> LocalBoxFuture<'static, Result<Vec<ScripturePlaceSummary>, String>>;
+}
+
+static SCRIPTURE_PLACES_PORT: LazyLock<Mutex<Option<Arc<dyn ScripturePlacesPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_scripture_places_port(port: Arc<dyn ScripturePlacesPort>) {
+    *SCRIPTURE_PLACES_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn scripture_places_port() -> Option<Arc<dyn ScripturePlacesPort>> {
+    SCRIPTURE_PLACES_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// ─── 17. Downloads Runtime Port (for Offline Map Packs) ─────────────────
+
+pub trait DownloadsRuntimePort: Send + Sync {
+    #[cfg(feature = "native")]
+    fn local_url_for_rel(&self, rel: &str) -> Option<String>;
+    #[cfg(feature = "native")]
+    fn media_dir(&self) -> std::path::PathBuf;
+    fn is_wifi_only(&self) -> bool;
+}
+
+static DOWNLOADS_RUNTIME_PORT: LazyLock<Mutex<Option<Arc<dyn DownloadsRuntimePort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_downloads_runtime_port(port: Arc<dyn DownloadsRuntimePort>) {
+    *DOWNLOADS_RUNTIME_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn downloads_runtime_port() -> Option<Arc<dyn DownloadsRuntimePort>> {
+    DOWNLOADS_RUNTIME_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// ─── 18. Pinboard Query Port (for Places Trip Boards Browser) ───────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinboardSummary {
+    pub a_tag: String,
+    pub naddr: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub image: Option<String>,
+    pub collaborative: bool,
+    pub tags: Vec<String>,
+}
+
+pub trait PinboardQueryPort: Send + Sync {
+    fn fetch_pinboards_by_domain(
+        &self,
+        domain: nostrblue_protocol::pinboards::BoardDomainId,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<Vec<PinboardSummary>, String>>;
+}
+
+static PINBOARD_QUERY_PORT: LazyLock<Mutex<Option<Arc<dyn PinboardQueryPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_pinboard_query_port(port: Arc<dyn PinboardQueryPort>) {
+    *PINBOARD_QUERY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn pinboard_query_port() -> Option<Arc<dyn PinboardQueryPort>> {
+    PINBOARD_QUERY_PORT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()

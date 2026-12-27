@@ -1130,3 +1130,196 @@ pub fn PollCreatorModal(props: PollCreatorModalProps) -> Element {
         None => rsx! {},
     }
 }
+
+// ─── DinnerPartyMenuSection Port (for CalendarEventViewer) ──────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct DinnerPartyMenuSectionProps {
+    pub event_coordinate: String,
+    pub event_author: String,
+    pub event_kind: u16,
+    pub event_d_tag: String,
+}
+
+type DinnerPartyMenuSectionRenderer = fn(DinnerPartyMenuSectionProps) -> Element;
+
+static DINNER_PARTY_MENU_SECTION_RENDERER: LazyLock<Mutex<Option<DinnerPartyMenuSectionRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_dinner_party_menu_section_renderer(renderer: DinnerPartyMenuSectionRenderer) {
+    *DINNER_PARTY_MENU_SECTION_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn DinnerPartyMenuSection(props: DinnerPartyMenuSectionProps) -> Element {
+    let renderer = *DINNER_PARTY_MENU_SECTION_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── CashuSendLightningModal Port (for Places contributions) ────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct CashuSendLightningModalProps {
+    pub initial_invoice: String,
+    pub on_close: EventHandler<()>,
+}
+
+type CashuSendLightningModalRenderer = fn(CashuSendLightningModalProps) -> Element;
+
+static CASHU_SEND_LIGHTNING_MODAL_RENDERER: LazyLock<
+    Mutex<Option<CashuSendLightningModalRenderer>>,
+> = LazyLock::new(|| Mutex::new(None));
+
+pub fn register_cashu_send_lightning_modal_renderer(renderer: CashuSendLightningModalRenderer) {
+    *CASHU_SEND_LIGHTNING_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn CashuSendLightningModal(props: CashuSendLightningModalProps) -> Element {
+    let renderer = *CASHU_SEND_LIGHTNING_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── WeatherRadarControls Port (for `/maps` Radar Layer) ────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct WeatherRadarControlsProps {
+    pub handle: nostrblue_platform::map::MapHandle,
+    pub center: nostrblue_protocol::places::Point,
+    pub server: String,
+}
+
+type WeatherRadarControlsRenderer = fn(WeatherRadarControlsProps) -> Element;
+
+static WEATHER_RADAR_CONTROLS_RENDERER: LazyLock<Mutex<Option<WeatherRadarControlsRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_weather_radar_controls_renderer(renderer: WeatherRadarControlsRenderer) {
+    *WEATHER_RADAR_CONTROLS_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn WeatherRadarControls(props: WeatherRadarControlsProps) -> Element {
+    let renderer = *WEATHER_RADAR_CONTROLS_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── EntityRatingSummary & EntityRatingsList Ports ──────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct EntityRatingSummaryProps {
+    pub mark: nostrblue_protocol::ratings::RatingMark,
+    pub target: String,
+    #[props(default)]
+    pub target_title: Option<String>,
+    #[props(default)]
+    pub target_event_id: Option<String>,
+    #[props(default)]
+    pub target_kind: Option<u16>,
+    #[props(default)]
+    pub target_author_pubkey: Option<String>,
+    #[props(default = false)]
+    pub compact: bool,
+}
+
+type EntityRatingSummaryRenderer = fn(EntityRatingSummaryProps) -> Element;
+
+static ENTITY_RATING_SUMMARY_RENDERER: LazyLock<Mutex<Option<EntityRatingSummaryRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_entity_rating_summary_renderer(renderer: EntityRatingSummaryRenderer) {
+    *ENTITY_RATING_SUMMARY_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn EntityRatingSummary(props: EntityRatingSummaryProps) -> Element {
+    let renderer = *ENTITY_RATING_SUMMARY_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct EntityRatingsListProps {
+    pub mark: nostrblue_protocol::ratings::RatingMark,
+    pub target: String,
+}
+
+type EntityRatingsListRenderer = fn(EntityRatingsListProps) -> Element;
+
+static ENTITY_RATINGS_LIST_RENDERER: LazyLock<Mutex<Option<EntityRatingsListRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_entity_ratings_list_renderer(renderer: EntityRatingsListRenderer) {
+    *ENTITY_RATINGS_LIST_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn EntityRatingsList(props: EntityRatingsListProps) -> Element {
+    let renderer = *ENTITY_RATINGS_LIST_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── NoteCard Port (for Event Recap Tabs) ───────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct NoteCardProps {
+    pub event: nostr::event::Event,
+    #[props(default = true)]
+    pub collapsible: bool,
+}
+
+type NoteCardRenderer = fn(NoteCardProps) -> Element;
+
+static NOTE_CARD_RENDERER: LazyLock<Mutex<Option<NoteCardRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_note_card_renderer(renderer: NoteCardRenderer) {
+    *NOTE_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn NoteCard(props: NoteCardProps) -> Element {
+    let renderer = *NOTE_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}

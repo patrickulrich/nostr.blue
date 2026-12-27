@@ -121,7 +121,7 @@ pub fn Layout() -> Element {
                 *back_navigation::ALL_APPS_OPEN.write() = false;
             }
             if let Some(intent) = *back_navigation::PENDING_CREATE_MODAL.peek()
-                && !intent.matches_route(&active_route)
+                && !back_navigation::intent_matches_route(intent, &active_route)
             {
                 *back_navigation::PENDING_CREATE_MODAL.write() = None;
             }

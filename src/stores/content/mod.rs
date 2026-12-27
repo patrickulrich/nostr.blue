@@ -1,11 +1,13 @@
 #[allow(unused_imports)]
 pub use nostrblue_knowledge_base::stores::article_progress;
-pub mod calendar_draft_store;
+#[allow(unused_imports)]
+pub use nostrblue_events_places::stores::calendar_draft_store;
 pub use nostrblue_knowledge_base::stores::citation_store;
 #[cfg(feature = "code_hosting")]
 pub use nostrblue_code::stores::code_store;
 pub use nostrblue_core::stores::content::draft_store;
 pub mod kitchen_store;
+#[allow(unused_imports)]
 pub use nostrblue_core::stores::content::local_draft_store;
 pub use nostrblue_core::stores::content::note_draft_store;
 pub use nostrblue_knowledge_base::stores::publication_store;

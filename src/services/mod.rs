@@ -21,6 +21,7 @@ pub use payments::btc_price;
 pub use payments::lnurl;
 pub use payments::mempool;
 
+#[allow(unused_imports)]
 pub use nostrblue_services_api::{
     brainstorm, geocoding, openlibrary, profile_stats, social_graph, wavlake,
 };
@@ -62,13 +63,14 @@ pub mod nsite;
 pub mod scheduler;
 pub mod sync;
 #[cfg(feature = "places")]
-pub mod places;
-#[cfg(feature="places")]
-pub mod places_directory;
+pub use nostrblue_events_places::services::places;
 #[cfg(feature = "places")]
-pub mod btcmap_account;
+pub use nostrblue_events_places::services::places_directory;
 #[cfg(feature = "places")]
-pub mod deflock;
+pub use nostrblue_events_places::services::btcmap_account;
+#[cfg(feature = "places")]
+#[allow(unused_imports)]
+pub use nostrblue_events_places::services::deflock;
 #[cfg(feature = "mostro")]
 #[allow(unused_imports)]
 pub use nostrblue_mostro_ui::services::mostro_push;

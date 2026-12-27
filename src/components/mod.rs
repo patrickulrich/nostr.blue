@@ -1,4 +1,4 @@
-pub mod map;
+pub use nostrblue_events_places::components::map;
 pub use nostrblue_shared_ui::components::author_header;
 pub use nostrblue_shared_ui::components::hidden_post_banner;
 pub use author_header::AuthorHeader;
@@ -464,7 +464,7 @@ pub use board::{
     PinToBoardRequest, PinnedNotesCarousel,
 };
 
-pub mod calendar;
+pub use nostrblue_events_places::components::calendar;
 #[allow(unused_imports)]
 pub use calendar::{
     CalendarView, CalendarViewMode, CalendarViewSkeleton, EventCard, EventCardCompact,
@@ -547,9 +547,11 @@ pub use wiki::{
     WikiGrid, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton,
 };
 #[cfg(feature = "places")]
-pub mod places;
+#[allow(unused_imports)]
+pub use nostrblue_events_places::components::places;
 #[cfg(feature = "places")]
-pub mod deflock;
+#[allow(unused_imports)]
+pub use nostrblue_events_places::components::deflock;
 #[allow(unused_imports)]
 pub use nostrblue_audio::components::downloads;
 

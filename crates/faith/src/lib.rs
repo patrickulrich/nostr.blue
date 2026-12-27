@@ -3,7 +3,7 @@
 
 #![allow(non_snake_case)]
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use dioxus::prelude::*;
 
@@ -17,10 +17,40 @@ pub mod stores;
 
 static INIT: Once = Once::new();
 
+struct FaithScripturePlacesPort;
+
+impl lifecycle::ScripturePlacesPort for FaithScripturePlacesPort {
+    fn load_chapter_places(
+        &self,
+        book: String,
+        chapter: u32,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Vec<lifecycle::ScripturePlaceSummary>, String>>
+    {
+        Box::pin(async move {
+            let context = stores::faith_store::load_chapter_context(&book, chapter).await?;
+            Ok(context
+                .chapter
+                .places
+                .into_iter()
+                .filter_map(|p| {
+                    Some(lifecycle::ScripturePlaceSummary {
+                        id: p.id,
+                        name: p.name,
+                        latitude: p.latitude?,
+                        longitude: p.longitude?,
+                        verses: p.verses,
+                    })
+                })
+                .collect())
+        })
+    }
+}
+
 /// Idempotently register `nostrblue-faith`'s runtime hooks (account reset &
-/// `VerseCardModal` port) with `nostrblue-core` / `nostrblue-shared-ui`.
+/// `VerseCardModal` / `ScripturePlacesPort` ports) with `nostrblue-core` / `nostrblue-shared-ui`.
 pub fn init() {
     INIT.call_once(|| {
+        lifecycle::register_scripture_places_port(Arc::new(FaithScripturePlacesPort));
         nostrblue_shared_ui::register_verse_card_modal_renderer(|props| {
             rsx! {
                 components::scripture::VerseCardModal {

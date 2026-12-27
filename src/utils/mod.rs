@@ -28,6 +28,7 @@ pub use nkbips::nkbip06;
 pub use nkbips::nkbip08;
 
 pub mod audio;
+#[allow(unused_imports)]
 pub use audio::ics;
 pub use audio::podcast;
 pub use audio::radio;
@@ -60,7 +61,8 @@ pub use nostrblue_core::utils::calendar_time;
 pub use nostrblue_core::utils::custom_emoji;
 #[allow(unused_imports)]
 pub use nostrblue_core::utils::db_corruption;
-pub mod date_helpers;
+#[allow(unused_imports)]
+pub use nostrblue_events_places::utils::date_helpers;
 pub use nostrblue_core::utils::debounced_collector;
 pub use nostrblue_core::utils::format;
 pub use nostrblue_core::utils::list_encryption;

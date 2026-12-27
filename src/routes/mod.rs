@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 mod map_query;
 pub use map_query::MapQuery;
-mod maps;
+pub use nostrblue_events_places::routes::maps;
 use maps::Maps;
 mod nav_link;
 mod redirects;
@@ -38,7 +38,7 @@ pub mod cookies;
 pub mod csae;
 pub mod dms;
 pub mod dvm;
-pub mod events;
+pub use nostrblue_events_places::routes::events;
 pub mod explore;
 pub use nostrblue_social_spaces::routes::groups;
 pub mod hashtag;
@@ -90,9 +90,9 @@ pub mod welcome;
 pub use nostrblue_knowledge_base::routes::wiki;
 pub mod zapgoals;
 #[cfg(feature = "places")]
-pub mod places;
+pub use nostrblue_events_places::routes::places;
 #[cfg(feature = "places")]
-pub mod deflock;
+pub use nostrblue_events_places::routes::deflock;
 use about::About;
 use about_donate::AboutDonate;
 use address_viewer::AddressViewer;

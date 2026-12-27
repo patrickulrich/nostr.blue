@@ -1,13 +1,13 @@
 pub use nostrblue_knowledge_base::components::viewers::article_viewer;
 pub mod attestation_viewer;
-pub mod availability_viewer;
+pub use nostrblue_events_places::components::viewers::availability_viewer;
 pub mod bookmark_set_viewer;
 pub mod comment_thread_section;
 pub use nostrblue_social_spaces::components::viewers::community_viewer;
 pub use nostrblue_knowledge_base::components::viewers::directory_viewer;
 pub mod badge_viewer;
-pub mod calendar_collection_viewer;
-pub mod calendar_event_viewer;
+pub use nostrblue_events_places::components::viewers::calendar_collection_viewer;
+pub use nostrblue_events_places::components::viewers::calendar_event_viewer;
 #[cfg(feature = "chess")]
 pub mod chess_pgn_viewer;
 pub use nostrblue_knowledge_base::components::viewers::citation_viewer;
@@ -37,7 +37,7 @@ pub mod pack_viewer;
 pub mod photo_viewer;
 pub mod pinboard_viewer;
 #[cfg(feature = "places")]
-pub mod place_viewer;
+pub use nostrblue_events_places::components::viewers::place_viewer;
 pub use nostrblue_audio::components::viewers::playlist_viewer;
 #[cfg(feature = "podcasts")]
 pub use nostrblue_audio::components::viewers::podcast_episode_viewer;

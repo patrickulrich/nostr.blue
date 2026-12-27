@@ -900,7 +900,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("available action {:?} must resolve to a Route", action));
                 if let Some(intent) = action.modal_intent() {
                     assert!(
-                        intent.matches_route(&route),
+                        crate::stores::ui::back_navigation::intent_matches_route(intent, &route),
                         "modal intent {:?} for action {:?} must match its target route {:?}",
                         intent,
                         action,
