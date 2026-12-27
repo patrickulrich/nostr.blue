@@ -491,11 +491,11 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/rich_content/embeds.rs",
     "crates/shared-ui/src/components/sanitized_markdown.rs",
     "components/viewers/calendar_event_viewer/details.rs",
-    "components/viewers/podcast_episode_viewer.rs",
+    "crates/audio/src/components/viewers/podcast_episode_viewer.rs",
     "crates/ai-chat/src/routes/mod.rs",
-    "routes/music/rss_album.rs",
-    "routes/music/rss_artist.rs",
-    "routes/podcast/podcast_rss_detail.rs",
+    "crates/audio/src/routes/music/rss_album.rs",
+    "crates/audio/src/routes/music/rss_artist.rs",
+    "crates/audio/src/routes/podcast/podcast_rss_detail.rs",
 ];
 
 fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {
@@ -564,8 +564,8 @@ const BROWSER_GLOBALS: &[&str] = &[
 ];
 const NUMBER_ONLY_EVAL_FILES: &[(&str, &str)] = &[
     ("components/mention_autocomplete.rs", "interpolates a list index"),
-    ("components/music/player/expanded_seek_bar.rs", "interpolates a pointer coordinate"),
-    ("components/podcast/transcript.rs", "interpolates a cue index"),
+    ("crates/audio/src/components/music/player/expanded_seek_bar.rs", "interpolates a pointer coordinate"),
+    ("crates/audio/src/components/podcast/transcript.rs", "interpolates a cue index"),
     ("stores/ui/scroll_restore.rs", "interpolates a scroll offset"),
 ];
 
@@ -1161,7 +1161,7 @@ fn no_std_clock_outside_the_sanctioned_sites() {
 
 const RAW_OVERLAY_SANCTIONED: &[&str] = &[
     "crates/shared-ui/src/components/media/lightbox.rs",
-    "components/music/player/player_expanded.rs",
+    "crates/audio/src/components/music/player/player_expanded.rs",
     "components/stories/viewer.rs",
 ];
 

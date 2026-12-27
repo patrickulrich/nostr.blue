@@ -64,6 +64,7 @@ pub mod viewer_shell;
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
 pub mod wallet_selector;
 pub mod wot;
+pub mod zap_visibility_selector;
 
 pub use article_content::ArticleContent;
 pub use author_header::AuthorHeader;
@@ -125,3 +126,4 @@ pub use viewer_shell::{ViewerError, ViewerHeader, ViewerLoading, ViewerNotFound,
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
 pub use wallet_selector::WalletRailPicker;
 pub use wot::{WotAuthorCue, WotTogglePill};
+pub use zap_visibility_selector::ZapVisibilitySelector;

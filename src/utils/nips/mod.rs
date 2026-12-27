@@ -4,11 +4,12 @@ pub use nostrblue_mostro::nip69;
 pub use nostrblue_protocol::nips::chess;
 #[allow(unused_imports)]
 pub use nostrblue_protocol::attestations;
+#[allow(unused_imports)]
 pub use nostrblue_protocol::nips::{
     nip101e, nip19, nip36, nip48, nip49, nip52, nip53, nip54, nip57_private, nip66, nip73,
     zap_poll,
 };
-pub mod dip03;
+pub use nostrblue_core::utils::nips::dip03;
 pub use nostrblue_core::utils::nips::nip19_urls;
 #[cfg(feature = "code_hosting")]
 pub mod nip34;

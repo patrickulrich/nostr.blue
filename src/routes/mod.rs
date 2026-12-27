@@ -47,7 +47,7 @@ pub mod highlights;
 pub mod home;
 mod list_detail;
 mod lists;
-pub mod music;
+pub use nostrblue_audio::routes::music;
 #[cfg(feature = "nests")]
 pub mod nests;
 pub mod games;
@@ -62,12 +62,12 @@ pub mod photos;
 pub mod story_new;
 pub mod pin;
 #[cfg(feature = "podcasts")]
-pub mod podcast;
+pub use nostrblue_audio::routes::podcast;
 pub mod polls;
 pub mod publish_queue;
 pub mod privacy;
 pub mod workouts;
-pub mod radio;
+pub use nostrblue_audio::routes::radio;
 pub mod recipes;
 pub mod relay_detail;
 pub mod relay_explorer;

@@ -95,7 +95,7 @@ pub mod pin_board_form;
 #[allow(unused_imports)]
 pub use nostrblue_shop::components::shop_product_form;
 pub mod video_composer_form;
-pub mod zap_visibility_selector;
+pub use nostrblue_shared_ui::components::zap_visibility_selector;
 pub use nostrblue_shared_ui::components::lightning_invoice_panel;
 pub use nostrblue_shared_ui::components::load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
@@ -268,10 +268,7 @@ pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
 pub use funds_key_modal::FundsKeyModal;
 #[allow(unused_imports)]
-pub use shared_states::{
-    podcast_index_auth_required, ApiAuthRequiredState, ApiInitializingState,
-    PodcastIndexInitializingState,
-};
+pub use shared_states::{ApiAuthRequiredState, ApiInitializingState};
 pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;
 #[cfg(feature = "mostro")]
@@ -370,6 +367,7 @@ pub use mention_autocomplete::MentionAutocomplete;
 #[cfg(feature = "scripture")]
 #[allow(unused_imports)]
 pub use share_modal::PendingImageAttachment;
+#[allow(unused_imports)]
 pub use share_modal::{ShareKind, ShareModal, ShareTarget};
 pub use sidebar_customizer_modal::SidebarCustomizerModal;
 #[cfg(feature = "cashu")]
@@ -475,7 +473,9 @@ pub mod list;
 #[allow(unused_imports)]
 pub use list::{AddToListModal, AddToPeopleListModal, CreateListModal};
 
-pub mod music;
+#[allow(unused_imports)]
+pub use nostrblue_audio::components::music;
+#[allow(unused_imports)]
 pub use music::{
     album_key, artist_key, AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, CardLayout,
     DiscoveryTab, DiscoveryTabs, ExploreTrackCard, ExploreTrackCardSkeleton, MusicZapDialog,
@@ -484,7 +484,8 @@ pub use music::{
 };
 
 #[cfg(feature = "podcasts")]
-pub mod podcast;
+#[allow(unused_imports)]
+pub use nostrblue_audio::components::podcast;
 #[cfg(feature = "podcasts")]
 #[allow(unused_imports)]
 pub use podcast::{
@@ -538,6 +539,7 @@ pub use wiki::{
 pub mod places;
 #[cfg(feature = "places")]
 pub mod deflock;
-pub mod downloads;
+#[allow(unused_imports)]
+pub use nostrblue_audio::components::downloads;
 
 pub mod viewers;

@@ -9,6 +9,7 @@ pub use nostrblue_core::stores::media::nip96_store;
 
 #[cfg(feature = "web")]
 pub use active_media::record_aspect_ratio;
+#[allow(unused_imports)]
 pub use active_media::{
     get_cached_aspect_tracked, parse_imeta_map, pause_all_inline_videos,
     register_inline_video, unregister_inline_video, ImetaEntry,

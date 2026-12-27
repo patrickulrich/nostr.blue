@@ -827,3 +827,64 @@ pub fn CoordinateCommentsSection(props: CoordinateCommentsSectionProps) -> Eleme
         None => rsx! {},
     }
 }
+
+// ─── PinToBoardModal & Pin State Port ───────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct PinToBoardModalProps {
+    pub content_type: nostrblue_protocol::pinboards::PinContentType,
+    pub reference: PinReferencePort,
+    #[props(default)]
+    pub title: Option<String>,
+    #[props(default)]
+    pub image: Option<String>,
+    #[props(default)]
+    pub geo: Option<nostrblue_protocol::pinboards::PinGeoHint>,
+    #[props(default)]
+    pub domain_preset: Option<nostrblue_protocol::pinboards::BoardDomainId>,
+    #[props(default)]
+    pub initial_tags: Vec<String>,
+    pub on_close: EventHandler<()>,
+    #[props(default)]
+    pub on_success: Option<EventHandler<()>>,
+}
+
+type PinToBoardModalRenderer = fn(PinToBoardModalProps) -> Element;
+
+static PIN_TO_BOARD_MODAL_RENDERER: LazyLock<Mutex<Option<PinToBoardModalRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_pin_to_board_modal_renderer(renderer: PinToBoardModalRenderer) {
+    *PIN_TO_BOARD_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
+    let renderer = *PIN_TO_BOARD_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+type TargetPinnedChecker = fn(&PinReferencePort) -> bool;
+
+static TARGET_PINNED_CHECKER: LazyLock<Mutex<Option<TargetPinnedChecker>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_target_pinned_checker(checker: TargetPinnedChecker) {
+    *TARGET_PINNED_CHECKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(checker);
+}
+
+pub fn is_target_pinned_reactive(reference: &PinReferencePort) -> bool {
+    let checker = *TARGET_PINNED_CHECKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    checker.is_some_and(|f| f(reference))
+}

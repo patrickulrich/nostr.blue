@@ -297,6 +297,58 @@ pub fn register_all() {
                 }
             }
         });
+        nostrblue_shared_ui::register_pin_to_board_modal_renderer(|props| {
+            use crate::stores::pin_boards_store::PinReference as RootPinRef;
+            use nostrblue_shared_ui::PinReferencePort as PortPinRef;
+            let reference = match props.reference {
+                PortPinRef::Event { id, relay_hint } => RootPinRef::Event { id, relay_hint },
+                PortPinRef::Coordinate {
+                    address,
+                    relay_hint,
+                } => RootPinRef::Coordinate {
+                    address,
+                    relay_hint,
+                },
+                PortPinRef::External { content, hint } => RootPinRef::External { content, hint },
+            };
+            rsx! {
+                crate::components::board::item_selector::PinToBoardModal {
+                    content_type: props.content_type,
+                    reference,
+                    title: props.title,
+                    image: props.image,
+                    geo: props.geo,
+                    domain_preset: props.domain_preset,
+                    initial_tags: props.initial_tags,
+                    on_close: props.on_close,
+                    on_success: props.on_success,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_target_pinned_checker(|port_ref| {
+            use crate::stores::pin_boards_store::{
+                is_target_pinned_reactive, PinReference as RootPinRef,
+            };
+            use nostrblue_shared_ui::PinReferencePort as PortPinRef;
+            let root_ref = match port_ref {
+                PortPinRef::Event { id, relay_hint } => RootPinRef::Event {
+                    id: id.clone(),
+                    relay_hint: relay_hint.clone(),
+                },
+                PortPinRef::Coordinate {
+                    address,
+                    relay_hint,
+                } => RootPinRef::Coordinate {
+                    address: address.clone(),
+                    relay_hint: relay_hint.clone(),
+                },
+                PortPinRef::External { content, hint } => RootPinRef::External {
+                    content: content.clone(),
+                    hint: hint.clone(),
+                },
+            };
+            is_target_pinned_reactive(&root_ref.d_tag_value())
+        });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
@@ -317,6 +369,7 @@ pub fn register_all() {
         nostrblue_shop::init();
 
         nostrblue_knowledge_base::init();
+        nostrblue_audio::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -1620,6 +1673,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
         )?;
         Some(lifecycle::VerifiedZapSummary {
             amount_sats: zap.amount_sats(),
+            amount_msats: zap.amount_msats,
             sender: zap.sender,
             comment: None,
         })
@@ -1639,6 +1693,7 @@ impl lifecycle::EngagementPort for RootEngagementPort {
         Some((
             lifecycle::VerifiedZapSummary {
                 amount_sats: zap.amount_sats(),
+                amount_msats: zap.amount_msats,
                 sender: zap.sender,
                 comment: None,
             },
@@ -1661,8 +1716,43 @@ impl lifecycle::EngagementPort for RootEngagementPort {
         Some((
             lifecycle::VerifiedZapSummary {
                 amount_sats: zap.amount_sats(),
+                amount_msats: zap.amount_msats,
                 sender: zap.sender,
                 comment,
+            },
+            coord,
+        ))
+    }
+
+    fn resolve_coordinate_zap_recipients(
+        &self,
+        coordinate: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Vec<nostr::key::PublicKey>> {
+        Box::pin(async move {
+            let client = crate::stores::nostr_client::get_client();
+            crate::services::aggregation::resolve_coordinate_zap_recipients(
+                client.as_ref(),
+                &coordinate,
+            )
+            .await
+        })
+    }
+
+    fn verified_zap_for_coordinate_map(
+        &self,
+        receipt: &nostr::event::Event,
+        allowed_by_coord: &std::collections::HashMap<String, Vec<nostr::key::PublicKey>>,
+    ) -> Option<(lifecycle::VerifiedZapSummary, String)> {
+        let (zap, coord) = crate::services::aggregation::verified_zap_for_coordinate_map(
+            receipt,
+            allowed_by_coord,
+        )?;
+        Some((
+            lifecycle::VerifiedZapSummary {
+                amount_sats: zap.amount_sats(),
+                amount_msats: zap.amount_msats,
+                sender: zap.sender,
+                comment: None,
             },
             coord,
         ))

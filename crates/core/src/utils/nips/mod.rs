@@ -7,6 +7,7 @@ pub use nostrblue_protocol::nips::{
     zap_poll,
 };
 
+pub mod dip03;
 pub mod nip19_urls;
 pub mod nip57_verify;
 pub mod nip58;

@@ -1,5 +1,8 @@
+#[allow(unused_imports)]
 pub use nostrblue_protocol::audio::{blip10, podcast};
 pub use nostrblue_core::utils::audio::hls;
 pub mod ics;
-pub mod radio;
-pub mod v4v_payment;
+#[allow(unused_imports)]
+pub use nostrblue_audio::utils::audio::radio;
+#[allow(unused_imports)]
+pub use nostrblue_audio::utils::audio::v4v_payment;

@@ -14,21 +14,13 @@
 //! - `sync`      — podcast library sync + auto-download + Android Auto mirrors (native only)
 //! - `web_media` — browser OPFS manual download bridge (web only)
 
-pub mod identity;
 pub mod maps;
-pub mod model;
-pub mod progress;
-pub mod store;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::downloads::{identity, model, progress, store};
 
 #[cfg(feature = "native")]
-pub mod db;
-#[cfg(feature = "native")]
-pub mod manager;
-#[cfg(feature = "native")]
-pub mod resolver;
-#[cfg(feature = "native")]
-pub mod server;
-#[cfg(feature = "native")]
-pub mod sync;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::downloads::{db, manager, resolver, server, sync};
 #[cfg(feature = "web")]
-pub mod web_media;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::downloads::web_media;

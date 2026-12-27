@@ -13,6 +13,7 @@ pub use nips::nip58;
 pub use nips::nip69;
 pub use nips::nip73;
 pub use nips::nip84;
+#[allow(unused_imports)]
 pub use nips::nip98;
 pub use nips::nip99;
 #[allow(unused_imports)]
@@ -43,6 +44,7 @@ pub use nostrblue_protocol::recipes;
 pub use recipes::recipe;
 pub use recipes::recipe_tags;
 
+#[allow(unused_imports)]
 pub use nostrblue_protocol::{
     article_meta, content_filter, data_state, duration, error, event, generate_option_id,
     list_kinds, mention_ranges, notification_nip78, pagination, recipe_slug, slugify, stories,

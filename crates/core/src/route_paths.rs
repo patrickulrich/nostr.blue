@@ -188,6 +188,10 @@ pub fn settings_relays() -> RoutePath {
     RoutePath("/settings/relays".to_string())
 }
 
+pub fn settings_downloads() -> RoutePath {
+    RoutePath("/settings/downloads".to_string())
+}
+
 pub fn relay_explorer() -> RoutePath {
     RoutePath("/relays/explore".to_string())
 }

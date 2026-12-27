@@ -1,5 +1,8 @@
-pub mod podcasts;
+#[allow(unused_imports)]
+pub use nostrblue_audio::services::podcasts;
+#[allow(unused_imports)]
 pub use podcasts::podcast_index;
+#[allow(unused_imports)]
 pub use podcasts::podcast_rss;
 
 pub mod search;
@@ -66,4 +69,5 @@ pub mod deflock;
 pub mod mostro_push;
 #[cfg(feature = "mostro")]
 pub mod mostro_deeplink;
-pub mod music_explore;
+#[allow(unused_imports)]
+pub use nostrblue_audio::services::music_explore;

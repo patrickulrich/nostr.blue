@@ -51,6 +51,45 @@ impl PaymentCoordinatorBackend for RootPaymentCoordinatorBackend {
     ) -> LocalBoxFuture<'static, CoordinatorPayOutcome> {
         Box::pin(async move { pay_via_rail(&rail_id, &target, selected_mint.as_deref()).await })
     }
+
+    fn spark_instant_ready(&self, min_sats: u64, reactive: bool) -> bool {
+        #[cfg(feature = "spark")]
+        {
+            use crate::stores::spark::{self, SparkWalletStoreStoreExt, SPARK_WALLET};
+            let store = SPARK_WALLET.resolve();
+            let bal = if reactive {
+                let _ = store.status().read();
+                *store.balance_sats().read()
+            } else {
+                *store.balance_sats().peek()
+            };
+            spark::has_effective_api_key()
+                && spark::has_active_spark_key()
+                && spark::check_terms_accepted()
+                && (!spark::is_wallet_ready() || bal >= min_sats)
+        }
+        #[cfg(not(feature = "spark"))]
+        {
+            let _ = (min_sats, reactive);
+            false
+        }
+    }
+
+    fn cashu_lightning_ready(&self, min_sats: u64) -> bool {
+        #[cfg(feature = "cashu")]
+        {
+            if min_sats <= 1 {
+                total_cashu_balance_sats() > 0
+            } else {
+                pick_cashu_mint(min_sats, &[]).is_some_and(|(_, bal)| bal >= min_sats)
+            }
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            let _ = min_sats;
+            false
+        }
+    }
 }
 
 /// Evaluate ALL user-enabled payment rails compatible with `target.asset` and

@@ -1055,6 +1055,7 @@ pub fn bump_optimistic_feed_rev() {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedZapSummary {
     pub amount_sats: u64,
+    pub amount_msats: u64,
     pub sender: Option<PublicKey>,
     pub comment: Option<String>,
 }
@@ -1116,6 +1117,15 @@ pub trait EngagementPort: Send + Sync {
         receipt: &nostr::event::Event,
         expected_coord: Option<&str>,
         allowed: Option<&[PublicKey]>,
+    ) -> Option<(VerifiedZapSummary, String)>;
+    fn resolve_coordinate_zap_recipients(
+        &self,
+        coordinate: String,
+    ) -> LocalBoxFuture<'static, Vec<PublicKey>>;
+    fn verified_zap_for_coordinate_map(
+        &self,
+        receipt: &nostr::event::Event,
+        allowed_by_coord: &std::collections::HashMap<String, Vec<PublicKey>>,
     ) -> Option<(VerifiedZapSummary, String)>;
     fn search_articles(
         &self,

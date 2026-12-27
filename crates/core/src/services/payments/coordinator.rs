@@ -141,6 +141,12 @@ pub trait PaymentCoordinatorBackend: Send + Sync {
         target: PaymentTarget,
         selected_mint: Option<String>,
     ) -> LocalBoxFuture<'static, CoordinatorPayOutcome>;
+    fn spark_instant_ready(&self, _min_sats: u64, _reactive: bool) -> bool {
+        false
+    }
+    fn cashu_lightning_ready(&self, _min_sats: u64) -> bool {
+        false
+    }
 }
 
 static PAYMENT_COORDINATOR_BACKEND: LazyLock<Mutex<Option<Arc<dyn PaymentCoordinatorBackend>>>> =
@@ -201,4 +207,23 @@ pub async fn pay_via_rail(
             reason: "Payment coordinator backend is not initialized.".to_string(),
         },
     }
+}
+
+/// Check whether the self-custodial Spark Lightning rail is enabled & ready to
+/// pay at least `min_sats` (reactive when called during render).
+pub fn spark_instant_ready(min_sats: u64, reactive: bool) -> bool {
+    let backend = PAYMENT_COORDINATOR_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    backend.is_some_and(|b| b.spark_instant_ready(min_sats, reactive))
+}
+
+/// Check whether Cashu → Lightning melt has at least `min_sats` ready to pay.
+pub fn cashu_lightning_ready(min_sats: u64) -> bool {
+    let backend = PAYMENT_COORDINATOR_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    backend.is_some_and(|b| b.cashu_lightning_ready(min_sats))
 }

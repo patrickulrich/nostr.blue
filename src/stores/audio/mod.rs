@@ -1,12 +1,15 @@
-pub mod music_library;
-pub mod music_player;
-pub mod nostr_music;
-pub mod podcast_episode;
-pub mod podcast_favorites;
+pub use nostrblue_audio::stores::audio::music_library;
+pub use nostrblue_audio::stores::audio::music_player;
+pub use nostrblue_audio::stores::audio::nostr_music;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::audio::podcast_episode;
+pub use nostrblue_audio::stores::audio::podcast_favorites;
 #[cfg(feature = "podcasts")]
-pub mod podcast_subscription;
-pub mod queue_state;
-pub mod radio_cache;
-pub mod radio_favorites;
-pub mod v4v_stream;
+pub use nostrblue_audio::stores::audio::podcast_subscription;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::audio::queue_state;
+#[allow(unused_imports)]
+pub use nostrblue_audio::stores::audio::radio_cache;
+pub use nostrblue_audio::stores::audio::radio_favorites;
+pub use nostrblue_audio::stores::audio::v4v_stream;
 pub mod voice_messages_store;
