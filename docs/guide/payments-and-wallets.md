@@ -23,9 +23,11 @@ Authoritative guide for `nostr.blue`'s unified BIP-39 Funding Key, multi-asset p
 
 ---
 
-## 2. Multi-Asset Payment Coordinator & Modular Rails
+## 2. Multi-Asset Payment Coordinator, Lazy Sidecars & Modular Rails
 
-`crates/core/src/services/payments/` defines the asset-neutral types (`asset.rs`, `coordinator.rs` with `PaymentCoordinatorBackend`, `lightning_dispatch.rs`, `lightning_rails.rs`) plus `btc_price`, `lnurl`, and `yadio`; `crates/wallets-ui/src/services/payments/rails/` owns the self-custodial wallet rails (`cashu`, `spark`, `scruple_ecash`, `scruple_onchain`, `bch_onchain` — 100% excluded from `playstore`); and `src/services/payments/` orchestrates them alongside Play-Store-safe rails (`lightning`, `payto`, `pay_later`) wired at boot via `src/lifecycle_wiring.rs`. Bitcoin satoshis and altcoin minor units are separated strictly at the type level so assets are never mixed or silently converted:
+`crates/core/src/services/payments/` defines the asset-neutral types (`asset.rs`, `coordinator.rs` with `PaymentCoordinatorBackend`, `lightning_dispatch.rs`, `lightning_rails.rs`) plus `btc_price`, `lnurl`, and `yadio`; `crates/wallets-ui/src/services/payments/rails/` owns the self-custodial wallet rails (`cashu`, `spark`, `scruple_ecash`, `scruple_onchain`, `bch_onchain` — 100% excluded from `playstore`); and `src/services/payments/` orchestrates them alongside Play-Store-safe rails (`lightning`, `payto`, `pay_later`) wired at boot via `src/lifecycle_wiring.rs`. Bitcoin satoshis and altcoin minor units are separated strictly at the type level so assets are never mixed or silently converted.
+
+**Web Worker sidecar boundary (all 4 self-custodial wallets)**: Because browser NIP-07 extensions (`window.nostr`) cannot run inside Web Workers, on Web WASM (`target_arch = "wasm32"`) the **main thread** (`crates/wallets-ui`) handles Nostr event signing, NIP-44 encryption, NIP-60/61/NBIP-05/tip relay subscriptions, pure-Rust `nostrblue-protocol` offline codecs (`bolt12`, `cashu_req`, `cashu_ur`, `cashu_types`, `bch_tips`, `bch_uri`, `scruple_tips`), and reactive Dioxus signals, while each wallet's heavy cryptography, mint/Electrum/Spark network clients, and Worker-scoped IndexedDB run lazily inside a dedicated Web Worker (`public/{cashu,scruple,spark,bch}-worker.js` + `public/{cashu,scruple,spark,bch}-sdk/` built from `crates/{cashu,scruple,spark,bch}-wasm`). Native builds (`desktop`, `mobile`) link `nostrblue-cashu-engine`, `nostrblue-scruple`, `nostrblue-spark`, and `nostrblue-bch` in-process via `*_native` features.
 
 ```text
 crates/core/src/services/payments/      # asset.rs, coordinator.rs, lightning_dispatch.rs, lightning_rails.rs, btc_price.rs, lnurl.rs, yadio.rs
@@ -59,7 +61,7 @@ Scruple is `nostr.blue`'s first supported altcoin (`1 XSL = 100,000,000 grains`)
   - **Scruple On-Chain L1 HD Wallet**: `scruple-hd-v1` SQIsign signing, `scruple-electrum` HTTP JSON-RPC client, FSS-RBF fee bumping, UTXO coin control (freeze/unfreeze), double-spend proof monitoring, and merchant txid verification (`verify_payment_to_address`).
   - **1-Click L1 ↔ eCash Bridge**: deposit (mint quote + L1 broadcast) and withdraw (eCash melt → L1 address with `Batched` or `Immediate` speed).
   - **Encrypted Storage Envelope**: XChaCha20-Poly1305 AEAD encrypted blobs scoped per account (`scruple_ecash_v1::<pk>`, `scruple_l1_v1::<pk>`).
-- **`crates/scruple-prover-wasm/` + `src/js/scruple-prover-worker.js`**: lazy-loaded Web Worker STARK prover built separately into `public/scruple-prover/` (`./scripts/build-scruple-prover.sh`) so Winterfell prover code stays completely out of the main `nostrblue` WASM bundle. Native targets (`scruple_native`) prove directly on a background thread via `NativeStarkProver`.
+- **`crates/scruple-wasm/` + `src/js/scruple-worker.js`**: unified lazy-loaded Web Worker bundling the full `nostrblue-scruple` SDK (`sqisign`, `fips204`, `scruple-cash-core`, HD/L1/eCash logic) alongside the Winterfell FRI STARK prover into `public/scruple-sdk/` (`./scripts/build-scruple-wasm.sh`) so zero Scruple/post-quantum crypto enters the main `nostrblue` WASM bundle. Native targets (`scruple_native`) call `nostrblue-scruple` in-process and prove on a background thread via `NativeStarkProver`.
 - **`crates/wallets-ui/src/stores/scruple/`** (re-exported at `src/stores/scruple/`): Dioxus `GlobalStore` (`SCRUPLE_WALLET`), `GlobalEntityStore` (`SCRUPLE_TIP_CONFIG_CACHE`), single-flight operation gate, platform HTTP/Tor transport (with optional per-federation CORS proxy URL on Web WASM for mints lacking CORS headers), background sync/tip-claim monitors, and logout/account-switch cleanup.
 - **`crates/wallets-ui/src/routes/scruple_wallet.rs` + `crates/wallets-ui/src/components/scruple/`**: `/scruplewallet?:tab` unified balance hero with `eCash`, `On-Chain L1`, `Bridge`, and `Tips` tabs.
 
@@ -83,7 +85,7 @@ Bitcoin Cash (`/bchwallet`) is an **opt-in**, self-custodial BIP-44 L1 wallet (`
 
 ### Crate Layering
 - **`crates/protocol/src/nips/{bch_tips.rs,bch_uri.rs}`** (compiled into **all** builds, including `playstore`): zero-wallet-dependency CashAddr 40-bit polymod codec/validator (P2PKH / P2SH20 / P2SH32 / token-aware, rejecting `ecash:` and Base58), lossless integer sat/BCH formatting, BIP-21 `bitcoincash:` URI parser/formatter, Base58Check WIF & local CashStamp QR URL classifier, and NBIP-05 `kind:9323` + legacy `kind:9735` `#bch-tip` / `kind:30078` / `kind:0` codecs.
-- **`crates/bch/` (`nostrblue-bch`, feature `bch`)**: cross-platform async wallet engine (Web WASM + Desktop + FOSS Android) providing:
+- **`crates/bch/` (`nostrblue-bch`, `bch_native`) + `crates/bch-wasm/` (`public/bch-sdk/` + `src/js/bch-worker.js`)**: cross-platform async wallet engine (in-process on native Desktop/FOSS Android; lazy Web Worker on Web WASM so `nostrblue-bch` never enters main WASM) providing:
   - Standard BIP-44 (`m/44'/145'/0'/{0|1}/{i}`) derivation, BIP-143 `SIGHASH_ALL | SIGHASH_FORKID` (`0x41`) + Low-S DER ECDSA signing, and lossless raw-tx hex parsing (`u64` satoshis, never `f64`).
   - Defense-in-depth CashTokens quarantine (`token_data` AND `scriptPubKey[0] == 0xef`), write-ahead pending spend locks + synthetic 0-conf change materialization for rapid chained sends, byte-accurate multi-input fees, `Send Max`, 1-click UTXO consolidation, and compressed/uncompressed WIF + external mnemonic (`coin 145'` & legacy `coin 0'`) sweepers.
   - Electrum Cash / Fulcrum JSON-RPC 1.4/1.5 client with post-fork block `792,772` SHA256d checkpoint verification, 0-conf DSProof detection, SPV Merkle inclusion verification, and ChaCha20-Poly1305 AEAD (`NBB1`) encrypted local persistence.
@@ -107,7 +109,7 @@ Bitcoin Cash (`/bchwallet`) is an **opt-in**, self-custodial BIP-44 L1 wallet (`
 
 | Capability | `web` / `desktop` / `mobile` (FOSS APK) | `playstore` (Google Play AAB) |
 |---|---|---|
-| Cashu (`cashu` / `cashu_native`) | Enabled | **Compiled out** |
+| Cashu (`cashu` / `cashu_native`) | Enabled (`crates/cashu-engine` native / lazy `crates/cashu-wasm` on Web) | **Compiled out** (zero `nostrblue-cashu-engine`, `cdk`, `cdk-common`, `cdk-redb`) |
 | Spark Lightning (`spark` / `spark_native`) | Enabled (opt-in, `/sparkwallet`) | **Compiled out** (zero `nostrblue-spark` or `/sparkwallet`) |
 | Bitcoin Cash (`bch` / `bch_native`) | Enabled (opt-in) | **Compiled out** (zero `nostrblue-bch`, `/bchwallet`, or Fulcrum signing) |
 | Scruple (`scruple` / `scruple_native`) | Enabled (opt-in) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |

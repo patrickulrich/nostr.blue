@@ -455,7 +455,7 @@ pub enum MarmotWorkerRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "resp", content = "data", rename_all = "snake_case")]
 pub enum MarmotWorkerResponse {
     Ok,
     Bool {
@@ -489,4 +489,31 @@ pub enum MarmotWorkerResponse {
         group_relays: Vec<String>,
     },
     ProcessedEvent(MarmotProcessEventOutcome),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marmot_worker_response_roundtrips_without_kind_field_collision() {
+        let resp = MarmotWorkerResponse::StagedKeyPackage(StagedKeyPackageData {
+            kind: KIND_KEY_PACKAGE,
+            content: "deadbeef".to_string(),
+            tags: vec![vec!["d".to_string(), "kp".to_string()]],
+            created_at: 1_700_000_000,
+            kp_ref_hex: "00".repeat(32),
+            identity_pubkey_hex: "11".repeat(32),
+        });
+        let encoded = serde_json::to_string(&resp).expect("serialize StagedKeyPackage");
+        let decoded: MarmotWorkerResponse =
+            serde_json::from_str(&encoded).expect("deserialize StagedKeyPackage");
+        match decoded {
+            MarmotWorkerResponse::StagedKeyPackage(data) => {
+                assert_eq!(data.kind, KIND_KEY_PACKAGE);
+                assert_eq!(data.content, "deadbeef");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }

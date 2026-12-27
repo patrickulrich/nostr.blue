@@ -8,18 +8,18 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **26 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **27 workspace library crates** (plus **6 standalone lazy Web WASM sidecars**: `crates/cashu-wasm`, `crates/scruple-wasm`, `crates/spark-wasm`, `crates/marmot-wasm`, `crates/bch-wasm`, and `crates/qr-wasm`).
 
-- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
-- **Static asset pipeline** (`npm run build:assets`, 10 steps):
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`crates/cashu-engine`: `cdk-redb` in-process on native, lazy `/cashu-worker.js` IndexedDB worker on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark` / `/spark-worker.js`), Bitcoin Cash L1 (`nostrblue-bch` / `/bch-worker.js`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple` / unified `/scruple-worker.js`), Marmot OpenMLS (`nostrblue-marmot` / `/marmot-worker.js`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, all 6 heavy crypto/wallet/QR engines load lazily in dedicated Web Workers, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
+- **Static asset pipeline** (`npm run build:assets`, 16 steps):
   1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
   2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
-  3. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js`
-  4. `./scripts/ensure-scruple-prover.sh`: ensures lazy STARK prover `.wasm` sidecar under `public/scruple-prover/`
-  5. `spark-worker:build`: esbuild bundles `src/js/spark-worker.js` → `public/spark-worker.js`
-  6. `./scripts/ensure-spark-wasm.sh`: ensures lazy Spark WASM sidecar under `public/spark-sdk/`
-  7. `qr-worker:build`: esbuild bundles `src/js/qr-worker.js` → `public/qr-worker.js`
-  8. `./scripts/ensure-qr-wasm.sh`: ensures lazy QR fallback decoder `.wasm` sidecar under `public/qr-sdk/`
+  3. `scruple-worker:build` + `./scripts/ensure-scruple-wasm.sh`: unified Scruple SDK + Winterfell STARK prover worker (`public/scruple-worker.js` + `public/scruple-sdk/`)
+  4. `spark-worker:build` + `./scripts/ensure-spark-wasm.sh`: lazy Spark Lightning SDK worker (`public/spark-worker.js` + `public/spark-sdk/`)
+  5. `qr-worker:build` + `./scripts/ensure-qr-wasm.sh`: lazy QR fallback decoder worker (`public/qr-worker.js` + `public/qr-sdk/`)
+  6. `marmot-worker:build` + `./scripts/ensure-marmot-wasm.sh`: lazy Marmot OpenMLS worker (`public/marmot-worker.js` + `public/marmot-sdk/`)
+  7. `bch-worker:build` + `./scripts/ensure-bch-wasm.sh`: lazy Bitcoin Cash BIP-44 + Fulcrum worker (`public/bch-worker.js` + `public/bch-sdk/`)
+  8. `cashu-worker:build` + `./scripts/ensure-cashu-wasm.sh`: lazy Cashu CDK 0.18 + IndexedDB worker (`public/cashu-worker.js` + `public/cashu-sdk/`)
   9. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
   10. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
 
@@ -28,16 +28,20 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 26 workspace library crates + standalone lazy WASM sidecars
-├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
-├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
+crates/                   # 27 workspace library crates + 6 standalone lazy WASM sidecars
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys, marmot_media MIP-04, Cashu DTOs + BOLT12 + NUT-16/18/26 codecs), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
+├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 OpenMLS group messaging engine (native in-process; Web uses lazy crates/marmot-wasm)
+├── marmot-wasm/          # standalone lazy Web WASM Marmot OpenMLS worker sidecar (`public/marmot-sdk/`, excluded from main app WASM)
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
 ├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0; pure 0-Dioxus protocol)
-├── bch/                  # nostrblue-bch: cross-platform Bitcoin Cash BIP-44 L1 + Fulcrum WSS wallet engine (feature `bch`; excluded from `playstore`)
-├── spark/                # nostrblue-spark: self-custodial Spark Bitcoin Lightning wallet wrapper (feature `spark`; excluded from `playstore`)
+├── cashu-engine/         # nostrblue-cashu-engine: CDK 0.18 wallet engine, IndexedDB/redb WalletDatabase, NUT-17 native WS & RPC dispatcher (native in-process via `cashu_native`; Web uses lazy crates/cashu-wasm; excluded from `playstore`)
+├── cashu-wasm/           # standalone lazy Web WASM Cashu CDK 0.18 + IndexedDB worker sidecar (`public/cashu-sdk/`, excluded from main app WASM)
+├── bch/                  # nostrblue-bch: Bitcoin Cash BIP-44 L1 + Fulcrum WSS wallet engine (native in-process via `bch_native`; Web uses lazy crates/bch-wasm; excluded from `playstore`)
+├── bch-wasm/             # standalone lazy Web WASM Bitcoin Cash worker sidecar (`public/bch-sdk/`, excluded from main app WASM)
+├── spark/                # nostrblue-spark: self-custodial Spark Bitcoin Lightning wallet wrapper (native in-process via `spark_native`; Web uses lazy crates/spark-wasm; excluded from `playstore`)
 ├── spark-wasm/           # standalone lazy Web WASM Spark SDK worker sidecar (`public/spark-sdk/`, excluded from main app WASM)
-├── scruple/              # nostrblue-scruple: cross-platform Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (feature `scruple`; excluded from `playstore`)
-├── scruple-prover-wasm/  # standalone lazy Web WASM Winterfell STARK prover sidecar (`public/scruple-prover/`, excluded from main app WASM)
+├── scruple/              # nostrblue-scruple: Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (native in-process via `scruple_native`; Web uses lazy crates/scruple-wasm; excluded from `playstore`)
+├── scruple-wasm/         # standalone lazy Web WASM unified Scruple SDK + Winterfell STARK prover worker sidecar (`public/scruple-sdk/`, excluded from main app WASM)
 ├── qr-wasm/              # standalone lazy Web WASM QR fallback decoder (`rqrr`, `public/qr-sdk/`, used only on browsers without native `BarcodeDetector`)
 ├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, timezone, web_image, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)
 ├── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP, NIP-50 query_parser, scripture, wavlake, podcast RSS, ppq, routstr, geocoding, btcmap, social_graph, mempool, cloud_backup, git_native)
@@ -56,7 +60,7 @@ crates/                   # 26 workspace library crates + standalone lazy WASM s
 ├── video-live/           # nostrblue-video-live: Video, Verts & NIP-53 Live Streaming vertical (`/videos`, `/videos/verts`, `/videos/live`, video/live composers, `LiveMiniPlayer`, `VideoCard`, `LiveStreamViewer`, `live_store`, `video_store`)
 ├── social-spaces/        # nostrblue-social-spaces: NIP-72 Communities, NIP-29 Relay Groups, NIP-28 Public Chats & Topics vertical (`/chats`, `/communities`, `/groups`, `/topics`, `CommunityViewer`, `ChannelChat`, `GroupQueryPort`, `channel_store`, `community_store`, `group_store`, `pinned_communities`, `topic_store`, `topic_draft_store`)
 ├── events-places/        # nostrblue-events-places: NIP-52 Calendar Events, Places, DeFlock & Maps vertical (`/events`, `/calendar`, `/maps`, `/places`, `/deflock`, `MapCanvas`/`MiniMap`, `CalendarEventViewer`, `PlaceViewer`, `calendar_store`, `places_store`, `deflock_store`, `downloads::maps`, `trip_companion_store`, `ics`; sub-feature `places`)
-├── wallets-ui/           # nostrblue-wallets-ui: Self-custodial multi-asset wallet UI, stores & rails (`/cashuwallet`, `/scruplewallet`, `/sparkwallet`, `/bchwallet`, `stores/{cashu,scruple,spark,bch}`, CDK IndexedDB/redb `WalletDatabase`, `services/payments/rails/{cashu,scruple_*,spark,bch_onchain}`; optional dep enabled by `cashu`/`scruple`/`bch`/`spark`, 100% excluded from `playstore`)
+├── wallets-ui/           # nostrblue-wallets-ui: Self-custodial multi-asset wallet UI, stores & rails (`/cashuwallet`, `/scruplewallet`, `/sparkwallet`, `/bchwallet`, `stores/{cashu,scruple,spark,bch}`, `services/payments/rails/{cashu,scruple_*,spark,bch_onchain}`; talks to lazy Web Worker sidecars on `web` and native engines on `*_native`; 100% excluded from `playstore`)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
@@ -68,7 +72,7 @@ src/
 ├── services/             # App-level domain services (aggregation, git_hosting, payment rails, search, sync, ...) + re-exports from crates/core & vertical crates
 ├── hooks/                # App-level hooks + transparent re-exports from crates/core
 ├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol & nostrblue-core)
-└── js/                   # Web Worker sources bundled by esbuild (`git-worker.js`, `scruple-prover-worker.js`, `spark-worker.js`, `qr-worker.js`)
+└── js/                   # Web Worker sources bundled by esbuild (`git-worker.js`, `scruple-worker.js`, `spark-worker.js`, `qr-worker.js`, `marmot-worker.js`, `bch-worker.js`, `cashu-worker.js`)
 
 android/
 ├── AndroidManifest.xml   # Base Android manifest with flavor merge markers
@@ -129,8 +133,10 @@ Defined in root `Cargo.toml` and propagated to workspace crates:
 | `play_services` / `android_auto` | Capability flags on `nostrblue-platform` / `nostrblue-services-api` | Gate Google Play Services & Android Auto hooks |
 | `direct_digital_payments` | Capability flag | Gates in-app AI credit top-ups (PPQ/Routstr Lightning & Cashu); OFF on `playstore` (BYOK-only) |
 | `external_payment_uris` | Capability flag on `nostrblue-platform` | Gates `lightning:` / `bitcoin:` / `cashu:` / `payto:` / `scruple:` / `scash:` OS URI handoff; OFF on `playstore` (NWC + QR/copy) |
-| `cashu` / `cashu_native` | `cdk 0.18.8`, `cdk-common 0.18.8`, (+ `cdk-redb` on native) | Cashu ecash wallet (`cdk-sqlite` is never used due to `links = "sqlite3"` conflict with `rusqlite 0.38`) |
-| `scruple` / `scruple_native` | `nostrblue-scruple` (+ native Winterfell STARK prover on `scruple_native`) | Opt-in Scruple dual-layer wallet (SIP-0002 eCash + SQIsign L1); **OFF** on `playstore` |
+| `cashu` / `cashu_native` | `nostrblue-wallets-ui/cashu`, `nostrblue-protocol/cashu` (+ `nostrblue-cashu-engine/native` / `cdk-redb` on native; lazy `/cashu-worker.js` on Web) | Cashu ecash wallet (`cdk-sqlite` is never used due to `links = "sqlite3"` conflict with `rusqlite 0.38`); **OFF** on `playstore` |
+| `scruple` / `scruple_native` | `nostrblue-wallets-ui/scruple` (+ `nostrblue-scruple/native-prover` on native; unified lazy `/scruple-worker.js` on Web) | Opt-in Scruple dual-layer wallet (SIP-0002 eCash + SQIsign L1); **OFF** on `playstore` |
+| `bch` / `bch_native` | `nostrblue-wallets-ui/bch` (+ `nostrblue-bch` on native; lazy `/bch-worker.js` on Web) | Opt-in Bitcoin Cash BIP-44 L1 wallet; **OFF** on `playstore` |
+| `spark` / `spark_native` | `nostrblue-wallets-ui/spark` (+ `nostrblue-spark/native` on native; lazy `/spark-worker.js` on Web) | Opt-in self-custodial Spark Bitcoin Lightning wallet; **OFF** on `playstore` |
 | `native` | `nostr-ndb`, `rusqlite`, `nostr-gossip-sqlite`, `tokio` MT, `rustls` | Shared native backend |
 | `e2e` | `?e2e_relay=ws://127.0.0.1:<port>` override | E2E harness only — **never** enabled in production builds |
 
@@ -198,6 +204,10 @@ Every route belongs to exactly one `Section` in `Route::section()` (`src/routes/
 
 - **Zap totals**: Always come from `services::aggregation` (which verifies every kind-9735 receipt via `utils::nips::nip57_verify::verify_zap_receipt`). Never parse satoshis directly out of a receipt's `description` JSON (`zap_receipts_are_matched_only_by_the_verifier`).
 - **BOLT11 invoices**: Always validate via `utils::bolt11::validate_invoice(pr, InvoiceExpectation)` (`for_sats` / `for_zap`) before displaying or paying.
+
+### Lazy Web Worker Sidecars (`crates/*-wasm/`)
+
+On Web WASM (`target_arch = "wasm32"`), all 6 heavy crypto/wallet/QR engines run in standalone excluded crates (`crates/{cashu,scruple,spark,marmot,bch,qr}-wasm`) built into `public/<name>-sdk/` with a content-hash `version.json` and an esbuild-bundled worker shim `src/js/<name>-worker.js` → `public/<name>-worker.js` (registered in `ROOT_NETWORK_FIRST` and `isBuildArtifact` in `public/sw.js`). Because browser NIP-07 extensions (`window.nostr`) are inaccessible inside Web Workers, the **main thread** retains lightweight Nostr event signing/NIP-44 encryption/relay subscriptions and Dioxus signals, while each **Worker** lazily loads pure crypto engines, mint/Electrum HTTP/WS connectors, and Worker-scoped IndexedDB state on first use. Native builds (`desktop`, `mobile`) call the corresponding workspace engine crates (`nostrblue-cashu-engine`, `nostrblue-scruple`, `nostrblue-spark`, `nostrblue-bch`, `nostrblue-marmot`) in-process without a Worker.
 
 ### Nests (NIP-53 Audio) & Feed Caching
 

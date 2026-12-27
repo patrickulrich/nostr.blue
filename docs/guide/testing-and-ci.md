@@ -10,12 +10,12 @@ Standard maintainer workflow:
 `feature / experiment branch` → PR into **`up/<version>`** → PR into **`release/<version>`** → PR into **`main`** (auto-deploys GitHub Pages, Linux AppImage, signed FOSS APK, signed Play Store AAB, GitHub Release, and optional Zapstore publish).
 
 - **`.github/workflows/ci.yml`** runs automatically on PRs targeting `main`, `up/*`, and `release/*`:
-  1. `check`: WASM workspace check + clippy (`-D warnings`), lean-core WASM check + clippy (`--no-default-features --features web --target wasm32-unknown-unknown`), `./scripts/verify-android-variants.sh --source-only`, and release changelog presence check (`public/docs/changelogs/{version}.md`) on `release/*` and `main` PRs.
-  2. `wasm-conformance`: Headless Chromium IndexedDB `WalletDatabase` conformance suite targeted directly at `crates/wallets-ui` (`cargo test -p nostrblue-wallets-ui --no-default-features --features web,cashu --target wasm32-unknown-unknown`).
-  3. `native-checks`: `dx check --platform linux`, per-crate + root `desktop --all-targets` clippy, `wasm32` clippy, `mobile` clippy, `playstore` clippy, workspace/desktop/host-web/`playstore` test suites (including `tests/sdk45_semantics.rs` and `tests/source_hygiene.rs`). Post-Phase-1B single-process `rustc --test` peak RSS dropped from **15.11 GiB → 7.35 GiB (-51.4%)**, enabling `CARGO_BUILD_JOBS=2` on test-binary compilation.
+  1. `check`: WASM workspace check + clippy (`-D warnings`), `cargo check` for all 6 lazy WASM sidecars (`crates/{scruple,spark,qr,marmot,bch,cashu}-wasm`), lean-core WASM check + clippy (`--no-default-features --features web --target wasm32-unknown-unknown`), `./scripts/verify-android-variants.sh --source-only`, and release changelog presence check (`public/docs/changelogs/{version}.md`) on `release/*` and `main` PRs.
+  2. `wasm-conformance`: Headless Chromium IndexedDB `WalletDatabase` conformance suite targeted directly at `crates/cashu-engine` (`cargo test -p nostrblue-cashu-engine --no-default-features --features web --target wasm32-unknown-unknown`).
+  3. `native-checks`: `dx check --platform linux`, per-crate + root `desktop --all-targets` clippy (including `nostrblue-cashu-engine --no-default-features --features native`), `wasm32` clippy, `mobile` clippy, `playstore` clippy, workspace/desktop/host-web/`playstore` test suites (including `tests/sdk45_semantics.rs` and `tests/source_hygiene.rs`). Post-Phase-1B single-process `rustc --test` peak RSS dropped from **15.11 GiB → 7.35 GiB (-51.4%)**, enabling `CARGO_BUILD_JOBS=2` on test-binary compilation.
   4. `android-build`: Builds **both** the FOSS `mobile` debug APK (`com.nostr.blue.foss`) and Play Store dry-run debug AAB (`com.nostr.blue`), auditing both via `./scripts/verify-android-variants.sh`.
   5. `web-e2e`: Builds `examples/e2e_relay.rs` (`MockRelay`) + `web,e2e` bundle and runs the Playwright E2E suite (`e2e/`).
-  6. `wasm-size`: Builds release WASM (`RUSTFLAGS="--remap-path-prefix=..." dx build --release --debug-symbols=false`) and enforces the shared gzip bundle size budget from `scripts/wasm-budget.env` via `./scripts/check-wasm-size.sh` (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget).
+  6. `wasm-size`: Builds all 6 lazy WASM worker sidecars + release WASM (`RUSTFLAGS="--remap-path-prefix=..." dx build --release --debug-symbols=false`) and enforces the shared gzip bundle size budget from `scripts/wasm-budget.env` (`18,700,000 B` after Phase 2 vs `18,154,724 B` / `17.31 MiB` measured, with `8.38 MiB` gzip offloaded across 6 lazy sidecars) via `./scripts/check-wasm-size.sh` (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget).
 
 ---
 
@@ -42,6 +42,7 @@ cargo test -p nostrblue-mostro-ui --no-default-features --features "desktop,cash
 cargo test -p nostrblue-video-live --no-default-features --features "desktop,marketplace,nests,external_payment_uris"
 cargo test -p nostrblue-social-spaces --no-default-features --features "desktop,external_payment_uris"
 cargo test -p nostrblue-events-places --no-default-features --features "desktop,places,weather,scripture,cashu,marketplace,nests,external_payment_uris"
+cargo test -p nostrblue-cashu-engine --no-default-features --features native
 cargo test -p nostrblue-wallets-ui --no-default-features --features "desktop,cashu,cashu_native,scruple,scruple_native,bch,bch_native,spark,spark_native,marketplace,mostro,external_payment_uris"
 cargo test -p nostrblue-marmot
 cargo test -p nostrblue-mostro

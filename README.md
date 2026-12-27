@@ -61,7 +61,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 ### Platform Targets
 | Platform | Package / Target | Backend & Database | Feature Flag | Highlights |
 |----------|------------------|--------------------|--------------|------------|
-| **Web** (default) | Browser PWA (`wasm32`) | SQLite WASM (`nostr-sqlite`, OPFS SAHPool / IDB VFS) + Cashu IDB | `web` (+ `full`) | Full feature set |
+| **Web** (default) | Browser PWA (`wasm32`) | SQLite WASM (`nostr-sqlite`, OPFS SAHPool / IDB VFS) + lazy Web Worker sidecars (Cashu IDB, Scruple, Spark, BCH, Marmot OpenMLS, QR) | `web` (+ `full`) | Full feature set with lazy crypto/wallet workers |
 | **Android FOSS APK** (GitHub / Zapstore) | `com.nostr.blue.foss` | WebView + `nostrdb` (LMDB) + SQLite + `cdk-redb` | `mobile` | Full feature parity (Cashu + Mostro + direct AI top-ups + payment URIs), **zero Google Play Services**, Media3 & Health Connect (AOSP), browser PKCE Drive backup |
 | **Android Play Store AAB** | `com.nostr.blue` | WebView + `nostrdb` (LMDB) + SQLite | `playstore` | Google Play Services + Android Auto + CredentialManager Drive backup; NWC-only & BYOK AI Chat (no Cashu, no Mostro, no crypto URI intents) |
 | **Linux Desktop** | AppImage | WebView + `nostrdb` (LMDB) + SQLite + `cdk-redb` | `desktop` | Full feature set + native MoQ Nests audio & MPRIS |
@@ -102,7 +102,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ## 📦 Architecture
 
-- `crates/` - 26 workspace library crates (plus 3 standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, `crates/qr-wasm` and optional vertical Cargo feature flags bundled under `full` for lean-core or targeted builds):
+- `crates/` - 27 workspace library crates (plus 6 standalone lazy Web WASM sidecars `crates/{cashu,scruple,spark,marmot,bch,qr}-wasm` and optional vertical Cargo feature flags bundled under `full` for lean-core or targeted builds):
   - **Core & Foundation**:
     - `crates/protocol/` (`nostrblue-protocol`) - Pure Rust NIP/NKBIP codecs, Attestations & Trusted Lists (`31871–31874`, `11871`, `30392–30395`), NIP-13 PoW, NIP-85, `/nips` registry, 3-format parsing (`Djot`/`AsciiDoc`/`Markdown`), validation, media stripping (zero Dioxus)
     - `crates/platform/` (`nostrblue-platform`) - Cross-platform abstraction layer (storage, secure storage, clipboard, downloads, timers, timezone, web image/QR, spawning, HTTP/SOCKS5 proxy, timestamps, IndexedDB, OS notifications, MPRIS, Android JNI bridge; re-exported as `crate::platform`)
@@ -112,11 +112,11 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
     - `crates/core/` (`nostrblue-core`) - Shared Nostr client, relay pool, NIP-65 outbox/indexers, auth/session, Funding Key core (`onboarding_keys`), reactive stores, payment coordinator types/port, hooks, `RoutePath` URL constructors, and cross-vertical lifecycle/service ports
     - `crates/shared-ui/` (`nostrblue-shared-ui`) - Reusable Nostr UI widgets (`UserAvatar`, `AuthorHeader`, `ResilientImage`, `MarkdownEditor`, `ArticleContent`, `MediaUploader`, `EmojiPicker`, `ComposerBody`, zero-`Route` `ComposerShell`/`ViewerShell`, Shared Reader Kit, `NostrEntityEmbedRegistry`, and cross-vertical UI ports)
   - **Protocol & Engine Crates**:
-    - `crates/marmot/` (`nostrblue-marmot`) - NIP-EE / Marmot RFC 9420 MLS group messaging engine, `encrypted-media-v2`, and encrypted large-blob vault
+    - `crates/marmot/` (`nostrblue-marmot`) - NIP-EE / Marmot RFC 9420 MLS group messaging engine (`marmot_media` MIP-04 encrypted-media-v2 lives in `crates/protocol`; Web WASM offloads OpenMLS to lazy `crates/marmot-wasm`)
     - `crates/chess/` (`nostrblue-chess`) - NIP-64 PGN chess logic (`chess` feature)
     - `crates/mostro/` (`nostrblue-mostro`) - Pure 0-Dioxus Mostro P2P exchange protocol types and codecs (`mostro-core 0.18.0`, `mostro` feature)
     - `crates/nests-audio/` (`nostrblue-nests-audio`) - NIP-53 Nests MoQ live audio engine (WebTransport JS interop + desktop `moq-lite`/`cpal`/`opus` + Android foreground JNI, `nests` feature)
-    - `crates/bch/`, `crates/spark/`, `crates/scruple/` - Self-custodial Bitcoin Cash, Spark Lightning, and Scruple dual-layer wallet engines (excluded from `playstore`)
+    - `crates/cashu-engine/`, `crates/bch/`, `crates/spark/`, `crates/scruple/` - Self-custodial Cashu CDK 0.18, Bitcoin Cash, Spark Lightning, and Scruple dual-layer wallet engines (in-process on native Desktop/FOSS Android; offloaded to standalone lazy Web Worker sidecars `crates/{cashu,bch,spark,scruple}-wasm` on Web WASM; excluded from `playstore`)
   - **Feature Verticals**:
     - `crates/faith/`, `crates/ai-chat/`, `crates/shop/`, `crates/knowledge-base/`, `crates/audio/`, `crates/code/`, `crates/mostro-ui/`, `crates/video-live/`, `crates/social-spaces/`, `crates/events-places/`, `crates/wallets-ui/`, `crates/weather/` - Cleanly isolated vertical UI/store/route crates communicating across boundaries strictly via `crates/core` & `crates/shared-ui` ports (with `crates/mostro-ui` and `crates/wallets-ui` 100% excluded from `playstore`)
 - `android/` - Base Android shell (`AndroidManifest.xml`, `MainActivity.kt`, shared AOSP Kotlin/resources) plus isolated flavor overlays under `android/flavors/{mobile,playstore}/`
