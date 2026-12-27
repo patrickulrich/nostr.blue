@@ -19,8 +19,8 @@ use crate::components::{
 use crate::components::LightningInvoicePanel;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::platform;
-use crate::routes::sidebar::MobileMenuAvatarTrigger;
-use crate::routes::Route;
+use crate::route_paths;
+use nostrblue_shared_ui::MobileMenuAvatarTrigger;
 use crate::services::ai_chat::{
     get_available_models, ChatModel, ChatModelKind, StreamCancelHandle,
 };
@@ -934,7 +934,7 @@ pub fn AIChat() -> Element {
                                             class: "w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer",
                                             onclick: move |_| {
                                                 show_provider_menu.set(false);
-                                                navigator().push(Route::SettingsAi {});
+                                                navigator().push(route_paths::settings_ai());
                                             },
                                             SettingsIcon { class: "w-3.5 h-3.5".to_string() }
                                             "AI Provider Settings..."
@@ -1009,7 +1009,7 @@ pub fn AIChat() -> Element {
                             disabled: *loading.read(),
                             class: "inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
-                                navigator().push(Route::SettingsAi {});
+                                navigator().push(route_paths::settings_ai());
                             },
                             SettingsIcon { class: "w-4 h-4".to_string() }
                         }

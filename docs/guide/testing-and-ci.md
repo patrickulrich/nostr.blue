@@ -33,6 +33,7 @@ cargo test -p nostrblue-services-api
 cargo test -p nostrblue-core --no-default-features --features "desktop,full,cashu,scruple,bch,spark"
 cargo test -p nostrblue-shared-ui --no-default-features --features "desktop,full,cashu,scruple,bch,spark"
 cargo test -p nostrblue-faith --no-default-features --features "desktop,ai_chat,places"
+cargo test -p nostrblue-ai-chat --no-default-features --features "desktop,direct_digital_payments,external_payment_uris,cashu"
 cargo test -p nostrblue-marmot
 cargo test -p nostrblue-mostro
 cargo test -p nostrblue-ui

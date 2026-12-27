@@ -1,11 +1,10 @@
 #[cfg(feature = "ai_chat")]
 pub mod ai_chat_seed_store;
 #[cfg(feature = "ai_chat")]
-pub mod ai_chat_store;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::stores::ai_chat_store;
 #[cfg(feature = "ai_chat")]
-pub mod ai_provider_store;
-#[cfg(feature = "ai_chat")]
-pub(crate) mod ai_web_db;
+pub use nostrblue_ai_chat::stores::ai_provider_store;
 pub mod back_navigation;
 pub mod create_menu_store;
 pub use nostrblue_core::stores::ui::emoji_store;

@@ -1177,23 +1177,10 @@ async fn tool_get_interaction_counts(args_str: &str) -> Result<serde_json::Value
     let args: EventIdArg = serde_json::from_str(args_str)
         .map_err(|e| format!("Invalid arguments: {}", e))?;
     let event_id = parse_event_id(&args.event_id)?;
-    let counts_map = crate::services::aggregation::fetch_interaction_counts_batch(
-        vec![event_id],
-        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let hex_id = event_id.to_hex();
-    let Some(counts) = counts_map.get(&hex_id) else {
-        return Ok(json!({"replies": 0, "likes": 0, "reposts": 0, "zaps": 0, "zap_amount_sats": 0}));
-    };
-    Ok(json!({
-        "replies": counts.replies,
-        "likes": counts.likes,
-        "reposts": counts.reposts,
-        "zaps": counts.zaps,
-        "zap_amount_sats": counts.zap_amount_sats,
-    }))
+    let port = nostrblue_core::lifecycle::ai_nostr_tools_host_port()
+        .ok_or_else(|| "Interaction count service is not registered".to_string())?;
+    port.fetch_interaction_counts(event_id, DEFAULT_TIMEOUT_SECS)
+        .await
 }
 
 async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, String> {
@@ -1207,7 +1194,9 @@ async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, Str
         .pubkey(pk)
         .limit(limit);
     let events = tool_fetch_events(&client, filter).await?;
-    crate::services::aggregation::prime_zap_recipient_pubkeys(&[pk]).await;
+    if let Some(port) = nostrblue_core::lifecycle::ai_nostr_tools_host_port() {
+        port.prime_zap_recipient_pubkeys(vec![pk]).await;
+    }
     let expected = crate::utils::nips::nip57_verify::ZapExpectation {
         target_pubkey: Some(&pk),
         ..Default::default()
@@ -1381,63 +1370,18 @@ async fn tool_search_notes(args_str: &str) -> Result<serde_json::Value, String> 
     let args: SearchArg = serde_json::from_str(args_str)
         .map_err(|e| format!("Invalid arguments: {}", e))?;
     let limit = args.limit.clamp(1, MAX_LIMIT);
-    let contacts = crate::services::search::profile_search::get_contact_pubkeys().await;
-    let results = crate::services::search::content_search::search_text_notes(
-        &args.query,
-        limit,
-        &contacts,
-    )
-    .await?;
-    let notes: Vec<serde_json::Value> = results
-        .iter()
-        .map(|r| {
-            let e = &r.event;
-            let author_npub = e
-                .pubkey
-                .to_bech32()
-                .unwrap_or_else(|_| e.pubkey.to_string());
-            let event_id_note = e
-                .id
-                .to_bech32()
-                .unwrap_or_else(|_| e.id.to_string());
-            json!({
-                "id": event_id_note,
-                "author": author_npub,
-                "created_at": crate::utils::time::to_human_datetime(e.created_at),
-                "content": e.content,
-            })
-        })
-        .collect();
-    Ok(json!({"notes": notes, "count": notes.len()}))
+    let port = nostrblue_core::lifecycle::ai_nostr_tools_host_port()
+        .ok_or_else(|| "Nostr search service is not registered".to_string())?;
+    port.search_notes(args.query, limit).await
 }
 
 async fn tool_search_profiles(args_str: &str) -> Result<serde_json::Value, String> {
     let args: SearchArg = serde_json::from_str(args_str)
         .map_err(|e| format!("Invalid arguments: {}", e))?;
     let limit = args.limit.clamp(1, MAX_LIMIT);
-    let results = crate::services::search::profile_search::search_profiles(
-        &args.query,
-        limit,
-        true,
-    )
-    .await?;
-    let profiles: Vec<serde_json::Value> = results
-        .iter()
-        .map(|r| {
-            let npub = r
-                .pubkey
-                .to_bech32()
-                .unwrap_or_else(|_| r.pubkey.to_string());
-            json!({
-                "pubkey": npub,
-                "name": r.name,
-                "display_name": r.display_name,
-                "picture": r.picture,
-                "nip05": r.nip05,
-            })
-        })
-        .collect();
-    Ok(json!({"profiles": profiles, "count": profiles.len()}))
+    let port = nostrblue_core::lifecycle::ai_nostr_tools_host_port()
+        .ok_or_else(|| "Nostr profile search service is not registered".to_string())?;
+    port.search_profiles(args.query, limit).await
 }
 
 async fn tool_get_long_form_notes(args_str: &str) -> Result<serde_json::Value, String> {
@@ -2203,37 +2147,9 @@ async fn tool_get_attestations(arguments: &str) -> Result<Value, String> {
         );
     };
 
-    let records =
-        crate::stores::social::attestation_store::fetch_attestations_for_ref(&assertion_ref).await?;
-    let now = crate::platform::timestamp::now_secs();
-    let items: Vec<Value> = records
-        .into_iter()
-        .map(|rec| {
-            let att_npub = PublicKey::from_hex(&rec.parsed.attestor_pubkey)
-                .ok()
-                .and_then(|pk| pk.to_bech32().ok())
-                .unwrap_or_else(|| rec.parsed.attestor_pubkey.clone());
-            let validity = rec.parsed.effective_validity(now, None);
-            json!({
-                "event_id": rec.parsed.event_id,
-                "d_tag": rec.parsed.d_tag,
-                "attestor_npub": att_npub,
-                "attestor_pubkey": rec.parsed.attestor_pubkey,
-                "declared_status": rec.parsed.status.map(|s| s.as_str()),
-                "effective_validity": format!("{validity:?}"),
-                "valid_from": rec.parsed.valid_from,
-                "valid_to": rec.parsed.valid_to,
-                "expiration": rec.parsed.expiration,
-                "created_at": rec.parsed.created_at,
-                "reasoning": rec.parsed.content,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "target": assertion_ref.canonical_key(),
-        "count": items.len(),
-        "attestations": items,
-    }))
+    let port = nostrblue_core::lifecycle::ai_nostr_tools_host_port()
+        .ok_or_else(|| "Attestation service is not registered".to_string())?;
+    port.fetch_attestations(assertion_ref).await
 }
 
 async fn tool_get_trusted_attestors(arguments: &str) -> Result<Value, String> {
@@ -2250,32 +2166,10 @@ async fn tool_get_trusted_attestors(arguments: &str) -> Result<Value, String> {
         serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments: {e}"))?;
     let pk = parse_pubkey(&args.pubkey)?;
     let hex = pk.to_hex();
-    let reasons = crate::stores::social::attestation_store::resolve_trusted_attestors(
-        &hex,
-        args.assertion_kind,
-    )
-    .await?;
-    let entries: Vec<Value> = reasons
-        .into_iter()
-        .map(|r| {
-            let npub = PublicKey::from_hex(&r.attestor_pubkey)
-                .ok()
-                .and_then(|p| p.to_bech32().ok())
-                .unwrap_or_else(|| r.attestor_pubkey.clone());
-            json!({
-                "npub": npub,
-                "pubkey": r.attestor_pubkey,
-                "via_direct_list": r.via_direct_list,
-                "provider_pubkeys": r.provider_pubkeys,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "subject_npub": pk.to_bech32().unwrap_or(hex),
-        "assertion_kind": args.assertion_kind,
-        "count": entries.len(),
-        "trusted_attestors": entries,
-    }))
+    let port = nostrblue_core::lifecycle::ai_nostr_tools_host_port()
+        .ok_or_else(|| "Attestation service is not registered".to_string())?;
+    port.resolve_trusted_attestors(hex, args.assertion_kind)
+        .await
 }
 
 #[cfg(test)]

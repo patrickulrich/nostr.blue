@@ -7149,6 +7149,7 @@ dependencies = [
  "nostr-ndb",
  "nostr-sdk",
  "nostr-sqlite",
+ "nostrblue-ai-chat",
  "nostrblue-bch",
  "nostrblue-chess",
  "nostrblue-core",
@@ -7195,6 +7196,35 @@ dependencies = [
  "wasm-bindgen-test",
  "web-sys",
  "zeroize",
+]
+
+[[package]]
+name = "nostrblue-ai-chat"
+version = "0.8.24"
+dependencies = [
+ "dioxus",
+ "futures",
+ "js-sys",
+ "log",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-services-api",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "universal-time",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@ pub mod about;
 pub mod about_donate;
 pub mod address_viewer;
 #[cfg(feature = "ai_chat")]
-pub mod ai_chat;
+pub use nostrblue_ai_chat::routes as ai_chat;
 pub mod articles;
 pub mod attestations;
 pub mod badges;

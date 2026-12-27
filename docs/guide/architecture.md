@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **16 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **17 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,7 +28,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 16 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 17 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
@@ -47,6 +47,7 @@ crates/                   # 16 workspace library crates + standalone lazy WASM s
 ├── shared-ui/            # nostrblue-shared-ui: reusable Nostr UI widgets (UserAvatar, AuthorHeader, ResilientImage, MarkdownEditor, MarkdownToolbar, ArticleContent, SanitizedMarkdown, MediaUploader, BlossomLibraryPicker, EmojiPicker, LightningInvoicePanel, QrCodeSvg, QrScanner, zero-Route ComposerShell & ViewerShell, Shared Reader Kit, NostrEntityEmbedRegistry & RichContent/NostrUriRenderer ports)
 ├── nests-audio/          # nostrblue-nests-audio: NIP-53 Nests MoQ audio engine (web/mobile JS interop, desktop moq-lite+cpal+opus, Android foreground JNI)
 ├── faith/                # nostrblue-faith: Faith & Scripture vertical (Bible & Quran readers, search, journal, highlights, audio via PlaybackCommandPort, VerseCardModal; feature `scripture`)
+├── ai-chat/              # nostrblue-ai-chat: AI Chat vertical (`/ai-chat`, QuickAiDrawer, PPQ/Routstr/BYOK/MCP settings, Nostr & MCP tools, encrypted provider/chat persistence; feature `ai_chat`; BYOK-only on `playstore`)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
@@ -55,7 +56,7 @@ src/
 ├── components/           # Root app components + transparent re-exports from crates/{icons,ui,shared-ui}
 ├── routes/               # 230+ routes (route_enum.rs, layout.rs, sidebar.rs, app_directory.rs, home/, welcome/, code/, shop/, music/, video/, settings/, ...)
 ├── stores/               # App-level & not-yet-extracted vertical stores + account_reset.rs + transparent re-exports from crates/core
-├── services/             # App-level domain services (aggregation, ai_chat, ai_tools, git_hosting, payment rails, search, sync, ...) + re-exports from crates/core
+├── services/             # App-level domain services (aggregation, git_hosting, payment rails, search, sync, ...) + re-exports from crates/core & vertical crates
 ├── hooks/                # App-level hooks + transparent re-exports from crates/core
 ├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol & nostrblue-core)
 └── js/                   # Web Worker sources bundled by esbuild (`git-worker.js`, `scruple-prover-worker.js`, `spark-worker.js`, `qr-worker.js`)
@@ -95,7 +96,7 @@ android/
 | Blossom Media Storage (BUD-01–BUD-13 + Local Cache) | `/blossom` | `routes/blossom/`, `stores/media/blossom_store/`, `components/{blossom_server_manager,blossom_library_picker,blossom_payment_modal}.rs`, `routes/settings/settings_media.rs` |
 | Bible & Quran (`scripture`) | `/faith`, `/faith/bible`, `/faith/quran` | `crates/faith/` (`stores/{faith,bible,quran}_store`, `components/scripture/`, `routes/`) |
 | Weather (`weather`) / Places & Maps (`places`) | `/weather`, `/places` | `crates/weather/`, `routes/places/`, `components/map/` |
-| AI Chat & MCP (`ai_chat`) | `/ai-chat` | `routes/ai_chat/`, `services/ai_chat.rs`, `services/ai_tools.rs` |
+| AI Chat & MCP (`ai_chat`) | `/ai-chat` | `crates/ai-chat/` (`routes/`, `components/`, `services/{ai_chat,ai_tools}.rs`, `stores/`) |
 | Attestations & Trusted Lists | `/attestations` | `routes/attestations.rs`, `components/attestations/`, `stores/social/attestation_store.rs` |
 | Payments & Wallets Portal / Cashu (`cashu`) / Scruple (`scruple`) | `/settings/payments`, `/cashuwallet`, `/scruplewallet` | `routes/settings/settings_payments.rs`, `services/payments/{asset,coordinator,rails/*}.rs`, `components/wallet_selector.rs`, `crates/protocol/src/wallet_keys.rs`, `routes/{cashu_wallet,scruple_wallet}.rs`, `stores/{cashu,scruple}/` |
 | Badges / Packs / Citations / Highlights / Zap Goals / Bookmarks | `/badges`, `/packs`, `/citations`, `/highlights`, `/zapgoals`, `/webbookmarks` | `routes/`, `stores/` |

@@ -1,4 +1,4 @@
-pub mod brainstorm_observer;
+pub use nostrblue_core::services::search::brainstorm_observer;
 pub mod content_search;
 pub mod engagement_fetch;
 pub mod local_search;

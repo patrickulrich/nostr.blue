@@ -798,3 +798,79 @@ pub fn group_query_port() -> Option<Arc<dyn GroupQueryPort>> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+
+/// Minimal Cashu ecash port for `crates/ai-chat` (Routstr 1-click top-ups &
+/// refund claims) without importing `crates/wallets-ui` or `cdk`.
+pub trait CashuEcashPort: Send + Sync {
+    fn get_mints_with_balances(&self) -> Vec<(String, u64)>;
+    fn send_tokens(
+        &self,
+        mint: String,
+        amount: u64,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn receive_tokens(&self, token: String) -> LocalBoxFuture<'static, Result<u64, String>>;
+}
+
+static CASHU_ECASH_PORT: LazyLock<Mutex<Option<Arc<dyn CashuEcashPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_cashu_ecash_port(port: Arc<dyn CashuEcashPort>) {
+    *CASHU_ECASH_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn cashu_ecash_port() -> Option<Arc<dyn CashuEcashPort>> {
+    CASHU_ECASH_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Host-implemented Nostr search, engagement aggregation, and attestation
+/// queries consumed by `crates/ai-chat`'s `ai_tools` without importing root
+/// search/aggregation/attestation stores.
+pub trait AiNostrToolsHostPort: Send + Sync {
+    fn fetch_interaction_counts(
+        &self,
+        event_id: EventId,
+        timeout_secs: u64,
+    ) -> LocalBoxFuture<'static, Result<serde_json::Value, String>>;
+    fn prime_zap_recipient_pubkeys(
+        &self,
+        pubkeys: Vec<PublicKey>,
+    ) -> LocalBoxFuture<'static, ()>;
+    fn search_notes(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<serde_json::Value, String>>;
+    fn search_profiles(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<serde_json::Value, String>>;
+    fn fetch_attestations(
+        &self,
+        assertion_ref: nostrblue_protocol::attestations::AssertionRef,
+    ) -> LocalBoxFuture<'static, Result<serde_json::Value, String>>;
+    fn resolve_trusted_attestors(
+        &self,
+        pubkey_hex: String,
+        assertion_kind: u16,
+    ) -> LocalBoxFuture<'static, Result<serde_json::Value, String>>;
+}
+
+static AI_NOSTR_TOOLS_HOST_PORT: LazyLock<Mutex<Option<Arc<dyn AiNostrToolsHostPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_ai_nostr_tools_host_port(port: Arc<dyn AiNostrToolsHostPort>) {
+    *AI_NOSTR_TOOLS_HOST_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn ai_nostr_tools_host_port() -> Option<Arc<dyn AiNostrToolsHostPort>> {
+    AI_NOSTR_TOOLS_HOST_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}

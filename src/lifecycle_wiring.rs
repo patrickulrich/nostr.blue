@@ -24,7 +24,6 @@ pub fn register_all() {
         lifecycle::register_vault_lock_hook(
             crate::stores::account_reset::reset_in_memory_account_state,
         );
-        lifecycle::register_session_clear_hook(session_clear);
         lifecycle::register_post_logout_async_hook(post_logout_async);
 
         lifecycle::register_login_start_sync_hook(login_start_sync);
@@ -122,25 +121,13 @@ pub fn register_all() {
         });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
+        lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
+
+        #[cfg(feature = "cashu")]
+        lifecycle::register_cashu_ecash_port(Arc::new(RootCashuEcashPort));
 
         #[cfg(feature = "ai_chat")]
-        lifecycle::register_quick_ai_opener(|payload| {
-            let source_route = payload
-                .source_path
-                .and_then(|p| p.as_str().parse::<crate::routes::Route>().ok());
-            crate::stores::ai_chat_seed_store::open_quick_ai(
-                crate::stores::ai_chat_seed_store::AiContextPayload {
-                    kind: payload.kind,
-                    title: payload.title,
-                    subtitle: payload.subtitle,
-                    excerpt: payload.excerpt,
-                    system_context: payload.system_context,
-                    source_route,
-                    suggested_prompts: payload.suggested_prompts,
-                    auto_prompt: payload.auto_prompt,
-                },
-            );
-        });
+        nostrblue_ai_chat::init();
 
         #[cfg(feature = "scripture")]
         nostrblue_faith::init();
@@ -206,27 +193,11 @@ fn pre_clear_auth() -> lifecycle::LocalBoxFuture<'static, ()> {
     })
 }
 
-fn session_clear() {
-    #[cfg(feature = "ai_chat")]
-    crate::stores::ai_provider_store::clear_relay_state();
-}
-
 fn post_logout_async(
-    outgoing_pubkey: Option<String>,
+    _outgoing_pubkey: Option<String>,
 ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
     Box::pin(async move {
         crate::stores::account_reset::reset_all_account_state_async().await;
-        #[cfg(feature = "ai_chat")]
-        {
-            let key = crate::stores::ai_chat_store::account_key_for_pubkey(
-                outgoing_pubkey.as_deref(),
-            );
-            crate::stores::ai_chat_store::clear_chat_state(&key)
-                .await
-                .map_err(|e| format!("Failed to clear AI chat history during logout: {e}"))?;
-        }
-        #[cfg(not(feature = "ai_chat"))]
-        let _ = outgoing_pubkey;
         Ok(())
     })
 }
@@ -662,5 +633,224 @@ impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
                 .current_track
                 .as_ref()
                 .is_some_and(|t| t.id == id)
+    }
+}
+
+#[cfg(feature = "cashu")]
+struct RootCashuEcashPort;
+
+#[cfg(feature = "cashu")]
+impl lifecycle::CashuEcashPort for RootCashuEcashPort {
+    fn get_mints_with_balances(&self) -> Vec<(String, u64)> {
+        crate::stores::cashu::mint_mgmt::get_mints()
+            .into_iter()
+            .map(|m| {
+                let bal = crate::stores::cashu::mint_mgmt::get_mint_spendable_balance(&m);
+                (m, bal)
+            })
+            .collect()
+    }
+
+    fn send_tokens(
+        &self,
+        mint: String,
+        amount: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move { crate::stores::cashu::send::send_tokens(mint, amount).await })
+    }
+
+    fn receive_tokens(
+        &self,
+        token: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async move { crate::stores::cashu::receive::receive_tokens(token).await })
+    }
+}
+
+struct RootAiNostrToolsHostPort;
+
+impl lifecycle::AiNostrToolsHostPort for RootAiNostrToolsHostPort {
+    fn fetch_interaction_counts(
+        &self,
+        event_id: nostr::event::EventId,
+        timeout_secs: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let counts_map = crate::services::aggregation::fetch_interaction_counts_batch(
+                vec![event_id],
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let hex_id = event_id.to_hex();
+            let Some(counts) = counts_map.get(&hex_id) else {
+                return Ok(serde_json::json!({
+                    "replies": 0,
+                    "likes": 0,
+                    "reposts": 0,
+                    "zaps": 0,
+                    "zap_amount_sats": 0,
+                }));
+            };
+            Ok(serde_json::json!({
+                "replies": counts.replies,
+                "likes": counts.likes,
+                "reposts": counts.reposts,
+                "zaps": counts.zaps,
+                "zap_amount_sats": counts.zap_amount_sats,
+            }))
+        })
+    }
+
+    fn prime_zap_recipient_pubkeys(
+        &self,
+        pubkeys: Vec<nostr::key::PublicKey>,
+    ) -> lifecycle::LocalBoxFuture<'static, ()> {
+        Box::pin(async move {
+            crate::services::aggregation::prime_zap_recipient_pubkeys(&pubkeys).await;
+        })
+    }
+
+    fn search_notes(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            use nostr::nips::nip19::ToBech32;
+            let contacts = crate::services::search::profile_search::get_contact_pubkeys().await;
+            let results =
+                crate::services::search::content_search::search_text_notes(&query, limit, &contacts)
+                    .await?;
+            let notes: Vec<serde_json::Value> = results
+                .iter()
+                .map(|r| {
+                    let e = &r.event;
+                    let author_npub = e
+                        .pubkey
+                        .to_bech32()
+                        .unwrap_or_else(|_| e.pubkey.to_string());
+                    let event_id_note = e.id.to_bech32().unwrap_or_else(|_| e.id.to_string());
+                    serde_json::json!({
+                        "id": event_id_note,
+                        "author": author_npub,
+                        "created_at": crate::utils::time::to_human_datetime(e.created_at),
+                        "content": e.content,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({"notes": notes, "count": notes.len()}))
+        })
+    }
+
+    fn search_profiles(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            use nostr::nips::nip19::ToBech32;
+            let results =
+                crate::services::search::profile_search::search_profiles(&query, limit, true)
+                    .await?;
+            let profiles: Vec<serde_json::Value> = results
+                .iter()
+                .map(|r| {
+                    let npub = r
+                        .pubkey
+                        .to_bech32()
+                        .unwrap_or_else(|_| r.pubkey.to_string());
+                    serde_json::json!({
+                        "pubkey": npub,
+                        "name": r.name,
+                        "display_name": r.display_name,
+                        "picture": r.picture,
+                        "nip05": r.nip05,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({"profiles": profiles, "count": profiles.len()}))
+        })
+    }
+
+    fn fetch_attestations(
+        &self,
+        assertion_ref: nostrblue_protocol::attestations::AssertionRef,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            use nostr::nips::nip19::ToBech32;
+            let records =
+                crate::stores::social::attestation_store::fetch_attestations_for_ref(
+                    &assertion_ref,
+                )
+                .await?;
+            let now = crate::platform::timestamp::now_secs();
+            let items: Vec<serde_json::Value> = records
+                .into_iter()
+                .map(|rec| {
+                    let att_npub = nostr::key::PublicKey::from_hex(&rec.parsed.attestor_pubkey)
+                        .ok()
+                        .and_then(|pk| pk.to_bech32().ok())
+                        .unwrap_or_else(|| rec.parsed.attestor_pubkey.clone());
+                    let validity = rec.parsed.effective_validity(now, None);
+                    serde_json::json!({
+                        "event_id": rec.parsed.event_id,
+                        "d_tag": rec.parsed.d_tag,
+                        "attestor_npub": att_npub,
+                        "attestor_pubkey": rec.parsed.attestor_pubkey,
+                        "declared_status": rec.parsed.status.map(|s| s.as_str()),
+                        "effective_validity": format!("{validity:?}"),
+                        "valid_from": rec.parsed.valid_from,
+                        "valid_to": rec.parsed.valid_to,
+                        "expiration": rec.parsed.expiration,
+                        "created_at": rec.parsed.created_at,
+                        "reasoning": rec.parsed.content,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "target": assertion_ref.canonical_key(),
+                "count": items.len(),
+                "attestations": items,
+            }))
+        })
+    }
+
+    fn resolve_trusted_attestors(
+        &self,
+        pubkey_hex: String,
+        assertion_kind: u16,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            use nostr::nips::nip19::ToBech32;
+            let pk = nostr::key::PublicKey::from_hex(&pubkey_hex)
+                .map_err(|e| format!("Invalid pubkey: {e}"))?;
+            let reasons = crate::stores::social::attestation_store::resolve_trusted_attestors(
+                &pubkey_hex,
+                assertion_kind,
+            )
+            .await?;
+            let entries: Vec<serde_json::Value> = reasons
+                .into_iter()
+                .map(|r| {
+                    let npub = nostr::key::PublicKey::from_hex(&r.attestor_pubkey)
+                        .ok()
+                        .and_then(|p| p.to_bech32().ok())
+                        .unwrap_or_else(|| r.attestor_pubkey.clone());
+                    serde_json::json!({
+                        "npub": npub,
+                        "pubkey": r.attestor_pubkey,
+                        "via_direct_list": r.via_direct_list,
+                        "provider_pubkeys": r.provider_pubkeys,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "subject_npub": pk.to_bech32().unwrap_or(pubkey_hex),
+                "assertion_kind": assertion_kind,
+                "count": entries.len(),
+                "trusted_attestors": entries,
+            }))
+        })
     }
 }

@@ -50,6 +50,7 @@ pub mod ui;
 #[cfg(feature = "ai_chat")]
 pub use ui::ai_chat_seed_store;
 #[cfg(feature = "ai_chat")]
+#[allow(unused_imports)]
 pub use ui::ai_chat_store;
 #[cfg(feature = "ai_chat")]
 pub use ui::ai_provider_store;

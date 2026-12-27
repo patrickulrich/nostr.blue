@@ -22,7 +22,8 @@ pub mod use_viewport_engagement;
 #[cfg(feature = "mostro")]
 pub mod use_mostro_chat_channel;
 #[cfg(feature = "ai_chat")]
-pub mod use_provider_state_sync;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::hooks::{use_provider_state_sync, ProviderStateSync};
 #[cfg(feature = "mostro")]
 pub mod use_mostro_session;
 
@@ -67,8 +68,6 @@ pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState,
 pub use use_mostro_chat_channel::{
     use_mostro_chat_channel, use_mostro_chat_channel_with_mode, ChatChannelMode,
 };
-#[cfg(feature = "ai_chat")]
-pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 #[cfg(all(feature = "scripture", feature = "ai_chat"))]
 #[allow(unused_imports)]
 pub use nostrblue_faith::hooks::{use_passage_actions, PassageActions};

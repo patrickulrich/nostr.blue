@@ -365,12 +365,10 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
 
     #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
     let available_mints: Vec<(String, u64)> = {
-        crate::stores::cashu::mint_mgmt::get_mints()
+        nostrblue_core::lifecycle::cashu_ecash_port()
+            .map(|p| p.get_mints_with_balances())
+            .unwrap_or_default()
             .into_iter()
-            .map(|m| {
-                let bal = crate::stores::cashu::mint_mgmt::get_mint_spendable_balance(&m);
-                (m, bal)
-            })
             .filter(|(_, bal)| *bal > 0)
             .collect()
     };
@@ -628,7 +626,10 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                         wallet_claim_loading.set(true);
                                                         refund_error.set(None);
                                                         spawn(async move {
-                                                            match crate::stores::cashu::receive::receive_tokens(tok).await {
+                                                            match match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                                Some(p) => p.receive_tokens(tok).await,
+                                                                None => Err("Cashu wallet is not available".to_string()),
+                                                            } {
                                                                 Ok(sats) => {
                                                                     clear_pending_routstr_refund(&account_key).await;
                                                                     refund_result.set(None);
@@ -821,7 +822,10 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                     wallet_fund_loading.set(true);
                                                     key_error.set(None);
                                                     spawn(async move {
-                                                        match crate::stores::cashu::send::send_tokens(mint, amount).await {
+                                                        match match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                            Some(p) => p.send_tokens(mint, amount).await,
+                                                            None => Err("Cashu wallet is not available".to_string()),
+                                                        } {
                                                             Ok(token) => {
                                                                 match routstr::create_key_from_cashu_with_base(
                                                                     base_url.as_deref(),
@@ -1087,7 +1091,10 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                 cashu_error.set(None);
                                                                 cashu_success.set(None);
                                                                 spawn(async move {
-                                                                    match crate::stores::cashu::send::send_tokens(mint, amount).await {
+                                                                    match match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                            Some(p) => p.send_tokens(mint, amount).await,
+                                                            None => Err("Cashu wallet is not available".to_string()),
+                                                        } {
                                                                         Ok(token) => {
                                                                             match routstr::topup_with_cashu_with_base(
                                                                                 base.as_deref(),

@@ -12,11 +12,11 @@ use crate::services::ppq::{PpqChatOptions, PPQ_CHAT_BASE_URL};
 use crate::services::routstr::{routstr_v1_base_url, ROUTSTR_BASE_URL};
 use crate::stores::nostr_client;
 use crate::stores::relay::{wait_for_user_relays, USER_RELAYS_APPLIED};
-use crate::stores::ui::sidebar_store::Nip78LoadState;
+use nostrblue_core::prefs_types::Nip78LoadState;
 
 /// The key the AI provider state is cached under. Shared with the unified
 /// preference blob, which snapshots the credentials from this cache.
-pub(crate) const STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
+pub const STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
 const SHAKESPEARE_PROVIDER_ID: &str = "shakespeare";
 const PPQ_PROVIDER_ID: &str = "ppq";
 pub const ROUTSTR_PROVIDER_ID: &str = "routstr";
@@ -579,7 +579,7 @@ pub async fn sync_provider_state_from_relays() {
 /// the snapshot read the real state holds exactly `AiProviderState::default()`
 /// ("no custom providers, no keys"): applying that would log a device with
 /// working keys out of its AI providers.
-pub(crate) fn has_credentials(state: &AiProviderState) -> bool {
+pub fn has_credentials(state: &AiProviderState) -> bool {
     *state != AiProviderState::default()
 }
 
@@ -588,7 +588,7 @@ pub(crate) fn has_credentials(state: &AiProviderState) -> bool {
 /// state win over the local cache exactly once), and mark the load complete
 /// — which is also what keeps the legacy loader below from running when the
 /// unified blob already supplied the credentials.
-pub(crate) fn apply_credentials(state: AiProviderState) {
+pub fn apply_credentials(state: AiProviderState) {
     let state = migrate_legacy_state(state);
     if let Err(e) = cache_provider_state(&state) {
         log::warn!("apply_credentials: failed to cache: {e}");
@@ -620,7 +620,7 @@ pub fn schedule_provider_state_save(state: AiProviderState) {
             log::warn!("schedule_provider_state_save: failed to cache: {e}");
         }
         emit_provider_state_save_event(state.clone(), result);
-        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+        nostrblue_core::lifecycle::run_prefs_enqueue_main_hooks().await;
     });
 }
 
@@ -636,7 +636,7 @@ fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 mod web_db {
     use super::{migrate_legacy_state, AiProviderState};
-    use crate::stores::ui::ai_web_db;
+    use crate::stores::ai_web_db;
 
     const STATE_KEY: &str = "state";
 
@@ -662,7 +662,7 @@ mod web_db {
 /// `secure_storage` (OS keyring on desktop, Android Keystore on mobile,
 /// WebCrypto IndexedDB vault on Web WASM), with one-time migration off legacy
 /// plaintext `platform::storage`.
-pub(crate) fn load_cached_provider_state() -> Option<AiProviderState> {
+pub fn load_cached_provider_state() -> Option<AiProviderState> {
     if let Some(json) = crate::platform::secure_storage::get_secret(STORAGE_KEY)
         && let Ok(parsed) = serde_json::from_str::<AiProviderState>(&json)
     {

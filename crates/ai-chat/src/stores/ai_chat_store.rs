@@ -159,7 +159,7 @@ fn storage_key(account_key: &str) -> String {
 mod web_db {
     use super::{PersistedChatState, StoredChatData};
     use crate::platform::indexeddb::IdbKvDb;
-    use crate::stores::ui::ai_web_db;
+    use crate::stores::ai_web_db;
     use std::cell::RefCell;
     use std::rc::Rc;
 

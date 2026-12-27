@@ -22,7 +22,7 @@ pub use nostrblue_ui::action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
 pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 #[cfg(feature = "ai_chat")]
-pub mod ai_settings_panel;
+pub use nostrblue_ai_chat::components::ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;
 pub mod article_card;
@@ -174,11 +174,13 @@ pub use photo_comments_sheet::PhotoCommentsSheet;
 pub use nostrblue_shared_ui::components::photo_crop_modal;
 pub use photo_crop_modal::PhotoCropModal;
 #[cfg(feature = "ai_chat")]
-pub mod ppq_import_form;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::components::ppq_import_form;
 #[cfg(feature = "ai_chat")]
-pub mod ppq_settings_panel;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::components::ppq_settings_panel;
 #[cfg(feature = "ai_chat")]
-pub mod quick_ai_drawer;
+pub use nostrblue_ai_chat::components::quick_ai_drawer;
 pub mod profile_badges;
 pub mod profile_editor_modal;
 pub mod create_launcher;
@@ -189,7 +191,8 @@ pub use resilient_image::ResilientImage;
 pub use nostrblue_shared_ui::components::link_preview;
 pub mod report_modal;
 #[cfg(feature = "ai_chat")]
-pub mod routstr_settings_panel;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::components::routstr_settings_panel;
 pub mod rich_content;
 pub mod right_discovery_sidebar;
 pub use nostrblue_shared_ui::components::sanitized_markdown;
@@ -335,7 +338,7 @@ pub use markdown_toolbar::set_textarea_cursor;
 pub mod nostr_mention_dialog;
 #[allow(unused_imports)]
 pub use nostr_mention_dialog::{MentionSelection, NostrMentionDialog};
-pub mod image_upload_dialog;
+pub use nostrblue_shared_ui::components::image_upload_dialog;
 #[allow(unused_imports)]
 pub use emoji_pack_manager_modal::EmojiPackManagerModal;
 pub use emoji_picker::EmojiPicker;

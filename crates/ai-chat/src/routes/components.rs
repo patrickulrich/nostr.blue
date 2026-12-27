@@ -654,7 +654,7 @@ pub(super) fn PpqSetupGate(
                             r#type: "button",
                             class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent cursor-pointer",
                             onclick: move |_| {
-                                navigator().push(Route::SettingsAi {});
+                                navigator().push(crate::route_paths::settings_ai());
                             },
                             "Use Custom Provider"
                         }
@@ -693,7 +693,7 @@ pub(super) fn RoutstrSetupGate(
                         r#type: "button",
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 cursor-pointer",
                         onclick: move |_| {
-                            navigator().push(Route::SettingsAi {});
+                            navigator().push(crate::route_paths::settings_ai());
                         },
                         "Open AI Settings"
                     }
@@ -949,7 +949,7 @@ pub(super) fn RoutstrSetupGate(
                         r#type: "button",
                         class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent cursor-pointer",
                         onclick: move |_| {
-                            navigator().push(Route::SettingsAi {});
+                            navigator().push(crate::route_paths::settings_ai());
                         },
                         "Open AI Settings"
                     }
@@ -976,7 +976,7 @@ pub(super) fn ProviderSetupGate(provider_name: String) -> Element {
                         r#type: "button",
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 cursor-pointer",
                         onclick: move |_| {
-                            navigator().push(Route::SettingsAi {});
+                            navigator().push(crate::route_paths::settings_ai());
                         },
                         "Open AI Settings"
                     }

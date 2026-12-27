@@ -514,60 +514,19 @@ pub async fn remove_meal_plan_slot(id: &str) -> Result<(), String> {
 /// Optional BYOK AI Sous Chef / Importer / Nourish helper (playstore-safe: uses user's own configured provider).
 #[cfg(feature = "ai_chat")]
 pub async fn ask_sous_chef(system_prompt: &str, user_prompt: &str) -> Result<String, String> {
-    use crate::services::ai_chat::{
-        send_chat_message, ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatRole,
-    };
-    use crate::stores::ai_provider_store;
-
-    let state = ai_provider_store::load_provider_state()
-        .await
-        .unwrap_or_default();
-    let providers = ai_provider_store::resolve_providers(&state);
-    let provider = providers
-        .iter()
-        .find(|p| p.id == state.selected_provider_id && !p.requires_setup())
-        .or_else(|| providers.iter().find(|p| !p.requires_setup()))
-        .ok_or("Configure an AI provider key in Settings → AI first.")?;
-
-    let model = provider
-        .default_model
-        .clone()
-        .unwrap_or_else(|| "gpt-4o-mini".to_string());
-    let req = ChatCompletionRequest::new(
-        model,
-        vec![
-            ChatMessage {
-                role: ChatRole::System,
-                content: ChatMessageContent::Text(system_prompt.to_string()),
-                tool_call_id: None,
-                tool_calls: None,
-            },
-            ChatMessage {
-                role: ChatRole::User,
-                content: ChatMessageContent::Text(user_prompt.to_string()),
-                tool_call_id: None,
-                tool_calls: None,
-            },
-        ],
-        None,
-    );
-    let resp = send_chat_message(provider, &req).await?;
-    resp.choices
-        .first()
-        .and_then(|c| c.message.content.as_ref())
-        .map(|content| match content {
-            crate::services::ai_chat::AssistantContent::Text(t) => t.clone(),
-            crate::services::ai_chat::AssistantContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    crate::services::ai_chat::AssistantContentPart::Text { text } => {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        })
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Empty Sous Chef response".to_string())
+    let port = nostrblue_core::lifecycle::ai_client_port()
+        .ok_or_else(|| "AI assistant is not initialized.".to_string())?;
+    port.complete(nostrblue_core::lifecycle::AiPromptRequest {
+        system_prompt: Some(system_prompt.to_string()),
+        user_prompt: user_prompt.to_string(),
+        context_label: Some("Sous Chef".to_string()),
+    })
+    .await
+    .map_err(|e| {
+        if e == "Empty AI response" {
+            "Empty Sous Chef response".to_string()
+        } else {
+            e
+        }
+    })
 }

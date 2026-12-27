@@ -11,8 +11,8 @@ use crate::components::icons::{
 use crate::components::{Sheet, SheetContent, SheetSide, SheetTitle};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::platform;
-use crate::routes::ai_chat::AiMarkdownContent;
-use crate::routes::Route;
+use crate::route_paths;
+use crate::routes::AiMarkdownContent;
 use crate::services::ai_chat::{
     get_available_models, send_chat_message_stream, AssistantContent, AssistantContentPart,
     ChatCompletionRequest, ChatMessage, ChatMessageContent, ChatModel, ChatModelKind, ChatRole,
@@ -334,7 +334,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                 messages: persisted_msgs,
                 draft_input: input.read().clone(),
             });
-            nav.push(Route::AIChat {});
+            nav.push(route_paths::ai_chat());
         }
     };
 
@@ -481,7 +481,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                     class: "inline-flex items-center gap-1.5 rounded-xl bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                                     onclick: move |_| {
                                         close_quick_ai();
-                                        nav.push(Route::SettingsAi {});
+                                        nav.push(route_paths::settings_ai());
                                     },
                                     SettingsIcon { class: "w-3.5 h-3.5".to_string() }
                                     "AI Settings"
@@ -491,7 +491,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
                                     class: "rounded-xl border border-border px-3.5 py-2 text-xs font-medium text-foreground hover:bg-accent transition cursor-pointer",
                                     onclick: move |_| {
                                         close_quick_ai();
-                                        nav.push(Route::AIChat {});
+                                        nav.push(route_paths::ai_chat());
                                     },
                                     "Open AI Chat"
                                 }

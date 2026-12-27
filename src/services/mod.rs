@@ -26,6 +26,7 @@ pub use nostrblue_services_api::git_types;
 #[allow(unused_imports)]
 pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
 #[cfg(feature = "ai_chat")]
+#[allow(unused_imports)]
 pub use nostrblue_services_api::{mcp_client, ppq, routstr};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub use nostrblue_services_api::cloud_backup;
@@ -38,9 +39,10 @@ pub mod nests_audio;
 pub use nostrblue_core::services::admission_policy;
 pub mod aggregation;
 #[cfg(feature = "ai_chat")]
-pub mod ai_chat;
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::services::ai_chat;
 #[cfg(feature = "ai_chat")]
-pub mod ai_tools;
+pub use nostrblue_ai_chat::services::ai_tools;
 #[cfg(feature = "code_hosting")]
 pub mod git_hosting;
 #[cfg(all(feature = "web", feature = "code_hosting"))]
