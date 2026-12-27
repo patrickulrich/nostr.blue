@@ -34,7 +34,7 @@ pub use nostrblue_services_api::git_native;
 
 #[cfg(feature = "nests")]
 pub mod nests_audio;
-pub mod admission_policy;
+pub use nostrblue_core::services::admission_policy;
 pub mod aggregation;
 #[cfg(feature = "ai_chat")]
 pub mod ai_chat;
@@ -46,7 +46,7 @@ pub mod git_hosting;
 pub mod git_worker;
 #[cfg(feature = "code_hosting")]
 pub mod pages;
-pub mod nip05;
+pub use nostrblue_core::services::nip05;
 pub mod nsite;
 pub mod scheduler;
 pub mod sync;

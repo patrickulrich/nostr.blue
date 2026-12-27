@@ -1,13 +1,10 @@
 //! Shared Composer Design System (`src/components/composer/`).
 //!
-//! DRY chrome, form primitives, media tray (with NIP-92 `imeta` alt-text),
-//! and composable Nostr publishing options shared across `/new` & `/create`
-//! composer routes and inline composers.
+//! Re-exports zero-`Route` primitives from `nostrblue-shared-ui` and provides
+//! the root `Route` / `CreateAction`-typed `ComposerShell` wrapper.
 
-#[allow(dead_code)]
-pub mod media_tray;
-pub mod nostr_options;
-pub mod primitives;
+#[allow(unused_imports)]
+pub use nostrblue_shared_ui::components::composer::{media_tray, nostr_options, primitives};
 pub mod shell;
 
 #[allow(unused_imports)]

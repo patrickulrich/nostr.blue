@@ -75,9 +75,10 @@ use dioxus::prelude::*;
 
 use apply::BlobSource;
 
-/// Re-export `Nip78LoadState` for convenience. Defined in `sidebar_store`
-/// today; will be hoisted here during Phase 4 cleanup.
-pub use crate::stores::ui::sidebar_store::Nip78LoadState;
+pub use nostrblue_core::prefs_types::{
+    AUTH_RESTORING, MOSTRO_PREFS_CACHE_PREFIX, Nip78LoadState, PREFS_CACHE_PREFIX,
+    USER_PREFS_CREATED_AT, USER_PREFS_STATE,
+};
 
 /// d-tag for the main unified preference blob.
 pub const PREFS_D_TAG: &str = "nostr.blue/prefs";
@@ -94,25 +95,15 @@ pub const MAX_RECENT_TRADES: usize = 50;
 /// legacy `"wallet"` wire IDs to `"cashu"`).
 pub const SIDEBAR_SCHEMA_VERSION: u32 = 3;
 
-/// localStorage key prefix (namespaced with pubkey at runtime).
-pub const PREFS_CACHE_PREFIX: &str = "nostr.blue/prefs/";
-/// localStorage key prefix for Mostro blob (namespaced with pubkey).
-pub const MOSTRO_PREFS_CACHE_PREFIX: &str = "nostr.blue/p2p/";
-
 // ─── Global signals ─────────────────────────────────────────────────────
 
 /// Event-id of the last event we successfully applied (from any source).
 /// Used for event-id dedup in `apply::apply_if_newer`.
 pub static USER_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
-/// Timestamp (`created_at`) of the newest main prefs event applied in this session.
-pub static USER_PREFS_CREATED_AT: GlobalSignal<Option<u64>> = Signal::global(|| None);
 /// Event-id of the most recent event *we* published. The subscription
 /// handler checks this to skip phantom-decrypt prompts on NIP-07/46/55
 /// (self-published events echo back via the subscription).
 pub static LAST_PUBLISHED_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
-/// Load-state for the main blob.
-pub static USER_PREFS_STATE: GlobalSignal<Nip78LoadState> =
-    Signal::global(Nip78LoadState::default);
 
 /// Same signals for the Mostro blob.
 pub static MOSTRO_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
@@ -152,17 +143,6 @@ static MAIN_SUBSCRIPTION: GlobalSignal<
 static MOSTRO_SUBSCRIPTION: GlobalSignal<
     Option<crate::stores::subscription_manager::SpawnedSubscription>,
 > = Signal::global(|| None);
-
-/// True from process start until `restore_session_async` has returned
-/// (`main.rs` flips it on both the success and failure paths).
-///
-/// `auth_store::get_pubkey()` is populated from localStorage synchronously
-/// at boot, so "has a pubkey" says nothing about whether a signer will
-/// attach: that is only known once the session restore finished (or the
-/// client failed to initialise). Components that gate on a signer should
-/// wait for `!auth_restoring()` before concluding "no signer" and falling
-/// back to logged-out behaviour during the boot window.
-pub static AUTH_RESTORING: GlobalSignal<bool> = Signal::global(|| true);
 
 // ─── Slot descriptor + blob trait ───────────────────────────────────────
 

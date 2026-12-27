@@ -1,11 +1,11 @@
-pub mod agent_attestation_store;
+pub use nostrblue_core::stores::social::agent_attestation_store;
 pub mod attestation_store;
 pub mod channel_store;
 pub mod community_store;
-pub mod content_policy;
+pub use nostrblue_core::stores::social::content_policy;
 pub mod dms;
 pub mod group_store;
-pub mod lists_store;
+pub use nostrblue_core::stores::social::lists_store;
 pub mod live_store;
 pub mod marmot_store;
 #[cfg(feature = "nests")]
@@ -16,8 +16,8 @@ pub mod p2p_store;
 pub mod packs_store;
 pub mod pin_boards_store;
 pub mod pinned_communities;
-pub mod pinned_notes;
+pub use nostrblue_core::stores::social::pinned_notes;
 pub mod ratings_store;
-pub mod reactions_store;
+pub use nostrblue_core::stores::social::reactions_store;
 pub mod topic_store;
-pub mod wot_store;
+pub use nostrblue_core::stores::social::wot_store;

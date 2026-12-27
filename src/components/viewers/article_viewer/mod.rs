@@ -6,12 +6,12 @@
 //! zaps/reactions/bookmarks, "More from Author" footer, and NIP-22 comments.
 
 mod author_footer;
-pub mod display_modal;
+pub use nostrblue_shared_ui::components::reader_kit::display_modal;
 mod engagement_bar;
 mod header;
 pub mod highlights_panel;
-pub mod selection_toolbar;
-pub mod toc_rail;
+pub use nostrblue_shared_ui::components::reader_kit::selection_toolbar;
+pub use nostrblue_shared_ui::components::reader_kit::toc_rail;
 
 use crate::components::icons::{BookOpenIcon, MessageCircleIcon};
 use crate::components::markdown_enhancements::pulse_highlight_element;

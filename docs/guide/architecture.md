@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **13 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **15 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,11 +28,11 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 13 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 15 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
-├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0)
+├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0; pure 0-Dioxus protocol)
 ├── bch/                  # nostrblue-bch: cross-platform Bitcoin Cash BIP-44 L1 + Fulcrum WSS wallet engine (feature `bch`; excluded from `playstore`)
 ├── spark/                # nostrblue-spark: self-custodial Spark Bitcoin Lightning wallet wrapper (feature `spark`; excluded from `playstore`)
 ├── spark-wasm/           # standalone lazy Web WASM Spark SDK worker sidecar (`public/spark-sdk/`, excluded from main app WASM)
@@ -43,18 +43,20 @@ crates/                   # 13 workspace library crates + standalone lazy WASM s
 ├── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP, NIP-50 query_parser, scripture, wavlake, podcast RSS, ppq, routstr, geocoding, btcmap, social_graph, mempool, cloud_backup, git_native)
 ├── icons/                # nostrblue-icons: shared SVG icon components (re-exported as crate::components::icons)
 ├── ui/                   # nostrblue-ui: shared overlay & UI primitives (Modal, Sheet, ConfirmModal, ActionMenu, PopoverBackdrop, FullScreenLoading, Toast, overlay stack, use_stale_guard)
+├── core/                 # nostrblue-core: shared Nostr runtime foundation (nostr_client, relay, auth_store, publish_queue, ndb, profiles, event_cache, blossom_store, WoT/lists/bookmarks/NWC/settings/theme/i18n/emoji stores, payment coordinator types/port, NIP-19/57/58/84/89/98/A3 utils, core hooks, RoutePath URL constructors, lifecycle hook registries & cross-vertical service ports)
+├── shared-ui/            # nostrblue-shared-ui: reusable Nostr UI widgets (UserAvatar, AuthorHeader, ResilientImage, MarkdownEditor, MarkdownToolbar, ArticleContent, SanitizedMarkdown, MediaUploader, BlossomLibraryPicker, EmojiPicker, LightningInvoicePanel, QrCodeSvg, QrScanner, zero-Route ComposerShell & ViewerShell, Shared Reader Kit, NostrEntityEmbedRegistry & RichContent/NostrUriRenderer ports)
 ├── nests-audio/          # nostrblue-nests-audio: NIP-53 Nests MoQ audio engine (web/mobile JS interop, desktop moq-lite+cpal+opus, Android foreground JNI)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
-├── main.rs               # Entry point: feature gating, service init, Router<Route>, re-exports nostrblue_platform as platform
-├── error.rs              # NostrBlueError enum
-├── components/           # 440+ component files across 38 directories (icons & overlay primitives re-exported from crates/icons & crates/ui)
+├── main.rs               # Entry point: feature gating, lifecycle wiring, service init, Router<Route>, re-exports nostrblue_platform & nostrblue_core
+├── lifecycle_wiring.rs   # Boot-time registration of root hooks, payment coordinator backend, emoji asset URLs, and RichContent/NostrUriRenderer ports
+├── components/           # Root app components + transparent re-exports from crates/{icons,ui,shared-ui}
 ├── routes/               # 230+ routes (route_enum.rs, layout.rs, sidebar.rs, app_directory.rs, home/, welcome/, code/, shop/, music/, video/, settings/, ...)
-├── stores/               # Global reactive state (GlobalStore / GlobalEntityStore / GlobalSignal, account_reset.rs, nostr_client/, relay/, user_prefs/, publish_queue/, cashu/, mostro/, social/, ui/, ...)
-├── services/             # Domain services (admission_policy, aggregation, ai_chat, ai_tools, git_hosting, nip05, search, sync, ...)
-├── hooks/                # Custom Dioxus hooks (use_paginated_feed, use_stale_guard, use_relay_subscription, use_nostr_resource, use_new_feed_items, use_comment_thread, ...)
-├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol)
+├── stores/               # App-level & not-yet-extracted vertical stores + account_reset.rs + transparent re-exports from crates/core
+├── services/             # App-level domain services (aggregation, ai_chat, ai_tools, git_hosting, payment rails, search, sync, ...) + re-exports from crates/core
+├── hooks/                # App-level hooks + transparent re-exports from crates/core
+├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol & nostrblue-core)
 └── js/                   # Web Worker sources bundled by esbuild (`git-worker.js`, `scruple-prover-worker.js`, `spark-worker.js`, `qr-worker.js`)
 
 android/

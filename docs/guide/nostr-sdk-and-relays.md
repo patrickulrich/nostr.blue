@@ -6,7 +6,7 @@ Authoritative guide for all `nostr-sdk` 0.45 interactions, relay capability sema
 
 ## 1. Nostr SDK Access Decision Table
 
-Raw `client.fetch_events`, `subscribe`, `stream_events`, `notifications`, and `send_event` are **clippy `-D warnings` build failures** outside allowlisted wrapper modules (`clippy.toml`). Even inside wrappers, `client.fetch_events` is retired in favor of `nostr_client::streaming::collect_stream_events` and the quorum facade (zero `fetch_events` calls remain in the repo).
+Raw `client.fetch_events`, `subscribe`, `stream_events`, `notifications`, and `send_event` are **clippy `-D warnings` build failures** outside allowlisted wrapper modules (`clippy.toml`). Core client/relay/auth/publish-queue/profile/cache modules live in `crates/core/src/stores/` (and are transparently re-exported under `crate::stores::*` in root). Even inside wrappers, `client.fetch_events` is retired in favor of `nostr_client::streaming::collect_stream_events` and the quorum facade (zero `fetch_events` calls remain in the repo).
 
 | You need to… | Use | Never |
 |---|---|---|

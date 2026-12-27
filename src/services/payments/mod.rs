@@ -1,8 +1,8 @@
-pub mod asset;
-pub mod btc_price;
+pub use nostrblue_core::services::payments::asset;
+pub use nostrblue_core::services::payments::btc_price;
 pub mod coordinator;
-pub mod lnurl;
+pub use nostrblue_core::services::payments::lnurl;
 pub use nostrblue_services_api::mempool;
 pub mod rails;
 #[cfg(feature = "mostro")]
-pub mod yadio;
+pub use nostrblue_core::services::payments::yadio;

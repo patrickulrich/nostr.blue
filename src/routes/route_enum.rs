@@ -1814,4 +1814,260 @@ mod tests {
         assert!(Route::NoteNew { quote: None }.has_custom_mobile_header());
         assert!(Route::SettingsRelays {}.has_custom_mobile_header());
     }
+
+    #[test]
+    fn test_all_route_paths_parse_via_route_from_str() {
+        use nostrblue_core::route_paths as rp;
+        use std::str::FromStr;
+
+        let mut samples = vec![
+            rp::home(),
+            rp::home_list("devs"),
+            rp::welcome(),
+            rp::explore(None),
+            rp::explore(Some("naddr1example")),
+            rp::trending(Some("notes")),
+            rp::search("nostr"),
+            rp::profile("npub1example"),
+            rp::note("note1example"),
+            rp::note_from_voice("note1example"),
+            rp::note_new(Some("nevent1example")),
+            rp::hashtag("rust"),
+            rp::nip19("nevent1example"),
+            rp::address("naddr1example"),
+            rp::notifications(),
+            rp::publish_queue(),
+            rp::bookmarks(),
+            rp::dms(),
+            rp::blossom(),
+            rp::lists(),
+            rp::list_detail("my-list"),
+            rp::settings(),
+            rp::settings_account(),
+            rp::settings_payments(),
+            rp::settings_relays(),
+            rp::relay_explorer(),
+            rp::relay_detail("relay-example"),
+            rp::articles(),
+            rp::article_detail("naddr1example"),
+            rp::article_new(Some("naddr1example")),
+            rp::wiki_home(),
+            rp::wiki_new(None, None, Some("nostr")),
+            rp::wiki_detail("npub1example", "nostr"),
+            rp::wiki_slug("nostr", None),
+            rp::wiki_author("npub1example"),
+            rp::publications_home(),
+            rp::publication_new(None),
+            rp::publication_search("bitcoin"),
+            rp::publication_detail("naddr1example"),
+            rp::citations_home(),
+            rp::citation_detail("naddr1example"),
+            rp::nips_home(),
+            rp::nip_new(None),
+            rp::nip_detail("01"),
+            rp::highlights(None, None),
+            rp::highlight_new(None, None, None, None),
+            rp::music_home(),
+            rp::music_tracks(),
+            rp::music_albums(),
+            rp::music_artists(),
+            rp::music_playlists(),
+            rp::music_radio(),
+            rp::music_leaderboard(),
+            rp::music_artist("artist1"),
+            rp::music_album("album1"),
+            rp::music_search("jazz"),
+            rp::music_track_new(),
+            rp::music_playlist_new(),
+            rp::music_playlist_detail("naddr1example"),
+            rp::music_rss_album(42),
+            rp::music_rss_artist("band"),
+            rp::music_track_detail("track1"),
+            rp::radio_home(),
+            rp::radio_station_new(None),
+            rp::radio_station("naddr1example"),
+            rp::videos(),
+            rp::videos_verts(),
+            rp::video_detail("vid1"),
+            rp::videos_live(),
+            rp::videos_live_tag("rust"),
+            rp::live_stream_new(),
+            rp::live_stream_detail("naddr1example"),
+            rp::video_new_landscape(),
+            rp::video_new_portrait(),
+            rp::chats(),
+            rp::chat_new(),
+            rp::chat_detail("chan1"),
+            rp::communities(),
+            rp::community_new(None),
+            rp::community_page("naddr1example"),
+            rp::community_post_detail("naddr1example", "ev1"),
+            rp::groups(),
+            rp::group_new(None, None),
+            rp::group_detail("relay-example", "grp1", None),
+            rp::topics_home(),
+            rp::topics_popular(),
+            rp::topics_browse(),
+            rp::topic_new_post(),
+            rp::topic_create(),
+            rp::topic_search(),
+            rp::topic_discover(),
+            rp::topic_feed("nostr"),
+            rp::topic_post_detail("nostr", "ev1"),
+            rp::events(),
+            rp::calendar(),
+            rp::calendar_event_detail("naddr1example", None),
+            rp::calendar_event_new(None, None, None, None, None),
+            rp::maps(),
+            rp::recipes_home(),
+            rp::recipe_detail("naddr1example"),
+            rp::pinboards_home(),
+            rp::pinboard_detail("naddr1example"),
+            rp::badges_home(),
+            rp::badge_detail("naddr1example"),
+            rp::packs_home(),
+            rp::pack_detail("naddr1example"),
+            rp::photos(),
+            rp::photo_detail("p1"),
+            rp::polls(),
+            rp::poll_view("poll1"),
+            rp::sites_home(),
+            rp::site_browser("naddr1example"),
+            rp::games_hub(),
+            rp::game_detail("naddr1example"),
+            rp::zap_goals_home(),
+            rp::attestations(None),
+            rp::voice_messages(),
+            rp::voice_message_detail("v1"),
+            rp::workouts(),
+            rp::workout_detail("w1"),
+        ];
+
+        #[cfg(feature = "scripture")]
+        samples.extend([
+            rp::faith_home(Some("bible")),
+            rp::faith_bible_chapter("BSB", "JHN", 3, Some(16)),
+            rp::faith_bible_search(),
+            rp::faith_quran_search(),
+            rp::faith_quran_surah(1, Some(1)),
+        ]);
+
+        #[cfg(feature = "ai_chat")]
+        samples.extend([rp::ai_chat(), rp::settings_ai()]);
+
+        #[cfg(feature = "podcasts")]
+        samples.extend([
+            rp::podcast_home(),
+            rp::podcast_trending(),
+            rp::podcast_episode_new(),
+            rp::podcast_nostr_detail("naddr1example"),
+            rp::podcast_rss_feed_detail("123"),
+            rp::podcast_nostr_episode_detail("naddr1example"),
+            rp::podcast_rss_episode_detail("123", "456"),
+        ]);
+
+        #[cfg(feature = "marketplace")]
+        samples.extend([
+            rp::shop_home(),
+            rp::shop_product_detail("naddr1example"),
+            rp::shop_product_new(),
+            rp::shop_product_edit("naddr1example"),
+            rp::shop_cart(),
+            rp::shop_checkout(),
+            rp::shop_orders(),
+            rp::shop_merchant(),
+            rp::shop_merchant_orders(),
+            rp::shop_collection("naddr1example"),
+            rp::shop_collection_new(),
+            rp::shop_shipping_new(),
+            rp::shop_shipping_policy(),
+            rp::shop_search("coffee"),
+            rp::shop_merchants(),
+            rp::shop_storefront("npub1example"),
+            rp::shop_collections(),
+            rp::shop_events(),
+            rp::shop_event_new(),
+            rp::shop_event_detail("naddr1example"),
+            rp::shop_legacy(),
+            rp::shop_legacy_stall("naddr1example"),
+        ]);
+
+        #[cfg(feature = "code_hosting")]
+        samples.extend([
+            rp::code_home(),
+            rp::code_new(),
+            rp::code_stars(),
+            rp::code_bounties(),
+            rp::code_settings(),
+            rp::code_global_issues(),
+            rp::code_global_pulls(),
+            rp::code_notifications(),
+            rp::code_explore(),
+            rp::code_repositories(),
+            rp::code_snippets(),
+            rp::code_snippet_new(),
+            rp::code_snippet_detail("note1example"),
+            rp::code_import(),
+            rp::code_search("dioxus"),
+            rp::code_repo("naddr1example"),
+            rp::code_repo_sub("naddr1example", "commits"),
+            rp::code_repo_commit("naddr1example", "deadbeef"),
+            rp::code_repo_path("naddr1example", "tree", "main", &["src".to_string()]),
+            rp::code_issue_detail("note1example"),
+            rp::code_pull_detail("note1example"),
+            rp::code_discussion_detail("note1example"),
+            rp::code_user_profile("npub1example"),
+            rp::code_pages(),
+        ]);
+
+        #[cfg(feature = "mostro")]
+        samples.extend([
+            rp::mostro_home(),
+            rp::mostro_order_detail("naddr1example"),
+            rp::mostro_trade_detail("ord1"),
+            rp::mostro_create_order(None),
+            rp::mostro_my_trades(),
+            rp::mostro_node_info(),
+            rp::mostro_notifications(),
+            rp::mostro_admin_disputes(),
+            rp::mostro_admin_solvers(),
+            rp::mostro_admin_dispute_detail("disp1"),
+            rp::settings_mostro(),
+        ]);
+
+        #[cfg(feature = "places")]
+        samples.extend([
+            rp::places_home(),
+            rp::osm_place("node", 12345),
+            rp::place_guide("naddr1example"),
+            rp::places_map(),
+            rp::deflock_home(),
+        ]);
+
+        #[cfg(feature = "nests")]
+        samples.extend([rp::nests_home(), rp::nest_detail("naddr1example")]);
+
+        #[cfg(feature = "chess")]
+        samples.extend([rp::chess_home(), rp::chess_game_detail("game1")]);
+
+        #[cfg(feature = "weather")]
+        samples.push(rp::weather_home());
+
+        #[cfg(feature = "cashu")]
+        samples.push(rp::cashu_wallet());
+        #[cfg(feature = "scruple")]
+        samples.push(rp::scruple_wallet(Some("ecash"), None));
+        #[cfg(feature = "bch")]
+        samples.push(rp::bch_wallet(Some("overview")));
+        #[cfg(feature = "spark")]
+        samples.push(rp::spark_wallet(Some("overview")));
+
+        for path in samples {
+            assert!(
+                Route::from_str(path.as_str()).is_ok(),
+                "RoutePath failed Route::from_str: {}",
+                path.as_str()
+            );
+        }
+    }
 }

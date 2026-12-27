@@ -10,34 +10,7 @@ use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 /// State for NIP-78 data loading operations
-#[derive(Clone, Debug, PartialEq, Default)]
-pub enum Nip78LoadState {
-    /// Initial state, not yet attempted
-    #[default]
-    Pending,
-    /// Currently loading from relays
-    Loading,
-    /// Successfully loaded from relays
-    Loaded,
-    /// Using defaults (not authenticated, no data found, or parse error)
-    LoadedDefaults,
-    /// Network/fetch error - candidate for retry when relay connects
-    Failed(String),
-}
-impl Nip78LoadState {
-    /// Returns true if data is ready (loaded, defaults, or pending with defaults)
-    pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Loaded | Self::LoadedDefaults | Self::Pending)
-    }
-    /// Returns true if load failed and should be retried
-    pub fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-    /// Returns true if currently loading (prevents duplicate loads)
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Self::Loading)
-    }
-}
+pub use nostrblue_core::prefs_types::Nip78LoadState;
 /// All customizable sidebar navigation items
 /// Auth-required items will be filtered at render time when user is logged out
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

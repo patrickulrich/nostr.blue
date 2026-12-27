@@ -25,7 +25,7 @@ Authoritative guide for `nostr.blue`'s unified BIP-39 Funding Key, multi-asset p
 
 ## 2. Multi-Asset Payment Coordinator & Modular Rails
 
-`src/services/payments/` separates assets strictly at the type level so Bitcoin satoshis and altcoin minor units are never mixed or silently converted:
+`crates/core/src/services/payments/` defines the asset-neutral types (`asset.rs`, `coordinator.rs` with `PaymentCoordinatorBackend`) plus `btc_price`, `lnurl`, and `yadio`; `src/services/payments/` provides the concrete rail evaluators & executors wired into `nostrblue-core` at boot via `src/lifecycle_wiring.rs`. Bitcoin satoshis and altcoin minor units are separated strictly at the type level so assets are never mixed or silently converted:
 
 ```text
 src/services/payments/

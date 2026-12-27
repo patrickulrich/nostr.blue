@@ -1,10 +1,10 @@
 pub mod map;
-pub mod author_header;
-pub mod hidden_post_banner;
+pub use nostrblue_shared_ui::components::author_header;
+pub use nostrblue_shared_ui::components::hidden_post_banner;
 pub use author_header::AuthorHeader;
 pub use hidden_post_banner::HiddenPostBanner;
-pub mod user_avatar;
-pub mod sensitive_guard;
+pub use nostrblue_shared_ui::components::user_avatar;
+pub use nostrblue_shared_ui::components::sensitive_guard;
 pub mod settings_ui;
 pub use user_avatar::UserAvatar;
 pub use sensitive_guard::SensitiveGuard;
@@ -14,7 +14,7 @@ pub use settings_ui::{
     SettingsSegmentedRow, SettingsStatusPill, SettingsToggleRow, SettingsTone,
 };
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
-pub mod status_pill;
+pub use nostrblue_shared_ui::components::status_pill;
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
 #[allow(unused_imports)]
 pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
@@ -26,8 +26,8 @@ pub mod ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;
 pub mod article_card;
-pub mod article_content;
-pub mod markdown_enhancements;
+pub use nostrblue_shared_ui::components::article_content;
+pub use nostrblue_shared_ui::components::markdown_enhancements;
 pub mod attestations;
 pub mod ratings;
 #[allow(unused_imports)]
@@ -35,11 +35,12 @@ pub use ratings::{EntityRatingCard, EntityRatingSummary, EntityRatingsList, Rate
 pub mod badge_award_sheet;
 pub use badge_award_sheet::BadgeAwardSheet;
 pub mod badge_detail_modal;
-pub mod blossom_library_picker;
+pub use nostrblue_shared_ui::components::blossom_library_picker;
+#[allow(unused_imports)]
 pub use blossom_library_picker::BlossomLibraryPicker;
 pub mod blossom_payment_modal;
 pub use blossom_payment_modal::BlossomPaymentModal;
-pub mod blossom_server_manager;
+pub use nostrblue_shared_ui::components::blossom_server_manager;
 pub use blossom_server_manager::BlossomServerManager;
 pub mod followers_modal;
 pub mod funds_key_modal;
@@ -59,7 +60,7 @@ pub use scruple_token_card::ScrupleTokenCard;
 #[cfg(feature = "chess")]
 pub mod chess;
 pub mod citation;
-pub mod client_initializing;
+pub use nostrblue_shared_ui::components::client_initializing;
 pub mod close_friends_modal;
 pub use close_friends_modal::CloseFriendsModal;
 #[cfg(feature = "code_hosting")]
@@ -74,14 +75,14 @@ pub use composer::{
 pub use composer::{ComposerMediaItem, ComposerMediaTray};
 pub mod composer_body;
 pub use nostrblue_ui::confirm_modal;
-pub mod copy_button;
+pub use nostrblue_shared_ui::components::copy_button;
 pub mod custom_feeds;
 pub use custom_feeds::CustomFeedManagerModal;
 pub mod chat;
 pub mod chat_message_text;
 #[cfg(feature = "mostro")]
 pub mod encrypted_chat;
-pub mod qr_code;
+pub use nostrblue_shared_ui::components::qr_code;
 #[cfg(feature = "marketplace")]
 pub mod orders_view;
 pub mod pin_board_form;
@@ -89,10 +90,10 @@ pub mod pin_board_form;
 pub mod shop_product_form;
 pub mod video_composer_form;
 pub mod zap_visibility_selector;
-pub mod lightning_invoice_panel;
-pub mod load_more_notice;
+pub use nostrblue_shared_ui::components::lightning_invoice_panel;
+pub use nostrblue_shared_ui::components::load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
-pub mod new_items_notice;
+pub use nostrblue_shared_ui::components::new_items_notice;
 pub use new_items_notice::NewItemsNotice;
 #[cfg(any(
     feature = "cashu",
@@ -106,15 +107,15 @@ pub mod content_menu;
 pub mod dvm_job_runner_sheet;
 pub use dvm_job_runner_sheet::DvmJobRunnerSheet;
 pub mod dvm_selector_modal;
-pub mod draft_discard_modal;
+pub use nostrblue_shared_ui::components::draft_discard_modal;
 pub mod edit_post;
 pub mod edit_proposal;
 pub mod edit_status;
-pub mod emoji_pack_manager_modal;
-pub mod emoji_picker;
+pub use nostrblue_shared_ui::components::emoji_pack_manager_modal;
+pub use nostrblue_shared_ui::components::emoji_picker;
 pub mod encrypted_media;
 pub use encrypted_media::{EncryptedMediaImage, EncryptedMediaVideo};
-pub mod error_boundary;
+pub use nostrblue_shared_ui::components::error_boundary;
 pub use error_boundary::{CardErrorBoundary, PanelErrorBoundary};
 pub mod external_content_card;
 pub mod external_identities;
@@ -124,15 +125,15 @@ pub use nostrblue_icons as icons;
 pub mod live;
 pub mod login_modal;
 pub mod login_section;
-pub mod markdown_editor;
+pub use nostrblue_shared_ui::components::markdown_editor;
 pub mod marmot_groups_panel;
-pub mod media;
-pub mod media_uploader;
+pub use nostrblue_shared_ui::components::media;
+pub use nostrblue_shared_ui::components::media_uploader;
 pub mod mention_autocomplete;
 pub mod mobile_search_slideout;
 #[cfg(feature = "nests")]
 pub mod nests;
-pub mod nip05_badge;
+pub use nostrblue_shared_ui::components::nip05_badge;
 pub mod nip_card;
 pub mod supported_spec_card;
 pub mod note_card;
@@ -149,13 +150,13 @@ pub use nsite_consent_modal::NsiteConsentModal;
 pub mod nwc_setup_modal;
 pub mod pack_card;
 pub use pack_card::{PackCard, PackCardSkeleton};
-pub mod wot;
+pub use nostrblue_shared_ui::components::wot;
 pub use wot::{WotAuthorCue, WotTogglePill};
-pub mod offline_banner;
+pub use nostrblue_shared_ui::components::offline_banner;
 pub use offline_banner::OfflineBanner;
 pub mod relay_auth_banner;
 pub use relay_auth_banner::RelayAuthBanner;
-pub mod feed_type_dropdown;
+pub use nostrblue_shared_ui::components::feed_type_dropdown;
 pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;
 pub mod web_vault_modal;
@@ -163,11 +164,12 @@ pub mod nip46_overlay;
 pub mod global_toast_drainer;
 #[cfg(feature = "mostro")]
 pub mod mostro_deeplink_handler;
-pub mod qr_scanner;
+#[allow(unused_imports)]
+pub use nostrblue_shared_ui::components::qr_scanner;
 pub mod photo_card;
 pub mod photo_comments_sheet;
 pub use photo_comments_sheet::PhotoCommentsSheet;
-pub mod photo_crop_modal;
+pub use nostrblue_shared_ui::components::photo_crop_modal;
 pub use photo_crop_modal::PhotoCropModal;
 #[cfg(feature = "ai_chat")]
 pub mod ppq_import_form;
@@ -180,21 +182,21 @@ pub mod profile_editor_modal;
 pub mod create_launcher;
 pub mod create_menu_customizer_modal;
 pub mod reply_composer;
-pub mod resilient_image;
+pub use nostrblue_shared_ui::components::resilient_image;
 pub use resilient_image::ResilientImage;
-pub mod link_preview;
+pub use nostrblue_shared_ui::components::link_preview;
 pub mod report_modal;
 #[cfg(feature = "ai_chat")]
 pub mod routstr_settings_panel;
 pub mod rich_content;
 pub mod right_discovery_sidebar;
-pub mod sanitized_markdown;
+pub use nostrblue_shared_ui::components::sanitized_markdown;
 pub use sanitized_markdown::SanitizedMarkdown;
 #[cfg(feature = "scripture")]
 pub mod scripture;
 pub mod search_input;
 pub mod share_modal;
-pub mod sensitive_content;
+pub use nostrblue_shared_ui::components::sensitive_content;
 pub mod shared_states;
 pub use nostrblue_ui::sheet;
 #[cfg(feature = "marketplace")]
@@ -221,10 +223,10 @@ pub mod wallet_balance_card;
 pub mod webbookmark_card;
 pub mod webbookmark_modal;
 pub mod relay_discovery_card;
-pub mod relay_display_name;
-pub mod relay_url_input;
-pub mod rtt_badge;
-pub mod stale_relay_hint;
+pub use nostrblue_shared_ui::components::relay_display_name;
+pub use nostrblue_shared_ui::components::relay_url_input;
+pub use nostrblue_shared_ui::components::rtt_badge;
+pub use nostrblue_shared_ui::components::stale_relay_hint;
 pub mod zap_goal_card;
 pub mod zap_modal;
 pub mod payto_section;
@@ -254,7 +256,7 @@ pub use copy_button::CopyButton;
 #[cfg(feature = "mostro")]
 pub use encrypted_chat::{ChatFlavor, EncryptedChat};
 pub use confirm_modal::ConfirmModal;
-pub mod blossom_server_select;
+pub use nostrblue_shared_ui::components::blossom_server_select;
 pub use qr_code::QrCodeSvg;
 pub use pin_board_form::PinBoardForm;
 #[cfg(feature = "marketplace")]
@@ -316,7 +318,7 @@ pub mod article_cover_uploader;
 pub use article_cover_uploader::ArticleCoverUploader;
 pub mod publish_confirm_dialog;
 pub use publish_confirm_dialog::{PublishConfig, PublishConfirmDialog};
-pub mod markdown_toolbar;
+pub use nostrblue_shared_ui::components::markdown_toolbar;
 #[allow(unused_imports)]
 pub use markdown_toolbar::{
     apply_markdown_format, get_textarea_cursor, MarkdownFormat,
@@ -329,6 +331,7 @@ pub mod nostr_mention_dialog;
 #[allow(unused_imports)]
 pub use nostr_mention_dialog::{MentionSelection, NostrMentionDialog};
 pub mod image_upload_dialog;
+#[allow(unused_imports)]
 pub use emoji_pack_manager_modal::EmojiPackManagerModal;
 pub use emoji_picker::EmojiPicker;
 pub use image_upload_dialog::{ImageInsertData, ImageUploadDialog};
@@ -405,7 +408,7 @@ pub mod topic;
 pub use topic::{
     ThreadView, TopicBadge, TopicCard, TopicPostCard, TopicPostComposer, TopicSidebar, VoteColumn,
 };
-pub mod publish_queue_indicator;
+pub use nostrblue_shared_ui::components::publish_queue_indicator;
 pub use publish_queue_indicator::PublishQueueIndicator;
 pub mod pwa_update_banner;
 pub use pwa_update_banner::PwaUpdateBanner;

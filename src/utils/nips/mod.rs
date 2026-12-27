@@ -9,16 +9,16 @@ pub use nostrblue_protocol::nips::{
     zap_poll,
 };
 pub mod dip03;
-pub mod nip19_urls;
+pub use nostrblue_core::utils::nips::nip19_urls;
 #[cfg(feature = "code_hosting")]
 pub mod nip34;
 pub mod nip39;
-pub mod nip57_verify;
-pub mod nip58;
+pub use nostrblue_core::utils::nips::nip57_verify;
+pub use nostrblue_core::utils::nips::nip58;
 #[cfg(feature = "code_hosting")]
 pub mod nip5a;
-pub mod nip84;
-pub mod nip89;
-pub mod nip98;
+pub use nostrblue_core::utils::nips::nip84;
+pub use nostrblue_core::utils::nips::nip89;
+pub use nostrblue_core::utils::nips::nip98;
 pub mod nip99;
-pub mod nipa3;
+pub use nostrblue_core::utils::nips::nipa3;

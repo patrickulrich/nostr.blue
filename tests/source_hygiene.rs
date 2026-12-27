@@ -430,7 +430,7 @@ fn platform_imports_upward(root: &Path) -> Vec<Violation> {
 // receipt comes from `aggregation::verified_zap`.
 
 const ZAP_SANCTIONED: &[&str] = &[
-    "utils/nips/nip57_verify.rs",
+    "crates/core/src/utils/nips/nip57_verify.rs",
     "utils/nips/dip03.rs",
     "services/aggregation/",
     // Classifies legacy kind:9735 #bch-tip events strictly by ensuring NO bolt11 tag is present.
@@ -483,13 +483,13 @@ fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
 // moment to look at what that file hands to it.
 
 const INNER_HTML_SANCTIONED: &[&str] = &[
-    "components/article_content.rs",
+    "crates/shared-ui/src/components/article_content.rs",
     "components/code/readme_viewer.rs",
-    "components/markdown_editor.rs",
+    "crates/shared-ui/src/components/markdown_editor.rs",
     "components/publication/asciidoc_content.rs",
     "components/publish_confirm_dialog.rs",
     "components/rich_content/embeds.rs",
-    "components/sanitized_markdown.rs",
+    "crates/shared-ui/src/components/sanitized_markdown.rs",
     "components/viewers/calendar_event_viewer/details.rs",
     "components/viewers/podcast_episode_viewer.rs",
     "routes/ai_chat/mod.rs",
@@ -729,6 +729,14 @@ fn zap_receipts_are_matched_only_by_the_verifier() {
     );
 }
 
+fn resolve_source_path(entry: &str) -> PathBuf {
+    if entry.starts_with("crates/") {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(entry)
+    } else {
+        src_root().join(entry)
+    }
+}
+
 #[test]
 fn dangerous_inner_html_is_confined_to_reviewed_files() {
     assert_eq!(
@@ -737,24 +745,13 @@ fn dangerous_inner_html_is_confined_to_reviewed_files() {
     );
     // The list must not rot in the other direction either: every entry is a
     // real file that still uses it.
-    let files: BTreeSet<String> = {
-        let mut v = Vec::new();
-        collect_rust_files(&src_root(), &mut v);
-        v.iter()
-            .map(|f| {
-                f.strip_prefix(src_root())
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect()
-    };
     for entry in INNER_HTML_SANCTIONED {
+        let full = resolve_source_path(entry);
         assert!(
-            files.contains(*entry),
+            full.is_file(),
             "stale sanctioned-inner-html entry: `{entry}` no longer exists"
         );
-        let text = std::fs::read_to_string(src_root().join(entry)).unwrap();
+        let text = std::fs::read_to_string(&full).unwrap();
         assert!(
             code_occurrences(&text, "dangerous_inner_html").next().is_some(),
             "stale sanctioned-inner-html entry: `{entry}` no longer uses dangerous_inner_html"
@@ -780,7 +777,7 @@ fn a_stale_guard_is_use_stale_guard() {
     // Every kept counter is still there, under the name it was kept under:
     // a removed one makes its entry stale, a renamed one is a new guard.
     for (file, name, _) in KEPT_COUNTERS {
-        let text = std::fs::read_to_string(src_root().join(file)).unwrap();
+        let text = std::fs::read_to_string(resolve_source_path(file)).unwrap();
         let declared = text
             .lines()
             .filter_map(|line| zero_initialised_signal(without_comment(line).trim_start()))
@@ -1024,7 +1021,7 @@ fn a_bracketed_body_stops_at_its_own_close() {
 
 const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
     "crates/platform/src/timestamp.rs",
-    "src/stores/nostr_client/fetching/quorum.rs",
+    "crates/core/src/stores/nostr_client/fetching/quorum.rs",
 ];
 
 fn spells_std_clock(code: &str) -> Option<&'static str> {
@@ -1163,7 +1160,7 @@ fn no_std_clock_outside_the_sanctioned_sites() {
 // map canvases and immersive fullscreen players belong on the allowlist.
 
 const RAW_OVERLAY_SANCTIONED: &[&str] = &[
-    "components/media/lightbox.rs",
+    "crates/shared-ui/src/components/media/lightbox.rs",
     "components/music/player/player_expanded.rs",
     "components/stories/viewer.rs",
 ];
@@ -1197,7 +1194,7 @@ fn no_raw_fixed_inset_overlay() {
         "dialogs, drawers, dropdowns, and loading screens must use crates/ui primitives"
     );
     for entry in RAW_OVERLAY_SANCTIONED {
-        let full = src_root().join(entry);
+        let full = resolve_source_path(entry);
         assert!(
             full.is_file(),
             "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer exists"
@@ -1653,9 +1650,10 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
                     | "components/video_composer_form.rs"
                     | "components/code/file_form.rs"
                     | "components/composer/shell.rs"
-                    | "components/composer/primitives.rs"
-                    | "components/composer/media_tray.rs"
-                    | "components/composer/nostr_options.rs"
+                    | "crates/shared-ui/src/components/composer/shell.rs"
+                    | "crates/shared-ui/src/components/composer/primitives.rs"
+                    | "crates/shared-ui/src/components/composer/media_tray.rs"
+                    | "crates/shared-ui/src/components/composer/nostr_options.rs"
             );
         if !is_composer {
             continue;

@@ -1,0 +1,629 @@
+//! Runtime lifecycle hook registries and cross-vertical service ports.
+//!
+//! Eliminates circular dependencies between `nostrblue-core`, `nostrblue-shared-ui`,
+//! vertical crates, and the root binary shell (`account_reset`, `auth_store`,
+//! `memory_trim`, `settings_store`, `user_prefs`, `blossom_payment`, `relay`).
+//!
+//! Vertical crates and the root shell register hooks once at startup or chunk
+//! mount; `nostrblue-core` invokes registered hooks without statically importing
+//! any vertical crate.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use nostr::event::EventId;
+use nostr::key::PublicKey;
+use nostr_blossom::client::BlossomPaymentProof;
+
+use crate::stores::memory_trim::TrimLevel;
+
+/// Boxed `!Send` future matching Dioxus's single-threaded runtime on Web WASM
+/// and `ScopeId::ROOT` tasks on native.
+pub type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+/// Boxed `Send` future on native (for `spawn_detached` / `tokio::spawn`) and
+/// `!Send` future on `wasm32` (single-threaded JS/IndexedDB event loop).
+#[cfg(not(target_arch = "wasm32"))]
+pub type SendBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub type SendBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+// ─── Helper macro for idempotent hook registries ────────────────────────
+
+type SyncUnitHook = fn();
+type SyncStrOptHook = fn(Option<&str>);
+type SyncStrHook = fn(&str);
+type SyncU64Hook = fn(u64);
+type AsyncUnitHook = fn() -> LocalBoxFuture<'static, ()>;
+type AsyncOptStringResultHook = fn(Option<String>) -> LocalBoxFuture<'static, Result<(), String>>;
+type AsyncU64Hook = fn(u64) -> LocalBoxFuture<'static, ()>;
+type AsyncStringSendHook = fn(String) -> SendBoxFuture<'static, ()>;
+type TrimHook = fn(TrimLevel);
+
+fn push_unique<T: Copy + Eq>(list: &Mutex<Vec<T>>, hook: T) {
+    let mut guard = list.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&hook) {
+        guard.push(hook);
+    }
+}
+
+fn snapshot<T: Copy>(list: &Mutex<Vec<T>>) -> Vec<T> {
+    list.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// ─── 1. Session Teardown, Logout & Account Reset Hooks ──────────────────
+
+/// Runs before `supersede_session()` while the outgoing signer is still active
+/// (e.g. stopping notifications/user_prefs subscriptions & flushing pending blobs).
+static PRE_SUPERSEDE_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Runs after `set_read_only()` and credential deletes, right before `clear_auth()`
+/// (e.g. Spark disconnect, Mostro trade monitor unregister).
+static PRE_CLEAR_AUTH_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Synchronous account-state reset hooks invoked right after `clear_auth()`
+/// (`reset_all_account_state(pubkey)`).
+static LOGOUT_SYNC_HOOKS: LazyLock<Mutex<Vec<SyncStrOptHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Synchronous in-memory-only reset hooks (used when locking the Web vault
+/// without wiping persisted credentials).
+static VAULT_LOCK_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Synchronous hooks invoked inside `clear_auth()` (e.g. clearing AI relay state).
+static SESSION_CLEAR_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Async post-logout cleanup hooks invoked after `clear_signer()`. Receives the
+/// outgoing account pubkey (if any). Returns `Err` if a critical local cleanup
+/// (such as AI chat clear) failed.
+static POST_LOGOUT_ASYNC_HOOKS: LazyLock<Mutex<Vec<AsyncOptStringResultHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_pre_supersede_hook(hook: AsyncUnitHook) {
+    push_unique(&PRE_SUPERSEDE_HOOKS, hook);
+}
+
+pub async fn run_pre_supersede_hooks() {
+    for hook in snapshot(&PRE_SUPERSEDE_HOOKS) {
+        hook().await;
+    }
+}
+
+pub fn register_pre_clear_auth_hook(hook: AsyncUnitHook) {
+    push_unique(&PRE_CLEAR_AUTH_HOOKS, hook);
+}
+
+pub async fn run_pre_clear_auth_hooks() {
+    for hook in snapshot(&PRE_CLEAR_AUTH_HOOKS) {
+        hook().await;
+    }
+}
+
+pub fn register_logout_sync_hook(hook: SyncStrOptHook) {
+    push_unique(&LOGOUT_SYNC_HOOKS, hook);
+}
+
+pub fn run_logout_sync_hooks(pubkey: Option<&str>) {
+    for hook in snapshot(&LOGOUT_SYNC_HOOKS) {
+        hook(pubkey);
+    }
+}
+
+pub fn register_vault_lock_hook(hook: SyncUnitHook) {
+    push_unique(&VAULT_LOCK_HOOKS, hook);
+}
+
+pub fn run_vault_lock_hooks() {
+    for hook in snapshot(&VAULT_LOCK_HOOKS) {
+        hook();
+    }
+}
+
+pub fn register_session_clear_hook(hook: SyncUnitHook) {
+    push_unique(&SESSION_CLEAR_HOOKS, hook);
+}
+
+pub fn run_session_clear_hooks() {
+    for hook in snapshot(&SESSION_CLEAR_HOOKS) {
+        hook();
+    }
+}
+
+pub fn register_post_logout_async_hook(hook: AsyncOptStringResultHook) {
+    push_unique(&POST_LOGOUT_ASYNC_HOOKS, hook);
+}
+
+pub async fn run_post_logout_async_hooks(pubkey: Option<String>) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for hook in snapshot(&POST_LOGOUT_ASYNC_HOOKS) {
+        if let Err(e) = hook(pubkey.clone()).await
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+// ─── 2. Post-Login Warmup Hooks ─────────────────────────────────────────
+
+/// Synchronous hooks run at the start of `run_post_login_init` (before spawning
+/// the async warmup task: e.g. `user_prefs::migration::mark_load_scheduled`,
+/// `onboarding::init_for_active_account`, `notifications::load_checked_at`).
+static LOGIN_START_SYNC_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Synchronous guard-drop hooks invoked when the post-login warmup task exits
+/// (e.g. settling pending `user_prefs::migration` waiters for `generation`).
+static LOGIN_SETTLE_HOOKS: LazyLock<Mutex<Vec<SyncU64Hook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Async hooks run right after `USER_RELAYS_APPLIED` flips (in parallel with
+/// Blossom server fetch: e.g. `user_prefs::migration::load_preferences` +
+/// opted-in wallet auto-loads). Receives the `session_generation`.
+static LOGIN_POST_RELAYS_HOOKS: LazyLock<Mutex<Vec<AsyncU64Hook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Async hooks run after own NIP-51 relay lists & indexers reconcile
+/// (e.g. notifications realtime sub, Mostro background trade monitor,
+/// `user_prefs::sidecar` live subscriptions). Receives `session_generation`.
+static LOGIN_POST_LISTS_HOOKS: LazyLock<Mutex<Vec<AsyncU64Hook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_login_start_sync_hook(hook: SyncUnitHook) {
+    push_unique(&LOGIN_START_SYNC_HOOKS, hook);
+}
+
+pub fn run_login_start_sync_hooks() {
+    for hook in snapshot(&LOGIN_START_SYNC_HOOKS) {
+        hook();
+    }
+}
+
+pub fn register_login_settle_hook(hook: SyncU64Hook) {
+    push_unique(&LOGIN_SETTLE_HOOKS, hook);
+}
+
+pub fn run_login_settle_hooks(generation: u64) {
+    for hook in snapshot(&LOGIN_SETTLE_HOOKS) {
+        hook(generation);
+    }
+}
+
+pub fn register_login_post_relays_hook(hook: AsyncU64Hook) {
+    push_unique(&LOGIN_POST_RELAYS_HOOKS, hook);
+}
+
+pub async fn run_login_post_relays_hooks(generation: u64) {
+    for hook in snapshot(&LOGIN_POST_RELAYS_HOOKS) {
+        hook(generation).await;
+    }
+}
+
+pub fn register_login_post_lists_hook(hook: AsyncU64Hook) {
+    push_unique(&LOGIN_POST_LISTS_HOOKS, hook);
+}
+
+pub async fn run_login_post_lists_hooks(generation: u64) {
+    for hook in snapshot(&LOGIN_POST_LISTS_HOOKS) {
+        hook(generation).await;
+    }
+}
+
+// ─── 3. Account Roster Removal Hooks ────────────────────────────────────
+
+static ACCOUNT_PURGE_SYNC_HOOKS: LazyLock<Mutex<Vec<SyncStrHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static ACCOUNT_PURGE_ASYNC_HOOKS: LazyLock<Mutex<Vec<AsyncStringSendHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_account_purge_sync_hook(hook: SyncStrHook) {
+    push_unique(&ACCOUNT_PURGE_SYNC_HOOKS, hook);
+}
+
+pub fn run_account_purge_sync_hooks(pubkey_hex: &str) {
+    for hook in snapshot(&ACCOUNT_PURGE_SYNC_HOOKS) {
+        hook(pubkey_hex);
+    }
+}
+
+pub fn register_account_purge_async_hook(hook: AsyncStringSendHook) {
+    push_unique(&ACCOUNT_PURGE_ASYNC_HOOKS, hook);
+}
+
+pub async fn run_account_purge_async_hooks(pubkey_hex: String) {
+    for hook in snapshot(&ACCOUNT_PURGE_ASYNC_HOOKS) {
+        hook(pubkey_hex.clone()).await;
+    }
+}
+
+// ─── 4. Memory Pressure Trim Hooks ──────────────────────────────────────
+
+static MEMORY_TRIM_HOOKS: LazyLock<Mutex<Vec<TrimHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_memory_trim_hook(hook: TrimHook) {
+    push_unique(&MEMORY_TRIM_HOOKS, hook);
+}
+
+pub fn run_memory_trim_hooks(level: TrimLevel) {
+    for hook in snapshot(&MEMORY_TRIM_HOOKS) {
+        hook(level);
+    }
+}
+
+// ─── 5. Proxy Change & Prefs Persistence Hooks ──────────────────────────
+
+static PROXY_CHANGE_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+static PREFS_CACHE_SNAPSHOT_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+static PREFS_ENQUEUE_MAIN_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_proxy_change_hook(hook: AsyncUnitHook) {
+    push_unique(&PROXY_CHANGE_HOOKS, hook);
+}
+
+pub async fn run_proxy_change_hooks() {
+    for hook in snapshot(&PROXY_CHANGE_HOOKS) {
+        hook().await;
+    }
+}
+
+pub fn register_prefs_cache_snapshot_hook(hook: SyncUnitHook) {
+    push_unique(&PREFS_CACHE_SNAPSHOT_HOOKS, hook);
+}
+
+pub fn run_prefs_cache_snapshot_hooks() {
+    for hook in snapshot(&PREFS_CACHE_SNAPSHOT_HOOKS) {
+        hook();
+    }
+}
+
+pub fn register_prefs_enqueue_main_hook(hook: AsyncUnitHook) {
+    push_unique(&PREFS_ENQUEUE_MAIN_HOOKS, hook);
+}
+
+pub async fn run_prefs_enqueue_main_hooks() {
+    for hook in snapshot(&PREFS_ENQUEUE_MAIN_HOOKS) {
+        hook().await;
+    }
+}
+
+// ─── 6. Event Purge, Gift-Wrap Outcome & Cashu Reclaim Hooks ────────────
+
+type DeletedEventsHook = fn(&[EventId], &PublicKey);
+type VanishedAuthorHook = fn(&PublicKey, u64);
+type GiftWrapOutcomeHook =
+    fn(EventId, String, bool, bool, Vec<String>, Option<String>, u64);
+type CashuReclaimHook = fn(BlossomPaymentProof) -> LocalBoxFuture<'static, ()>;
+type CashuBlossomPayHook =
+    fn(Vec<String>, u64) -> LocalBoxFuture<'static, Result<BlossomPaymentProof, String>>;
+
+static DELETED_EVENTS_HOOKS: LazyLock<Mutex<Vec<DeletedEventsHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static VANISHED_AUTHOR_HOOKS: LazyLock<Mutex<Vec<VanishedAuthorHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static GIFT_WRAP_OUTCOME_HOOKS: LazyLock<Mutex<Vec<GiftWrapOutcomeHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static CASHU_RECLAIM_HOOK: LazyLock<Mutex<Option<CashuReclaimHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+static CASHU_BLOSSOM_PAY_HOOK: LazyLock<Mutex<Option<CashuBlossomPayHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_deleted_events_hook(hook: DeletedEventsHook) {
+    push_unique(&DELETED_EVENTS_HOOKS, hook);
+}
+
+pub fn notify_deleted_events(ids: &[EventId], author: &PublicKey) {
+    for hook in snapshot(&DELETED_EVENTS_HOOKS) {
+        hook(ids, author);
+    }
+}
+
+pub fn register_vanished_author_hook(hook: VanishedAuthorHook) {
+    push_unique(&VANISHED_AUTHOR_HOOKS, hook);
+}
+
+pub fn notify_vanished_author(author: &PublicKey, vanished_secs: u64) {
+    for hook in snapshot(&VANISHED_AUTHOR_HOOKS) {
+        hook(author, vanished_secs);
+    }
+}
+
+pub fn register_gift_wrap_outcome_hook(hook: GiftWrapOutcomeHook) {
+    push_unique(&GIFT_WRAP_OUTCOME_HOOKS, hook);
+}
+
+pub fn notify_gift_wrap_outcome(
+    rumor_id: EventId,
+    event_id: String,
+    is_recipient_wrap: bool,
+    succeeded: bool,
+    accepted_relays: Vec<String>,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    for hook in snapshot(&GIFT_WRAP_OUTCOME_HOOKS) {
+        hook(
+            rumor_id,
+            event_id.clone(),
+            is_recipient_wrap,
+            succeeded,
+            accepted_relays.clone(),
+            error.clone(),
+            session_gen,
+        );
+    }
+}
+
+pub fn register_cashu_reclaim_hook(hook: CashuReclaimHook) {
+    *CASHU_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub async fn reclaim_cashu_proof(proof: BlossomPaymentProof) {
+    let hook = *CASHU_RECLAIM_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f(proof).await;
+    }
+}
+
+pub fn register_cashu_blossom_pay_hook(hook: CashuBlossomPayHook) {
+    *CASHU_BLOSSOM_PAY_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub async fn pay_blossom_cashu(
+    mints: Vec<String>,
+    amount: u64,
+) -> Result<BlossomPaymentProof, String> {
+    let hook = *CASHU_BLOSSOM_PAY_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match hook {
+        Some(f) => f(mints, amount).await,
+        None => Err("Cashu wallet payment handler is not available".to_string()),
+    }
+}
+
+// ─── 7. Specialty Relay URL Providers (Mostro / Chess / Nests) ──────────
+
+type RelayUrlsProvider = fn() -> Vec<String>;
+type ActiveRoomRelaysProvider = fn() -> HashSet<String>;
+
+static P2P_RELAYS_PROVIDER: LazyLock<Mutex<Option<RelayUrlsProvider>>> =
+    LazyLock::new(|| Mutex::new(None));
+static CHESS_RELAYS_PROVIDER: LazyLock<Mutex<Option<RelayUrlsProvider>>> =
+    LazyLock::new(|| Mutex::new(None));
+static ROOM_RELAYS_PROVIDER: LazyLock<Mutex<Option<ActiveRoomRelaysProvider>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_p2p_relays_provider(provider: RelayUrlsProvider) {
+    *P2P_RELAYS_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(provider);
+}
+
+pub fn p2p_relay_urls() -> Option<Vec<String>> {
+    let provider = *P2P_RELAYS_PROVIDER.lock().unwrap_or_else(|e| e.into_inner());
+    provider.map(|f| f()).filter(|v| !v.is_empty())
+}
+
+pub fn register_chess_relays_provider(provider: RelayUrlsProvider) {
+    *CHESS_RELAYS_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+}
+
+pub fn chess_relay_urls() -> Vec<String> {
+    let provider = *CHESS_RELAYS_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    provider.map(|f| f()).unwrap_or_default()
+}
+
+pub fn register_room_relays_provider(provider: ActiveRoomRelaysProvider) {
+    *ROOM_RELAYS_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+}
+
+pub fn active_room_relay_urls() -> HashSet<String> {
+    let provider = *ROOM_RELAYS_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    provider.map(|f| f()).unwrap_or_default()
+}
+
+// ─── 8. Cross-Vertical Service Ports ────────────────────────────────────
+
+/// Lightweight playback command port allowing non-audio verticals (e.g.
+/// `crates/faith` Bible/Quran audio, `crates/nests`, `downloads`) to drive the
+/// global audio player without statically importing `crates/audio`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioTrackRequest {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub audio_url: String,
+    pub cover_url: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub source_label: Option<String>,
+}
+
+pub trait PlaybackCommandPort: Send + Sync {
+    fn play_track(&self, req: AudioTrackRequest);
+    fn pause(&self);
+    fn toggle_play_pause(&self);
+    fn seek_to(&self, position_secs: f64);
+    fn is_playing_id(&self, id: &str) -> bool;
+}
+
+static PLAYBACK_PORT: LazyLock<Mutex<Option<Arc<dyn PlaybackCommandPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_playback_port(port: Arc<dyn PlaybackCommandPort>) {
+    *PLAYBACK_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn playback_port() -> Option<Arc<dyn PlaybackCommandPort>> {
+    PLAYBACK_PORT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Lightweight AI prompt port allowing non-AI verticals (e.g. Recipe Kitchen,
+/// scripture/code/wiki quick-AI drawers) to invoke AI chat without importing
+/// `crates/ai-chat`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiPromptRequest {
+    pub system_prompt: Option<String>,
+    pub user_prompt: String,
+    pub context_label: Option<String>,
+}
+
+pub trait AiClientPort: Send + Sync {
+    fn is_configured(&self) -> bool;
+    fn complete(&self, req: AiPromptRequest) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn open_quick_drawer(&self, context_title: String, initial_prompt: String);
+}
+
+static AI_CLIENT_PORT: LazyLock<Mutex<Option<Arc<dyn AiClientPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_ai_client_port(port: Arc<dyn AiClientPort>) {
+    *AI_CLIENT_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn ai_client_port() -> Option<Arc<dyn AiClientPort>> {
+    AI_CLIENT_PORT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Payment coordinator port allowing `crates/shop`, `crates/mostro-ui`, and
+/// `crates/shared-ui` to execute payments without statically importing
+/// `crates/wallets-ui` (Cashu/Scruple/BCH/Spark).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayBolt11Request {
+    pub invoice: String,
+    pub expected_sats: Option<u64>,
+    pub preferred_rail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayBolt11Outcome {
+    pub rail_id: String,
+    pub preimage: Option<String>,
+    pub fee_sats: Option<u64>,
+}
+
+pub trait PaymentCoordinatorPort: Send + Sync {
+    fn has_any_ready_lightning_rail(&self) -> bool;
+    fn pay_bolt11(
+        &self,
+        req: PayBolt11Request,
+    ) -> LocalBoxFuture<'static, Result<PayBolt11Outcome, String>>;
+}
+
+static PAYMENT_COORDINATOR_PORT: LazyLock<Mutex<Option<Arc<dyn PaymentCoordinatorPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_payment_coordinator_port(port: Arc<dyn PaymentCoordinatorPort>) {
+    *PAYMENT_COORDINATOR_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn payment_coordinator_port() -> Option<Arc<dyn PaymentCoordinatorPort>> {
+    PAYMENT_COORDINATOR_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Optional Scruple settlement port for marketplace orders (`crates/shop` →
+/// `crates/wallets-ui`) without static wallet imports.
+pub trait ScrupleSettlementPort: Send + Sync {
+    fn is_wallet_ready(&self) -> bool;
+    fn pay_scruple_uri(&self, uri: String) -> LocalBoxFuture<'static, Result<String, String>>;
+}
+
+static SCRUPLE_SETTLEMENT_PORT: LazyLock<Mutex<Option<Arc<dyn ScrupleSettlementPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_scruple_settlement_port(port: Arc<dyn ScrupleSettlementPort>) {
+    *SCRUPLE_SETTLEMENT_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn scruple_settlement_port() -> Option<Arc<dyn ScrupleSettlementPort>> {
+    SCRUPLE_SETTLEMENT_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Read-only channel metadata query port (`crates/video-live` → `crates/social-spaces`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelSummary {
+    pub channel_id: String,
+    pub name: String,
+    pub about: Option<String>,
+    pub picture: Option<String>,
+}
+
+pub trait ChannelQueryPort: Send + Sync {
+    fn lookup_channel(&self, channel_id: &str) -> Option<ChannelSummary>;
+}
+
+static CHANNEL_QUERY_PORT: LazyLock<Mutex<Option<Arc<dyn ChannelQueryPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_channel_query_port(port: Arc<dyn ChannelQueryPort>) {
+    *CHANNEL_QUERY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn channel_query_port() -> Option<Arc<dyn ChannelQueryPort>> {
+    CHANNEL_QUERY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Read-only group metadata query port (`crates/events-places` → `crates/social-spaces`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub group_id: String,
+    pub relay_url: String,
+    pub name: String,
+    pub picture: Option<String>,
+}
+
+pub trait GroupQueryPort: Send + Sync {
+    fn list_joined_groups(&self) -> Vec<GroupSummary>;
+    fn lookup_group(&self, relay_url: &str, group_id: &str) -> Option<GroupSummary>;
+}
+
+static GROUP_QUERY_PORT: LazyLock<Mutex<Option<Arc<dyn GroupQueryPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_group_query_port(port: Arc<dyn GroupQueryPort>) {
+    *GROUP_QUERY_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn group_query_port() -> Option<Arc<dyn GroupQueryPort>> {
+    GROUP_QUERY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}

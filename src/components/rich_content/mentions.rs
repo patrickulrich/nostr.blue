@@ -489,6 +489,15 @@ fn EventMentionLoader(
         let event_clone = resolved_event;
         let metadata_clone = author_metadata.read().clone();
         if let Some(event) = event_clone {
+            if let Some(el) = nostrblue_shared_ui::try_render_event_embed(
+                nostrblue_shared_ui::EventEmbedProps {
+                    event: event.clone(),
+                    note_id: event_id.to_hex(),
+                    depth: quote_depth,
+                },
+            ) {
+                return el;
+            }
             let event_kind = event.kind.as_u16();
             match event_kind {
                 20 => {
@@ -1279,6 +1288,15 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         let event_clone = resolved_event;
         let metadata_clone = author_metadata.read().clone();
         if let Some(event) = event_clone {
+            if let Some(el) = nostrblue_shared_ui::try_render_naddr_embed(
+                nostrblue_shared_ui::NaddrEmbedProps {
+                    event: event.clone(),
+                    naddr: naddr_for_link.clone(),
+                    depth: 0,
+                },
+            ) {
+                return el;
+            }
             const LIVE_EVENT: u16 = 30311;
             const ARTICLE: u16 = 30023;
             #[cfg(feature = "code_hosting")]

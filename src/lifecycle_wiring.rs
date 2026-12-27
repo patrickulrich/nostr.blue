@@ -1,0 +1,442 @@
+//! Wires root-crate and not-yet-extracted vertical lifecycle hooks into
+//! `nostrblue_core::lifecycle` once at application startup.
+//!
+//! As each vertical crate is extracted in Phase 1A/1B, its hook registration
+//! moves into that vertical crate's own `init()` function.
+
+use std::sync::{Arc, Once};
+
+use dioxus::prelude::*;
+use nostrblue_core::lifecycle;
+use nostrblue_core::stores::memory_trim::TrimLevel;
+
+const EMOJI_CATALOG_ASSET: Asset = asset!("/assets/data/emoji-catalog.json");
+const EMOJI_SUBDIVISIONS_ASSET: Asset = asset!("/assets/data/emoji-subdivisions.json");
+
+static REGISTERED: Once = Once::new();
+
+/// Idempotently register all root-level lifecycle hooks with `nostrblue-core`.
+pub fn register_all() {
+    REGISTERED.call_once(|| {
+        lifecycle::register_pre_supersede_hook(pre_supersede);
+        lifecycle::register_pre_clear_auth_hook(pre_clear_auth);
+        lifecycle::register_logout_sync_hook(crate::stores::account_reset::reset_all_account_state);
+        lifecycle::register_vault_lock_hook(
+            crate::stores::account_reset::reset_in_memory_account_state,
+        );
+        lifecycle::register_session_clear_hook(session_clear);
+        lifecycle::register_post_logout_async_hook(post_logout_async);
+
+        lifecycle::register_login_start_sync_hook(login_start_sync);
+        lifecycle::register_login_settle_hook(login_settle);
+        lifecycle::register_login_post_relays_hook(login_post_relays);
+        lifecycle::register_login_post_lists_hook(login_post_lists);
+
+        lifecycle::register_account_purge_sync_hook(account_purge_sync);
+        lifecycle::register_account_purge_async_hook(account_purge_async);
+
+        lifecycle::register_memory_trim_hook(memory_trim);
+        lifecycle::register_proxy_change_hook(proxy_change);
+        lifecycle::register_prefs_cache_snapshot_hook(
+            crate::stores::user_prefs::blob::cache_main_prefs_snapshot,
+        );
+        lifecycle::register_prefs_enqueue_main_hook(|| {
+            Box::pin(async {
+                crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+            })
+        });
+
+        lifecycle::register_deleted_events_hook(crate::feeds::cache::purge_deleted_optimistic);
+        lifecycle::register_vanished_author_hook(crate::feeds::cache::purge_author_optimistic);
+        lifecycle::register_gift_wrap_outcome_hook(
+            crate::stores::dms::record_wrap_delivery_outcome,
+        );
+
+        nostrblue_core::services::payments::coordinator::register_payment_coordinator_backend(
+            Arc::new(crate::services::payments::coordinator::RootPaymentCoordinatorBackend),
+        );
+        nostrblue_shared_ui::components::emoji_picker::register_emoji_asset_urls(
+            EMOJI_CATALOG_ASSET.to_string(),
+            EMOJI_SUBDIVISIONS_ASSET.to_string(),
+        );
+        nostrblue_shared_ui::register_rich_content_renderer(|props| {
+            rsx! {
+                crate::components::rich_content::RichContent {
+                    content: props.content,
+                    tags: props.tags,
+                    collapsible: props.collapsible,
+                    interactive_media: props.interactive_media,
+                    author_pubkey: props.author_pubkey,
+                    quote_depth: props.quote_depth,
+                    ancestor_event_ids: props.ancestor_event_ids,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_nostr_uri_renderer(|uri| {
+            rsx! {
+                crate::components::rich_content::NostrUriRenderer { uri }
+            }
+        });
+
+        #[cfg(feature = "cashu")]
+        {
+            lifecycle::register_cashu_reclaim_hook(cashu_reclaim_proof);
+            lifecycle::register_cashu_blossom_pay_hook(cashu_blossom_pay);
+        }
+
+        #[cfg(feature = "mostro")]
+        lifecycle::register_p2p_relays_provider(|| {
+            crate::stores::mostro::try_get_node_config()
+                .map(|cfg| cfg.relays)
+                .unwrap_or_default()
+        });
+
+        #[cfg(feature = "chess")]
+        lifecycle::register_chess_relays_provider(
+            crate::stores::chess::chess_config::chess_relay_urls,
+        );
+
+        #[cfg(feature = "nests")]
+        lifecycle::register_room_relays_provider(|| {
+            match crate::stores::social::nest_room_store::NEST_ROOM.try_peek() {
+                Ok(state) => state.pool_added_relays.iter().cloned().collect(),
+                Err(e) => {
+                    log::warn!(
+                        "Active-room relay registry unreadable ({}); sweep sees no room relays",
+                        e
+                    );
+                    std::collections::HashSet::new()
+                }
+            }
+        });
+    });
+}
+
+fn pre_supersede() -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async {
+        crate::stores::notifications::stop_realtime_subscription().await;
+        crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+        if crate::platform::future::with_timeout_ms(
+            crate::stores::user_prefs::sidecar::flush_all(),
+            5_000,
+        )
+        .await
+        .is_err()
+        {
+            log::warn!("Timed out flushing user_prefs before session teardown (5s)");
+            crate::stores::user_prefs::save::reset_in_flight();
+        }
+        crate::stores::user_prefs::save::discard_pending();
+    })
+}
+
+fn pre_clear_auth() -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async {
+        #[cfg(feature = "spark")]
+        crate::stores::spark::disconnect_wallet().await;
+        #[cfg(feature = "mostro")]
+        crate::stores::mostro::client::unregister_monitors().await;
+    })
+}
+
+fn session_clear() {
+    #[cfg(feature = "ai_chat")]
+    crate::stores::ai_provider_store::clear_relay_state();
+}
+
+fn post_logout_async(
+    outgoing_pubkey: Option<String>,
+) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        crate::stores::account_reset::reset_all_account_state_async().await;
+        #[cfg(feature = "ai_chat")]
+        {
+            let key = crate::stores::ai_chat_store::account_key_for_pubkey(
+                outgoing_pubkey.as_deref(),
+            );
+            crate::stores::ai_chat_store::clear_chat_state(&key)
+                .await
+                .map_err(|e| format!("Failed to clear AI chat history during logout: {e}"))?;
+        }
+        #[cfg(not(feature = "ai_chat"))]
+        let _ = outgoing_pubkey;
+        Ok(())
+    })
+}
+
+fn login_start_sync() {
+    crate::stores::user_prefs::migration::mark_load_scheduled();
+    crate::stores::onboarding::init_for_active_account();
+    crate::stores::notifications::load_checked_at();
+}
+
+fn login_settle(generation: u64) {
+    let _guard = crate::stores::user_prefs::migration::SettleOnExit::new(generation);
+}
+
+fn login_post_relays(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async move {
+        crate::stores::user_prefs::migration::load_preferences().await;
+        #[cfg(not(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")))]
+        let _ = generation;
+        #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+        if !crate::stores::auth_store::session_current(generation) {
+            return;
+        }
+        #[cfg(feature = "cashu")]
+        {
+            let settings = crate::stores::settings_store::SETTINGS.read().clone();
+            if settings.cashu_wallet_auto_load {
+                match crate::stores::cashu::check_terms_accepted().await {
+                    Ok(true) => {
+                        if !crate::stores::auth_store::session_current(generation) {
+                            return;
+                        }
+                        log::info!("Auto-loading Cashu wallet...");
+                        if let Err(e) = crate::stores::cashu::init_wallet().await {
+                            log::warn!("Failed to auto-load Cashu wallet: {}", e);
+                        }
+                    }
+                    Ok(false) => {
+                        log::debug!("Cashu terms not yet accepted, skipping auto-load");
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to check Cashu terms: {}", e);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "scruple")]
+        {
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+            use crate::stores::scruple::ScrupleWalletStoreStoreExt;
+            let auto_load = crate::stores::scruple::SCRUPLE_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .auto_load;
+            if auto_load && crate::stores::scruple::check_terms_accepted() {
+                log::info!("Auto-loading opted-in Scruple wallet...");
+                if let Err(e) = crate::stores::scruple::init_wallet().await {
+                    log::warn!("Failed to auto-load Scruple wallet: {e}");
+                }
+            }
+        }
+        #[cfg(feature = "bch")]
+        {
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+            use crate::stores::bch::BchWalletStoreStoreExt;
+            let auto_load = crate::stores::bch::BCH_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .auto_load;
+            if auto_load && crate::stores::bch::check_terms_accepted() {
+                log::info!("Auto-loading opted-in Bitcoin Cash wallet...");
+                if let Err(e) = crate::stores::bch::init_wallet().await {
+                    log::warn!("Failed to auto-load Bitcoin Cash wallet: {e}");
+                }
+            }
+        }
+        #[cfg(feature = "spark")]
+        {
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+            use crate::stores::spark::SparkWalletStoreStoreExt;
+            let auto_load = crate::stores::spark::SPARK_WALLET
+                .resolve()
+                .prefs()
+                .peek()
+                .auto_load;
+            let spark_rail_enabled = {
+                let settings = crate::stores::settings_store::SETTINGS.peek().clone();
+                settings.payments.enabled
+                    && settings
+                        .payments
+                        .enabled_rails
+                        .iter()
+                        .any(|r| r == nostrblue_protocol::wallet_keys::rail_ids::SPARK)
+            };
+            if (auto_load || spark_rail_enabled)
+                && crate::stores::spark::has_active_spark_key()
+                && crate::stores::spark::has_effective_api_key()
+                && crate::stores::spark::check_terms_accepted()
+            {
+                log::info!("Auto-loading Spark Bitcoin Lightning wallet...");
+                if let Err(e) = crate::stores::spark::init_wallet().await {
+                    log::warn!("Failed to auto-load Spark wallet: {e}");
+                }
+            }
+        }
+    })
+}
+
+fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async move {
+        crate::stores::notifications::start_realtime_subscription().await;
+        if !crate::stores::auth_store::session_current(generation) {
+            return;
+        }
+        #[cfg(feature = "mostro")]
+        {
+            crate::stores::mostro::client::start_background_trade_monitor().await;
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "mostro_cleanup_loops",
+                async move {
+                    crate::stores::mostro::cleanup::run_all_cleanup_loops().await;
+                },
+            );
+            crate::stores::mostro::notification_store::init_from_cache();
+            crate::stores::mostro::chat_read_state::hydrate_unread_counts();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "mostro_notifications_refresh",
+                async move {
+                    let _ = crate::stores::mostro::notification_store::refresh_from_relays().await;
+                },
+            );
+            if !crate::stores::auth_store::session_current(generation) {
+                return;
+            }
+        }
+        crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+        if !crate::stores::auth_store::session_current(generation) {
+            return;
+        }
+        crate::stores::user_prefs::sidecar::start_subscriptions().await;
+    })
+}
+
+fn account_purge_sync(pk: &str) {
+    #[cfg(feature = "mostro")]
+    crate::stores::mostro::keys::purge_account_storage(pk);
+    crate::stores::onboarding::purge_account_funds_storage(pk);
+}
+
+fn account_purge_async(pk: String) -> lifecycle::SendBoxFuture<'static, ()> {
+    Box::pin(async move {
+        #[cfg(feature = "scruple")]
+        crate::stores::scruple::purge_account_blobs(&pk).await;
+        #[cfg(feature = "bch")]
+        crate::stores::bch::purge_account_blobs(&pk).await;
+        #[cfg(feature = "spark")]
+        crate::stores::spark::purge_account_blobs(&pk).await;
+        #[cfg(not(any(feature = "scruple", feature = "bch", feature = "spark")))]
+        let _ = pk;
+    })
+}
+
+fn memory_trim(level: TrimLevel) {
+    crate::stores::ui::search_results_cache::invalidate_all();
+    match level {
+        TrimLevel::Moderate => {
+            #[cfg(feature = "places")]
+            {
+                crate::stores::places_store::trim_places_caches(1_000);
+                crate::stores::deflock_store::trim_deflock_caches(2_500);
+            }
+            #[cfg(feature = "cashu")]
+            crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
+            #[cfg(feature = "scruple")]
+            crate::stores::scruple::trim_tip_config_cache(500);
+            #[cfg(feature = "bch")]
+            crate::stores::bch::trim_address_cache(500);
+        }
+        TrimLevel::Critical => {
+            crate::services::aggregation::clear_interaction_counts_cache();
+            #[cfg(feature = "places")]
+            {
+                crate::services::places_directory::clear_cache();
+                crate::stores::places_store::trim_places_caches(250);
+                crate::stores::deflock_store::trim_deflock_caches(500);
+            }
+            #[cfg(feature = "cashu")]
+            crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
+            #[cfg(feature = "scruple")]
+            crate::stores::scruple::trim_tip_config_cache(0);
+            #[cfg(feature = "bch")]
+            crate::stores::bch::trim_address_cache(0);
+        }
+    }
+}
+
+fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async {
+        #[cfg(all(feature = "cashu", not(target_arch = "wasm32")))]
+        if let Err(e) = crate::stores::cashu_cdk_bridge::reapply_proxy().await {
+            log::warn!("Failed to apply updated proxy to Cashu wallet repository: {e}");
+        }
+        #[cfg(all(feature = "spark", not(target_arch = "wasm32")))]
+        if let Err(e) = crate::stores::spark::reapply_proxy().await {
+            log::warn!("Failed to apply updated proxy to Spark wallet transport: {e}");
+        }
+        #[cfg(all(feature = "bch", not(target_arch = "wasm32")))]
+        {
+            crate::stores::bch::fulcrum_ws::disconnect_fulcrum_ws();
+        }
+        #[cfg(all(feature = "scruple", not(target_arch = "wasm32")))]
+        {
+            crate::stores::scruple::electrum_ws::stop_electrum_ws();
+        }
+        #[cfg(all(feature = "nests", not(target_arch = "wasm32")))]
+        if crate::platform::http::is_full_proxy_active() {
+            crate::services::nests_audio::reconnect::disconnect_all_for_proxy().await;
+        }
+    })
+}
+
+#[cfg(feature = "cashu")]
+fn cashu_reclaim_proof(
+    proof: nostr_blossom::client::BlossomPaymentProof,
+) -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async move {
+        match crate::stores::cashu::receive::receive_tokens(proof.proof).await {
+            Ok(reclaimed_sats) => {
+                log::info!(
+                    "Reclaimed {} sats from unconsumed Blossom Cashu payment proof",
+                    reclaimed_sats
+                );
+            }
+            Err(e) => {
+                log::debug!(
+                    "Blossom Cashu proof reclaim did not recover funds (likely already redeemed): {e}"
+                );
+            }
+        }
+    })
+}
+
+#[cfg(feature = "cashu")]
+fn cashu_blossom_pay(
+    mints: Vec<String>,
+    amount: u64,
+) -> lifecycle::LocalBoxFuture<'static, Result<nostr_blossom::client::BlossomPaymentProof, String>> {
+    Box::pin(async move {
+        let mint = mints
+            .iter()
+            .find(|m| crate::stores::cashu::get_mint_spendable_balance(m) >= amount)
+            .ok_or_else(|| {
+                format!(
+                    "No accepted mint with sufficient spendable balance. Server accepts: {}",
+                    mints.join(", ")
+                )
+            })?
+            .clone();
+        let token = crate::stores::cashu::send::send_tokens(mint, amount).await?;
+        if !token.starts_with("cashuB") {
+            let _ = crate::stores::cashu::receive::receive_tokens(token).await;
+            return Err("Wallet produced an unsupported token version".to_string());
+        }
+        Ok(nostr_blossom::client::BlossomPaymentProof {
+            method: "cashu".to_string(),
+            proof: token,
+        })
+    })
+}

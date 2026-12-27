@@ -564,11 +564,17 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
 }
 #[cfg(feature = "cashu")]
 fn render_cashu_token(token: &str) -> Element {
+    if let Some(el) = nostrblue_shared_ui::render_cashu_token_card(token.to_string()) {
+        return el;
+    }
     rsx! { CashuTokenCard { token: token.to_string() } }
 }
 
 #[cfg(not(feature = "cashu"))]
 fn render_cashu_token(token: &str) -> Element {
+    if let Some(el) = nostrblue_shared_ui::render_cashu_token_card(token.to_string()) {
+        return el;
+    }
     rsx! { span { class: "text-xs text-muted-foreground font-mono break-all", "{token}" } }
 }
 
@@ -905,7 +911,13 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
             }
         }
         ContentToken::CashuToken(token) => render_cashu_token(token),
-        ContentToken::ScrupleToken(token) => rsx! { ScrupleTokenCard { token: token.clone() } },
+        ContentToken::ScrupleToken(token) => {
+            if let Some(el) = nostrblue_shared_ui::render_scruple_token_card(token.clone()) {
+                el
+            } else {
+                rsx! { ScrupleTokenCard { token: token.clone() } }
+            }
+        }
         ContentToken::Isbn(isbn) => {
             rsx! {
                 IsbnRenderer { isbn: isbn.clone() }

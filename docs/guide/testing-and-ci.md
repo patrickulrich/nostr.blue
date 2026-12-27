@@ -30,6 +30,8 @@ Standard maintainer workflow:
 cargo test -p nostrblue-protocol --all-features
 cargo test -p nostrblue-platform
 cargo test -p nostrblue-services-api
+cargo test -p nostrblue-core --no-default-features --features "desktop,full,cashu,scruple,bch,spark"
+cargo test -p nostrblue-shared-ui --no-default-features --features "desktop,full,cashu,scruple,bch,spark"
 cargo test -p nostrblue-marmot
 cargo test -p nostrblue-mostro
 cargo test -p nostrblue-ui

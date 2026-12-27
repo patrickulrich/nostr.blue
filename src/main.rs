@@ -10,9 +10,10 @@ use stores::shop_store;
 use stores::mostro;
 
 mod components;
-mod error;
+pub use nostrblue_core::error;
 mod feeds;
 mod hooks;
+mod lifecycle_wiring;
 pub use nostrblue_platform as platform;
 mod routes;
 mod services;
@@ -21,6 +22,7 @@ mod utils;
 use components::toast::ToastProvider;
 pub use error::{NostrBlueError, Result};
 fn main() {
+    lifecycle_wiring::register_all();
     #[cfg(feature = "web")]
     {
         install_web_panic_hook();

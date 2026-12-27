@@ -153,7 +153,9 @@ impl FeedType {
                 let rules = DynamicFeedRules::for_home(self.feed_rules(), home_types);
                 crate::feeds::classify::classify_event_dynamic(event, &rules).is_some()
             }
-            FeedType::Custom(def) => def.accepts_own_optimistic_post(event, viewer_pubkey_hex),
+            FeedType::Custom(def) => {
+                crate::feeds::definition::accepts_own_optimistic_post(def, event, viewer_pubkey_hex)
+            }
             FeedType::PeopleList(_)
             | FeedType::RelayFeed { .. }
             | FeedType::RelaySetFeed { .. } => false,
