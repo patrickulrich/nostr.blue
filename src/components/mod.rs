@@ -68,7 +68,8 @@ pub use nostrblue_shared_ui::components::client_initializing;
 pub mod close_friends_modal;
 pub use close_friends_modal::CloseFriendsModal;
 #[cfg(feature = "code_hosting")]
-pub mod code;
+#[allow(unused_imports)]
+pub use nostrblue_code::components::code;
 pub mod composer;
 pub use composer::{
     ComposerCard, ComposerDraftBadge, ComposerField, ComposerSegmentedControl, ComposerShell,

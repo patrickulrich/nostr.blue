@@ -37,6 +37,7 @@ cargo test -p nostrblue-ai-chat --no-default-features --features "desktop,direct
 cargo test -p nostrblue-shop --no-default-features --features "desktop,ai_chat,direct_digital_payments,external_payment_uris,cashu,bch,scruple,spark"
 cargo test -p nostrblue-knowledge-base --no-default-features --features "desktop,ai_chat"
 cargo test -p nostrblue-audio --no-default-features --features "desktop,podcasts,scripture,cashu,spark,external_payment_uris"
+cargo test -p nostrblue-code --no-default-features --features "desktop,ai_chat,cashu,spark,external_payment_uris"
 cargo test -p nostrblue-marmot
 cargo test -p nostrblue-mostro
 cargo test -p nostrblue-ui

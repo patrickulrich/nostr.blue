@@ -8,15 +8,11 @@ pub mod use_selected_mint;
 #[cfg(feature = "cashu")]
 pub use use_selected_mint::use_selected_mint;
 
-#[cfg(feature = "code_hosting")]
-pub mod use_code_item_list;
-#[cfg(feature = "code_hosting")]
-pub mod use_code_repo;
 pub mod use_composer_editor;
 pub mod use_global_interaction;
 pub mod use_lists;
 pub mod payto_targets;
-pub mod use_profile_typeahead;
+pub use nostrblue_core::hooks::use_profile_typeahead;
 pub mod use_reaction;
 pub mod use_viewport_engagement;
 #[cfg(feature = "mostro")]
@@ -49,10 +45,10 @@ pub use nostrblue_core::hooks::{
 #[allow(unused_imports)]
 pub use use_composer_editor::{use_composer_editor, ComposerConfig, UseComposerEditor};
 #[cfg(feature = "code_hosting")]
-pub use use_code_repo::use_code_repo;
-#[cfg(feature = "code_hosting")]
-pub use use_code_item_list::{
-    use_code_global_list, use_code_item_list, GlobalFilters, GlobalTab, ItemFilters, OpenClosed,
+#[allow(unused_imports)]
+pub use nostrblue_code::hooks::{
+    use_code_global_list, use_code_item_list, use_code_repo, GlobalFilters, GlobalTab,
+    ItemFilters, OpenClosed,
 };
 #[allow(unused_imports)]
 pub use use_global_interaction::{

@@ -7129,7 +7129,6 @@ dependencies = [
  "futures",
  "geohash",
  "getrandom 0.2.17",
- "git2",
  "hex",
  "image",
  "indexed_db_futures",
@@ -7153,6 +7152,7 @@ dependencies = [
  "nostrblue-audio",
  "nostrblue-bch",
  "nostrblue-chess",
+ "nostrblue-code",
  "nostrblue-core",
  "nostrblue-faith",
  "nostrblue-icons",
@@ -7305,6 +7305,46 @@ dependencies = [
  "rschess",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nostrblue-code"
+version = "0.8.24"
+dependencies = [
+ "ammonia",
+ "base64 0.22.1",
+ "chrono",
+ "dioxus",
+ "dioxus-core",
+ "dioxus-stores",
+ "futures",
+ "git2",
+ "hex",
+ "js-sys",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-services-api",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+ "url",
+ "urlencoding",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

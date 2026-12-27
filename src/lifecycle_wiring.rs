@@ -44,6 +44,13 @@ pub fn register_all() {
                 crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
             })
         });
+        lifecycle::register_prefs_publish_now_hook(|| {
+            Box::pin(async {
+                use crate::stores::user_prefs::PrefsBlob;
+                let snapshot = crate::stores::user_prefs::blob::UserPrefsBlob::snapshot();
+                crate::stores::user_prefs::save::publish_now(snapshot).await
+            })
+        });
 
         lifecycle::register_deleted_events_hook(crate::feeds::cache::purge_deleted_optimistic);
         lifecycle::register_vanished_author_hook(crate::feeds::cache::purge_author_optimistic);
@@ -370,6 +377,9 @@ pub fn register_all() {
 
         nostrblue_knowledge_base::init();
         nostrblue_audio::init();
+
+        #[cfg(feature = "code_hosting")]
+        nostrblue_code::init();
 
         #[cfg(feature = "cashu")]
         {

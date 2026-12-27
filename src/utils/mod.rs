@@ -65,7 +65,8 @@ pub use nostrblue_core::utils::debounced_collector;
 pub use nostrblue_core::utils::format;
 pub use nostrblue_core::utils::list_encryption;
 #[cfg(feature = "code_hosting")]
-pub mod permissions;
+#[allow(unused_imports)]
+pub use nostrblue_code::utils::permissions;
 pub mod pin_metadata;
 pub use nostrblue_core::utils::profile_prefetch;
 pub use nostrblue_core::utils::relay;
@@ -76,6 +77,7 @@ pub mod timed_serializer;
 pub use nostrblue_services_api::url_metadata;
 pub use nostrblue_core::utils::validation;
 pub mod route_for_kind;
+#[allow(unused_imports)]
 pub use nostrblue_core::utils::sdk_compat;
 
 pub use data_state::DataState;
@@ -89,6 +91,7 @@ pub use format::{format_sats_with_separator, shorten_url};
 #[allow(unused_imports)]
 pub use list_kinds::{get_item_count, get_list_type_name};
 #[cfg(feature = "code_hosting")]
+#[allow(unused_imports)]
 pub use path_validation::is_safe_path;
 pub use repost::{process_events_to_feed_items, FeedItem};
 pub use thread_tree::{

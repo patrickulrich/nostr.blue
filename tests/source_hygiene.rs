@@ -484,7 +484,7 @@ fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
 
 const INNER_HTML_SANCTIONED: &[&str] = &[
     "crates/shared-ui/src/components/article_content.rs",
-    "components/code/readme_viewer.rs",
+    "crates/code/src/components/code/readme_viewer.rs",
     "crates/shared-ui/src/components/markdown_editor.rs",
     "crates/knowledge-base/src/components/publication/asciidoc_content.rs",
     "crates/shared-ui/src/components/publish_confirm_dialog.rs",
@@ -1648,7 +1648,7 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
                 "components/pin_board_form.rs"
                     | "crates/shop/src/components/shop_product_form.rs"
                     | "components/video_composer_form.rs"
-                    | "components/code/file_form.rs"
+                    | "crates/code/src/components/code/file_form.rs"
                     | "components/composer/shell.rs"
                     | "crates/shared-ui/src/components/composer/shell.rs"
                     | "crates/shared-ui/src/components/composer/primitives.rs"

@@ -12,12 +12,13 @@ pub use nostrblue_protocol::nips::{
 pub use nostrblue_core::utils::nips::dip03;
 pub use nostrblue_core::utils::nips::nip19_urls;
 #[cfg(feature = "code_hosting")]
-pub mod nip34;
+pub use nostrblue_code::utils::nip34;
 pub mod nip39;
 pub use nostrblue_core::utils::nips::nip57_verify;
 pub use nostrblue_core::utils::nips::nip58;
 #[cfg(feature = "code_hosting")]
-pub mod nip5a;
+#[allow(unused_imports)]
+pub use nostrblue_code::utils::nip5a;
 pub use nostrblue_core::utils::nips::nip84;
 pub use nostrblue_core::utils::nips::nip89;
 pub use nostrblue_core::utils::nips::nip98;

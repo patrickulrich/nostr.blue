@@ -275,6 +275,11 @@ static PREFS_CACHE_SNAPSHOT_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
 static PREFS_ENQUEUE_MAIN_HOOKS: LazyLock<Mutex<Vec<AsyncUnitHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+type AsyncResultUnitHook = fn() -> LocalBoxFuture<'static, Result<(), String>>;
+
+static PREFS_PUBLISH_NOW_HOOK: LazyLock<Mutex<Option<AsyncResultUnitHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 pub fn register_proxy_change_hook(hook: AsyncUnitHook) {
     push_unique(&PROXY_CHANGE_HOOKS, hook);
 }
@@ -302,6 +307,22 @@ pub fn register_prefs_enqueue_main_hook(hook: AsyncUnitHook) {
 pub async fn run_prefs_enqueue_main_hooks() {
     for hook in snapshot(&PREFS_ENQUEUE_MAIN_HOOKS) {
         hook().await;
+    }
+}
+
+pub fn register_prefs_publish_now_hook(hook: AsyncResultUnitHook) {
+    *PREFS_PUBLISH_NOW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub async fn run_prefs_publish_now_hook() -> Result<(), String> {
+    let hook = *PREFS_PUBLISH_NOW_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match hook {
+        Some(f) => f().await,
+        None => Ok(()),
     }
 }
 

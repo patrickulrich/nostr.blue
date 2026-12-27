@@ -9,6 +9,7 @@ pub mod use_mute_block_cache;
 pub mod use_new_feed_items;
 pub mod use_nostr_resource;
 pub mod use_paginated_feed;
+pub mod use_profile_typeahead;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
@@ -36,6 +37,7 @@ pub use use_paginated_feed::{
     use_paginated_feed, use_paginated_feed_with_local_cache, use_paginated_feed_with_mode,
     FeedPage, PagingMode, Paint,
 };
+pub use use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
 pub use use_relay_subscription::{
     use_pinned_since, use_relay_subscription, use_relay_subscription_opts,
     use_relay_subscription_targets, use_relay_subscription_to, use_relay_subscription_to_holder,

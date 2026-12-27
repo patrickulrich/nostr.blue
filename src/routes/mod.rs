@@ -32,7 +32,7 @@ pub mod spark_wallet;
 pub mod chats;
 pub use nostrblue_knowledge_base::routes::citations;
 #[cfg(feature = "code_hosting")]
-pub mod code;
+pub use nostrblue_code::routes::code;
 pub mod community;
 pub mod cookies;
 pub mod csae;

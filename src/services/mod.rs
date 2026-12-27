@@ -25,6 +25,7 @@ pub use nostrblue_services_api::{
     brainstorm, geocoding, openlibrary, profile_stats, social_graph, wavlake,
 };
 #[cfg(feature = "code_hosting")]
+#[allow(unused_imports)]
 pub use nostrblue_services_api::git_types;
 #[cfg(feature = "scripture")]
 #[allow(unused_imports)]
@@ -48,11 +49,14 @@ pub use nostrblue_ai_chat::services::ai_chat;
 #[cfg(feature = "ai_chat")]
 pub use nostrblue_ai_chat::services::ai_tools;
 #[cfg(feature = "code_hosting")]
-pub mod git_hosting;
+#[allow(unused_imports)]
+pub use nostrblue_code::services::git_hosting;
 #[cfg(all(feature = "web", feature = "code_hosting"))]
-pub mod git_worker;
+#[allow(unused_imports)]
+pub use nostrblue_code::services::git_worker;
 #[cfg(feature = "code_hosting")]
-pub mod pages;
+#[allow(unused_imports)]
+pub use nostrblue_code::services::pages;
 pub use nostrblue_core::services::nip05;
 pub mod nsite;
 pub mod scheduler;

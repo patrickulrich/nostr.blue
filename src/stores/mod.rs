@@ -102,7 +102,7 @@ pub mod fitness_store;
 pub use nostrblue_core::stores::eose_tracker;
 pub use nostrblue_knowledge_base::stores::embedding_store;
 #[cfg(feature = "code_hosting")]
-pub mod grasp_servers;
+pub use nostrblue_code::stores::grasp_servers;
 #[cfg(feature = "cashu")]
 pub mod indexeddb_database;
 pub use nostrblue_core::stores::nostr_client;
