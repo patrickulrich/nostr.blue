@@ -116,35 +116,118 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
     let has_explicit_aria_label = props
         .attributes
         .iter()
-        .any(|a| a.name == "aria-label" || a.name == "aria_label" || a.name == "aria-labelledby");
+        .any(|a| {
+            matches!(a.name, "aria-label" | "aria_label" | "aria-labelledby")
+                && !matches!(a.value, dioxus::dioxus_core::AttributeValue::None)
+        });
     let effective_labelled_by = if has_explicit_aria_label {
         None
     } else {
         labelled_by
     };
+    let fallback_aria_label = if !has_explicit_aria_label && effective_labelled_by.is_none() {
+        Some("Dialog")
+    } else {
+        None
+    };
 
-    // Move keyboard focus into the dialog on mount so Escape works immediately.
+    // Move keyboard focus into the dialog on mount, trap Tab/Shift+Tab within
+    // modal dialogs, and listen for document-level Escape so Escape works even
+    // if focus is temporarily outside the dialog container.
     // Ancestor `use_focus_return` effects run before child effects, preserving focus return.
     let focus_id = id_str.clone();
+    let drop_id = id_str.clone();
     use_effect(move || {
         let target_id = focus_id.clone();
-        spawn(async move {
-            let eval = document::eval(
-                r#"
-                const id = await dioxus.recv();
-                const el = document.getElementById(id);
-                if (el && !el.contains(document.activeElement)) {
-                    const autoFocus = el.querySelector('[autofocus]');
-                    if (autoFocus && typeof autoFocus.focus === 'function') {
-                        autoFocus.focus({ preventScroll: true });
-                    } else if (typeof el.focus === 'function') {
-                        el.focus({ preventScroll: true });
-                    }
+        let mut eval = document::eval(
+            r#"
+            const [id, isModal] = await dioxus.recv();
+            const el = document.getElementById(id);
+            if (!el) return;
+            window.__nbDialogCleanups = window.__nbDialogCleanups || {};
+            if (typeof window.__nbDialogCleanups[id] === 'function') {
+                window.__nbDialogCleanups[id]();
+            }
+            const FOCUSABLE = 'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+            if (!el.contains(document.activeElement)) {
+                const autoFocus = el.querySelector('[autofocus]');
+                if (autoFocus && typeof autoFocus.focus === 'function') {
+                    autoFocus.focus({ preventScroll: true });
+                } else if (typeof el.focus === 'function') {
+                    el.focus({ preventScroll: true });
                 }
-                "#,
-            );
-            let _ = eval.send(target_id);
+            }
+            const cleanup = () => {
+                document.removeEventListener('keydown', onKeyDown, true);
+                if (window.__nbDialogCleanups) delete window.__nbDialogCleanups[id];
+            };
+            const onKeyDown = (e) => {
+                if (!el.isConnected) {
+                    cleanup();
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    // Only intercept document-level Escape when focus escaped the dialog
+                    // (in-dialog Escape is handled directly by Dioxus onkeydown).
+                    if (!el.contains(document.activeElement)) {
+                        const dialogs = document.querySelectorAll('[role="dialog"]');
+                        if (dialogs.length && dialogs[dialogs.length - 1] === el) {
+                            e.preventDefault();
+                            dioxus.send('escape');
+                        }
+                    }
+                    return;
+                }
+                if (!isModal || e.key !== 'Tab') return;
+                const dialogs = document.querySelectorAll('[role="dialog"]');
+                if (dialogs.length && dialogs[dialogs.length - 1] !== el) return;
+                const nodes = Array.from(el.querySelectorAll(FOCUSABLE)).filter((n) => {
+                    const style = window.getComputedStyle(n);
+                    return style.display !== 'none' && style.visibility !== 'hidden' && n.offsetParent !== null;
+                });
+                if (nodes.length === 0) {
+                    e.preventDefault();
+                    el.focus({ preventScroll: true });
+                    return;
+                }
+                const first = nodes[0];
+                const last = nodes[nodes.length - 1];
+                const active = document.activeElement;
+                if (e.shiftKey) {
+                    if (active === first || active === el || !el.contains(active)) {
+                        e.preventDefault();
+                        last.focus();
+                    }
+                } else if (active === last || !el.contains(active)) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            };
+            window.__nbDialogCleanups[id] = cleanup;
+            document.addEventListener('keydown', onKeyDown, true);
+            "#,
+        );
+        let _ = eval.send((target_id, is_modal));
+        spawn(async move {
+            while let Ok(msg) = eval.recv::<String>().await {
+                if msg == "escape"
+                    && let Some(c) = ctx
+                {
+                    c.on_close_request.call(());
+                }
+            }
         });
+    });
+    use_drop(move || {
+        let eval = document::eval(
+            r#"
+            const id = await dioxus.recv();
+            if (window.__nbDialogCleanups && typeof window.__nbDialogCleanups[id] === 'function') {
+                window.__nbDialogCleanups[id]();
+            }
+            "#,
+        );
+        let _ = eval.send(drop_id);
     });
 
     rsx! {
@@ -152,6 +235,7 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
             id: "{id_str}",
             role: "dialog",
             "aria-modal": if is_modal { "true" } else { "false" },
+            "aria-label": fallback_aria_label,
             "aria-labelledby": effective_labelled_by,
             "aria-describedby": described_by,
             tabindex: "-1",

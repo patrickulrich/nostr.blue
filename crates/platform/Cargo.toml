@@ -77,6 +77,7 @@ nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "time"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }

@@ -64,7 +64,14 @@ async fn enrich_backup_entries(entries: &mut [crate::services::cloud_backup::Bac
 
     if let Some(profiles) = profiles {
         for entry in entries.iter_mut() {
-            if let Some(profile) = profiles.get(&entry.npub) {
+            let hex_key = nostr::key::PublicKey::parse(&entry.npub)
+                .ok()
+                .map(|pk| pk.to_hex());
+            let profile_opt = hex_key
+                .as_deref()
+                .and_then(|hex| profiles.get(hex))
+                .or_else(|| profiles.get(&entry.npub));
+            if let Some(profile) = profile_opt {
                 let name = profile.get_display_name();
                 let pic = profile.get_avatar_url();
                 if !name.starts_with("npub1") && !name.contains("...") {
@@ -418,8 +425,11 @@ pub(super) async fn prepare_for_login_transition(
         set_bunker_reconnect_error(None);
         clear_nip46_auth_url();
         crate::stores::nwc_store::disconnect_nwc_async(false).await;
+        #[cfg(feature = "spark")]
+        crate::stores::spark::disconnect_wallet().await;
         #[cfg(feature = "mostro")]
         crate::stores::mostro::client::unregister_monitors().await;
+        crate::platform::secure_storage::clear_memory_cache();
         clear_auth();
         crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
         crate::stores::signer::clear_signer();
@@ -536,8 +546,11 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     set_bunker_reconnect_error(None);
     clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc_async(false).await;
+    #[cfg(feature = "spark")]
+    crate::stores::spark::disconnect_wallet().await;
     #[cfg(feature = "mostro")]
     crate::stores::mostro::client::unregister_monitors().await;
+    crate::platform::secure_storage::clear_memory_cache();
     if !session_current(login_gen) {
         return Err("Session changed during read-only login".to_string());
     }
@@ -564,7 +577,7 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     if let Some(client) = nostr_client::get_client() {
         let client_for_relays = client.clone();
         let generation = session_generation();
-        dioxus::prelude::spawn(async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("ro_nip65_init", async move {
             if !session_current(generation) {
                 return;
             }

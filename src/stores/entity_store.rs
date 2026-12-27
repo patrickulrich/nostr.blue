@@ -191,19 +191,33 @@ where
     where
         F: FnMut(&K, &V) -> bool,
     {
+        // Phase 1: snapshot entries under a brief read borrow and release it before
+        // invoking the caller's predicate (so `keep` can safely inspect signals or
+        // even this store without triggering RefCell AlreadyBorrowed panics).
+        let snapshot: Vec<(K, V)> = {
+            let map = self.selector().peek();
+            let lru = map.entries.borrow();
+            lru.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        // Phase 2: evaluate predicate with zero borrows held.
+        let to_remove: Vec<K> = snapshot
+            .into_iter()
+            .filter_map(|(k, v)| (!keep(&k, &v)).then_some(k))
+            .collect();
+        if to_remove.is_empty() {
+            return 0;
+        }
+        // Phase 3: remove keys and mark only actually removed entries dirty.
         let removed_keys: Vec<K> = {
             let map = self.selector().write_untracked();
             let mut lru = map.entries.borrow_mut();
-            let mut to_remove = Vec::new();
-            for (k, v) in lru.iter() {
-                if !keep(k, v) {
-                    to_remove.push(k.clone());
+            let mut removed = Vec::with_capacity(to_remove.len());
+            for k in to_remove {
+                if lru.pop(&k).is_some() {
+                    removed.push(k);
                 }
             }
-            for k in &to_remove {
-                lru.pop(k);
-            }
-            to_remove
+            removed
         };
         for k in &removed_keys {
             (*self.selector()).hash_child_unmapped(k).mark_dirty();

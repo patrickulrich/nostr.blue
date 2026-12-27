@@ -631,11 +631,6 @@ const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
         "is bumped when the publications load, and read as an effect dependency: a change trigger, not a stamp",
     ),
     (
-        "hooks/use_mute_block_cache.rs",
-        "last_invalidate_token",
-        "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
-    ),
-    (
         "routes/layout.rs",
         "android_back_nonce",
         "is the back-button nonce the platform publishes",
@@ -1607,15 +1602,34 @@ fn android_variant_feature_boundaries() {
         );
     }
 
-    // Verify Play Store flavor manifest snippets omit crypto URI schemes.
-    let playstore_queries = repo_root.join("android/flavors/playstore/manifest-queries.xml");
-    if playstore_queries.is_file() {
-        let text = std::fs::read_to_string(&playstore_queries).unwrap();
-        for forbidden in ["cashu", "bitcoin", "lightning", "payto", "spark"] {
-            assert!(
-                !text.contains(forbidden),
-                "playstore manifest-queries.xml must not declare `{forbidden}`"
-            );
+    // Verify ALL Play Store flavor manifest snippets omit crypto URI schemes.
+    let playstore_dir = repo_root.join("android/flavors/playstore");
+    if let Ok(entries) = std::fs::read_dir(&playstore_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("manifest-") && name.ends_with(".xml") && path.is_file() {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lower = text.to_ascii_lowercase();
+                for forbidden in [
+                    "cashu",
+                    "bitcoin",
+                    "bitcoincash",
+                    "lightning",
+                    "payto",
+                    "scruple",
+                    "scash",
+                    "scruple-ecash",
+                    "spark",
+                ] {
+                    assert!(
+                        !lower.contains(forbidden),
+                        "playstore {name} must not declare `{forbidden}`"
+                    );
+                }
+            }
         }
     }
 }
@@ -1898,7 +1912,7 @@ fn external_payment_uri_cfg_lines(lines: &[&str]) -> Vec<bool> {
 }
 
 fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "external payment URI href (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`scruple-ecash:`/`bitcoincash:`/`spark:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
+    const REASON: &str = "external payment URI href or `open_payment_uri(` (`lightning:`/`bitcoin:`/`cashu:`/`payto:`/`scruple:`/`scash:`/`scruple-ecash:`/`bitcoincash:`/`spark:`) outside `#[cfg(feature = \"external_payment_uris\")]`";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         let raw_lines: Vec<&str> = text.lines().collect();
@@ -1909,9 +1923,19 @@ fn ungated_external_payment_uri_hrefs(root: &Path) -> Vec<Violation> {
                 continue;
             }
             let code = without_comment(line);
-            if code.contains("href:")
-                && PAYMENT_URI_SCHEMES.iter().any(|scheme| code.contains(scheme))
-            {
+            if code.contains("href:") {
+                let window_end = (i + 3).min(raw_lines.len());
+                let window = raw_lines[i..window_end]
+                    .iter()
+                    .map(|l| without_comment(l))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if PAYMENT_URI_SCHEMES.iter().any(|scheme| window.contains(scheme)) {
+                    found.push(Violation::new(path, i + 1, REASON));
+                    continue;
+                }
+            }
+            if code.contains("open_payment_uri(") && !code.contains("fn open_payment_uri") {
                 found.push(Violation::new(path, i + 1, REASON));
             }
         }

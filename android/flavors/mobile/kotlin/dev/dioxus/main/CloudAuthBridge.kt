@@ -172,7 +172,8 @@ object CloudAuthBridge {
                             val targetPath = parts.getOrNull(1) ?: "/"
                             val parsedUri = Uri.parse("http://127.0.0.1:$port$targetPath")
                             val isOAuthCallback = method == "GET" && (
-                                parsedUri.path == "/callback" ||
+                                parsedUri.path == "/oauth2callback" ||
+                                    parsedUri.path == "/callback" ||
                                     parsedUri.getQueryParameter("code") != null ||
                                     parsedUri.getQueryParameter("error") != null ||
                                     parsedUri.getQueryParameter("state") != null

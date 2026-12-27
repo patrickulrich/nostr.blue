@@ -174,6 +174,17 @@ fn generate_pickup_claim_pair(
     (Some(code), Some(commitment))
 }
 
+/// Per-merchant checkout metadata (exact paid total including shipping + quote snapshot)
+/// passed from direct checkout into Kind-16 `OrderCreation` & Kind-17 `PaymentReceipt`.
+#[derive(Clone, Debug, Default)]
+pub struct MerchantCheckoutMeta {
+    pub total_minor: Option<u64>,
+    pub shipping_option: Option<String>,
+    pub shipping_cost_minor: Option<u64>,
+    pub shipping_currency: Option<String>,
+    pub shipping_quote_json: Option<String>,
+}
+
 /// Create and place a BTC/Lightning/Cashu shop order with one payment proof per merchant.
 pub async fn create_shop_order_with_proofs(
     items: Vec<CartItem>,
@@ -182,6 +193,7 @@ pub async fn create_shop_order_with_proofs(
     payment_method: &str,
     payment_proof: &str,
     merchant_proofs: HashMap<String, String>,
+    merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
@@ -226,22 +238,31 @@ pub async fn create_shop_order_with_proofs(
     let now = now_secs();
     let mut created_orders = Vec::with_capacity(merchant_count);
 
-    for (merchant_pubkey, (merchant_items, subtotal)) in &merchants {
+    for (merchant_pubkey, (merchant_items, item_subtotal)) in &merchants {
         let merchant_order_id = if merchant_count > 1 {
             format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
         } else {
             order_id.clone()
         };
         let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
+        let meta = merchant_meta.get(merchant_pubkey);
+        let effective_total = meta
+            .and_then(|m| m.total_minor)
+            .filter(|&v| v > 0)
+            .unwrap_or(*item_subtotal);
+        let eff_shipping_option = meta
+            .and_then(|m| m.shipping_option.clone())
+            .or_else(|| shipping_option.clone())
+            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
         let (claim_code, claim_commitment) =
             generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
 
-        let order_msg = OrderMessageContent::new_order(
+        let mut order_msg = OrderMessageContent::new_order(
             &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
-            *subtotal,
-            shipping_option.clone(),
+            effective_total,
+            eff_shipping_option.clone(),
         )
         .with_order_extras(
             first_item.and_then(|i| i.fulfillment_mode.as_deref()),
@@ -251,18 +272,30 @@ pub async fn create_shop_order_with_proofs(
             claim_commitment.as_deref(),
             None,
         );
+        if let Some(m) = meta
+            && let Some(obj) = order_msg.payload.as_object_mut()
+        {
+            if let Some(sc) = m.shipping_cost_minor {
+                obj.insert("shipping_cost_minor".into(), sc.into());
+            }
+            if let Some(ref curr) = m.shipping_currency {
+                obj.insert("shipping_currency".into(), curr.clone().into());
+            }
+            if let Some(ref qj) = m.shipping_quote_json {
+                obj.insert("shipping_quote_json".into(), qj.clone().into());
+            }
+        }
         send_order_message(merchant_pubkey, order_msg).await?;
         let merchant_proof = merchant_proofs
             .get(merchant_pubkey)
             .cloned()
             .unwrap_or_else(|| payment_proof.to_string());
-        let payment_msg =
-            OrderMessageContent::new_payment(&merchant_order_id, payment_method, &merchant_proof);
-        send_order_message(merchant_pubkey, payment_msg).await?;
+        // Per market-spec, buyer payment proofs are sent as Kind-17 PaymentReceipt (not overloaded
+        // onto Kind-16 Type-2 PaymentRequest, which is merchant -> buyer).
         if let Err(e) = send_payment_receipt(
             merchant_pubkey,
             &merchant_order_id,
-            *subtotal,
+            effective_total,
             payment_method,
             &medium_reference,
             &merchant_proof,
@@ -277,11 +310,14 @@ pub async fn create_shop_order_with_proofs(
             buyer_pubkey: buyer_pubkey.clone(),
             merchant_pubkey: merchant_pubkey.clone(),
             items: merchant_items.clone(),
-            amount_sats: *subtotal,
+            amount_sats: effective_total,
             currency: Some("sat".to_string()),
             status: OrderStatus::Pending,
-            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_option: eff_shipping_option,
             shipping_address: shipping_address.clone(),
+            shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
+            shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
+            shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -325,6 +361,7 @@ pub async fn create_scruple_shop_order_with_proofs(
     payment_method: &str,
     payment_proof: &str,
     merchant_proofs: HashMap<String, (String, String)>,
+    merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
@@ -353,13 +390,22 @@ pub async fn create_scruple_shop_order_with_proofs(
     let now = now_secs();
     let mut created_orders = Vec::with_capacity(merchant_count);
 
-    for (merchant_pubkey, (merchant_items, subtotal_grains)) in &merchants {
+    for (merchant_pubkey, (merchant_items, item_subtotal_grains)) in &merchants {
         let merchant_order_id = if merchant_count > 1 {
             format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
         } else {
             order_id.clone()
         };
         let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
+        let meta = merchant_meta.get(merchant_pubkey);
+        let subtotal_grains = meta
+            .and_then(|m| m.total_minor)
+            .filter(|&v| v > 0)
+            .unwrap_or(*item_subtotal_grains);
+        let eff_shipping_option = meta
+            .and_then(|m| m.shipping_option.clone())
+            .or_else(|| shipping_option.clone())
+            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
         let (claim_code, claim_commitment) =
             generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
         let (merchant_medium, merchant_proof) = merchant_proofs
@@ -373,15 +419,15 @@ pub async fn create_scruple_shop_order_with_proofs(
         } else {
             "onchain"
         };
-        let order_msg = OrderMessageContent::new_order_with_currency(
+        let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
             0,
             Some("grains"),
-            Some(*subtotal_grains),
+            Some(subtotal_grains),
             None,
-            shipping_option.clone(),
+            eff_shipping_option.clone(),
         )
         .with_order_extras(
             first_item.and_then(|i| i.fulfillment_mode.as_deref()),
@@ -391,14 +437,24 @@ pub async fn create_scruple_shop_order_with_proofs(
             claim_commitment.as_deref(),
             None,
         );
+        if let Some(m) = meta
+            && let Some(obj) = order_msg.payload.as_object_mut()
+        {
+            if let Some(sc) = m.shipping_cost_minor {
+                obj.insert("shipping_cost_minor".into(), sc.into());
+            }
+            if let Some(ref curr) = m.shipping_currency {
+                obj.insert("shipping_currency".into(), curr.clone().into());
+            }
+            if let Some(ref qj) = m.shipping_quote_json {
+                obj.insert("shipping_quote_json".into(), qj.clone().into());
+            }
+        }
         send_order_message(merchant_pubkey, order_msg).await?;
-        let payment_msg =
-            OrderMessageContent::new_payment(&merchant_order_id, &merchant_medium, &merchant_proof);
-        send_order_message(merchant_pubkey, payment_msg).await?;
         let _ = send_payment_receipt_with_currency(
             merchant_pubkey,
             &merchant_order_id,
-            *subtotal_grains,
+            subtotal_grains,
             "grains",
             "scruple",
             receipt_sub_medium,
@@ -413,10 +469,13 @@ pub async fn create_scruple_shop_order_with_proofs(
             items: merchant_items.clone(),
             amount_sats: 0,
             currency: Some("grains".to_string()),
-            amount_grains: Some(*subtotal_grains),
+            amount_grains: Some(subtotal_grains),
             status: OrderStatus::Pending,
-            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_option: eff_shipping_option,
             shipping_address: shipping_address.clone(),
+            shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
+            shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
+            shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -453,6 +512,7 @@ pub async fn create_scruple_shop_order_with_proofs(
 }
 
 /// Create and place a Bitcoin Cash (`BCH` / `bch-sat`) marketplace order.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_bch_shop_order_with_proofs(
     items: Vec<CartItem>,
     shipping_address: Option<String>,
@@ -461,6 +521,7 @@ pub async fn create_bch_shop_order_with_proofs(
     payment_proof: &str,
     merchant_proofs: HashMap<String, String>,
     merchant_amounts: HashMap<String, u64>,
+    merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
@@ -507,21 +568,30 @@ pub async fn create_bch_shop_order_with_proofs(
             order_id.clone()
         };
         let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
+        let meta = merchant_meta.get(merchant_pubkey);
+        let effective_bch_sats = meta
+            .and_then(|m| m.total_minor)
+            .filter(|&v| v > 0)
+            .unwrap_or(*subtotal_bch_sats);
+        let eff_shipping_option = meta
+            .and_then(|m| m.shipping_option.clone())
+            .or_else(|| shipping_option.clone())
+            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
         let (claim_code, claim_commitment) =
             generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
         let merchant_proof = merchant_proofs
             .get(merchant_pubkey)
             .cloned()
             .unwrap_or_else(|| payment_proof.to_string());
-        let order_msg = OrderMessageContent::new_order_with_currency(
+        let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
             0,
             Some("bch-sat"),
             None,
-            Some(*subtotal_bch_sats),
-            shipping_option.clone(),
+            Some(effective_bch_sats),
+            eff_shipping_option.clone(),
         )
         .with_order_extras(
             first_item.and_then(|i| i.fulfillment_mode.as_deref()),
@@ -531,14 +601,24 @@ pub async fn create_bch_shop_order_with_proofs(
             claim_commitment.as_deref(),
             None,
         );
+        if let Some(m) = meta
+            && let Some(obj) = order_msg.payload.as_object_mut()
+        {
+            if let Some(sc) = m.shipping_cost_minor {
+                obj.insert("shipping_cost_minor".into(), sc.into());
+            }
+            if let Some(ref curr) = m.shipping_currency {
+                obj.insert("shipping_currency".into(), curr.clone().into());
+            }
+            if let Some(ref qj) = m.shipping_quote_json {
+                obj.insert("shipping_quote_json".into(), qj.clone().into());
+            }
+        }
         send_order_message(merchant_pubkey, order_msg).await?;
-        let payment_msg =
-            OrderMessageContent::new_payment(&merchant_order_id, "bch_onchain", &merchant_proof);
-        send_order_message(merchant_pubkey, payment_msg).await?;
         let _ = send_payment_receipt_with_currency(
             merchant_pubkey,
             &merchant_order_id,
-            *subtotal_bch_sats,
+            effective_bch_sats,
             "bch-sat",
             "bch",
             "onchain",
@@ -553,10 +633,13 @@ pub async fn create_bch_shop_order_with_proofs(
             items: merchant_items.clone(),
             amount_sats: 0,
             currency: Some("bch-sat".to_string()),
-            amount_bch_sats: Some(*subtotal_bch_sats),
+            amount_bch_sats: Some(effective_bch_sats),
             status: OrderStatus::Pending,
-            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_option: eff_shipping_option,
             shipping_address: shipping_address.clone(),
+            shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
+            shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
+            shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -937,7 +1020,7 @@ pub async fn update_order_status(
     let my_pk = nostr_client::get_cached_pubkey()
         .map(|p| p.to_hex())
         .unwrap_or_default();
-    let (buyer_pubkey, order_for_persist, content) = {
+    let (buyer_pubkey, order_for_persist, messages) = {
         let mut orders = SELLER_ORDERS.write();
         let order = orders
             .iter_mut()
@@ -987,18 +1070,40 @@ pub async fn update_order_status(
                 carrier: carrier.clone(),
             },
         );
-        let msg = if shipping_status.is_some() || tracking_number.is_some() {
-            OrderMessageContent::new_shipping(
+        let mut messages = Vec::new();
+        if let Some(ship_status) = shipping_status {
+            messages.push(OrderMessageContent::new_shipping_with_status(
                 order_id,
+                ship_status.as_str(),
                 carrier.as_deref().unwrap_or(""),
                 tracking_number.as_deref().unwrap_or(""),
-            )
+            ));
+            if new_status == OrderStatus::Completed {
+                messages.push(OrderMessageContent::new_status(
+                    order_id,
+                    new_status.as_str(),
+                    None,
+                ));
+            }
+        } else if tracking_number.is_some() {
+            messages.push(OrderMessageContent::new_shipping_with_status(
+                order_id,
+                ShippingStatus::Shipped.as_str(),
+                carrier.as_deref().unwrap_or(""),
+                tracking_number.as_deref().unwrap_or(""),
+            ));
         } else {
-            OrderMessageContent::new_status(order_id, new_status.as_str(), None)
-        };
-        (order.buyer_pubkey.clone(), order.clone(), msg)
+            messages.push(OrderMessageContent::new_status(
+                order_id,
+                new_status.as_str(),
+                None,
+            ));
+        }
+        (order.buyer_pubkey.clone(), order.clone(), messages)
     };
-    send_order_message(&buyer_pubkey, content).await?;
+    for content in messages {
+        send_order_message(&buyer_pubkey, content).await?;
+    }
     if let Err(e) = update_persisted_order(&order_for_persist).await {
         log::warn!("Failed to persist seller order update: {}", e);
     }

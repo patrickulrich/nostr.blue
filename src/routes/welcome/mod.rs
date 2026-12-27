@@ -495,7 +495,7 @@ pub fn Welcome() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-background text-foreground py-6 px-3 sm:px-4 flex justify-center",
+        div { class: "min-h-screen bg-background text-foreground pt-[calc(var(--safe-area-top)+1.5rem)] pb-6 px-3 sm:px-4 flex justify-center",
             div { class: "w-full max-w-2xl min-w-0 space-y-6",
                 // Header + Step indicator
                 div { class: "flex items-center justify-between gap-3",

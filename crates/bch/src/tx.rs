@@ -106,7 +106,8 @@ pub fn parse_raw_tx(raw: &[u8], expected_txid: Option<&str>) -> BchResult<Parsed
         let mut prev_hash = cur.read_array::<32>()?;
         prev_hash.reverse();
         let prev_vout = cur.read_u32_le()?;
-        let script_len = cur.read_compact_size()? as usize;
+        let script_len = usize::try_from(cur.read_compact_size()?)
+            .map_err(|_| BchError::InvalidTx("input script length exceeds usize".into()))?;
         let script_sig = cur.read_exact(script_len)?.to_vec();
         let sequence = cur.read_u32_le()?;
         inputs.push(ParsedTxInput {
@@ -125,7 +126,8 @@ pub fn parse_raw_tx(raw: &[u8], expected_txid: Option<&str>) -> BchResult<Parsed
     let mut outputs = Vec::with_capacity(out_count as usize);
     for idx in 0..out_count {
         let value_sats = cur.read_u64_le()?;
-        let script_len = cur.read_compact_size()? as usize;
+        let script_len = usize::try_from(cur.read_compact_size()?)
+            .map_err(|_| BchError::InvalidTx("output script length exceeds usize".into()))?;
         let script_pubkey = cur.read_exact(script_len)?.to_vec();
         let has_cashtokens = script_pubkey.first() == Some(&CASHTOKENS_PREFIX_BYTE);
         let op_return_data = if !has_cashtokens {
@@ -174,10 +176,13 @@ pub fn strip_cashtokens_prefix(script_pubkey: &[u8]) -> &[u8] {
     let has_commitment = (bitfield & 0x40) != 0;
     let has_amount = (bitfield & 0x10) != 0;
     if has_commitment {
-        let Ok(len) = cur.read_compact_size() else {
+        let Ok(len) = cur.read_compact_size().and_then(|n| {
+            usize::try_from(n)
+                .map_err(|_| BchError::InvalidTx("commitment length exceeds usize".into()))
+        }) else {
             return script_pubkey;
         };
-        if cur.read_exact(len as usize).is_err() {
+        if cur.read_exact(len).is_err() {
             return script_pubkey;
         }
     }

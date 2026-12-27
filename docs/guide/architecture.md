@@ -8,26 +8,32 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **11 workspace library crates** (plus the standalone lazy Web WASM STARK prover crate `crates/scruple-prover-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **13 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm` and `crates/spark-wasm`).
 
-- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
-- **Static asset pipeline** (`npm run build:assets`):
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
+- **Static asset pipeline** (`npm run build:assets`, 8 steps):
   1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
   2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
-  3. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
-  4. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
-  5. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js` (lazy STARK prover `.wasm` built separately via `./scripts/build-scruple-prover.sh`)
+  3. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js`
+  4. `./scripts/ensure-scruple-prover.sh`: ensures lazy STARK prover `.wasm` sidecar under `public/scruple-prover/`
+  5. `spark-worker:build`: esbuild bundles `src/js/spark-worker.js` → `public/spark-worker.js`
+  6. `./scripts/ensure-spark-wasm.sh`: ensures lazy Spark WASM sidecar under `public/spark-sdk/`
+  7. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
+  8. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
 
 ---
 
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 11 workspace library crates + standalone lazy prover
-├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, Scruple tips 10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
+crates/                   # 13 workspace library crates + standalone lazy WASM sidecars
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
 ├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0)
+├── bch/                  # nostrblue-bch: cross-platform Bitcoin Cash BIP-44 L1 + Fulcrum WSS wallet engine (feature `bch`; excluded from `playstore`)
+├── spark/                # nostrblue-spark: self-custodial Spark Bitcoin Lightning wallet wrapper (feature `spark`; excluded from `playstore`)
+├── spark-wasm/           # standalone lazy Web WASM Spark SDK worker sidecar (`public/spark-sdk/`, excluded from main app WASM)
 ├── scruple/              # nostrblue-scruple: cross-platform Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (feature `scruple`; excluded from `playstore`)
 ├── scruple-prover-wasm/  # standalone lazy Web WASM Winterfell STARK prover sidecar (`public/scruple-prover/`, excluded from main app WASM)
 ├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)

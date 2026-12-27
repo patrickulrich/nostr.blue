@@ -400,13 +400,29 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             let ver = bch_fee_guard.bump();
             let in_bch_tab = *bch_mode.read();
             let sats = *bch_amount_sats.read();
-            let ready = *bch::BCH_WALLET.resolve().status().read() == bch::BchWalletStatus::Ready;
-            let _utxo_tick = bch::BCH_WALLET.resolve().utxos().read().len();
+            let wallet_store = bch::BCH_WALLET.resolve();
+            let ready = *wallet_store.status().read() == bch::BchWalletStatus::Ready;
+            let _utxo_tick = wallet_store.utxos().read().len();
+            let _pending_tick = wallet_store.pending_spent_outpoints().read().len();
+            let _frozen_tick = wallet_store.frozen_outpoints().read().len();
+            let _spendable_tick = *wallet_store.spendable_sats().read();
+            let _fee_rate_tick = *wallet_store.fee_rate_sat_per_byte().read();
+            let use_op_ret = wallet_store.prefs().read().include_op_return_binding;
+            let nipa3_bch = payto_targets
+                .read()
+                .iter()
+                .find(|t| t.payto_type == "bitcoincash")
+                .map(|t| t.address.clone());
+            let kind0_bch = crate::stores::profiles::get_cached_profile(&recip_pk)
+                .and_then(|p| p.bch_address);
             let addr_opt = bch_recipient_info
                 .read()
                 .as_ref()
                 .and_then(|i| i.primary_address())
-                .map(str::to_string);
+                .map(str::to_string)
+                .or(nipa3_bch)
+                .or(kind0_bch)
+                .and_then(|raw| nostrblue_protocol::bch_tips::normalize_cashaddr(&raw).ok());
             if !in_bch_tab
                 || !ready
                 || sats < nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS
@@ -417,11 +433,6 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 return;
             }
             let addr = addr_opt.unwrap();
-            let use_op_ret = bch::BCH_WALLET
-                .resolve()
-                .prefs()
-                .peek()
-                .include_op_return_binding;
             let op_bytes = if use_op_ret {
                 nostrblue_protocol::bch_tips::compute_bch_tip_op_return(
                     &recip_pk,
@@ -448,9 +459,10 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         bch_fee_estimate.set(Some(est));
                         bch_fee_insufficient.set(false);
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let is_insufficient = err.to_ascii_lowercase().contains("insufficient");
                         bch_fee_estimate.set(None);
-                        bch_fee_insufficient.set(true);
+                        bch_fee_insufficient.set(is_insufficient);
                     }
                 }
             });
@@ -1105,6 +1117,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     "Send sats to {props.recipient_name}, publicly, anonymously or privately"
                 }
                 button {
+                    r#type: "button",
+                    aria_label: "Close",
                     class: "text-muted-foreground hover:text-foreground",
                     onclick: move |_| props.on_close.call(()),
                     "✕"
@@ -1336,6 +1350,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                     .is_some_and(|s| *s == target);
                                                 rsx! {
                                                     button {
+                                                        key: "{target.payto_type}:{target.address}",
                                                         class: if selected {
                                                             "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
                                                         } else {
@@ -1402,7 +1417,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
 
                             let fiat_currency = {
                                 let cur = settings_store::SETTINGS
-                                    .peek()
+                                    .read()
                                     .payments
                                     .display_currency
                                     .clone();
@@ -1427,11 +1442,15 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             #[cfg(feature = "bch")]
                             let (bch_terms_ok, bch_wallet_ready, bch_spendable) = {
                                 use crate::stores::bch::BchWalletStoreStoreExt;
-                                (
-                                    bch::check_terms_accepted(),
-                                    bch::is_wallet_ready(),
-                                    *bch::BCH_WALLET.resolve().spendable_sats().read(),
-                                )
+                                let wallet_store = bch::BCH_WALLET.resolve();
+                                let terms_ok = wallet_store
+                                    .terms_accepted()
+                                    .read()
+                                    .unwrap_or(false)
+                                    || crate::stores::onboarding::has_accepted_app_terms();
+                                let ready = *wallet_store.status().read()
+                                    == bch::BchWalletStatus::Ready;
+                                (terms_ok, ready, *wallet_store.spendable_sats().read())
                             };
                             #[cfg(not(feature = "bch"))]
                             let (_bch_terms_ok, bch_wallet_ready, bch_spendable) = (false, false, 0u64);
@@ -1499,9 +1518,13 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                             class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-foreground text-[11px] font-medium cursor-pointer disabled:opacity-50",
                                                             onclick: move |_| {
                                                                 let pk = pk_refresh.clone();
+                                                                let ver = bch_addr_guard.bump();
                                                                 bch_loading_addr.set(true);
                                                                 spawn(async move {
                                                                     let res = bch::fetch_recipient_bch_info(&pk, true).await;
+                                                                    if bch_addr_guard.current() != ver {
+                                                                        return;
+                                                                    }
                                                                     bch_recipient_info.set(res);
                                                                     bch_loading_addr.set(false);
                                                                 });
@@ -1954,7 +1977,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                     "Accept the Scruple wallet terms and initialize your 24-word Funding Key before sending Scruple tips."
                                                 }
                                                 Link {
-                                                    to: crate::routes::Route::ScrupleWallet { tab: None },
+                                                    to: crate::routes::Route::ScrupleWallet { tab: None, uri: None },
                                                     class: "inline-flex items-center px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition",
                                                     "Open Scruple Wallet →"
                                                 }
@@ -2326,6 +2349,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                     let out_of_range = validate_zap_amount(amount, props.min_amount, props.max_amount).is_err();
                                     rsx! {
                                         button {
+                                            key: "preset-{amount}",
                                             r#type: "button",
                                             disabled: out_of_range,
                                             class: if out_of_range {

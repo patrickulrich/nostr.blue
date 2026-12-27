@@ -149,6 +149,10 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
     let blob = match B::open(event.content).await {
         Ok(blob) => blob,
         Err(e) => {
+            if !crate::stores::auth_store::session_current(generation) {
+                log::info!("load {}: session changed during failed decrypt, not marking failed", slot.name);
+                return SlotLoad::Unavailable;
+            }
             mark_failed(e, slot.load_state);
             return SlotLoad::Unavailable;
         }

@@ -167,7 +167,32 @@ fn generation_is_current(publisher_id: &str, expected_gen: u64) -> bool {
     })
 }
 
+/// Tear down all active Nests UDP/WebTransport sessions when a full SOCKS5h/Tor proxy
+/// is enabled mid-session so clearnet media traffic cannot continue leaking.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn disconnect_all_for_proxy() {
+    let ids: Vec<String> = {
+        let mut map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<String> = map.keys().cloned().collect();
+        for state in map.values_mut() {
+            state.desired = DesiredState::Off;
+            state.cfg = None;
+            state.generation = NEXT_SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        map.clear();
+        keys
+    };
+    for id in ids {
+        let _ = super::js_disconnect(&id).await;
+    }
+}
+
 pub async fn recycle(publisher_id: &str) -> Result<(), String> {
+    if crate::platform::http::is_full_proxy_active() {
+        clear(publisher_id);
+        let _ = super::js_disconnect(publisher_id).await;
+        return Err("Nests UDP audio disabled while full Tor/SOCKS5 proxy is active".to_string());
+    }
     let recycle_lock = {
         let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(publisher_id) {

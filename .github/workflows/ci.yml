@@ -338,6 +338,8 @@ jobs:
           cargo clippy -p nostrblue-protocol --all-features --all-targets -- -D warnings
           cargo clippy -p nostrblue-platform --no-default-features --features desktop --all-targets -- -D warnings
           cargo clippy -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places --all-targets -- -D warnings
+          cargo clippy -p nostrblue-scruple --features native-prover --all-targets -- -D warnings
+          cargo clippy -p nostrblue-bch --all-targets -- -D warnings
           cargo clippy -p nostrblue-mostro --all-targets -- -D warnings
           cargo clippy -p nostrblue-nests-audio --features native --all-targets -- -D warnings
           cargo clippy -p nostrblue-marmot --all-targets -- -D warnings
@@ -357,6 +359,7 @@ jobs:
           cargo test -p nostrblue-platform --no-default-features --features desktop
           cargo test -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places
           cargo test -p nostrblue-scruple --features native-prover
+          cargo test -p nostrblue-bch
           cargo test -p nostrblue-mostro
           cargo test -p nostrblue-nests-audio --features native
           cargo test -p nostrblue-marmot

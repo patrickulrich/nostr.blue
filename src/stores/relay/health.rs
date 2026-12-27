@@ -36,8 +36,6 @@
 //! - `start_health_poll()` spawns the periodic background task
 use super::signals::RelayPoolStoreStoreExt;
 use dioxus::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
-use dioxus_core::spawn_forever;
 use nostr_sdk::prelude::*;
 use nostr_sdk::relay::RelayStatus;
 use std::collections::HashMap;
@@ -529,8 +527,15 @@ pub fn start_health_poll(_client: Arc<Client>) {
         crate::platform::spawn::spawn_local_catch_unwind("health_poll", async move {
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
+            let mut last_gen = crate::stores::nostr_client::client_generation();
             loop {
                 crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
+                let cur_gen = crate::stores::nostr_client::client_generation();
+                if cur_gen != last_gen {
+                    last_gen = cur_gen;
+                    pruned.clear();
+                    RELAY_HEALTH.write().relays.clear();
+                }
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     continue;
                 };
@@ -548,11 +553,18 @@ pub fn start_health_poll(_client: Arc<Client>) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        spawn_forever(async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("health_poll", async move {
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
+            let mut last_gen = crate::stores::nostr_client::client_generation();
             loop {
                 crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
+                let cur_gen = crate::stores::nostr_client::client_generation();
+                if cur_gen != last_gen {
+                    last_gen = cur_gen;
+                    pruned.clear();
+                    RELAY_HEALTH.write().relays.clear();
+                }
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     continue;
                 };

@@ -200,22 +200,89 @@ pub fn ShopCheckout() -> Element {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format_npub_short(&pk));
 
-                // Layer weight-banded shipping quote onto merchant subtotal when available
+                // Layer weight-banded shipping quote onto merchant subtotal across BTC, BCH, and Scruple
                 let mut shipping_sats = 0u64;
-                let policy_quote = preflight_snap
+                let mut shipping_option = m_items
+                    .iter()
+                    .find_map(|i| i.selected_shipping.clone());
+                let mut shipping_cost_minor: Option<u64> = None;
+                let mut shipping_currency: Option<String> = None;
+                let merchant_shipping_opt = preflight_snap
                     .as_ref()
                     .and_then(|r| r.merchant_authorities.get(&pk.to_ascii_lowercase()))
-                    .and_then(|a| a.shipping_policy.as_ref())
+                    .and_then(|a| a.shipping_policy.as_ref());
+                let policy_quote = merchant_shipping_opt
                     .and_then(|opt| opt.policy_table.as_ref())
                     .and_then(|table| {
                         quote_merchant_shipping_policy(table, &m_items, &dest_snap, &rates_snap).ok()
                     });
-                if let Some(ref pq) = policy_quote
-                    && effective_asset == PaymentAsset::BtcSats
-                    && let Some(sats) = pq.amount_sats
+                if let Some(ref pq) = policy_quote {
+                    if let Some(opt) = merchant_shipping_opt {
+                        shipping_option = Some(opt.coordinate.clone());
+                    }
+                    shipping_cost_minor = Some(pq.amount_minor);
+                    shipping_currency = Some(pq.currency.clone());
+                    match effective_asset {
+                        PaymentAsset::BtcSats => {
+                            if let Some(sats) = pq.amount_sats {
+                                shipping_sats = sats;
+                                amount = amount.saturating_add(sats);
+                            }
+                        }
+                        PaymentAsset::BchSats => {
+                            let bch_ship = if pq.amount_minor == 0 {
+                                Some(0)
+                            } else if pq.currency.eq_ignore_ascii_case("BCH-SAT")
+                                || pq.currency.eq_ignore_ascii_case("BCH_SAT")
+                                || pq.currency.eq_ignore_ascii_case("BCH")
+                            {
+                                Some(pq.amount_minor)
+                            } else {
+                                let digits = nostrblue_protocol::nip99_commerce::currency_fraction_digits(&pq.currency);
+                                let major = (pq.amount_minor as f64) / 10_f64.powi(digits as i32);
+                                crate::services::btc_price::fiat_to_bch_sats(major, &pq.currency)
+                            };
+                            if let Some(sats) = bch_ship {
+                                shipping_sats = sats;
+                                amount = amount.saturating_add(sats);
+                            }
+                        }
+                        PaymentAsset::ScrupleGrains => {
+                            if pq.currency.eq_ignore_ascii_case("GRAINS")
+                                || pq.currency.eq_ignore_ascii_case("XSL")
+                            {
+                                shipping_sats = pq.amount_minor;
+                                amount = amount.saturating_add(pq.amount_minor);
+                            }
+                        }
+                    }
+                } else if let Some(ref ship_ref) = shipping_option
+                    && let Some(ship_opt) = shop_store::get_cached_shipping(ship_ref)
                 {
-                    shipping_sats = sats;
-                    amount = amount.saturating_add(sats);
+                    let flat_minor = match effective_asset {
+                        PaymentAsset::BtcSats => ship_opt.to_sats(),
+                        PaymentAsset::BchSats => ship_opt.to_bch_sats().or_else(|| {
+                            if ship_opt.base_price == 0.0 {
+                                Some(0)
+                            } else {
+                                crate::services::btc_price::fiat_to_bch_sats(
+                                    ship_opt.base_price,
+                                    &ship_opt.currency,
+                                )
+                            }
+                        }),
+                        PaymentAsset::ScrupleGrains => ship_opt.to_grains(),
+                    };
+                    if let Some(cost) = flat_minor {
+                        shipping_sats = cost;
+                        shipping_cost_minor = Some(cost);
+                        shipping_currency = Some(match effective_asset {
+                            PaymentAsset::BtcSats => "SATS".to_string(),
+                            PaymentAsset::BchSats => "BCH-SAT".to_string(),
+                            PaymentAsset::ScrupleGrains => "GRAINS".to_string(),
+                        });
+                        amount = amount.saturating_add(cost);
+                    }
                 }
 
                 match effective_asset {
@@ -260,6 +327,9 @@ pub fn ShopCheckout() -> Element {
                                 amount_grains: 0,
                                 amount_bch_sats: 0,
                                 shipping_sats,
+                                shipping_option,
+                                shipping_cost_minor,
+                                shipping_currency,
                                 policy_quote,
                                 cashu_mints,
                                 cashu_p2pk,
@@ -312,7 +382,10 @@ pub fn ShopCheckout() -> Element {
                                 amount_sats: 0,
                                 amount_grains: amount,
                                 amount_bch_sats: 0,
-                                shipping_sats: 0,
+                                shipping_sats,
+                                shipping_option,
+                                shipping_cost_minor,
+                                shipping_currency,
                                 policy_quote,
                                 cashu_mints: Vec::new(),
                                 cashu_p2pk: None,
@@ -364,7 +437,10 @@ pub fn ShopCheckout() -> Element {
                                 amount_sats: 0,
                                 amount_grains: 0,
                                 amount_bch_sats: amount,
-                                shipping_sats: 0,
+                                shipping_sats,
+                                shipping_option,
+                                shipping_cost_minor,
+                                shipping_currency,
                                 policy_quote,
                                 cashu_mints: Vec::new(),
                                 cashu_p2pk: None,

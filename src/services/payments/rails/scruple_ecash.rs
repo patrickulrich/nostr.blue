@@ -150,12 +150,57 @@ pub async fn pay(
             };
         }
 
-        let explicit_fed = selected_federation.or_else(|| {
-            target
-                .recipient_scruple_federations
-                .first()
-                .map(|(fid, _)| fid.as_str())
-        });
+        // Fail closed if recipient publishes no Scruple eCash routing metadata at all.
+        if target.recipient_scruple_federations.is_empty()
+            && target.recipient_scruple_lock_pubkey.is_none()
+        {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                before_publish: true,
+                reason: "Recipient has no Scruple eCash federation or lock pubkey configured."
+                    .to_string(),
+            };
+        }
+
+        // Validate explicit federation selection against recipient's accepted federations.
+        let chosen_fed: Option<String> = if let Some(sel) = selected_federation {
+            if !target.recipient_scruple_federations.is_empty()
+                && !target
+                    .recipient_scruple_federations
+                    .iter()
+                    .any(|(fid, _)| fid.eq_ignore_ascii_case(sel))
+            {
+                return CoordinatorPayOutcome::Failed {
+                    rail_id: rail_ids::SCRUPLE_ECASH.to_string(),
+                    before_publish: true,
+                    reason: format!(
+                        "Selected Scruple federation '{sel}' is not accepted by the recipient."
+                    ),
+                };
+            }
+            Some(sel.to_string())
+        } else if !target.recipient_scruple_federations.is_empty() {
+            let local_feds = scruple::SCRUPLE_WALLET.resolve().federations().peek().clone();
+            local_feds
+                .iter()
+                .filter(|lf| {
+                    target
+                        .recipient_scruple_federations
+                        .iter()
+                        .any(|(fid, _)| fid.eq_ignore_ascii_case(&lf.federation_id))
+                })
+                .max_by_key(|lf| lf.unspent_grains)
+                .map(|lf| lf.federation_id.clone())
+                .or_else(|| {
+                    target
+                        .recipient_scruple_federations
+                        .first()
+                        .map(|(fid, _)| fid.clone())
+                })
+        } else {
+            None
+        };
+        let explicit_fed = chosen_fed.as_deref();
 
         let send_res = if let Some(ref lock_hex) = target.recipient_scruple_lock_pubkey {
             match hex::decode(lock_hex.trim())

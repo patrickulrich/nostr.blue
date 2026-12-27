@@ -132,6 +132,27 @@ pub fn is_bch_verification_enabled() -> bool {
             .any(|r| r == rail_ids::BCH_ONCHAIN)
 }
 
+/// Reactive variant of [`is_bch_verification_enabled`] for Dioxus render/effect
+/// contexts so components re-render when the BCH wallet initializes or settings toggle.
+pub fn is_bch_verification_enabled_tracked() -> bool {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return false;
+    }
+    if crate::platform::http::is_full_proxy_active() && !cfg!(feature = "bch_native") {
+        return false;
+    }
+    if *BCH_WALLET.resolve().status().read() == BchWalletStatus::Ready {
+        return true;
+    }
+    let settings = settings_store::SETTINGS.read();
+    settings.payments.enabled
+        && settings
+            .payments
+            .enabled_rails
+            .iter()
+            .any(|r| r == rail_ids::BCH_ONCHAIN)
+}
+
 /// Hydrate previously verified BCH tips for `pubkey` from local storage.
 pub fn load_persisted_verified_tips(pubkey: &str) {
     let records: Vec<VerifiedBchTipRecord> =
@@ -381,16 +402,33 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                 // Re-check unconfirmed 0-conf tips after cooldown to promote to confirmed or catch DSProofs.
                 let needs_recheck = !existing.confirmed
                     && now >= existing.last_checked_secs.saturating_add(UNCONFIRMED_RECHECK_SECS);
-                if !needs_recheck || st.in_flight.contains(&key) {
+                let target_norm = parsed
+                    .target_event_id
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let req_key = format!(
+                    "{}:{}",
+                    key,
+                    target_norm.as_deref().unwrap_or("*")
+                );
+                if !needs_recheck || st.in_flight.contains(&req_key) {
                     continue;
                 }
-            } else if st.in_flight.contains(&key) {
-                continue;
             }
 
+            let target_norm = parsed
+                .target_event_id
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            // Key in-flight & negative cooldown by `(txid, recipient, target_event_id)` so a
+            // spoofed `kind:9323` targeting Note B cannot DoS-block a legitimate NBT1 tip on Note A.
+            let req_key = format!("{}:{}", key, target_norm.as_deref().unwrap_or("*"));
+            if st.in_flight.contains(&req_key) {
+                continue;
+            }
             if st
                 .failed_until
-                .get(&key)
+                .get(&req_key)
                 .is_some_and(|&until| now < until)
             {
                 continue;
@@ -398,15 +436,13 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
             if st.pending_queue.len() >= MAX_PENDING_QUEUE {
                 break;
             }
-            st.in_flight.insert(key);
+            st.in_flight.insert(req_key);
             st.pending_queue.push_back(QueuedBchTipVerify {
                 txid: parsed.txid,
                 sender_pubkey: ev.pubkey.to_hex(),
                 recipient_pubkey: parsed.recipient_pubkey,
                 recipient_addresses: addrs.clone(),
-                target_event_id: parsed
-                    .target_event_id
-                    .map(|s| s.trim().to_ascii_lowercase()),
+                target_event_id: target_norm,
                 target_coordinate: parsed.target_coordinate,
                 receipt_created_at: parsed.created_at,
             });
@@ -457,11 +493,17 @@ async fn run_verifier_queue(session_gen: u64) {
         };
 
         let key = cache_key(&item.txid, &item.recipient_pubkey);
+        let req_key = format!(
+            "{}:{}",
+            key,
+            item.target_event_id.as_deref().unwrap_or("*")
+        );
         // Verify on-chain payment >= 546 sats (NEVER gating on untrusted Nostr `amount` tag!).
         let ver_result = verify_bch_payment(
             &item.txid,
             &item.recipient_addresses,
             BCH_DUST_FLOOR_SATS,
+            None,
             false,
         )
         .await;
@@ -472,13 +514,14 @@ async fn run_verifier_queue(session_gen: u64) {
 
         let now = crate::platform::timestamp::now_secs();
         let mut verified_target_to_invalidate: Option<String> = None;
+        let mut superseded_prev_target: Option<String> = None;
         let mut delta_to_apply: Option<(u64, bool)> = None;
         let mut newly_verified = false;
         let mut revoked_target: Option<String> = None;
 
         {
             let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.in_flight.remove(&key);
+            st.in_flight.remove(&req_key);
 
             match ver_result {
                 Ok(ver) if ver.double_spend_detected => {
@@ -486,10 +529,14 @@ async fn run_verifier_queue(session_gen: u64) {
                     if let Some(old) = st.verified.remove(&key) {
                         st.outpoint_binding
                             .remove(&outpoint_binding_key(&old.txid, old.vout));
+                        if let Some(ref eid) = old.bound_target_event_id {
+                            st.credited_registry_outpoints
+                                .remove(&(eid.clone(), old.txid.clone(), old.vout));
+                        }
                         revoked_target = old.bound_target_event_id;
                     }
                     st.failed_until
-                        .insert(key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
+                        .insert(req_key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
                 }
                 Ok(ver) if ver.paid_sats >= BCH_DUST_FLOOR_SATS => {
                     // Strictly reject mismatched `"NBT1"` OP_RETURN commitments!
@@ -500,7 +547,7 @@ async fn run_verifier_queue(session_gen: u64) {
                         item.target_coordinate.as_deref(),
                     ) else {
                         st.failed_until
-                            .insert(key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
+                            .insert(req_key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
                         continue;
                     };
 
@@ -518,6 +565,15 @@ async fn run_verifier_queue(session_gen: u64) {
                             final_bound_target = prev_target.clone();
                             final_op_bound = *prev_op;
                             final_ts = *prev_ts;
+                        } else if *prev_target != final_bound_target {
+                            superseded_prev_target = prev_target.clone();
+                            if let Some(ref old_eid) = superseded_prev_target {
+                                st.credited_registry_outpoints.remove(&(
+                                    old_eid.clone(),
+                                    ver.txid.clone(),
+                                    ver.matched_vout,
+                                ));
+                            }
                         }
                     }
 
@@ -551,12 +607,16 @@ async fn run_verifier_queue(session_gen: u64) {
                 }
                 _ => {
                     let retry_after = now.saturating_add(NEGATIVE_COOLDOWN_SECS);
-                    st.failed_until.insert(key, retry_after);
+                    st.failed_until.insert(req_key, retry_after);
                 }
             }
         }
 
+        if let Some(prev_eid) = superseded_prev_target {
+            crate::services::aggregation::invalidate_interaction_counts(&prev_eid);
+        }
         if let Some(revoked_eid) = revoked_target {
+            crate::services::aggregation::invalidate_interaction_counts(&revoked_eid);
             bump_verified_version_and_update_registry(Some(&revoked_eid), None);
         }
         if newly_verified {

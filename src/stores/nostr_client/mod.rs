@@ -150,9 +150,8 @@ pub use relay_publishing::{
 pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
 pub use signals::{
     ensure_mute_list_hydrated, get_client, get_client_with_generation, invalidate_contacts_cache,
-    invalidate_mute_block_cache, SharedMuteList, CLIENT_INITIALIZED,
-    CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE,
-    NOSTR_CLIENT,
+    invalidate_mute_block_cache, CLIENT_INITIALIZED, CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER,
+    MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE, NOSTR_CLIENT,
 };
 pub(crate) use signals::mute_list_hydration_ready;
 #[cfg(test)]
@@ -1471,11 +1470,9 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
         crate::stores::relay::auth_coordinator::load_for_account(&pk.to_hex());
     }
     crate::stores::relay::auth_coordinator::set_auth_available(true);
-    *HAS_SIGNER.write() = true;
-    *CURRENT_SIGNER.write() = Some(signer.clone());
-    notify_readiness_gates();
     crate::services::admission_policy::refresh_relay_mirrors();
 
+    let session_gen = crate::stores::auth_store::session_generation();
     if let Err(e) = rebuild_client(Some(crate::stores::signer::BlueAuthenticator::new(
         nostr_signer,
         cached_pk,
@@ -1489,10 +1486,20 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
         crate::services::admission_policy::refresh_relay_mirrors();
         return Err(e);
     }
+    // Flip signer readiness AFTER `rebuild_client` swaps `NOSTR_CLIENT` so no
+    // consumer wakes on `HAS_SIGNER` while `get_client()` still returns the old
+    // unsigned client.
+    *HAS_SIGNER.write() = true;
+    *CURRENT_SIGNER.write() = Some(signer.clone());
+    notify_readiness_gates();
+    crate::services::admission_policy::refresh_relay_mirrors();
     // Relay setup (connect, NIP-65 fetch, add user relays) and pinned-notes
     // loading are handled sequentially in `run_post_login_init` — NOT here.
     spawn_forever(async move {
-        crate::stores::publish_queue::load_from_storage().await;
+        crate::stores::publish_queue::load_from_storage_for_session(session_gen).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         crate::stores::publish_queue::start_processor();
         log::info!("Publish queue loaded and processor started");
     });
@@ -1520,15 +1527,19 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     // What the drain left is persisted for the account; none of it stays in
     // memory for the next login to merge into and publish.
     crate::stores::publish_queue::forget_in_memory();
+    // Clear signer readiness BEFORE rebuilding the client so no consumer starts
+    // an authenticated fetch/publish against the departing signer while teardown
+    // is in flight.
+    *HAS_SIGNER.write() = false;
+    *CURRENT_SIGNER.write() = None;
+    *relay::USER_RELAYS_APPLIED.write() = false;
+    notify_readiness_gates();
     rebuild_client(None).await?;
     // Now that the rebuilt client has no authenticator, disable NIP-42 AUTH
     // handling and clear the departing account's auth/refusal state.
     crate::stores::relay::auth_coordinator::set_auth_available(false);
     crate::stores::relay::auth_coordinator::reset_for_logout();
     crate::stores::relay::refusal::reset_for_session(false);
-    *HAS_SIGNER.write() = false;
-    *CURRENT_SIGNER.write() = None;
-    *relay::USER_RELAYS_APPLIED.write() = false;
     notify_readiness_gates();
     if let Some(client) = get_client() {
         relay::pool::reset_pool_to_defaults(&client).await;

@@ -203,16 +203,40 @@ pub fn get_seller_active_order_count() -> usize {
         .count()
 }
 
-/// Add an order to seller orders (deduplicating by `order_id` and rejecting cross-buyer collisions).
+/// Check whether a verified payment proof fingerprint has already been consumed by a
+/// different order (durable `ShopDatabase` check — never polluted by unverified claims).
+pub async fn is_proof_consumed_by_other_order(fingerprint: &str, order_id: &str) -> bool {
+    let db = SHOP_DB.read().clone();
+    if let Some(db) = db.as_ref()
+        && let Ok(Some(owner)) = db.get_consumed_proof_owner(fingerprint).await
+        && owner != order_id
+    {
+        return true;
+    }
+    false
+}
+
+/// Durably record a **verified** payment proof fingerprint against `order_id`.
+pub async fn record_consumed_proof_for_order(fingerprint: &str, order_id: &str) {
+    let db = SHOP_DB.read().clone();
+    if let Some(db) = db.as_ref()
+        && let Err(e) = db.record_consumed_proof(fingerprint, order_id).await
+    {
+        log::warn!("Failed to record consumed shop proof {fingerprint}: {e}");
+    }
+}
+
+/// Add an order to seller orders with immutable first-order semantics:
+/// once an `order_id` exists in `SELLER_ORDERS`, duplicate `OrderCreation` events
+/// (even from the same buyer) must NEVER overwrite items, totals, or lifecycle state.
 pub async fn add_seller_order(order: ShopOrder) {
     if let Some(existing) = SELLER_ORDERS
         .peek()
         .iter()
         .find(|o| o.order_id == order.order_id)
-        && !existing.buyer_pubkey.eq_ignore_ascii_case(&order.buyer_pubkey)
     {
         log::warn!(
-            "Refusing to overwrite seller order {} owned by buyer {} with order from {}",
+            "Refusing to overwrite existing seller order {} (buyer {}) with duplicate OrderCreation from {}",
             order.order_id,
             truncate_pubkey(&existing.buyer_pubkey),
             truncate_pubkey(&order.buyer_pubkey)
@@ -223,25 +247,36 @@ pub async fn add_seller_order(order: ShopOrder) {
         log::warn!("Failed to persist seller order: {}", e);
     }
     let mut orders = SELLER_ORDERS.write();
-    if let Some(existing) = orders.iter_mut().find(|o| o.order_id == order.order_id) {
-        if !existing.buyer_pubkey.eq_ignore_ascii_case(&order.buyer_pubkey) {
-            return;
-        }
-        if order.updated_at >= existing.updated_at {
-            *existing = order;
-        }
-    } else {
-        orders.insert(0, order);
+    if orders.iter().any(|o| o.order_id == order.order_id) {
+        return;
     }
+    orders.insert(0, order);
 }
 
-/// Add an order to buyer orders (deduplicating by `order_id`).
+/// Add an order to buyer orders (deduplicating by `order_id` and rejecting cross-merchant collisions).
 pub async fn add_buyer_order(order: ShopOrder) {
+    if let Some(existing) = BUYER_ORDERS
+        .peek()
+        .iter()
+        .find(|o| o.order_id == order.order_id)
+        && !existing.merchant_pubkey.eq_ignore_ascii_case(&order.merchant_pubkey)
+    {
+        log::warn!(
+            "Refusing to overwrite buyer order {} (merchant {}) with order from {}",
+            order.order_id,
+            truncate_pubkey(&existing.merchant_pubkey),
+            truncate_pubkey(&order.merchant_pubkey)
+        );
+        return;
+    }
     if let Err(e) = persist_order(&order).await {
         log::warn!("Failed to persist buyer order: {}", e);
     }
     let mut orders = BUYER_ORDERS.write();
     if let Some(existing) = orders.iter_mut().find(|o| o.order_id == order.order_id) {
+        if !existing.merchant_pubkey.eq_ignore_ascii_case(&order.merchant_pubkey) {
+            return;
+        }
         if order.updated_at >= existing.updated_at {
             *existing = order;
         }

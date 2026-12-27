@@ -680,6 +680,8 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                 && proof.chars().all(|c| c.is_ascii_hexdigit());
                                                                             let p_bch = proof.clone();
                                                                             let exp_bch = order.amount_bch_sats.unwrap_or(0);
+                                                                            let oid_bch = oid.clone();
+                                                                            let min_ts_bch = Some(order.created_at.saturating_sub(300));
                                                                             let addrs: Vec<String> = {
                                                                                 let mut list = Vec::new();
                                                                                 if let Some(a) = order.bch_onchain_option() {
@@ -699,10 +701,17 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                         onclick: move |_| {
                                                                                             let tx = p_bch.clone();
                                                                                             let ad = addrs.clone();
+                                                                                            let oid_inner = oid_bch.clone();
                                                                                             bch_verify_busy.set(true);
                                                                                             bch_verify_status.set(None);
                                                                                             spawn(async move {
-                                                                                                match crate::stores::bch::verify_bch_payment(&tx, &ad, exp_bch, true).await {
+                                                                                                let fp = format!("bch:{}", tx.to_ascii_lowercase());
+                                                                                                if shop_store::is_proof_consumed_by_other_order(&fp, &oid_inner).await {
+                                                                                                    bch_verify_status.set(Some(Err("REPLAY DETECTED: this BCH txid was already verified on another order.".into())));
+                                                                                                    bch_verify_busy.set(false);
+                                                                                                    return;
+                                                                                                }
+                                                                                                match crate::stores::bch::verify_bch_payment(&tx, &ad, exp_bch, min_ts_bch, true).await {
                                                                                                     Ok(v) if v.double_spend_detected => bch_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED (DSProof)! Do NOT fulfill.".into()))),
                                                                                                     Ok(v) if v.paid_sats < exp_bch => bch_verify_status.set(Some(Err(format!("Underpaid: received {} sats.", v.paid_sats)))),
                                                                                                     Ok(v) => bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations)))),
@@ -822,29 +831,49 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                         }
                                                                                     }
                                                                                 } else if is_l1_txid && let Some(addr) = l1_addr {
-                                                                                    button {
-                                                                                        r#type: "button",
-                                                                                        disabled: *scruple_verify_busy.read(),
-                                                                                        class: "w-full py-2 rounded-xl font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 cursor-pointer",
-                                                                                        onclick: move |_| {
-                                                                                            let tx = p_l1.clone();
-                                                                                            let a = addr.clone();
-                                                                                            scruple_verify_busy.set(true);
-                                                                                            scruple_verify_status.set(None);
-                                                                                            spawn(async move {
-                                                                                                match crate::stores::scruple::verify_l1_payment_detailed(&tx, &a, exp_g).await {
-                                                                                                    Ok(Some(v)) if v.double_spend_detected => scruple_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED!".into()))),
-                                                                                                    Ok(Some(v)) => {
-                                                                                                        let spv = if v.spv_merkle_verified { ", SPV Merkle Verified" } else { "" };
-                                                                                                        scruple_verify_status.set(Some(Ok(format!("Verified {} ({} conf{}).", nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains), v.confirmations, spv))));
-                                                                                                    }
-                                                                                                    Ok(None) => scruple_verify_status.set(Some(Err("Transaction not found or underpaid.".into()))),
-                                                                                                    Err(e) => scruple_verify_status.set(Some(Err(e))),
-                                                                                                }
-                                                                                                scruple_verify_busy.set(false);
-                                                                                            });
-                                                                                        },
-                                                                                        if *scruple_verify_busy.read() { "Verifying..." } else { "Verify Scruple L1 Payment" }
+                                                                                    {
+                                                                                        let oid_l1 = oid.clone();
+                                                                                        let min_ts_l1 = i64::try_from(order.created_at.saturating_sub(300)).ok();
+                                                                                        rsx! {
+                                                                                            button {
+                                                                                                r#type: "button",
+                                                                                                disabled: *scruple_verify_busy.read(),
+                                                                                                class: "w-full py-2 rounded-xl font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 cursor-pointer",
+                                                                                                onclick: move |_| {
+                                                                                                    let tx = p_l1.clone();
+                                                                                                    let a = addr.clone();
+                                                                                                    let oid_inner = oid_l1.clone();
+                                                                                                    scruple_verify_busy.set(true);
+                                                                                                    scruple_verify_status.set(None);
+                                                                                                    spawn(async move {
+                                                                                                        let fp = format!("xsl_l1:{}", tx.to_ascii_lowercase());
+                                                                                                        if shop_store::is_proof_consumed_by_other_order(&fp, &oid_inner).await {
+                                                                                                            scruple_verify_status.set(Some(Err("REPLAY DETECTED: this Scruple L1 txid was already verified on another order.".into())));
+                                                                                                            scruple_verify_busy.set(false);
+                                                                                                            return;
+                                                                                                        }
+                                                                                                        let excluded: Vec<String> = shop_store::SELLER_ORDERS
+                                                                                                            .peek()
+                                                                                                            .iter()
+                                                                                                            .filter(|o| o.order_id != oid_inner && o.payment_verified_at.is_some())
+                                                                                                            .filter_map(|o| o.payment_proof.clone())
+                                                                                                            .filter(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+                                                                                                            .collect();
+                                                                                                        match crate::stores::scruple::verify_l1_payment_detailed_with_constraints(&tx, &a, exp_g, min_ts_l1, &excluded).await {
+                                                                                                            Ok(Some(v)) if v.double_spend_detected => scruple_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED!".into()))),
+                                                                                                            Ok(Some(v)) => {
+                                                                                                                let spv = if v.spv_merkle_verified { ", SPV Merkle Verified" } else { "" };
+                                                                                                                scruple_verify_status.set(Some(Ok(format!("Verified {} ({} conf{}).", nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains), v.confirmations, spv))));
+                                                                                                            }
+                                                                                                            Ok(None) => scruple_verify_status.set(Some(Err("Transaction not found, too old, replayed, or underpaid.".into()))),
+                                                                                                            Err(e) => scruple_verify_status.set(Some(Err(e))),
+                                                                                                        }
+                                                                                                        scruple_verify_busy.set(false);
+                                                                                                    });
+                                                                                                },
+                                                                                                if *scruple_verify_busy.read() { "Verifying..." } else { "Verify Scruple L1 Payment" }
+                                                                                            }
+                                                                                        }
                                                                                     }
                                                                                 }
                                                                                 if let Some(ref res) = *scruple_verify_status.read() {

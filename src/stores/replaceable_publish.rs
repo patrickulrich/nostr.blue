@@ -1178,6 +1178,11 @@ pub async fn publish_verified_private_list_mutation(
         let removed_keys: std::collections::HashSet<String> = original_public
             .iter()
             .filter(|t| !public_tags.contains(t))
+            .chain(
+                original_private
+                    .iter()
+                    .filter(|t| !private_tags.contains(t)),
+            )
             .map(tag_key)
             .collect();
         let remove_preds: Vec<TagPredicate> = if removed_keys.is_empty() {
@@ -1185,13 +1190,18 @@ pub async fn publish_verified_private_list_mutation(
         } else {
             vec![Box::new(move |t: &Tag| removed_keys.contains(&tag_key(t)))]
         };
-        let added_public: Vec<Tag> = public_tags
+        let added_tags: Vec<Tag> = public_tags
             .iter()
             .filter(|t| !original_public.contains(t))
+            .chain(
+                private_tags
+                    .iter()
+                    .filter(|t| !original_private.contains(t)),
+            )
             .cloned()
             .collect();
-        if !added_public.is_empty() || !remove_preds.is_empty() {
-            record_rebase(&key, &added_public, &remove_preds);
+        if !added_tags.is_empty() || !remove_preds.is_empty() {
+            record_rebase(&key, &added_tags, &remove_preds);
         }
     }
     let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
@@ -1521,6 +1531,11 @@ where
         let removed_keys: std::collections::HashSet<String> = original_public
             .iter()
             .filter(|t| !public_tags.contains(t))
+            .chain(
+                original_private
+                    .iter()
+                    .filter(|t| !private_tags.contains(t)),
+            )
             .map(tag_key)
             .collect();
         let remove_preds: Vec<TagPredicate> = if removed_keys.is_empty() {
@@ -1528,13 +1543,18 @@ where
         } else {
             vec![Box::new(move |t: &Tag| removed_keys.contains(&tag_key(t)))]
         };
-        let added_public: Vec<Tag> = public_tags
+        let added_tags: Vec<Tag> = public_tags
             .iter()
             .filter(|t| !original_public.contains(t))
+            .chain(
+                private_tags
+                    .iter()
+                    .filter(|t| !original_private.contains(t)),
+            )
             .cloned()
             .collect();
-        if !added_public.is_empty() || !remove_preds.is_empty() {
-            record_rebase(&key, &added_public, &remove_preds);
+        if !added_tags.is_empty() || !remove_preds.is_empty() {
+            record_rebase(&key, &added_tags, &remove_preds);
         }
     }
     let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;

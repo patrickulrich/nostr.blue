@@ -98,12 +98,12 @@ pub fn DropdownMenuContent(
     children: Element,
 ) -> Element {
     let ctx = use_context::<DropdownMenuContext>();
+    let on_backdrop_close = use_callback(move |()| ctx.set_open.call(false));
     if !*ctx.is_open.read() {
         return rsx! {};
     }
     let menu_dom_id = format!("nb-dropdown-menu-{}", ctx.menu_id);
     let menu_dom_id_for_key = menu_dom_id.clone();
-    let on_backdrop_close = use_callback(move |()| ctx.set_open.call(false));
 
     rsx! {
         PopoverBackdrop {

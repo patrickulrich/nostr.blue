@@ -68,7 +68,7 @@ impl WalletTab {
 }
 
 #[component]
-pub fn ScrupleWallet(tab: Option<String>) -> Element {
+pub fn ScrupleWallet(tab: Option<String>, uri: Option<String>) -> Element {
     let navigator = use_navigator();
     let active_tab = WalletTab::from_param(tab.as_deref());
     let mut refreshing = use_signal(|| false);
@@ -77,6 +77,7 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
     let mut prefill_action = use_signal(|| Option::<ScruplePrefillAction>::None);
     let mut scruplepay_modal_open = use_signal(|| false);
     let mut scruplepay_target = use_signal(|| Option::<(String, String)>::None);
+    let mut last_handled_uri = use_signal(|| Option::<String>::None);
 
     let store = SCRUPLE_WALLET.resolve();
     let status = store.status().read().clone();
@@ -124,10 +125,11 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
     let switch_tab = move |next: WalletTab| {
         let _ = navigator.replace(Route::ScrupleWallet {
             tab: next.as_param(),
+            uri: None,
         });
     };
 
-    let route_prefill = move |action: ScruplePrefillAction| {
+    let mut route_prefill = move |action: ScruplePrefillAction| {
         if let ScruplePrefillAction::OpenScruplePayCheckout {
             origin,
             invoice_id,
@@ -152,6 +154,66 @@ pub fn ScrupleWallet(tab: Option<String>) -> Element {
         prefill_action.set(Some(action));
         switch_tab(dest);
     };
+
+    // Handle incoming deep-link URI payloads (e.g. `scruple:`, `scash:`, `scruple-ecash:`
+    // forwarded from Android `ACTION_VIEW` intents).
+    let deep_link_uri = uri.filter(|s| !s.trim().is_empty());
+    use_effect(use_reactive((&deep_link_uri,), move |(incoming_uri,)| {
+        let Some(raw) = incoming_uri else {
+            return;
+        };
+        if last_handled_uri.peek().as_deref() == Some(raw.as_str()) {
+            return;
+        }
+        last_handled_uri.set(Some(raw.clone()));
+        use nostrblue_protocol::scruple_uri::{parse_scruple_input, ParsedScrupleInput};
+        match parse_scruple_input(&raw) {
+            Ok(ParsedScrupleInput::EcashToken { raw_token }) => {
+                route_prefill(ScruplePrefillAction::ReceiveEcashToken(raw_token));
+            }
+            Ok(ParsedScrupleInput::EcashPaymentRequest {
+                fed_id,
+                amount_grains,
+                mint_url,
+                memo,
+            }) => {
+                route_prefill(ScruplePrefillAction::PayEcashRequest {
+                    fed_id,
+                    amount_grains,
+                    mint_url,
+                    memo,
+                });
+            }
+            Ok(ParsedScrupleInput::L1PaymentRequest {
+                address,
+                amount_grains,
+                memo,
+            }) => {
+                route_prefill(ScruplePrefillAction::PayL1Request {
+                    address,
+                    amount_grains,
+                    memo,
+                });
+            }
+            Ok(ParsedScrupleInput::ScruplePayCheckoutUrl {
+                origin,
+                invoice_id,
+                raw_url,
+            }) => {
+                route_prefill(ScruplePrefillAction::OpenScruplePayCheckout {
+                    origin,
+                    invoice_id,
+                    raw_url,
+                });
+            }
+            Ok(ParsedScrupleInput::MintGatewayUrl { url }) => {
+                route_prefill(ScruplePrefillAction::JoinMintUrl(url));
+            }
+            Err(e) => {
+                log::warn!("Ignored invalid Scruple deep-link URI: {e}");
+            }
+        }
+    }));
 
     let (dot_cls, dot_title) = match transport_mode {
         ElectrumTransportMode::LiveWebSocket => ("bg-emerald-500", "Electrum: Live WebSocket"),

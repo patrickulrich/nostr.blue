@@ -131,8 +131,10 @@ pub async fn observe_with_client(
                 let running = running.clone();
                 let dirty = dirty.clone();
                 let cancelled = cancelled.clone();
-                dioxus::prelude::spawn(async move {
-                    loop {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "observe_db_requery",
+                    async move {
+                        loop {
                         crate::platform::timer::sleep_ms(REQUERY_DEBOUNCE_MS as u32).await;
                         if cancelled.load(Ordering::Acquire) {
                             running.store(false, Ordering::Release);

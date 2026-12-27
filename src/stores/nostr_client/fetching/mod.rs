@@ -215,14 +215,17 @@ pub(super) async fn fetch_events_aggregated_with_client(
                 log::info!("Loaded {} events from IndexedDB cache", db_count);
                 let client_clone = client.clone();
                 let filter_clone = filter.clone();
-                dioxus::prelude::spawn(async move {
-                    relay::connection::ensure_relays_ready(&client_clone).await;
-                    if let Err(e) =
-                        fetch_events_quorum(&client_clone, filter_clone, timeout).await
-                    {
-                        log::warn!("Background relay sync failed: {}", e);
-                    }
-                });
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "fetch_events_bg_sync",
+                    async move {
+                        relay::connection::ensure_relays_ready(&client_clone).await;
+                        if let Err(e) =
+                            fetch_events_quorum(&client_clone, filter_clone, timeout).await
+                        {
+                            log::warn!("Background relay sync failed: {}", e);
+                        }
+                    },
+                );
                 return Ok(db_events.into_iter().collect());
             }
         }
@@ -239,12 +242,15 @@ pub(super) async fn fetch_events_aggregated_with_client(
                     "Database query failed with corruption-class error: {msg} — scheduling cache recovery"
                 );
                 let recovery_error = msg.clone();
-                dioxus::prelude::spawn(async move {
-                    crate::stores::publish_queue::processor::schedule_corruption_recovery(
-                        &recovery_error,
-                    )
-                    .await;
-                });
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "db_corruption_recovery",
+                    async move {
+                        crate::stores::publish_queue::processor::schedule_corruption_recovery(
+                            &recovery_error,
+                        )
+                        .await;
+                    },
+                );
             } else {
                 log::warn!("Database query failed: {msg}, falling back to relays");
             }

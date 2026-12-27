@@ -295,15 +295,18 @@ fn emit_push(evt: FulcrumPushEvent) {
 /// Disconnect the active Fulcrum WSS transport (e.g., on custom server switch) while
 /// preserving the registered background monitor push channel (`PUSH_EVENT_TX`).
 pub fn disconnect_fulcrum_ws() {
-    FULCRUM_GEN.fetch_add(1, Ordering::SeqCst);
+    let disconnected_gen = FULCRUM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = ACTIVE_TRANSPORT.try_lock() {
         if let Some(tr) = guard.take() {
             tr.close();
         }
     } else {
-        crate::platform::spawn::spawn_cleanup_catch_unwind("bch_fulcrum_close", async {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("bch_fulcrum_close", async move {
             let mut guard = ACTIVE_TRANSPORT.lock().await;
-            if let Some(tr) = guard.take() {
+            // Only clear if no newer connection replaced the transport after this disconnect.
+            if FULCRUM_GEN.load(Ordering::SeqCst) == disconnected_gen
+                && let Some(tr) = guard.take()
+            {
                 tr.close();
             }
         });
@@ -381,6 +384,14 @@ pub async fn get_or_connect_transport(
         }
         match connect_and_verify_server(&url, session_gen, ws_gen).await {
             Ok((transport, mode)) => {
+                if !auth_store::session_current(session_gen)
+                    || FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen
+                {
+                    transport.close();
+                    return Err(BchError::Transport(
+                        "session changed during Fulcrum connect".into(),
+                    ));
+                }
                 mark_server_healthy(&url);
                 if dioxus_core::Runtime::try_current().is_some() {
                     let store = BCH_WALLET.resolve();
@@ -665,13 +676,13 @@ mod backend {
             let mut scripthash_statuses: HashMap<String, Option<String>> = HashMap::new();
             let mut deliberate_close = false;
 
-            loop {
+            'pump: loop {
                 if !auth_store::session_current(session_gen)
                     || FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen
                 {
                     deliberate_close = true;
                     let _ = ws.close(None).await;
-                    break;
+                    break 'pump;
                 }
                 tokio::select! {
                     cmd = cmd_rx.recv() => {
@@ -679,21 +690,21 @@ mod backend {
                             Some(FulcrumCmd::Call { id, payload, reply }) => {
                                 pending.insert(id, reply);
                                 if ws.send(Message::Text(payload.into())).await.is_err() {
-                                    break;
+                                    break 'pump;
                                 }
                             }
                             Some(FulcrumCmd::SubscribeScripthashes(shs)) => {
                                 for (id, norm_sh, payload) in build_delta_scripthash_sub_payloads(&shs, &mut subscribed_set) {
                                     sub_pending.insert(id, norm_sh);
                                     if ws.send(Message::Text(payload.into())).await.is_err() {
-                                        break;
+                                        break 'pump;
                                     }
                                 }
                             }
                             Some(FulcrumCmd::Close) | None => {
                                 deliberate_close = true;
                                 let _ = ws.close(None).await;
-                                break;
+                                break 'pump;
                             }
                         }
                     }
@@ -755,6 +766,7 @@ mod backend {
 
     #[allow(dead_code)]
     struct ActiveWebSocket {
+        ws_gen: u64,
         socket: WebSocket,
         _onopen: Closure<dyn FnMut(web_sys::Event)>,
         _onmessage: Closure<dyn FnMut(MessageEvent)>,
@@ -766,8 +778,20 @@ mod backend {
         static ACTIVE_WEB_WS: RefCell<Option<ActiveWebSocket>> = const { RefCell::new(None) };
     }
 
-    fn close_web_socket() {
-        let prev = ACTIVE_WEB_WS.with(|cell| cell.borrow_mut().take());
+    fn close_web_socket(expected_gen: Option<u64>) {
+        let prev = ACTIVE_WEB_WS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let should_take = match (expected_gen, slot.as_ref()) {
+                (Some(expected), Some(active)) => active.ws_gen == expected,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if should_take {
+                slot.take()
+            } else {
+                None
+            }
+        });
         if let Some(active) = prev {
             active.socket.set_onopen(None);
             active.socket.set_onmessage(None);
@@ -785,7 +809,7 @@ mod backend {
         session_gen: u64,
         ws_gen: u64,
     ) -> BchResult<(FulcrumWssTransport, BchTransportMode)> {
-        close_web_socket();
+        close_web_socket(None);
         let ws = WebSocket::new(ws_url)
             .map_err(|_| BchError::Transport(format!("Failed to open browser WebSocket to {ws_url}")))?;
 
@@ -831,6 +855,7 @@ mod backend {
 
         ACTIVE_WEB_WS.with(|cell| {
             *cell.borrow_mut() = Some(ActiveWebSocket {
+                ws_gen,
                 socket: ws.clone(),
                 _onopen: onopen,
                 _onmessage: onmessage,
@@ -842,11 +867,11 @@ mod backend {
         match crate::platform::future::with_timeout_ms(open_rx, WS_CONNECT_TIMEOUT_MS).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => {
-                close_web_socket();
+                close_web_socket(Some(ws_gen));
                 return Err(BchError::Transport(e));
             }
             _ => {
-                close_web_socket();
+                close_web_socket(Some(ws_gen));
                 return Err(BchError::Transport("Browser WebSocket open timed out".into()));
             }
         }
@@ -872,12 +897,12 @@ mod backend {
             let mut scripthash_statuses: HashMap<String, Option<String>> = HashMap::new();
             let mut deliberate_close = false;
 
-            loop {
+            'pump: loop {
                 if !auth_store::session_current(session_gen)
                     || FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen
                 {
                     deliberate_close = true;
-                    break;
+                    break 'pump;
                 }
                 let cmd_fut = cmd_rx.recv().fuse();
                 let msg_fut = msg_rx.recv().fuse();
@@ -889,20 +914,20 @@ mod backend {
                             Some(FulcrumCmd::Call { id, payload, reply }) => {
                                 pending.insert(id, reply);
                                 if ws.send_with_str(&payload).is_err() {
-                                    break;
+                                    break 'pump;
                                 }
                             }
                             Some(FulcrumCmd::SubscribeScripthashes(shs)) => {
                                 for (id, norm_sh, payload) in build_delta_scripthash_sub_payloads(&shs, &mut subscribed_set) {
                                     sub_pending.insert(id, norm_sh);
                                     if ws.send_with_str(&payload).is_err() {
-                                        break;
+                                        break 'pump;
                                     }
                                 }
                             }
                             Some(FulcrumCmd::Close) | None => {
                                 deliberate_close = true;
-                                break;
+                                break 'pump;
                             }
                         }
                     }
@@ -918,28 +943,28 @@ mod backend {
                                     &handshake,
                                 );
                             }
-                            Some(None) | None => break,
+                            Some(None) | None => break 'pump,
                         }
                     }
                     _ = ping_fut => {
                         if pending_ping_id.is_some() {
                             log::warn!("Fulcrum browser WSS ping watchdog expired for {server_url_pump}");
-                            break;
+                            break 'pump;
                         }
                         if ws.ready_state() == WebSocket::OPEN {
                             let (ping_id, payload) = build_ping_payload();
                             pending_ping_id = Some(ping_id);
                             if ws.send_with_str(&payload).is_err() {
-                                break;
+                                break 'pump;
                             }
                         } else {
-                            break;
+                            break 'pump;
                         }
                     }
                 }
             }
             alive_pump.store(false, Ordering::SeqCst);
-            close_web_socket();
+            close_web_socket(Some(ws_gen));
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err(BchError::Transport("Fulcrum browser WSS closed".into())));
             }

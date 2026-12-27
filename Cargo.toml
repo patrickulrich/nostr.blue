@@ -138,8 +138,8 @@ spark = ["dep:nostrblue-spark"]
 spark_native = ["spark", "nostrblue-spark/native"]
 mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform"]
 # Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
-# NWC-only payments (no Cashu, no Mostro, no in-app digital credit top-ups,
-# no external crypto URI intents).
+# NWC + QR/copy only (no Cashu, no Spark, no Scruple, no BCH, no Mostro,
+# no in-app digital credit top-ups, no external crypto URI intents).
 playstore = [
     "playstore_verticals",
     "dioxus/mobile",

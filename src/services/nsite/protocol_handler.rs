@@ -17,7 +17,7 @@ use crate::stores::nsite::{blob_cache, manifests};
 // Desktop isolates every site on its own `nsite://s-<32hex>` custom scheme origin,
 // while Android shares `https://nsite.localhost/s-<32hex>/` across sites and therefore
 // MUST NOT grant `allow-same-origin`.
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", debug_assertions))]
 const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock allow-same-origin; \
     base-uri 'none'; \
     object-src 'none'; \
@@ -28,7 +28,18 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock 
     media-src 'self' data: blob: https:; \
     connect-src 'self' https: wss: ws://127.0.0.1:* http://127.0.0.1:24242;";
 
-#[cfg(not(feature = "desktop"))]
+#[cfg(all(feature = "desktop", not(debug_assertions)))]
+const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock allow-same-origin; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    default-src 'self' data: blob: https:; \
+    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    style-src 'self' 'unsafe-inline' data: https:; \
+    img-src 'self' data: blob: https:; \
+    media-src 'self' data: blob: https:; \
+    connect-src 'self' https: wss:;";
+
+#[cfg(all(not(feature = "desktop"), debug_assertions))]
 const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
     base-uri 'none'; \
     object-src 'none'; \
@@ -38,6 +49,17 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock;
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
     connect-src 'self' https: wss: ws://127.0.0.1:* http://127.0.0.1:24242;";
+
+#[cfg(all(not(feature = "desktop"), not(debug_assertions)))]
+const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    default-src 'self' data: blob: https:; \
+    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    style-src 'self' 'unsafe-inline' data: https:; \
+    img-src 'self' data: blob: https:; \
+    media-src 'self' data: blob: https:; \
+    connect-src 'self' https: wss:;";
 
 /// Extract `(site_key, relative_path)` from a WRY custom-protocol request URI:
 /// - Desktop: `nsite://s-<32hex>/<path>`

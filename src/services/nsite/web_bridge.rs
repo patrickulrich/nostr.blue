@@ -61,7 +61,7 @@ const SW_ACTIVE_CHECK_JS: &str = r#"
 return !!(navigator && navigator.serviceWorker && navigator.serviceWorker.controller);
 "#;
 
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", debug_assertions))]
 const WEB_SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
     base-uri 'none'; \
     object-src 'none'; \
@@ -72,6 +72,18 @@ const WEB_SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-l
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
     connect-src 'self' https: wss: ws://127.0.0.1:*;";
+
+#[cfg(all(feature = "web", not(debug_assertions)))]
+const WEB_SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    frame-ancestors 'self'; \
+    default-src 'self' data: blob: https:; \
+    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    style-src 'self' 'unsafe-inline' data: https:; \
+    img-src 'self' data: blob: https:; \
+    media-src 'self' data: blob: https:; \
+    connect-src 'self' https: wss:;";
 
 /// Delete the Web Service Worker's nsite CacheStorage buckets (called on logout).
 #[cfg(feature = "web")]

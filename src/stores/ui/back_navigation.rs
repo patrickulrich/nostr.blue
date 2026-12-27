@@ -131,6 +131,10 @@ pub fn platform_android_back_request_count() -> u64 {
 
 #[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
 pub fn close_topmost_mobile_overlay() -> bool {
+    if nostrblue_ui::overlay::request_close_topmost() {
+        return true;
+    }
+
     let lightbox_open = crate::stores::media::LIGHTBOX_STATE.peek().is_open;
     if lightbox_open {
         crate::stores::media::close_lightbox();

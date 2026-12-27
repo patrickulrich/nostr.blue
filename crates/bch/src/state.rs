@@ -169,6 +169,8 @@ pub struct BchPaymentVerification {
     pub confirmations: u32,
     pub confirmed: bool,
     pub block_height: Option<u64>,
+    #[serde(default)]
+    pub block_time: Option<u64>,
     pub double_spend_detected: bool,
     pub spv_merkle_verified: bool,
     pub op_return_data: Option<Vec<u8>>,
@@ -656,7 +658,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         // Work on a cloned staging copy so partial network failure NEVER clobbers state!
         let mut next = self.state.clone();
         next.server_url = transport.server_url().to_string();
-        next.chain_tip = handshake.tip_height.max(next.chain_tip);
+        let now_secs = self.clock.now_secs();
+        next.chain_tip = sanitize_chain_tip(
+            handshake.tip_height,
+            next.chain_tip,
+            now_secs,
+            self.state.network,
+        );
         next.fee_rate_sat_per_byte = relay_fee;
         ensure_gap_addresses(&self.master_seed, &mut next)?;
 
@@ -868,6 +876,36 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                     new_utxos.push(synth.clone());
                 }
                 still_pending.insert(txid, pend);
+            } else {
+                // Never silently drop BroadcastAccepted spend locks after N lagging syncs:
+                // probe Fulcrum directly — keep locked as Ambiguous unless definitively absent.
+                match client.get_raw_transaction(&txid).await {
+                    Ok(parsed) => {
+                        next.tx_cache.insert(txid.clone(), parsed);
+                        pend.missing_sync_count = 0;
+                        for op in &pend.spent_outpoints {
+                            new_pending_spent.insert(op.clone());
+                        }
+                        if let Some(ref synth) = pend.synthetic_change
+                            && !seen_outpoints.contains(&synth.outpoint_key())
+                        {
+                            new_utxos.push(synth.clone());
+                        }
+                        still_pending.insert(txid, pend);
+                    }
+                    Err(BchError::Electrum { ref message, .. })
+                        if is_tx_not_found_message(message) =>
+                    {
+                        // Server definitively confirms tx is no longer in mempool/chain.
+                    }
+                    Err(_) => {
+                        pend.status = PendingTxStatus::Ambiguous;
+                        for op in &pend.spent_outpoints {
+                            new_pending_spent.insert(op.clone());
+                        }
+                        still_pending.insert(txid, pend);
+                    }
+                }
             }
         }
         next.pending_outgoing = still_pending;
@@ -1346,7 +1384,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 self.persist().await?;
                 Ok(false)
             }
-            Err(BchError::Electrum { .. }) => {
+            Err(BchError::Electrum { ref message, .. }) if is_tx_not_found_message(message) => {
                 // Server definitively reports tx unknown: safely release spend locks & synthetic UTXO.
                 self.state.pending_outgoing.remove(&norm);
                 for op in &pend.spent_outpoints {
@@ -1358,7 +1396,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 self.persist().await?;
                 Ok(true)
             }
-            Err(transport_err) => Err(transport_err),
+            Err(other_err) => Err(other_err),
         }
     }
 
@@ -1503,7 +1541,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             });
         }
 
-        let lock_time = u32::try_from(self.state.chain_tip).unwrap_or(0);
+        let lock_time = u32::try_from(sanitize_chain_tip(
+            self.state.chain_tip,
+            self.state.chain_tip,
+            self.clock.now_secs(),
+            self.state.network,
+        ))
+        .unwrap_or(0);
         let signed = build_and_sign_p2pkh_tx(&signing_inputs, &outputs, lock_time)?;
         validate_fee_ceiling(sel.fee_sats, signed.size_bytes)?;
 
@@ -1542,6 +1586,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             None
         };
 
+        // Verify Fulcrum handshake/checkpoint BEFORE writing the WAL so a bad/mismatched
+        // server never locks UTXOs or advances `next_change_index`.
+        let client = FulcrumClient::new(transport);
+        client.ensure_handshake(self.state.network).await?;
+
         // True Write-Ahead Log (WAL): lock spent outpoints, record PendingTxStatus::BroadcastPending
         // with raw_tx_hex, advance change index, and persist BEFORE broadcasting!
         let prev_change_index = self.state.next_change_index;
@@ -1557,7 +1606,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             signed.txid.clone(),
             PendingBroadcastBchTx {
                 txid: signed.txid.clone(),
-                amount_sats: sel.send_amount_sats,
+                // Self-consolidation outputs are already materialized in `synthetic_change`,
+                // so only the miner fee is outgoing (preventing balance double-counting).
+                amount_sats: if is_self_consolidation {
+                    sel.fee_sats
+                } else {
+                    sel.send_amount_sats
+                },
                 fee_sats: sel.fee_sats,
                 recipient_address: primary_recipient,
                 recipient_vout,
@@ -1572,9 +1627,15 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         );
         self.persist().await?;
 
-        let client = FulcrumClient::new(transport);
         match client.broadcast_transaction(&signed.raw_tx_hex).await {
             Ok(broadcast_txid) => {
+                if !broadcast_txid.eq_ignore_ascii_case(&signed.txid) {
+                    return Err(BchError::BroadcastAmbiguous(format!(
+                        "Fulcrum server returned txid {broadcast_txid} != locally signed {}",
+                        signed.txid
+                    )));
+                }
+                let auth_txid = signed.txid.clone();
                 // Materialize synthetic 0-conf HD change (or consolidation output) immediately
                 // so rapid back-to-back tipping works without waiting for Fulcrum re-indexing!
                 if let Some(ref synth) = synthetic_change {
@@ -1585,16 +1646,14 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 {
                     self.state
                         .tx_memos
-                        .insert(broadcast_txid.clone(), memo.trim().to_string());
+                        .insert(auth_txid.clone(), memo.trim().to_string());
                 }
-                if let Some(mut wal) = self.state.pending_outgoing.remove(&signed.txid) {
-                    wal.txid = broadcast_txid.clone();
+                if let Some(wal) = self.state.pending_outgoing.get_mut(&auth_txid) {
                     wal.status = PendingTxStatus::BroadcastAccepted;
-                    self.state.pending_outgoing.insert(broadcast_txid.clone(), wal);
                 }
                 self.persist().await?;
                 Ok(BchSendResult {
-                    txid: broadcast_txid,
+                    txid: auth_txid,
                     recipient_vout,
                     amount_sats: sel.send_amount_sats,
                     fee_sats: sel.fee_sats,
@@ -2042,14 +2101,24 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
     }
 
     // Check confirmation height via recipient scripthash history.
+    // Fail closed if history lookup errors while `require_spv_if_confirmed` is set so a transient
+    // RPC failure cannot silently downgrade a confirmed (or historical) transaction to 0-conf.
     let mut block_height: Option<u64> = None;
-    if let Some(sh) = matched_scripthash
-        && let Ok(mut hists) = client.batch_get_history(&[sh]).await
-        && let Some(rows) = hists.pop()
-        && let Some(row) = rows.into_iter().find(|r| r.txid == norm_txid)
-        && row.height > 0
-    {
-        block_height = Some(row.height as u64);
+    if let Some(sh) = matched_scripthash {
+        match client.batch_get_history(&[sh]).await {
+            Ok(mut hists) => {
+                if let Some(rows) = hists.pop()
+                    && let Some(row) = rows.into_iter().find(|r| r.txid == norm_txid)
+                    && row.height > 0
+                {
+                    block_height = Some(row.height as u64);
+                }
+            }
+            Err(e) if require_spv_if_confirmed => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
     }
 
     let confirmed = block_height.is_some();
@@ -2068,19 +2137,22 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
         false
     };
 
-    // SPV Merkle proof verification for confirmed transactions when requested.
+    // Fetch block header timestamp (for anti-replay min_timestamp checks) and verify SPV Merkle
+    // proof for confirmed transactions when requested.
+    let mut block_time: Option<u64> = None;
     let mut spv_merkle_verified = false;
-    if let Some(h) = block_height
-        && require_spv_if_confirmed
-    {
-        let proof = client.get_merkle_proof(&norm_txid, h).await?;
+    if let Some(h) = block_height {
         let hdr = client.get_block_header(h).await?;
-        spv_merkle_verified =
-            verify_spv_merkle_inclusion(&norm_txid, &proof, &hdr.merkle_root_le_hex)?;
-        if !spv_merkle_verified {
-            return Err(BchError::InvalidTx(
-                "SPV Merkle inclusion proof verification failed".into(),
-            ));
+        block_time = Some(hdr.timestamp as u64);
+        if require_spv_if_confirmed {
+            let proof = client.get_merkle_proof(&norm_txid, h).await?;
+            spv_merkle_verified =
+                verify_spv_merkle_inclusion(&norm_txid, &proof, &hdr.merkle_root_le_hex)?;
+            if !spv_merkle_verified {
+                return Err(BchError::InvalidTx(
+                    "SPV Merkle inclusion proof verification failed".into(),
+                ));
+            }
         }
     }
 
@@ -2091,10 +2163,47 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
         confirmations,
         confirmed,
         block_height,
+        block_time,
         double_spend_detected,
         spv_merkle_verified,
         op_return_data,
     })
+}
+
+/// Reject absurd untrusted `chain_tip` heights from a rogue Fulcrum server so `nLockTime`
+/// can never be permanently poisoned into an unmineable future block height.
+/// Mainnet checkpoint height `792_772` was mined on 2023-05-15 (`1_684_150_000` Unix secs).
+fn sanitize_chain_tip(candidate: u64, current: u64, now_secs: u64, network: BchNetwork) -> u64 {
+    if network != BchNetwork::Mainnet {
+        return candidate.max(current);
+    }
+    const CHECKPOINT_HEIGHT: u64 = 792_772;
+    const CHECKPOINT_TIME_SECS: u64 = 1_684_150_000;
+    // Allow up to 2x nominal 10-min block rate + 20_000 block buffer since the 2023 checkpoint.
+    let elapsed_secs = now_secs.saturating_sub(CHECKPOINT_TIME_SECS);
+    let max_plausible = CHECKPOINT_HEIGHT
+        .saturating_add(elapsed_secs / 300)
+        .saturating_add(20_000);
+    let safe_current = if current <= max_plausible {
+        current
+    } else {
+        CHECKPOINT_HEIGHT
+    };
+    if candidate >= CHECKPOINT_HEIGHT && candidate <= max_plausible {
+        candidate.max(safe_current)
+    } else {
+        safe_current
+    }
+}
+
+/// Returns `true` only when an Electrum/Fulcrum error message explicitly states a transaction
+/// is not in the mempool or blockchain (never matching transient rate-limit / busy errors).
+fn is_tx_not_found_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no such mempool or blockchain transaction")
+        || lower.contains("not found")
+        || lower.contains("unknown transaction")
+        || lower.contains("missing transaction")
 }
 
 fn ensure_gap_addresses(master_seed: &[u8; 64], state: &mut BchWalletState) -> BchResult<()> {

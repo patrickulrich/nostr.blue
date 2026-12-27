@@ -101,12 +101,35 @@ pub struct McpCallResult {
     pub truncated: bool,
 }
 
+fn is_forbidden_metadata_or_link_local(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_link_local() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "metadata.google.internal"
+                || lower.ends_with(".metadata.google.internal")
+                || lower == "metadata.goog"
+                || lower.ends_with(".metadata.goog")
+                || lower == "instance-data"
+        }
+        None => true,
+    }
+}
+
 /// Validate an MCP endpoint URL.
 ///
 /// Public endpoints must use `https://` with no embedded credentials or
 /// fragment. When `allow_private_http` is `true` (e.g. user-configured local
 /// desktop MCP server), non-public hosts (`localhost`, RFC 1918, etc.) may use
-/// plain `http://`.
+/// plain `http://`. Link-local, unspecified, and cloud metadata endpoints are
+/// always rejected.
 pub fn validate_mcp_endpoint(raw: &str, allow_private_http: bool) -> Result<String, McpError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -122,6 +145,12 @@ pub fn validate_mcp_endpoint(raw: &str, allow_private_http: bool) -> Result<Stri
     if parsed.fragment().is_some() {
         return Err(McpError::InvalidEndpoint(
             "Endpoint URL must not contain a fragment".to_string(),
+        ));
+    }
+    if is_forbidden_metadata_or_link_local(&parsed) {
+        return Err(McpError::InvalidEndpoint(
+            "Link-local, unspecified, and cloud metadata MCP endpoints are not permitted"
+                .to_string(),
         ));
     }
     let is_public = nostrblue_protocol::validation::is_public_host(&parsed);

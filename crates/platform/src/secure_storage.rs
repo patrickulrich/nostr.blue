@@ -566,14 +566,23 @@ fn is_legacy_secret_storage_key(key: &str) -> bool {
             | "nwc_uri"
             | "mostro_mnemonic"
             | "funds_mnemonic"
+            | "scruple_mnemonic"
+            | "spark_standalone_mnemonic"
+            | "spark_api_key_override"
             | "legacy_cashu_p2pk_privkeys"
             | "legacy_cashu_seeds"
+            | "legacy_bch_mnemonics"
+            | "legacy_spark_mnemonics"
             | "nostr_blue_ai_provider_state"
             | "pending_offline_tokens"
     ) || key.starts_with("mostro_mnemonic_")
         || key.starts_with("funds_mnemonic_")
+        || key.starts_with("scruple_mnemonic_")
+        || key.starts_with("spark_standalone_mnemonic_")
         || key.starts_with("legacy_cashu_p2pk_privkeys_")
         || key.starts_with("legacy_cashu_seeds_")
+        || key.starts_with("legacy_bch_mnemonics_")
+        || key.starts_with("legacy_spark_mnemonics_")
         || key.starts_with("pending_offline_tokens/")
         || key.starts_with("marmot_kp_ref_")
         || (key.starts_with("account_")
@@ -1891,8 +1900,7 @@ mod blob_backend {
 mod blob_backend {
     use std::path::PathBuf;
 
-    fn blob_path(key: &str) -> PathBuf {
-        // Safe deterministic filename without leaking key characters or path separators.
+    fn legacy_blob_path(key: &str) -> PathBuf {
         let safe_name: String = key
             .bytes()
             .map(|b| match b {
@@ -1905,9 +1913,30 @@ mod blob_backend {
             .join(format!("{safe_name}.enc"))
     }
 
+    fn blob_path(key: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        // Safe deterministic filename with a short SHA-256 suffix so keys differing only
+        // in punctuation (e.g. `foo:bar` vs `foo/bar`) never collide on disk.
+        let safe_name: String = key
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => b as char,
+                _ => '_',
+            })
+            .collect();
+        let digest = Sha256::digest(key.as_bytes());
+        let suffix = hex::encode(&digest[..4]);
+        crate::storage::data_dir()
+            .join("mls_vault")
+            .join(format!("{safe_name}_{suffix}.enc"))
+    }
+
     pub fn read_raw_sync(key: &str) -> Option<String> {
         let path = blob_path(key);
-        std::fs::read_to_string(path).ok()
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return Some(content);
+        }
+        std::fs::read_to_string(legacy_blob_path(key)).ok()
     }
 
     pub fn write_raw_sync(key: &str, value: &str) -> Result<(), String> {
@@ -1921,12 +1950,14 @@ mod blob_backend {
     }
 
     pub fn delete_raw_sync(key: &str) -> Result<(), String> {
-        let path = blob_path(key);
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Failed to delete encrypted vault blob: {e}")),
+        for path in [blob_path(key), legacy_blob_path(key)] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to delete encrypted vault blob: {e}")),
+            }
         }
+        Ok(())
     }
 
     #[cfg(not(feature = "native"))]

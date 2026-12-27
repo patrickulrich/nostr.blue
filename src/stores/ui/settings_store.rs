@@ -2143,6 +2143,18 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     if let Err(e) = crate::stores::spark::reapply_proxy().await {
         log::warn!("Failed to apply updated proxy to Spark wallet transport: {e}");
     }
+    #[cfg(all(feature = "bch", not(target_arch = "wasm32")))]
+    {
+        crate::stores::bch::fulcrum_ws::disconnect_fulcrum_ws();
+    }
+    #[cfg(all(feature = "scruple", not(target_arch = "wasm32")))]
+    {
+        crate::stores::scruple::electrum_ws::stop_electrum_ws();
+    }
+    #[cfg(all(feature = "nests", not(target_arch = "wasm32")))]
+    if crate::platform::http::is_full_proxy_active() {
+        crate::services::nests_audio::reconnect::disconnect_all_for_proxy().await;
+    }
     Ok(())
 }
 

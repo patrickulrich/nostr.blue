@@ -453,6 +453,13 @@ pub fn verify_legacy_account_identity_proof_f2f1(
     }
     let ciphersuite = u16::from_be_bytes([proof_bytes[1], proof_bytes[2]]);
     let sig_scheme = u16::from_be_bytes([proof_bytes[3], proof_bytes[4]]);
+    let expected_cs = u16::from(DEFAULT_CIPHERSUITE);
+    let expected_sig_scheme = DEFAULT_CIPHERSUITE.signature_algorithm() as u16;
+    if ciphersuite != expected_cs || sig_scheme != expected_sig_scheme {
+        return Err(format!(
+            "0xF2F1 legacy proof ciphersuite/signature_scheme mismatch (expected 0x{expected_cs:04x}/0x{expected_sig_scheme:04x}, got 0x{ciphersuite:04x}/0x{sig_scheme:04x})"
+        ));
+    }
     if &proof_bytes[5..37] != expected_account_pk {
         return Err(
             "0xF2F1 legacy proof pubkey does not match leaf BasicCredential identity".into(),
@@ -579,28 +586,55 @@ impl MarmotGroupData {
             VLBytes::tls_deserialize_bytes(rest).map_err(|e| format!("decode description: {e}"))?;
         let (admins_vl, rest) = Vec::<VLBytes>::tls_deserialize_bytes(rest)
             .map_err(|e| format!("decode admins: {e}"))?;
-        let (relays_vl, _) = Vec::<VLBytes>::tls_deserialize_bytes(rest)
+        let (relays_vl, trailing) = Vec::<VLBytes>::tls_deserialize_bytes(rest)
             .map_err(|e| format!("decode relays: {e}"))?;
+        if !trailing.is_empty() {
+            return Err("legacy 0xF2EE group data has trailing bytes".to_string());
+        }
 
-        let name = String::from_utf8(name_vl.into())
+        let name_bytes: Vec<u8> = name_vl.into();
+        if name_bytes.len() > GROUP_PROFILE_NAME_MAX_LEN {
+            return Err(format!(
+                "legacy 0xF2EE group name exceeds {GROUP_PROFILE_NAME_MAX_LEN} bytes"
+            ));
+        }
+        let desc_bytes: Vec<u8> = desc_vl.into();
+        if desc_bytes.len() > GROUP_PROFILE_DESCRIPTION_MAX_LEN {
+            return Err(format!(
+                "legacy 0xF2EE group description exceeds {GROUP_PROFILE_DESCRIPTION_MAX_LEN} bytes"
+            ));
+        }
+        let name = String::from_utf8(name_bytes)
             .map_err(|e| format!("invalid utf8 group name: {e}"))?;
-        let description = String::from_utf8(desc_vl.into())
+        let description = String::from_utf8(desc_bytes)
             .map_err(|e| format!("invalid utf8 group description: {e}"))?;
-        let admin_pubkeys = admins_vl
-            .into_iter()
-            .map(|v| {
-                let b: Vec<u8> = v.into();
-                if b.len() == 32 {
-                    hex::encode(b)
-                } else {
-                    String::from_utf8_lossy(&b).into_owned()
-                }
-            })
-            .collect();
-        let relays = relays_vl
-            .into_iter()
-            .filter_map(|v| String::from_utf8(v.into()).ok())
-            .collect();
+        if admins_vl.is_empty() || admins_vl.len() > 256 {
+            return Err("legacy 0xF2EE group data has invalid admin list count".to_string());
+        }
+        let mut admin_pubkeys = Vec::with_capacity(admins_vl.len());
+        for v in admins_vl {
+            let b: Vec<u8> = v.into();
+            if b.len() != 32 {
+                return Err(format!(
+                    "legacy 0xF2EE admin pubkey must be 32 bytes, got {}",
+                    b.len()
+                ));
+            }
+            admin_pubkeys.push(hex::encode(b));
+        }
+        if relays_vl.is_empty() || relays_vl.len() > NOSTR_ROUTING_MAX_RELAYS {
+            return Err(format!(
+                "legacy 0xF2EE group data must contain 1..={NOSTR_ROUTING_MAX_RELAYS} relays"
+            ));
+        }
+        let mut relays = Vec::with_capacity(relays_vl.len());
+        for v in relays_vl {
+            let s = String::from_utf8(v.into())
+                .map_err(|e| format!("legacy 0xF2EE relay URL invalid utf8: {e}"))?;
+            let trimmed = s.trim();
+            validate_nostr_relay_url(trimmed)?;
+            relays.push(trimmed.to_string());
+        }
 
         Ok(Self {
             version,
@@ -888,14 +922,9 @@ pub fn validate_kind_444_welcome_tags(rumor: &UnsignedEvent) -> Result<(), Strin
                 }
                 for r in &raw_relays {
                     let trimmed = r.trim();
-                    if trimmed.is_empty()
-                        || trimmed.len() > NOSTR_RELAY_URL_MAX_LEN
-                        || !(trimmed.starts_with("wss://") || trimmed.starts_with("ws://"))
-                    {
-                        return Err(format!(
-                            "Welcome rumor `relays` tag contains invalid relay URL `{trimmed}`"
-                        ));
-                    }
+                    validate_nostr_relay_url(trimmed).map_err(|e| {
+                        format!("Welcome rumor `relays` tag contains invalid relay URL: {e}")
+                    })?;
                 }
                 valid_relays_tag = true;
             }

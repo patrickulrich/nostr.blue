@@ -43,6 +43,7 @@ disallowed-methods = [
   # `platform::timestamp`. NOT listed: `std::time::Instant::now` — guarded by
   # Rule 8 in `tests/source_hygiene.rs` (use `universal_time::Instant` instead).
   { path = "std::time::SystemTime::now", reason = "std has no clock on wasm32-unknown-unknown: use platform::timestamp::now_secs/now_millis, or allow with a reason behind a cfg that excludes wasm32" },
+  { path = "chrono::Utc::now", reason = "use platform::timestamp::now_secs/now_millis instead of chrono::Utc::now directly" },
   { path = "nostr_sdk::client::Client::subscribe", reason = "use subscription_manager (subscribe_target, spawn_subscription, ReqWatcher) or use_relay_subscription" },
   { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming (stream_events_from for a targeted one)" },
   { path = "nostr_sdk::client::Client::notifications", reason = "never read the raw stream at a call site: spawn_subscription, spawn_stream_listener, ReqWatcher, or a DispatcherHandle" },

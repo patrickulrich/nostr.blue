@@ -248,16 +248,17 @@ pub fn use_comment_thread_for_coordinate(
         total.with_mut(|known| *known = known.saturating_add(1));
     });
 
-    // Gate initial fetch and live subscription on client + user relay readiness.
-    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
-    let has_signer = *nostr_client::HAS_SIGNER.read();
-    let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-    let network_ready = client_ready && (!has_signer || relays_applied);
-
-    // Fetch effect: resets when target changes and loads once relays are ready.
+    // Fetch effect: resets when target changes and loads once client/relays are ready
+    // (or reloads after client rebuilds). Signals MUST be read inside `use_effect` so
+    // Dioxus's `ReactiveContext` re-runs the effect when readiness flips `false -> true`.
     use_effect(move || {
         let current_root = *root.read();
         let current_coord = coordinate.read().as_ref().map(|c| c.to_string());
+        let _client = nostr_client::NOSTR_CLIENT.read();
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let network_ready = client_ready && (!has_signer || relays_applied);
         let target_key = (current_root, current_coord.clone());
         let target_changed = *last_target.peek() != target_key;
         if target_changed {
@@ -279,6 +280,7 @@ pub fn use_comment_thread_for_coordinate(
         use_effect(move || {
             let current_root = *root.read();
             let current_coord = coordinate.read().as_ref().map(|c| c.to_string());
+            let _client = nostr_client::NOSTR_CLIENT.read();
             let ready = *nostr_client::CLIENT_INITIALIZED.read()
                 && (!*nostr_client::HAS_SIGNER.read()
                     || *crate::stores::relay::USER_RELAYS_APPLIED.read());
@@ -298,7 +300,7 @@ pub fn use_comment_thread_for_coordinate(
             let filters = build_comment_filters(
                 current_root,
                 current_coord.as_deref(),
-                Some(Timestamp::now()),
+                Some(Timestamp::from(crate::platform::timestamp::now_secs())),
                 0,
             );
             if filters.is_empty() {

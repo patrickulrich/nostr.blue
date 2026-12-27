@@ -37,7 +37,7 @@ pub(super) fn queue_state_notify() -> &'static tokio::sync::Notify {
     &QUEUE_STATE_NOTIFY
 }
 
-const PROCESSING_TIMEOUT_SECS: u64 = 60;
+const PROCESSING_TIMEOUT_SECS: u64 = 120;
 const SEND_TIMEOUT_SECS: u64 = 20;
 const IDLE_WATCHDOG_MS: u32 = 30_000;
 const MAX_BACKOFF_SECS: u64 = 120;
@@ -611,17 +611,28 @@ pub async fn process_once() -> Result<(), String> {
     }
 
     let send_timeout = std::time::Duration::from_secs(SEND_TIMEOUT_SECS);
+    let cycle_started = universal_time::Instant::now();
+    let cycle_budget =
+        std::time::Duration::from_secs(PROCESSING_TIMEOUT_SECS.saturating_sub(SEND_TIMEOUT_SECS + 5));
 
     for event in pending {
         if !crate::stores::auth_store::session_current(session_gen) {
             return Ok(());
+        }
+        if cycle_started.elapsed() >= cycle_budget {
+            log::debug!(
+                "[PQ] cycle budget reached ({:?}); deferring remaining pending events to next wake",
+                cycle_budget
+            );
+            notify_queue();
+            break;
         }
         log::debug!("[PQ] setting event {} to Publishing", event.event_id);
         set_status(&event.id, QueueEventStatus::Publishing).await;
         set_metadata(
             &event.id,
             "publishing_since",
-            &chrono::Utc::now().timestamp().to_string(),
+            &(crate::platform::timestamp::now_secs() as i64).to_string(),
         )
         .await;
         if !crate::stores::auth_store::session_current(session_gen) {
@@ -800,7 +811,7 @@ pub async fn process_once() -> Result<(), String> {
                             event.event_id
                         );
                         set_metadata(&event.id, "gossip_propagation", "pending").await;
-                        let auto_remove_ts = chrono::Utc::now().timestamp() + 600;
+                        let auto_remove_ts = crate::platform::timestamp::now_secs() as i64 + 600;
                         set_metadata(
                             &event.id,
                             "auto_remove_after",
@@ -834,7 +845,7 @@ pub async fn process_once() -> Result<(), String> {
 async fn recover_stuck_publishing() {
     let stuck_ids: Vec<String> = {
         let queue = PUBLISH_QUEUE.resolve();
-        let now_ts = chrono::Utc::now().timestamp();
+        let now_ts = crate::platform::timestamp::now_secs() as i64;
         queue
             .events()
             .read()
@@ -1071,7 +1082,7 @@ pub fn resume_gossip_propagation() {
                 .collect()
         };
 
-        let now_ts = chrono::Utc::now().timestamp();
+        let now_ts = crate::platform::timestamp::now_secs() as i64;
 
         for event in events {
             if !crate::stores::auth_store::session_current(session_gen) {
@@ -1376,7 +1387,7 @@ fn auto_remove_delay_for(id: &str) -> u64 {
 fn schedule_auto_remove(id: &str, delay_secs: u64) {
     let id = id.to_string();
     let session_gen = crate::stores::auth_store::session_generation();
-    let auto_remove_ts = chrono::Utc::now().timestamp() + delay_secs as i64;
+    let auto_remove_ts = crate::platform::timestamp::now_secs() as i64 + delay_secs as i64;
 
     {
         let queue = PUBLISH_QUEUE.resolve();
@@ -1409,7 +1420,7 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
         // Re-check before removing: a retried entry that moved back to
         // `Pending`/`Publishing`/`Failed` or had its TTL extended must NEVER
         // be deleted by a stale auto-remove timer.
-        let now_ts = chrono::Utc::now().timestamp();
+        let now_ts = crate::platform::timestamp::now_secs() as i64;
         let still_removable = {
             let queue = PUBLISH_QUEUE.resolve();
             queue.events().read().iter().find(|e| e.id == id).is_some_and(|e| {

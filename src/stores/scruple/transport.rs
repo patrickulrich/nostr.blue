@@ -63,10 +63,19 @@ impl PlatformScrupleTransport {
         privacy_unpooled: bool,
     ) -> Result<reqwest::Client, TransportError> {
         use crate::platform::http::{
-            http_client, is_proxy_active, pinned_http_client, privacy_http_client,
-            resolve_and_validate_public_host, SCRUPLE_REQUEST_TIMEOUT,
+            http_client, is_full_proxy_active, is_proxy_active, pinned_http_client,
+            privacy_http_client, resolve_and_validate_public_host, SCRUPLE_REQUEST_TIMEOUT,
         };
-        if is_proxy_active() {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| TransportError::Network(format!("Invalid request URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| TransportError::Network("Request URL missing host".into()))?;
+        let port = parsed.port_or_known_default().unwrap_or(443);
+
+        // Only skip local DNS SSRF validation when THIS target host is actually proxied
+        // (full SOCKS5h proxy, or `.onion` host under `onion://` proxy).
+        if is_full_proxy_active() || (host.ends_with(".onion") && is_proxy_active()) {
             return if privacy_unpooled {
                 privacy_http_client()
             } else {
@@ -74,13 +83,6 @@ impl PlatformScrupleTransport {
             }
             .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")));
         }
-
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| TransportError::Network(format!("Invalid request URL: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| TransportError::Network("Request URL missing host".into()))?;
-        let port = parsed.port_or_known_default().unwrap_or(443);
 
         // Permit explicit local dev/test loopback URLs (already gated by URL policy upstream);
         // pin all non-loopback hosts to validated public IPs to eliminate DNS-rebinding TOCTOU.
@@ -254,14 +256,16 @@ pub async fn verify_untrusted_gateway_dns(url: &str) -> Result<(), String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if crate::platform::http::is_proxy_active() {
-            return Ok(());
-        }
         let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid gateway URL: {e}"))?;
         let host = parsed
             .host_str()
             .ok_or_else(|| "Gateway URL missing host".to_string())?;
         let port = parsed.port_or_known_default().unwrap_or(443);
+        if crate::platform::http::is_full_proxy_active()
+            || (host.ends_with(".onion") && crate::platform::http::is_proxy_active())
+        {
+            return Ok(());
+        }
         let _ = crate::platform::http::resolve_and_validate_public_host(
             host,
             port,

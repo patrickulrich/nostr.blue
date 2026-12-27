@@ -839,8 +839,9 @@ pub fn Notifications() -> Element {
         #[cfg(feature = "bch")]
         let mut seen_bch_tip_outpoints: HashSet<(String, u32)> = HashSet::new();
 
-        // Pre-pass: record canonical kind:9323 outpoints so dual-published legacy kind:9735
-        // #bch-tip receipts never create duplicate notification rows for the same tx.
+        // Pre-pass: record canonical kind:9323 txids ONLY for verified, non-muted receipts so a
+        // spoofed or muted kind:9323 referencing a real legacy kind:9735 #bch-tip txid cannot
+        // suppress the legitimate tip notification.
         #[cfg(feature = "bch")]
         let canonical_9323_txids: HashSet<String> = raw
             .iter()
@@ -848,9 +849,24 @@ pub fn Notifications() -> Element {
                 NotificationType::BchTip(ev)
                     if ev.kind == Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP) =>
                 {
-                    nostrblue_protocol::bch_tips::parse_bch_tip_event(ev)
-                        .ok()
-                        .map(|p| p.txid.to_ascii_lowercase())
+                    if is_notification_muted(
+                        n,
+                        blocked.as_deref(),
+                        muted_p.as_deref(),
+                        muted_w.as_deref(),
+                    ) {
+                        return None;
+                    }
+                    let pk_hex = my_pk.as_ref()?.to_hex();
+                    let parsed = nostrblue_protocol::bch_tips::parse_bch_tip_event(ev).ok()?;
+                    let txid_lower = parsed.txid.to_ascii_lowercase();
+                    let rec = crate::stores::bch::get_verified_bch_tip(
+                        &txid_lower,
+                        &pk_hex,
+                        parsed.target_event_id.as_deref(),
+                    )?;
+                    (rec.paid_sats >= nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS)
+                        .then_some(txid_lower)
                 }
                 _ => None,
             })
@@ -1137,7 +1153,7 @@ pub fn Notifications() -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Unified 52px frosted sticky header + scope/filter/summary workbench
-            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/80",
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/80 pt-safe-top lg:pt-0",
                 div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2.5 min-w-0",
                         MobileMenuAvatarTrigger {}

@@ -63,6 +63,30 @@ async fn submit_paid_shop_order(
         .collect();
     let proof = all_preimages.join(",");
 
+    let merchant_meta: HashMap<String, shop_store::MerchantCheckoutMeta> = payments
+        .iter()
+        .map(|p| {
+            let total_minor = match asset {
+                PaymentAsset::BtcSats => Some(p.amount_sats),
+                PaymentAsset::ScrupleGrains => Some(p.amount_grains),
+                PaymentAsset::BchSats => Some(p.amount_bch_sats),
+            };
+            (
+                p.pubkey.clone(),
+                shop_store::MerchantCheckoutMeta {
+                    total_minor,
+                    shipping_option: p.shipping_option.clone(),
+                    shipping_cost_minor: p.shipping_cost_minor,
+                    shipping_currency: p.shipping_currency.clone(),
+                    shipping_quote_json: p
+                        .policy_quote
+                        .as_ref()
+                        .and_then(|q| serde_json::to_string(q).ok()),
+                },
+            )
+        })
+        .collect();
+
     let submit_result = match asset {
         PaymentAsset::ScrupleGrains => {
             let merchant_proofs = scruple_proofs_by_merchant(&payments);
@@ -86,6 +110,7 @@ async fn submit_paid_shop_order(
                 payment_medium,
                 &proof,
                 merchant_proofs,
+                merchant_meta,
             )
             .await
         }
@@ -103,6 +128,7 @@ async fn submit_paid_shop_order(
                 &proof,
                 merchant_proofs,
                 merchant_amounts,
+                merchant_meta,
             )
             .await
         }
@@ -123,6 +149,7 @@ async fn submit_paid_shop_order(
                 payment_medium,
                 &proof,
                 merchant_proofs,
+                merchant_meta,
             )
             .await
         }
@@ -434,8 +461,12 @@ async fn process_merchant_payments(
                 CoordinatorPayOutcome::Paid { proof, .. } => {
                     let rec = if proof.len() == 64 && proof.chars().all(|c| c.is_ascii_hexdigit()) {
                         proof
-                    } else {
+                    } else if payment_hash.len() == 64
+                        && payment_hash.chars().all(|c| c.is_ascii_hexdigit())
+                    {
                         format!("spark_settled:{payment_hash}")
+                    } else {
+                        "manual_payment".to_string()
                     };
                     let mut updated = merchant_payments.peek().clone();
                     if idx < updated.len() {
@@ -900,7 +931,14 @@ pub fn PaymentStep(
                                         let mut updated = merchant_payments.peek().clone();
                                         if cur_idx < updated.len() {
                                             updated[cur_idx].paid = true;
-                                            updated[cur_idx].preimage = Some(format!("manual_settled:{ph}"));
+                                            let rec = if ph.len() == 64
+                                                && ph.chars().all(|c| c.is_ascii_hexdigit())
+                                            {
+                                                format!("manual_settled:{ph}")
+                                            } else {
+                                                "manual_payment".to_string()
+                                            };
+                                            updated[cur_idx].preimage = Some(rec);
                                             persist_merchant_receipt_db(&updated[cur_idx]).await;
                                             merchant_payments.set(updated);
                                         }
@@ -1002,7 +1040,7 @@ pub fn PaymentStep(
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
                                     } else {
-                                        "manual_bch_payment".to_string()
+                                        "manual_payment".to_string()
                                     };
                                     manual_txid.set(String::new());
                                     let items_c = next_items.clone();
@@ -1093,7 +1131,7 @@ pub fn PaymentStep(
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
                                     } else {
-                                        "manual_scruple_payment".to_string()
+                                        "manual_payment".to_string()
                                     };
                                     manual_txid.set(String::new());
                                     let items_c = next_items.clone();

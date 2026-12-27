@@ -535,7 +535,7 @@ impl MarmotEngine {
             .cloned()
             .ok_or_else(|| format!("unknown MLS group {mls_group_id_hex}"))?;
 
-        let (base_anchor, fork_epoch, mut cand_witnesses) = {
+        let (base_anchor, fork_epoch, mut cand_witnesses, base_steps) = {
             let Some(conv) = self.convergence.get(mls_group_id_hex) else {
                 return Ok(MarmotProcessedEvent::Ignored);
             };
@@ -553,12 +553,18 @@ impl MarmotEngine {
                     comp.anchor.clone(),
                     comp.fork_epoch,
                     comp.app_witnesses.clone(),
+                    comp.steps.clone(),
                 )
             } else {
                 let Some(anchor) = conv.anchor_for_epoch(commit_parent_epoch) else {
                     return Ok(MarmotProcessedEvent::Ignored);
                 };
-                (anchor.clone(), commit_parent_epoch, std::collections::BTreeMap::new())
+                (
+                    anchor.clone(),
+                    commit_parent_epoch,
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                )
             }
         };
 
@@ -698,6 +704,20 @@ impl MarmotEngine {
             validated_data.clone(),
         )?;
 
+        let new_step = convergence::CommitStepRecord {
+            parent_epoch: commit_parent_epoch,
+            tip_epoch: cand_tip_epoch,
+            priority,
+            committer_pubkey: sender_pk_bytes,
+            commit_digest,
+            is_own_commit: false,
+            own_commit_checkpoint: None,
+        };
+        let mut cand_steps = base_steps;
+        cand_steps.retain(|s| s.tip_epoch != cand_tip_epoch);
+        cand_steps.push(new_step);
+        cand_steps.sort_by_key(|s| s.tip_epoch);
+
         if convergence::compare_branch_scores(&cand_score, &active_score) != Ordering::Greater {
             // Competing branch loses for now — retain its materialized tip so a
             // follow-up commit or witness quorum can extend it within the rewind horizon.
@@ -714,6 +734,7 @@ impl MarmotEngine {
                     group_event_key: cand_group_event_key,
                     anchor: cand_anchor,
                     app_witnesses: cand_witnesses,
+                    steps: cand_steps,
                 });
             return Ok(MarmotProcessedEvent::Ignored);
         }
@@ -749,10 +770,18 @@ impl MarmotEngine {
                     )
                     .ok()
                 })?;
-                let active_w = self
+                let (active_w, active_branch_steps) = self
                     .convergence
                     .get(mls_group_id_hex)
-                    .map(|c| c.app_witnesses.clone())
+                    .map(|c| {
+                        let steps = c
+                            .active_steps
+                            .iter()
+                            .filter(|s| s.tip_epoch > fork_epoch)
+                            .cloned()
+                            .collect();
+                        (c.app_witnesses.clone(), steps)
+                    })
                     .unwrap_or_default();
                 Some(convergence::CompetingBranchTip {
                     fork_epoch,
@@ -764,6 +793,7 @@ impl MarmotEngine {
                     group_event_key: live_key,
                     anchor: live_anchor,
                     app_witnesses: active_w,
+                    steps: active_branch_steps,
                 })
             });
 
@@ -807,15 +837,9 @@ impl MarmotEngine {
             if crossed_own_commit || restored_own_commit {
                 conv.require_replay_rotation = true;
             }
-            conv.record_active_step(convergence::CommitStepRecord {
-                parent_epoch: commit_parent_epoch,
-                tip_epoch: cand_tip_epoch,
-                priority,
-                committer_pubkey: sender_pk_bytes,
-                commit_digest,
-                is_own_commit: false,
-                own_commit_checkpoint: None,
-            });
+            for step in cand_steps {
+                conv.record_active_step(step);
+            }
         }
 
         Ok(MarmotProcessedEvent::EpochAdvanced {
@@ -926,6 +950,48 @@ impl MarmotEngine {
             .convergence
             .get(mls_group_id_hex)
             .is_some_and(|c| c.has_own_commit_after(comp.fork_epoch));
+        // Demote displaced active tip into competing_branches before overwriting live state.
+        let old_active_competing = self
+            .convergence
+            .get(mls_group_id_hex)
+            .and_then(|c| c.active_tip_step(current_tip_epoch).cloned())
+            .and_then(|step| {
+                let live_key = self.export_group_event_key(&live_group).ok()?;
+                let live_anchor = step.own_commit_checkpoint.clone().or_else(|| {
+                    convergence::capture_group_anchor(
+                        &self.provider,
+                        &gid_bytes,
+                        current_tip_epoch,
+                        current_group_data.clone(),
+                    )
+                    .ok()
+                })?;
+                let (active_w, active_branch_steps) = self
+                    .convergence
+                    .get(mls_group_id_hex)
+                    .map(|c| {
+                        let steps = c
+                            .active_steps
+                            .iter()
+                            .filter(|s| s.tip_epoch > comp.fork_epoch)
+                            .cloned()
+                            .collect();
+                        (c.app_witnesses.clone(), steps)
+                    })
+                    .unwrap_or_default();
+                Some(convergence::CompetingBranchTip {
+                    fork_epoch: comp.fork_epoch,
+                    tip_epoch: current_tip_epoch,
+                    priority: step.priority,
+                    committer_pubkey: step.committer_pubkey,
+                    commit_digest: step.commit_digest,
+                    is_own_commit: step.is_own_commit,
+                    group_event_key: live_key,
+                    anchor: live_anchor,
+                    app_witnesses: active_w,
+                    steps: active_branch_steps,
+                })
+            });
         // Re-seed clean pre-witness probe anchor so live state has unconsumed ratchets
         // cleanly restored for `comp.tip_epoch`.
         let clean_probe = convergence::seed_probe_provider(&comp.anchor)?;
@@ -953,6 +1019,9 @@ impl MarmotEngine {
         if comp_idx < conv.competing_branches.len() {
             conv.competing_branches.remove(comp_idx);
         }
+        if let Some(old_tip) = old_active_competing {
+            conv.record_competing_branch(old_tip);
+        }
         conv.active_steps.retain(|s| s.tip_epoch <= comp.fork_epoch);
         conv.app_witnesses.retain(|&ep, _| ep <= comp.fork_epoch);
         for (ep, senders) in updated_witnesses {
@@ -961,15 +1030,21 @@ impl MarmotEngine {
         if crossed_own_commit || comp.is_own_commit {
             conv.require_replay_rotation = true;
         }
-        conv.record_active_step(convergence::CommitStepRecord {
-            parent_epoch: comp.tip_epoch.saturating_sub(1),
-            tip_epoch: comp.tip_epoch,
-            priority: comp.priority,
-            committer_pubkey: comp.committer_pubkey,
-            commit_digest: comp.commit_digest,
-            is_own_commit: comp.is_own_commit,
-            own_commit_checkpoint: comp.is_own_commit.then_some(comp.anchor),
-        });
+        if comp.steps.is_empty() {
+            conv.record_active_step(convergence::CommitStepRecord {
+                parent_epoch: comp.tip_epoch.saturating_sub(1),
+                tip_epoch: comp.tip_epoch,
+                priority: comp.priority,
+                committer_pubkey: comp.committer_pubkey,
+                commit_digest: comp.commit_digest,
+                is_own_commit: comp.is_own_commit,
+                own_commit_checkpoint: comp.is_own_commit.then_some(comp.anchor),
+            });
+        } else {
+            for step in comp.steps {
+                conv.record_active_step(step);
+            }
+        }
 
         Ok(MarmotProcessedEvent::EpochAdvanced {
             mls_group_id_hex: mls_group_id_hex.to_string(),

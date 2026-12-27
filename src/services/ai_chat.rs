@@ -1012,6 +1012,7 @@ where
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
     init.set_mode(web_sys::RequestMode::Cors);
+    init.set_redirect(web_sys::RequestRedirect::Error);
     init.set_signal(Some(&abort_controller.signal()));
     let body_str = String::from_utf8(body).map_err(|e| format!("Invalid UTF-8 body: {e}"))?;
     init.set_body(&wasm_bindgen::JsValue::from_str(&body_str));
@@ -1026,13 +1027,26 @@ where
     let request = web_sys::Request::new_with_str_and_init(url, &init)
         .map_err(|e| format!("Failed to construct fetch Request: {e:?}"))?;
 
-    let resp_val = match JsFuture::from(window.fetch_with_request(&request)).await {
-        Ok(val) => val,
-        Err(err) => {
+    let timeout_ms: u32 = (AI_REQUEST_TIMEOUT_SECS * 1000)
+        .min(u32::MAX as u64) as u32;
+    let resp_val = match crate::platform::future::with_timeout_ms(
+        JsFuture::from(window.fetch_with_request(&request)),
+        timeout_ms,
+    )
+    .await
+    {
+        Ok(Ok(val)) => val,
+        Ok(Err(err)) => {
             if *aborted_flag.borrow() {
                 return Ok(empty_cancelled_completion());
             }
             return Err(format!("Failed to send streaming request: {err:?}"));
+        }
+        Err(_) => {
+            abort_controller.abort();
+            return Err(format!(
+                "Streaming request timed out after {AI_REQUEST_TIMEOUT_SECS}s"
+            ));
         }
     };
     let response: web_sys::Response = resp_val
@@ -1067,13 +1081,23 @@ where
         .to_ascii_lowercase();
     if content_type.contains("application/json") && !content_type.contains("event-stream") {
         let text = match response.text() {
-            Ok(p) => JsFuture::from(p)
+            Ok(p) => match crate::platform::future::with_timeout_ms(JsFuture::from(p), timeout_ms)
                 .await
-                .map_err(|e| format!("Failed to read response: {e:?}"))?
-                .as_string()
-                .unwrap_or_default(),
+            {
+                Ok(Ok(v)) => v.as_string().unwrap_or_default(),
+                Ok(Err(e)) => return Err(format!("Failed to read response: {e:?}")),
+                Err(_) => {
+                    abort_controller.abort();
+                    return Err(format!(
+                        "Response body timed out after {AI_REQUEST_TIMEOUT_SECS}s"
+                    ));
+                }
+            },
             Err(e) => return Err(format!("Failed to read response: {e:?}")),
         };
+        if text.len() > MAX_CHAT_RESPONSE_BYTES {
+            return Err("Response exceeded maximum allowed size".to_string());
+        }
         return parse_non_streaming_fallback_body(&text, is_anthropic, on_delta);
     }
 
@@ -1094,9 +1118,14 @@ where
             let _ = reader.cancel();
             return Ok(parser.into_completion(true));
         }
-        let read_res = match JsFuture::from(reader.read()).await {
-            Ok(v) => v,
-            Err(err) => {
+        let read_res = match crate::platform::future::with_timeout_ms(
+            JsFuture::from(reader.read()),
+            timeout_ms,
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
                 if *aborted_flag.borrow() {
                     return Ok(parser.into_completion(true));
                 }
@@ -1104,6 +1133,16 @@ where
                     break;
                 }
                 return Err(format!("Stream interrupted: {err:?}"));
+            }
+            Err(_) => {
+                abort_controller.abort();
+                let _ = reader.cancel();
+                if parser.has_any_output() {
+                    break;
+                }
+                return Err(format!(
+                    "Streaming response timed out after {AI_REQUEST_TIMEOUT_SECS}s"
+                ));
             }
         };
         let done = js_sys::Reflect::get(&read_res, &wasm_bindgen::JsValue::from_str("done"))

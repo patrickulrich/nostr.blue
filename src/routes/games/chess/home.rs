@@ -482,8 +482,8 @@ pub fn ChessHome() -> Element {
     rsx! {
         div { class: "min-h-screen bg-background pb-24 lg:pb-12",
             // Unified 52px frosted sticky header
-            header { class: "sticky top-0 z-30 h-[52px] bg-background/85 backdrop-blur-md border-b border-border/60",
-                div { class: "max-w-3xl mx-auto h-full px-3 sm:px-4 flex items-center gap-2.5",
+            header { class: "sticky top-0 z-30 bg-background/85 backdrop-blur-md border-b border-border/60 pt-safe-top lg:pt-0",
+                div { class: "max-w-3xl mx-auto h-[52px] px-3 sm:px-4 flex items-center gap-2.5",
                     Link {
                         to: Route::GamesHub {},
                         class: "p-1.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0",

@@ -450,7 +450,13 @@ where
             let change_leaf = *swap_resp
                 .leaf_indices
                 .first()
-                .ok_or_else(|| ScrupleError::InvalidResponse("missing change leaf_index".into()))?;
+                .ok_or_else(|| ScrupleError::OutcomeAmbiguous {
+                    detail: format!(
+                        "Swap committed on mint for {} but response omitted change leaf_index; automatic recovery will finalize",
+                        rec.request_id
+                    ),
+                    recovery_ref: Some(rec.request_id.clone()),
+                })?;
             let change_cm = compute_commitment(
                 &fed_id,
                 rec.out_tree_id,
@@ -466,7 +472,14 @@ where
                     &change_cm,
                     Some(&swap_known_root),
                 )
-                .await?;
+                .await
+                .map_err(|err| ScrupleError::OutcomeAmbiguous {
+                    detail: format!(
+                        "Swap committed on mint for {} but change subtree fetch failed ({err}); automatic recovery will finalize",
+                        rec.request_id
+                    ),
+                    recovery_ref: Some(rec.request_id.clone()),
+                })?;
             Some((cc, change_secret, change_leaf, change_path, change_root))
         } else {
             None

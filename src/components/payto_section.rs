@@ -175,6 +175,7 @@ pub fn PayToChips(
                     }
                     for target in targets_now.iter().filter(|t| render_kind_for(t) != RenderKind::NativeLightning) {
                         PayToChip {
+                            key: "{target.payto_type}:{target.address}",
                             target: target.clone(),
                             on_zap: on_zap,
                             on_zap_bch: on_zap_bch,
@@ -325,10 +326,24 @@ pub fn PayToTargetPanel(
     };
 
     #[cfg(feature = "external_payment_uris")]
-    let handoff_section = if uri.is_some() {
-        let open_target_value = target.clone();
+    let handoff_section = if let Some(ref computed_uri) = uri {
+        let uri_to_open = computed_uri.clone();
+        let label_for_toast = label.clone();
         let on_open = move |_| {
-            open_target(open_target_value.clone(), toast);
+            let uri_val = uri_to_open.clone();
+            let lbl = label_for_toast.clone();
+            spawn(async move {
+                if let Err(err) = crate::platform::payto::open_payment_uri(&uri_val).await {
+                    toast.warning(
+                        format!("Could not open {lbl} wallet"),
+                        ToastOptions::new().description(if err == "no_handler" || err.is_empty() {
+                            "Copy the address or scan the QR code instead.".to_string()
+                        } else {
+                            err
+                        }),
+                    );
+                }
+            });
         };
         rsx! {
             button {

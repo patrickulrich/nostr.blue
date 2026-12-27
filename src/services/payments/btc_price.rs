@@ -105,8 +105,47 @@ async fn fetch_bch_prices_coinbase_fallback() -> Result<(), String> {
     if updated == 0 {
         return Err("Coinbase BCH fallback returned no usable currencies".to_string());
     }
-    *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
     log::debug!("Updated {updated} BCH prices via Coinbase fallback");
+    Ok(())
+}
+
+/// Fallback: fetch BTC spot rates from Coinbase when CoinGecko fails/rate-limits so
+/// `BTC_PRICES` is never starved during a BCH-only fallback.
+async fn fetch_btc_prices_coinbase_fallback() -> Result<(), String> {
+    let url = "https://api.coinbase.com/v2/exchange-rates?currency=BTC";
+    let response = http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Coinbase BTC fallback failed: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("Coinbase BTC API error: {}", response.status()));
+    }
+    let env: CoinbaseRatesEnvelope = response
+        .json()
+        .await
+        .map_err(|e| format!("Coinbase BTC parse error: {}", e))?;
+    let mut updated = 0usize;
+    {
+        let mut btc_store = BTC_PRICES.resolve().data();
+        let mut btc_prices = btc_store.write();
+        for cur in SUPPORTED_CURRENCIES.split(',') {
+            let upper = cur.to_ascii_uppercase();
+            if let Some(raw) = env.data.rates.get(&upper)
+                && let Ok(val) = raw.parse::<f64>()
+                && val > 0.0
+                && val.is_finite()
+            {
+                btc_prices.insert(upper, val);
+                updated += 1;
+            }
+        }
+    }
+    if updated == 0 {
+        return Err("Coinbase BTC fallback returned no usable currencies".to_string());
+    }
+    log::debug!("Updated {updated} BTC prices via Coinbase fallback");
     Ok(())
 }
 
@@ -157,8 +196,20 @@ pub async fn fetch_btc_prices() -> Result<(), String> {
             Ok(())
         }
         Err(cg_err) => {
-            if fetch_bch_prices_coinbase_fallback().await.is_ok() {
-                log::debug!("CoinGecko unavailable ({cg_err}); hydrated BCH prices via Coinbase fallback");
+            let btc_ok = fetch_btc_prices_coinbase_fallback().await.is_ok();
+            let bch_ok = fetch_bch_prices_coinbase_fallback().await.is_ok();
+            if btc_ok {
+                *PRICE_LAST_FETCH.write() = crate::platform::timestamp::now_secs();
+                log::debug!(
+                    "CoinGecko unavailable ({cg_err}); hydrated prices via Coinbase fallback (btc={btc_ok}, bch={bch_ok})"
+                );
+                Ok(())
+            } else if bch_ok {
+                // BCH hydrated, but BTC is still stale/empty — do NOT mark PRICE_LAST_FETCH fresh
+                // so the next tick retries BTC price hydration.
+                log::debug!(
+                    "CoinGecko unavailable ({cg_err}); hydrated BCH only via Coinbase fallback (BTC still stale)"
+                );
                 Ok(())
             } else {
                 Err(cg_err)

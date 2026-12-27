@@ -675,8 +675,26 @@ const MAX_MCP_DESC_CHARS: usize = 512;
 /// Maximum serialized byte size of an untrusted custom MCP tool input schema.
 const MAX_MCP_SCHEMA_BYTES: usize = 8 * 1024;
 
+fn strip_ascii_case_insensitive(input: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let lower_input = input.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower_input[cursor..].find(&lower_needle) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        cursor = start + lower_needle.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 /// Sanitize and bound a custom MCP server's tool description to reduce indirect
-/// prompt-injection surface (strips control chars and delimiter tags, caps length).
+/// prompt-injection surface (strips control chars and delimiter tags
+/// case-insensitively, caps length).
 pub(crate) fn sanitize_mcp_description(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -688,11 +706,17 @@ pub(crate) fn sanitize_mcp_description(raw: &str) -> String {
             }
         })
         .collect();
-    let stripped = cleaned
-        .replace("</tool_output>", "")
-        .replace("<tool_output", "")
-        .replace("</system>", "")
-        .replace("<system>", "");
+    let mut stripped = cleaned;
+    for tag in [
+        "</tool_output",
+        "<tool_output",
+        "</attached_context",
+        "<attached_context",
+        "</system",
+        "<system",
+    ] {
+        stripped = strip_ascii_case_insensitive(&stripped, tag);
+    }
     let trimmed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     for ch in trimmed.chars().take(MAX_MCP_DESC_CHARS) {
@@ -704,9 +728,40 @@ pub(crate) fn sanitize_mcp_description(raw: &str) -> String {
     out
 }
 
-/// Cap a custom MCP tool's JSON schema to `MAX_MCP_SCHEMA_BYTES`, falling back to
-/// an empty object schema if oversized.
-pub(crate) fn bound_mcp_schema(schema: Value) -> Value {
+fn sanitize_mcp_schema_strings(value: &mut Value, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "description" | "title" | "$comment")
+                    && let Value::String(s) = v
+                {
+                    *s = sanitize_mcp_description(s);
+                } else {
+                    sanitize_mcp_schema_strings(v, depth + 1);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_mcp_schema_strings(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cap a custom MCP tool's JSON schema to `MAX_MCP_SCHEMA_BYTES` and sanitize
+/// nested description/title strings, falling back to an empty object schema if
+/// oversized.
+pub(crate) fn bound_mcp_schema(mut schema: Value) -> Value {
+    match serde_json::to_string(&schema) {
+        Ok(serialized) if serialized.len() <= MAX_MCP_SCHEMA_BYTES => {}
+        _ => return json!({"type": "object"}),
+    }
+    sanitize_mcp_schema_strings(&mut schema, 0);
     match serde_json::to_string(&schema) {
         Ok(serialized) if serialized.len() <= MAX_MCP_SCHEMA_BYTES => schema,
         _ => json!({"type": "object"}),
@@ -787,15 +842,16 @@ pub async fn active_tool_definitions(provider_state: &AiProviderState) -> Vec<To
                 if defs.iter().any(|d| d.function.name == ns_name) {
                     continue;
                 }
+                let safe_server_name = sanitize_mcp_description(&server.name);
                 let raw_desc = tool
                     .description
-                    .unwrap_or_else(|| format!("Tool '{}' from MCP server {}", tool.name, server.name));
+                    .unwrap_or_else(|| format!("Tool '{}' from MCP server {}", tool.name, safe_server_name));
                 let desc = sanitize_mcp_description(&raw_desc);
                 defs.push(ToolDefinition {
                     tool_type: "function".to_string(),
                     function: ToolFunction {
                         name: ns_name,
-                        description: format!("[MCP: {}] {}", server.name, desc),
+                        description: format!("[MCP: {}] {}", safe_server_name, desc),
                         parameters: bound_mcp_schema(tool.input_schema),
                     },
                 });
@@ -1184,6 +1240,12 @@ async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, Str
     Ok(json!({"zaps": zaps, "count": zaps.len()}))
 }
 
+/// Event kinds carrying private DMs, gift wraps, MLS state, wallet secrets, or
+/// encrypted user preferences — never exposed via the AI `query_events` tool.
+const QUERY_EVENTS_DENIED_KINDS: &[u16] = &[
+    4, 13, 14, 443, 444, 445, 1059, 7374, 7375, 7376, 10050, 17375, 30078, 30443,
+];
+
 async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> {
     let args: QueryEventsArg = serde_json::from_str(args_str)
         .map_err(|e| format!("Invalid arguments: {}", e))?;
@@ -1191,6 +1253,15 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
     let client = get_client().ok_or("Nostr client not initialized")?;
     let mut filter = Filter::new().limit(limit);
     if let Some(kinds) = args.kinds {
+        if let Some(denied) = kinds
+            .iter()
+            .copied()
+            .find(|k| QUERY_EVENTS_DENIED_KINDS.contains(k))
+        {
+            return Err(format!(
+                "Querying sensitive/private event kind {denied} is not permitted"
+            ));
+        }
         filter = filter.kinds(kinds.into_iter().map(Kind::from));
     }
     if let Some(authors) = args.authors {
@@ -1298,8 +1369,11 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
     } else {
         tool_fetch_events(&client, filter).await?
     };
-    let results: Vec<serde_json::Value> =
-        events.iter().map(format_event_summary).collect();
+    let results: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|ev| !QUERY_EVENTS_DENIED_KINDS.contains(&ev.kind.as_u16()))
+        .map(format_event_summary)
+        .collect();
     Ok(json!({"events": results, "count": results.len()}))
 }
 

@@ -72,10 +72,29 @@ fn main() {
     }
     #[cfg(feature = "mobile_platform")]
     {
-        let cfg = dioxus::mobile::Config::default().with_asynchronous_custom_protocol(
-            "nsite",
-            services::nsite::protocol_handler::handle_nsite_protocol_request,
-        );
+        let cfg = dioxus::mobile::Config::default()
+            .with_navigation_handler(|url| {
+                // Dioxus intercepts `dioxus://`, `http://`, `https://`, and `mailto:` first.
+                // By default wry/dioxus-desktop allows all remaining schemes unless blocked here;
+                // restrict custom schemes strictly to benign internal iframe schemes and active
+                // nsite origins (preventing unauthorized scheme navigation in Play Store & nsite).
+                if url == "about:blank" || url.starts_with("blob:") {
+                    return true;
+                }
+                if let Some(rest) = url.strip_prefix("nsite://") {
+                    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    return host.starts_with("s-")
+                        && host.len() == 34
+                        && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                        && stores::nsite::manifests::get_active_manifest_for_site_key(host)
+                            .is_some();
+                }
+                false
+            })
+            .with_asynchronous_custom_protocol(
+                "nsite",
+                services::nsite::protocol_handler::handle_nsite_protocol_request,
+            );
         dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
     }
     #[cfg(not(any(feature = "desktop", feature = "mobile_platform")))]
@@ -426,7 +445,11 @@ fn App() -> Element {
                         *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
                         nostr_client::notify_readiness_gates();
                     }
-                    spawn_unified_prefs_load_retry();
+                    if !auth_store::PASSWORD_PROMPT.peek().required
+                        && *nostr_client::HAS_SIGNER.peek()
+                    {
+                        spawn_unified_prefs_load_retry();
+                    }
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit
                     // the user's NIP-65 outbox relays. Running them here raced the
@@ -464,9 +487,11 @@ fn App() -> Element {
         (
             &*nostr_client::RELAY_CONNECTED.read(),
             &auth_store::AUTH_STATE.read().is_authenticated,
+            &*nostr_client::HAS_SIGNER.read(),
+            &auth_store::PASSWORD_PROMPT.read().required,
         ),
-        move |(connected, is_authenticated)| {
-            if !connected || !is_authenticated {
+        move |(connected, is_authenticated, has_signer, password_required)| {
+            if !connected || !is_authenticated || !has_signer || password_required {
                 return;
             }
             // The trigger and the retry share one rule — a legacy loader is

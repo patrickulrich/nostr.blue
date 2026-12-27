@@ -724,9 +724,12 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
                         let urls = extract_relays_from_map(&relays_map, purpose);
                         if !urls.is_empty() {
                             let pk_bg = pubkey.to_string();
-                            dioxus::prelude::spawn(async move {
-                                let _ = refresh_10002_from_network(&pk_bg).await;
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "coverage_refresh_10002",
+                                async move {
+                                    let _ = refresh_10002_from_network(&pk_bg).await;
+                                },
+                            );
                             return append_supplementary_hints(pubkey, urls);
                         }
                     }
@@ -2079,7 +2082,7 @@ pub async fn prefetch_relay_lists_for_follows() {
                 "Fetching relay lists from network for {} uncached follows (deferred, indexer-routed)",
                 missing.len()
             );
-            dioxus::prelude::spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("coverage_backfill", async move {
                 let captured_client = client;
                 // Defer the sweep off the boot window: follow coverage only
                 // feeds deep-page outbox routing (the first page already

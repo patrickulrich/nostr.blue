@@ -467,6 +467,7 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
     // Attribution span: interleaves indexer fetch awaits with
     // USER_RELAY_METADATA / own-list signal writes.
     let _span = crate::platform::perf::begin("nip65_backup");
+    let session_gen = crate::stores::auth_store::session_generation();
     let my_pubkey = match crate::stores::nostr_client::get_cached_pubkey() {
         Ok(pk) => pk,
         Err(_) => return,
@@ -485,10 +486,18 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
             return;
         }
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        log::debug!("fetch_own_lists_from_indexers: session changed during indexer fetch, aborting");
+        return;
+    }
     let (public_events, private_events): (Vec<&nostr::event::Event>, Vec<&nostr::event::Event>) = events
         .iter()
         .partition(|e| matches!(e.kind.as_u16(), 10002 | 10050));
     apply_own_nip51_lists(private_events.into_iter().cloned().collect()).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        log::debug!("fetch_own_lists_from_indexers: session changed during NIP-51 apply, aborting");
+        return;
+    }
     let mut best_10002: Option<&nostr::event::Event> = None;
     let mut best_10050: Option<&nostr::event::Event> = None;
     for event in public_events {
@@ -555,7 +564,13 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
     if let Some(ref metadata) = updated_metadata {
         crate::services::admission_policy::refresh_relay_mirrors();
         apply_metadata_relays_to_pool(&client, metadata).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         client.connect().await;
+    }
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
     }
     log::info!(
         "Indexer backup fetch complete: relay_list={} inbox={}",

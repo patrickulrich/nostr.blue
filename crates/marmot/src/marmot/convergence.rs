@@ -320,6 +320,9 @@ pub(super) struct CompetingBranchTip {
     pub group_event_key: zeroize::Zeroizing<[u8; 32]>,
     pub anchor: GroupStorageAnchor,
     pub app_witnesses: BTreeMap<u64, BTreeSet<[u8; 32]>>,
+    /// Ordered commit steps along this competing branch after `fork_epoch`
+    /// (so intermediate epochs are preserved if this branch later wins).
+    pub steps: Vec<CommitStepRecord>,
 }
 
 /// Per-group live convergence state held inside `MarmotEngine`.

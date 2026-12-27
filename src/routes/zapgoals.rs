@@ -662,7 +662,7 @@ pub fn ZapGoalsNew() -> Element {
                         return;
                     };
                     let timestamp = local_dt.with_timezone(&Utc).timestamp();
-                    if timestamp <= Utc::now().timestamp()
+                    if timestamp <= crate::platform::timestamp::now_secs() as i64
                         || !(0..=253_402_300_799).contains(&timestamp)
                     {
                         error_message.set(Some("Use a valid close date/time.".to_string()));

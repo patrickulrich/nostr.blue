@@ -40,7 +40,7 @@ pub use init::{
 #[cfg(feature = "marketplace")]
 pub use init::{
     extract_token_nullifiers_offline, receive_ecash_token_for_settlement,
-    verify_l1_payment_detailed, verify_l1_payment_with_constraints,
+    verify_l1_payment_detailed_with_constraints, verify_l1_payment_with_constraints,
 };
 pub use monitors::stop_background_monitors;
 pub use signals::{

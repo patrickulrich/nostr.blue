@@ -100,7 +100,7 @@ mod route_def {
     PodcastRssEpisodeDetail { podcast_id: String, episode_id: String },
     #[route("/radio")]
     RadioHome {},
-    #[route("/radio/new")]
+    #[route("/radio/new?:edit_naddr")]
     RadioStationNew { edit_naddr: Option<String> },
     #[route("/radio/:naddr")]
     RadioStation { naddr: String },
@@ -519,8 +519,8 @@ mod route_def {
     #[route("/cashuwallet")]
     CashuWallet {},
     #[cfg(feature = "scruple")]
-    #[route("/scruplewallet?:tab")]
-    ScrupleWallet { tab: Option<String> },
+    #[route("/scruplewallet?:tab&:uri")]
+    ScrupleWallet { tab: Option<String>, uri: Option<String> },
     #[cfg(feature = "bch")]
     #[route("/bchwallet?:tab")]
     BchWallet { tab: Option<String> },
@@ -938,6 +938,7 @@ impl Section {
                 | Self::Blossom
                 | Self::Sites
                 | Self::Games
+                | Self::Chess
                 | Self::Faith
                 | Self::Weather
                 | Self::Topics
@@ -1192,16 +1193,7 @@ impl Route {
     /// section does, and so does a composer, whatever section it is opened
     /// from.
     pub fn is_wide_layout(&self) -> bool {
-        matches!(
-            self,
-            Route::NoteNew { .. }
-                | Route::ArticleNew { .. }
-                | Route::PhotoNew {}
-                | Route::StoryNew {}
-                | Route::VideoNewLandscape {}
-                | Route::VideoNewPortrait {}
-                | Route::LiveStreamNew {}
-        ) || self.section().is_wide()
+        self.is_composer() || self.section().is_wide()
     }
 
     /// Where the system back button goes from a page that has no history:
@@ -1504,6 +1496,7 @@ impl Route {
         matches!(
             self,
             Route::Home { .. }
+                | Route::Welcome {}
                 | Route::Notifications {}
                 | Route::PublishQueue {}
                 | Route::Photos {}

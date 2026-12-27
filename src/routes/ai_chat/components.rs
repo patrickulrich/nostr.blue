@@ -1226,18 +1226,32 @@ pub(super) fn MessageBubble(
                     if !message.images.is_empty() {
                         div { class: if message.content.is_empty() { "space-y-3" } else { "mt-2 space-y-3" },
                             for (index, image) in message.images.iter().enumerate() {
-                                if let Some(href) = crate::utils::validation::safe_external_href(&image.url) {
-                                    a {
-                                        key: "{message.id}-image-{index}",
-                                        href: "{href}",
-                                        target: "_blank",
-                                        rel: "noreferrer noopener",
-                                        class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
-                                        img {
-                                            src: "{image.url}",
-                                            alt: "{image.alt}",
-                                            title: "{image.title}",
-                                            class: "max-h-96 w-full object-contain bg-background",
+                                if let Some(href) = crate::utils::validation::safe_external_href(&image.url)
+                                    .filter(|u| nostrblue_protocol::validation::is_public_media_url(u))
+                                {
+                                    if crate::platform::http::is_full_proxy_active() {
+                                        a {
+                                            key: "{message.id}-image-{index}",
+                                            href: "{href}",
+                                            target: "_blank",
+                                            rel: "noreferrer noopener",
+                                            class: "block rounded-xl border border-border bg-muted/50 px-3 py-2 text-xs text-primary hover:underline break-all",
+                                            "External image paused in full proxy mode — open externally ↗"
+                                        }
+                                    } else {
+                                        a {
+                                            key: "{message.id}-image-{index}",
+                                            href: "{href}",
+                                            target: "_blank",
+                                            rel: "noreferrer noopener",
+                                            class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
+                                            img {
+                                                src: "{href}",
+                                                alt: "{image.alt}",
+                                                title: "{image.title}",
+                                                referrerpolicy: "no-referrer",
+                                                class: "max-h-96 w-full object-contain bg-background",
+                                            }
                                         }
                                     }
                                 } else if is_safe_inline_image_src(&image.url) {
@@ -1246,6 +1260,7 @@ pub(super) fn MessageBubble(
                                         src: "{image.url}",
                                         alt: "{image.alt}",
                                         title: "{image.title}",
+                                        referrerpolicy: "no-referrer",
                                         class: "max-h-96 w-full object-contain bg-background rounded-xl border border-border",
                                     }
                                 }

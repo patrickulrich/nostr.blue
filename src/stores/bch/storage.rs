@@ -34,11 +34,24 @@ fn sanitize_blob_key(key: &str) -> String {
         .collect()
 }
 
-/// Delete all encrypted BCH wallet blobs belonging to `pubkey_hex` (called on account deletion).
-pub async fn purge_account_blobs(pubkey_hex: &str) {
+/// Legacy pubkey-only storage key (pre-seed-fingerprint schema).
+pub fn legacy_bch_wallet_storage_key(pubkey_hex: &str) -> String {
     let pk = pubkey_hex.trim().to_ascii_lowercase();
-    let key = format!("bch_wallet_{pk}");
-    let _ = backend::delete_blob(&sanitize_blob_key(&key)).await;
+    format!("bch_wallet_{pk}")
+}
+
+/// Seed-fingerprint-scoped storage key so Funding Key upgrades (12w -> 24w)
+/// or rotations never collide with or brick decryption of a prior seed's NBB1 blob.
+pub fn bch_wallet_storage_key(pubkey_hex: &str, seed_fp_hex: &str) -> String {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    format!("bch_wallet_{pk}_{seed_fp_hex}")
+}
+
+/// Delete all encrypted BCH wallet blobs belonging to `pubkey_hex` (both legacy and
+/// seed-fingerprinted blobs, called on account deletion).
+pub async fn purge_account_blobs(pubkey_hex: &str) {
+    let base = sanitize_blob_key(&legacy_bch_wallet_storage_key(pubkey_hex));
+    let _ = backend::delete_account_blobs(&base).await;
 }
 
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
@@ -82,6 +95,18 @@ mod backend {
         db.delete(STORE_NAME, key)
             .await
             .map_err(BchError::Storage)
+    }
+
+    pub async fn delete_account_blobs(base_prefix: &str) -> BchResult<()> {
+        let db = open_db().await?;
+        let keys = db.get_all_keys(STORE_NAME).await.map_err(BchError::Storage)?;
+        let scoped_prefix = format!("{base_prefix}_");
+        for k in keys {
+            if k == base_prefix || k.starts_with(&scoped_prefix) {
+                let _ = db.delete(STORE_NAME, &k).await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -174,6 +199,27 @@ mod backend {
         .await
         .map_err(|e| BchError::Storage(format!("storage delete task failed: {e}")))?
     }
+
+    pub async fn delete_account_blobs(base_prefix: &str) -> BchResult<()> {
+        let base_prefix = base_prefix.to_string();
+        tokio::task::spawn_blocking(move || {
+            let dir = crate::platform::storage::data_dir().join("bch");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let legacy_dot = format!("{base_prefix}.");
+                let scoped_prefix = format!("{base_prefix}_");
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with(&legacy_dot) || name_str.starts_with(&scoped_prefix) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| BchError::Storage(format!("storage purge task failed: {e}")))?
+    }
 }
 
 #[cfg(all(not(feature = "native"), not(target_arch = "wasm32")))]
@@ -207,6 +253,15 @@ mod backend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
+        Ok(())
+    }
+
+    pub async fn delete_account_blobs(base_prefix: &str) -> BchResult<()> {
+        let scoped_prefix = format!("{base_prefix}_");
+        MEM_VAULT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k != base_prefix && !k.starts_with(&scoped_prefix));
         Ok(())
     }
 }

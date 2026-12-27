@@ -583,89 +583,79 @@ fn extract_twitter_tweet_id(url: &str) -> Option<String> {
         }
     None
 }
+/// Check that an embed identifier/slug consists solely of safe URL path/query
+/// characters (`[A-Za-z0-9_-]`) and is within a sane length bound.
+fn is_safe_embed_slug(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Extract channel name from Twitch stream URLs
 /// Supports: twitch.tv/{channel}
 fn extract_twitch_channel(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("twitch.tv/")
-        && !lower.contains("/videos/")
-        && !lower.contains("/clip/")
-        && !lower.contains("clips.twitch.tv")
-        && let Some(channel_part) = url.split("twitch.tv/").nth(1) {
-            let channel = channel_part
-                .split('?')
-                .next()
-                .unwrap_or(channel_part)
-                .split('/')
-                .next()
-                .unwrap_or(channel_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !channel.is_empty()
-                && channel.len() >= 4
-                && channel.len() <= 25
-                && channel.chars().all(|c| c.is_alphanumeric() || c == '_')
-            {
-                return Some(channel);
-            }
-        }
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "twitch.tv" && host != "www.twitch.tv" && host != "m.twitch.tv" {
+        return None;
+    }
+    let mut segs = parsed.path_segments()?.filter(|s| !s.is_empty());
+    let channel = segs.next()?;
+    let next = segs.next();
+    if matches!(
+        channel.to_ascii_lowercase().as_str(),
+        "videos" | "directory" | "downloads" | "jobs" | "p" | "settings" | "subscriptions"
+    ) {
+        return None;
+    }
+    if next.is_some_and(|s| s.eq_ignore_ascii_case("clip")) {
+        return None;
+    }
+    if channel.len() >= 4
+        && channel.len() <= 25
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Some(channel.to_string());
+    }
     None
 }
 /// Extract clip slug from Twitch clip URLs
 /// Supports: clips.twitch.tv/{slug}, twitch.tv/*/clip/{slug}
 fn extract_twitch_clip(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("clips.twitch.tv/")
-        && let Some(clip_part) = url.split("clips.twitch.tv/").nth(1) {
-            let clip_slug = clip_part
-                .split('?')
-                .next()
-                .unwrap_or(clip_part)
-                .split('/')
-                .next()
-                .unwrap_or(clip_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !clip_slug.is_empty() {
-                return Some(clip_slug);
-            }
-        }
-    if lower.contains("twitch.tv/") && lower.contains("/clip/")
-        && let Some(clip_part) = url.split("/clip/").nth(1) {
-            let clip_slug = clip_part
-                .split('?')
-                .next()
-                .unwrap_or(clip_part)
-                .split('/')
-                .next()
-                .unwrap_or(clip_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !clip_slug.is_empty() {
-                return Some(clip_slug);
-            }
-        }
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if host == "clips.twitch.tv" {
+        let slug = *segs.first()?;
+        return is_safe_embed_slug(slug, 128).then(|| slug.to_string());
+    }
+    if (host == "twitch.tv" || host == "www.twitch.tv" || host == "m.twitch.tv")
+        && segs.len() >= 3
+        && segs[1].eq_ignore_ascii_case("clip")
+    {
+        let slug = segs[2];
+        return is_safe_embed_slug(slug, 128).then(|| slug.to_string());
+    }
     None
 }
 /// Extract video ID from Twitch VOD URLs
 /// Supports: twitch.tv/videos/{id}
 fn extract_twitch_vod(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("twitch.tv/videos/")
-        && let Some(vod_part) = url.split("/videos/").nth(1) {
-            let vod_id = vod_part
-                .split('?')
-                .next()
-                .unwrap_or(vod_part)
-                .split('/')
-                .next()
-                .unwrap_or(vod_part)
-                .trim_end_matches('/')
-                .to_string();
-            if !vod_id.is_empty() && vod_id.chars().all(|c| c.is_numeric()) {
-                return Some(vod_id);
-            }
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "twitch.tv" && host != "www.twitch.tv" && host != "m.twitch.tv" {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 && segs[0].eq_ignore_ascii_case("videos") {
+        let vod_id = segs[1];
+        if !vod_id.is_empty() && vod_id.len() <= 32 && vod_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(vod_id.to_string());
         }
+    }
     None
 }
 /// The video-id segment of a path: everything up to the first `?`, `#` or `/`.
@@ -673,52 +663,56 @@ fn youtube_path_segment(s: &str) -> &str {
     s.split(['?', '#', '/']).next().unwrap_or(s)
 }
 
-/// True when `id` has the fixed 11-byte YouTube video-id length.
+/// True when `id` has the fixed 11-byte YouTube video-id length and safe charset.
 fn is_youtube_video_id(id: &str) -> bool {
-    !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH
+    id.len() == YOUTUBE_VIDEO_ID_LENGTH
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Extract YouTube video ID from various URL formats
 /// Supports: youtube.com/watch?v=ID, youtu.be/ID, youtube.com/shorts/ID,
 /// youtube.com/embed/ID, youtube.com/live/ID, youtube.com/v/ID
-///
-/// Markers are matched against an ASCII-lowercased copy of `url` and the ID
-/// is sliced from `url` itself, so the ID keeps its case. `to_ascii_lowercase`
-/// is a byte-for-byte transform, so every match offset is a valid char
-/// boundary in `url` as well; the Unicode `to_lowercase` used previously can
-/// change byte lengths (U+0130 lowers to two code points), and slicing `url`
-/// at an offset taken from that copy panicked on crafted input.
 pub fn extract_youtube_id(url: &str) -> Option<String> {
-    let lower = url.to_ascii_lowercase();
-    if !lower.contains("youtube.com") && !lower.contains("youtu.be") {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_yt = host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com");
+    let is_short = host == "youtu.be" || host == "www.youtu.be";
+    if !is_yt && !is_short {
         return None;
     }
-    let v_pos = lower.find("?v=").or_else(|| lower.find("&v="));
-    if let Some(start) = v_pos {
-        let id_start = start + 3;
-        let id = &url[id_start..];
-        let id = id.split('&').next()?;
-        let id = id.split('#').next()?;
+    if is_short {
+        let id = parsed
+            .path_segments()?
+            .find(|s| !s.is_empty())
+            .map(youtube_path_segment)?;
+        return is_youtube_video_id(id).then(|| id.to_string());
+    }
+    for (k, v) in parsed.query_pairs() {
+        if k == "v" {
+            let id = youtube_path_segment(&v);
+            if is_youtube_video_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2
+        && matches!(
+            segs[0].to_ascii_lowercase().as_str(),
+            "shorts" | "embed" | "live" | "v"
+        )
+    {
+        let id = youtube_path_segment(segs[1]);
         if is_youtube_video_id(id) {
             return Some(id.to_string());
         }
     }
-    if let Some(start) = lower.find("youtu.be/") {
-        let id = &url[start + "youtu.be/".len()..];
-        let id = id.split('?').next()?;
-        let id = id.split('#').next()?;
-        if is_youtube_video_id(id) {
-            return Some(id.to_string());
-        }
-    }
-    let path_id = |marker: &str| -> Option<String> {
-        let start = lower.find(marker)?;
-        let id = youtube_path_segment(&url[start + marker.len()..]);
-        is_youtube_video_id(id).then(|| id.to_string())
-    };
-    ["/shorts/", "/embed/", "/live/", "/v/"]
-        .into_iter()
-        .find_map(path_id)
+    None
 }
 /// Check if URL host is a valid Spotify domain
 fn is_spotify_host(url_str: &str) -> bool {
@@ -742,45 +736,22 @@ fn extract_spotify(url: &str) -> Option<ContentToken> {
     if !is_spotify_host(url) {
         return None;
     }
-    let lower = url.to_lowercase();
-    if lower.contains("/track/") {
-        if let Some(track_part) = url.split("/track/").nth(1) {
-            let id = track_part.split('?').next()?.split('/').next()?.to_string();
-            if !id.is_empty() {
-                return Some(ContentToken::SpotifyTrack(id));
-            }
+    let parsed = Url::parse(url).ok()?;
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    for pair in segs.windows(2) {
+        let kind = pair[0].to_ascii_lowercase();
+        let id = pair[1];
+        if !is_safe_embed_slug(id, 64) {
+            continue;
         }
-    } else if lower.contains("/album/") {
-        if let Some(album_part) = url.split("/album/").nth(1) {
-            let id = album_part.split('?').next()?.split('/').next()?.to_string();
-            if !id.is_empty() {
-                return Some(ContentToken::SpotifyAlbum(id));
-            }
+        match kind.as_str() {
+            "track" => return Some(ContentToken::SpotifyTrack(id.to_string())),
+            "album" => return Some(ContentToken::SpotifyAlbum(id.to_string())),
+            "playlist" => return Some(ContentToken::SpotifyPlaylist(id.to_string())),
+            "episode" => return Some(ContentToken::SpotifyEpisode(id.to_string())),
+            _ => {}
         }
-    } else if lower.contains("/playlist/") {
-        if let Some(playlist_part) = url.split("/playlist/").nth(1) {
-            let id = playlist_part
-                .split('?')
-                .next()?
-                .split('/')
-                .next()?
-                .to_string();
-            if !id.is_empty() {
-                return Some(ContentToken::SpotifyPlaylist(id));
-            }
-        }
-    } else if lower.contains("/episode/")
-        && let Some(episode_part) = url.split("/episode/").nth(1) {
-            let id = episode_part
-                .split('?')
-                .next()?
-                .split('/')
-                .next()?
-                .to_string();
-            if !id.is_empty() {
-                return Some(ContentToken::SpotifyEpisode(id));
-            }
-        }
+    }
     None
 }
 /// Check if URL host is a valid SoundCloud domain
@@ -832,15 +803,20 @@ fn extract_apple_music(url: &str) -> Option<ContentToken> {
 /// Extract MixCloud username and mix name from URL
 /// Supports: mixcloud.com/{username}/{mix-name}
 fn extract_mixcloud(url: &str) -> Option<(String, String)> {
-    let lower = url.to_lowercase();
-    if !lower.contains("mixcloud.com/") || lower.contains("/live") {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "mixcloud.com" && host != "www.mixcloud.com" {
         return None;
     }
-    if let Some(path_part) = url.split("mixcloud.com/").nth(1) {
-        let parts: Vec<&str> = path_part.trim_end_matches('/').split('/').collect();
-        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            return Some((parts[0].to_string(), parts[1].to_string()));
-        }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.iter().any(|s| s.eq_ignore_ascii_case("live")) {
+        return None;
+    }
+    if segs.len() >= 2
+        && is_safe_embed_slug(segs[0], 128)
+        && is_safe_embed_slug(segs[1], 160)
+    {
+        return Some((segs[0].to_string(), segs[1].to_string()));
     }
     None
 }
@@ -848,9 +824,17 @@ fn extract_mixcloud(url: &str) -> Option<(String, String)> {
 /// Only supports: rumble.com/embed/{id}
 /// Non-embed URLs are not supported as the renderer cannot convert them.
 fn extract_rumble(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    if lower.contains("rumble.com/embed/") {
-        return Some(url.to_string());
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "rumble.com" && host != "www.rumble.com" {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 && segs[0].eq_ignore_ascii_case("embed") && is_safe_embed_slug(segs[1], 64) {
+        return Some(format!("https://rumble.com/embed/{}/", segs[1]));
     }
     None
 }

@@ -67,8 +67,10 @@ pub enum ProductAuthorityIssue {
 
 impl ProductAuthorityIssue {
     /// True if this issue must block payment until resolved.
+    /// Includes `PriceChanged` so buyers must explicitly accept refreshed live Kind-30402
+    /// pricing before funding checkout.
     pub fn is_blocking(&self) -> bool {
-        !matches!(self, Self::PriceChanged { .. })
+        true
     }
 
     pub fn message(&self) -> String {

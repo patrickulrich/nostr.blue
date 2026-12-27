@@ -102,9 +102,37 @@ pub static MARMOT_KEY_PACKAGE_REF: GlobalSignal<Option<String>> = Signal::global
 /// arrivals mark the room read immediately instead of firing OS notifications.
 pub static ACTIVE_MLS_GROUP: GlobalSignal<Option<String>> = Signal::global(|| None);
 
+const SEEN_EVENTS_CAPACITY: usize = 32_768;
+
+struct BoundedSeenSet<T: std::hash::Hash + Eq>(lru::LruCache<T, ()>);
+
+impl<T: std::hash::Hash + Eq> BoundedSeenSet<T> {
+    fn new(cap: usize) -> Self {
+        Self(lru::LruCache::new(
+            std::num::NonZeroUsize::new(cap).expect("non-zero LRU capacity"),
+        ))
+    }
+
+    fn insert(&mut self, value: T) -> bool {
+        self.0.put(value, ()).is_none()
+    }
+
+    fn contains<Q>(&self, value: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.0.contains(value)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
 static LOADED_PUBKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static SEEN_EVENTS: OnceLock<Mutex<BoundedSeenSet<String>>> = OnceLock::new();
 /// Future-epoch / out-of-order kind-445 events buffered per `nostr_group_id_hex`
 /// strictly on outer ChaCha20-Poly1305 peel failure until an intervening Commit
 /// advances the local epoch. Bounded by row + byte caps + TTL, dropping new
@@ -164,8 +192,8 @@ fn loaded_pubkey_lock() -> &'static Mutex<Option<String>> {
     LOADED_PUBKEY.get_or_init(|| Mutex::new(None))
 }
 
-fn seen_events_lock() -> &'static Mutex<HashSet<String>> {
-    SEEN_EVENTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn seen_events_lock() -> &'static Mutex<BoundedSeenSet<String>> {
+    SEEN_EVENTS.get_or_init(|| Mutex::new(BoundedSeenSet::new(SEEN_EVENTS_CAPACITY)))
 }
 
 fn pending_future_lock() -> &'static Mutex<HashMap<String, Vec<BufferedFutureEvent>>> {

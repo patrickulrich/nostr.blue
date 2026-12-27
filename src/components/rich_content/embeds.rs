@@ -120,6 +120,7 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
                         src: "{embed_url}",
                         class: "w-full aspect-video",
                         allowfullscreen: true,
+                        referrerpolicy: "no-referrer",
                     }
                     div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
                         span { class: "text-muted-foreground", "Twitch" }
@@ -193,6 +194,7 @@ pub(super) fn KickStreamRenderer(channel: String) -> Element {
                         src: "{embed_url}",
                         class: "w-full aspect-video",
                         allowfullscreen: true,
+                        referrerpolicy: "no-referrer",
                     }
                     div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
                         span { class: "text-muted-foreground", "Kick" }
@@ -795,6 +797,7 @@ pub(super) fn YouTubeRenderer(video_id: String) -> Element {
                     allow: "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture",
                     allowfullscreen: true,
                     frame_border: "0",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -869,6 +872,7 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
                     height: "{height}",
                     frame_border: "0",
                     allow: "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -931,6 +935,7 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
                     frame_border: "0",
                     allow: "autoplay",
                     scrolling: "no",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -999,6 +1004,7 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
                     frame_border: "0",
                     allow: "autoplay *; encrypted-media *; fullscreen *; clipboard-write",
                     style: "border-radius: 10px;",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -1067,6 +1073,7 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
                     width: "100%",
                     height: "120",
                     frame_border: "0",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -1141,6 +1148,7 @@ pub(super) fn RumbleRenderer(embed_url: String) -> Element {
                     class: "w-full aspect-video",
                     frame_border: "0",
                     allowfullscreen: true,
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {
@@ -1201,6 +1209,7 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
                     height: "96",
                     frame_border: "0",
                     allow: "encrypted-media",
+                    referrerpolicy: "no-referrer",
                 }
             } else {
                 div {

@@ -1849,7 +1849,8 @@ fn NoteActionBar(
                 let (bch_sats, show_bch_btn, bch_author_pk) = {
                     let sats = *bch_tip_sats.read();
                     let author_pk = bch_author_pk_hex.clone();
-                    let bch_enabled = crate::stores::bch::verifier::is_bch_verification_enabled();
+                    let bch_enabled =
+                        crate::stores::bch::verifier::is_bch_verification_enabled_tracked();
                     let author_has_bch = bch_enabled
                         && (crate::stores::bch::get_recipient_info_tracked(&author_pk).is_some()
                             || author_metadata

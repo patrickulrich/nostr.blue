@@ -200,6 +200,7 @@ fn use_relay_subscription_inner(
     // active subscriptions on the new pool.
     let client_ready = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
+    let mut active_task: CopyValue<Option<dioxus_core::Task>> = use_hook(|| CopyValue::new(None));
 
     use_effect(use_reactive(
         (&filter, &relay_urls, &per_relay_targets, &client_gen, &client_ready),
@@ -210,7 +211,38 @@ fn use_relay_subscription_inner(
             // Increment synchronously in the effect body so any prior in-flight
             // subscribe task immediately observes staleness before `spawn` runs.
             let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            spawn(async move {
+            if let Some(prev_task) = active_task.write().take() {
+                prev_task.cancel();
+            }
+            // Detach old subscription cleanup synchronously before spawning the
+            // replacement so cancelling the next task can never skip unregistering
+            // `old_sub`.
+            let old_sub = sub_state.peek().clone();
+            sub_state.set(None);
+            if let Some(old) = old_sub {
+                crate::stores::subscription_coordinator::unregister_subscription_holder(
+                    &old.sub_id,
+                );
+                crate::platform::spawn::spawn_cleanup_catch_unwind(
+                    "use_relay_sub_teardown",
+                    async move {
+                        match Arc::try_unwrap(old) {
+                            Ok(mut s) => {
+                                drop(s.fallback_cancel.take());
+                                if let Some(handle) = s.handle {
+                                    handle.unregister().await;
+                                } else {
+                                    let _ = s.client.unsubscribe(&s.sub_id).await;
+                                }
+                            }
+                            Err(arc) => {
+                                let _ = arc.client.unsubscribe(&arc.sub_id).await;
+                            }
+                        }
+                    },
+                );
+            }
+            let task = spawn(async move {
                 let stale = {
                     let cancelled = cancelled.clone();
                     let generation = generation.clone();
@@ -219,27 +251,6 @@ fn use_relay_subscription_inner(
                             || generation.load(Ordering::SeqCst) != my_generation
                     }
                 };
-                let old_sub = sub_state.peek().clone();
-                sub_state.set(None);
-
-                if let Some(old) = old_sub {
-                    crate::stores::subscription_coordinator::unregister_subscription_holder(
-                        &old.sub_id,
-                    );
-                    match Arc::try_unwrap(old) {
-                        Ok(mut s) => {
-                            drop(s.fallback_cancel.take());
-                            if let Some(handle) = s.handle {
-                                handle.unregister().await;
-                            } else {
-                                let _ = s.client.unsubscribe(&s.sub_id).await;
-                            }
-                        }
-                        Err(arc) => {
-                            let _ = arc.client.unsubscribe(&arc.sub_id).await;
-                        }
-                    }
-                }
 
                 if stale() {
                     return;
@@ -492,12 +503,18 @@ fn use_relay_subscription_inner(
                     }
                 }
             });
+            active_task.set(Some(task));
     }));
 
     use_drop(move || {
         cancelled_drop.store(true, Ordering::Relaxed);
         // Invalidate any subscribe task still in flight.
         generation_drop.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut t) = active_task.try_write()
+            && let Some(prev) = t.take()
+        {
+            prev.cancel();
+        }
         let old = sub_state.try_write().ok().and_then(|mut w| w.take());
         if let Some(old) = old {
             crate::stores::subscription_coordinator::unregister_subscription_holder(&old.sub_id);

@@ -38,6 +38,7 @@ struct StationFormData {
 }
 #[component]
 pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
+    let edit_naddr = edit_naddr.filter(|s| !s.trim().is_empty());
     let navigator = use_navigator();
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);

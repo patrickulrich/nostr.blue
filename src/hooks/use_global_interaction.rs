@@ -190,15 +190,17 @@ pub fn remove_from_interaction_queue(event_id: &str) {
     INTERACTION_QUEUE.write().remove(event_id);
 }
 
-/// Clear cached per-event interactions (e.g. on logout so `user_reposted` /
-/// `user_zapped` flags never leak across accounts).
+/// Clear cached per-event interactions and queued IDs (e.g. on logout so
+/// `user_reposted` / `user_zapped` flags and stale queued IDs never leak across accounts).
 pub fn clear_global_interactions() {
     if dioxus_core::Runtime::try_current().is_some() {
+        INTERACTION_QUEUE.write().clear();
         INTERACTION_REGISTRY.resolve().clear_entries();
     }
 }
 
 pub async fn process_interaction_queue() {
+    let session_gen = crate::stores::auth_store::session_generation();
     let ids: Vec<String> = {
         let mut queue = INTERACTION_QUEUE.write();
         let ids: Vec<String> = queue.drain().collect();
@@ -216,6 +218,9 @@ pub async fn process_interaction_queue() {
     }
 
     let local_counts = fetch_local_db_counts(&parsed).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     if !local_counts.is_empty() {
         merge_global_interactions_batch(&local_counts);
     }
@@ -229,6 +234,7 @@ pub async fn process_interaction_queue() {
     }
 
     if let Ok(counts) = fetch_interaction_counts_batch_micro(parsed, Duration::from_secs(5)).await
+        && crate::stores::auth_store::session_current(session_gen)
     {
         merge_global_interactions_batch(&counts);
     }

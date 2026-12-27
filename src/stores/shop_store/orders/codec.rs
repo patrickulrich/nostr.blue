@@ -149,6 +149,7 @@ impl OrderMessageContent {
             .and_then(|o| o.detail.as_deref().or(Some(o.reference.as_str())))
             .unwrap_or("");
         let mut payload = serde_json::json!({
+            "kind": "payment_request",
             "method": method,
             "proof": reference,
             "payment_options": options,
@@ -208,14 +209,19 @@ impl OrderMessageContent {
         }
     }
 
-    pub fn new_shipping(order_id: &str, carrier: &str, tracking_number: &str) -> Self {
+    pub fn new_shipping_with_status(
+        order_id: &str,
+        status: &str,
+        carrier: &str,
+        tracking_number: &str,
+    ) -> Self {
         Self {
             message_type: OrderMessageType::ShippingUpdate.as_str().to_string(),
             order_id: order_id.to_string(),
             payload: serde_json::json!({
                 "carrier": carrier,
                 "tracking_number": tracking_number,
-                "status": "shipped",
+                "status": status,
             }),
             timestamp: now_secs(),
         }
@@ -277,11 +283,21 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
         .get_type()
         .map(|t| t.as_u8().to_string())
         .unwrap_or_else(|| "5".to_string());
+    let subject = match msg.get_type() {
+        Some(OrderMessageType::OrderCreation) => Some("Order Created"),
+        Some(OrderMessageType::PaymentRequest) => Some("Payment Request"),
+        Some(OrderMessageType::StatusUpdate) => Some("Order Status Update"),
+        Some(OrderMessageType::ShippingUpdate) => Some("Shipping Update"),
+        _ => None,
+    };
     let mut tags = vec![
         Tag::custom("type", vec![type_num]),
         Tag::custom("order", vec![msg.order_id.clone()]),
         Tag::custom("alt", vec!["Order message".to_string()]),
     ];
+    if let Some(subj) = subject {
+        tags.push(Tag::custom("subject", vec![subj.to_string()]));
+    }
     match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => {
             if msg
@@ -400,6 +416,13 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
             } else if let Some(amt) = msg.payload.get("amount_sats").and_then(|v| v.as_u64()) {
                 tags.push(Tag::custom("amount", vec![amt.to_string()]));
             }
+            let expires_at = msg
+                .payload
+                .get("expiration")
+                .and_then(|v| v.as_u64())
+                .filter(|&ts| ts > 0)
+                .unwrap_or_else(|| msg.timestamp.saturating_add(3600));
+            tags.push(Tag::custom("expiration", vec![expires_at.to_string()]));
         }
         Some(OrderMessageType::StatusUpdate) => {
             if let Some(s) = msg.payload.get("status").and_then(|v| v.as_str()) {
@@ -672,7 +695,18 @@ pub fn sender_is_buyer(buyer_pubkey: &str, sender: Option<&str>) -> bool {
 
 /// Recompute the merchant's authoritative total from their own cached listings & shipping.
 ///
-/// Returns `(authoritative_minor_units, is_fiat_quoted)`:
+/// Outcome of seller-side authoritative total computation for an incoming order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SellerPriceError {
+    /// Buyer requested settlement in a currency/asset incompatible with the listing
+    /// (e.g. BCH sats or Scruple grains for a BTC-only listing). Reject order outright.
+    CrossAssetMismatch(String),
+    /// Listing, shipping option, or live FX rate is not currently cached/resolvable.
+    /// Order may be stored as `price_unverified = true` and MUST NOT auto-confirm.
+    Unresolved(String),
+}
+
+/// Returns `Ok((authoritative_minor_units, is_fiat_quoted))` or a fail-closed `SellerPriceError`:
 /// - `is_fiat_quoted == false` for native currency listings (exact match enforced).
 /// - `is_fiat_quoted == true` when a fiat-denominated listing is settled in BCH or BTC
 ///   via live FX rates (allowing a small FX slippage tolerance during verification).
@@ -681,28 +715,42 @@ pub(super) fn compute_authoritative_seller_total(
     shipping_option: Option<&str>,
     merchant_pubkey: &str,
     asset: crate::services::payments::asset::PaymentAsset,
-) -> Option<(u64, bool)> {
+) -> std::result::Result<(u64, bool), SellerPriceError> {
     use crate::services::payments::asset::PaymentAsset;
     if items.is_empty() {
-        return None;
+        return Err(SellerPriceError::Unresolved("order has no items".into()));
     }
     let my_products = MY_PRODUCTS.peek().clone();
     let mut total: u64 = 0;
     let mut any_fiat_quoted = false;
     for item in items {
         if item.quantity == 0 {
-            return None;
+            return Err(SellerPriceError::Unresolved("item quantity is zero".into()));
         }
-        let product = my_products
+        let Some(product) = my_products
             .iter()
             .find(|p| {
                 p.coordinate == item.product_coordinate
                     && p.pubkey.eq_ignore_ascii_case(merchant_pubkey)
             })
             .cloned()
-            .or_else(|| get_cached_product_by_coord(&item.product_coordinate))?;
+            .or_else(|| get_cached_product_by_coord(&item.product_coordinate))
+        else {
+            return Err(SellerPriceError::Unresolved(format!(
+                "listing '{}' not cached locally",
+                item.product_coordinate
+            )));
+        };
         let unit_minor = match asset {
-            PaymentAsset::ScrupleGrains => product.price.to_grains()?,
+            PaymentAsset::ScrupleGrains => match product.price.to_grains() {
+                Some(g) => g,
+                None => {
+                    return Err(SellerPriceError::CrossAssetMismatch(format!(
+                        "listing '{}' is priced in {}, not Scruple (XSL/grains)",
+                        product.title, product.price.currency
+                    )));
+                }
+            },
             PaymentAsset::BchSats => {
                 if let Some(native_bch) = product.price.to_bch_sats() {
                     native_bch
@@ -711,24 +759,51 @@ pub(super) fn compute_authoritative_seller_total(
                     crate::services::btc_price::fiat_to_bch_sats(
                         product.price.amount,
                         &product.price.currency,
-                    )?
+                    )
+                    .ok_or_else(|| {
+                        SellerPriceError::Unresolved(format!(
+                            "BCH FX rate unavailable for {}",
+                            product.price.currency
+                        ))
+                    })?
                 } else {
-                    return None;
+                    return Err(SellerPriceError::CrossAssetMismatch(format!(
+                        "listing '{}' is priced in {}, not BCH or fiat",
+                        product.title, product.price.currency
+                    )));
                 }
             }
             PaymentAsset::BtcSats => {
+                if product.price.to_grains().is_some() || product.price.to_bch_sats().is_some() {
+                    return Err(SellerPriceError::CrossAssetMismatch(format!(
+                        "listing '{}' is priced in {}, not BTC/sats",
+                        product.title, product.price.currency
+                    )));
+                }
                 if product.price.is_fiat() {
                     any_fiat_quoted = true;
                 }
-                product.price.to_sats()?
+                product.price.to_sats().ok_or_else(|| {
+                    SellerPriceError::Unresolved(format!(
+                        "BTC FX rate unavailable for {}",
+                        product.price.currency
+                    ))
+                })?
             }
         };
-        let line_total = unit_minor.checked_mul(item.quantity as u64)?;
-        total = total.checked_add(line_total)?;
+        let line_total = unit_minor
+            .checked_mul(item.quantity as u64)
+            .ok_or_else(|| SellerPriceError::Unresolved("line total arithmetic overflow".into()))?;
+        total = total
+            .checked_add(line_total)
+            .ok_or_else(|| SellerPriceError::Unresolved("order total arithmetic overflow".into()))?;
     }
-    if let Some(ship_ref) = shipping_option.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(shipping) = get_cached_shipping(ship_ref)
-    {
+    if let Some(ship_ref) = shipping_option.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(shipping) = get_cached_shipping(ship_ref) else {
+            return Err(SellerPriceError::Unresolved(format!(
+                "shipping option '{ship_ref}' not cached locally"
+            )));
+        };
         let ship_cost = match asset {
             PaymentAsset::ScrupleGrains => shipping.to_grains(),
             PaymentAsset::BchSats => {
@@ -745,12 +820,17 @@ pub(super) fn compute_authoritative_seller_total(
                 }
             }
             PaymentAsset::BtcSats => shipping.to_sats(),
-        };
-        if let Some(cost) = ship_cost {
-            total = total.checked_add(cost)?;
         }
+        .ok_or_else(|| {
+            SellerPriceError::Unresolved(format!(
+                "shipping option '{ship_ref}' could not be converted to settlement asset"
+            ))
+        })?;
+        total = total
+            .checked_add(ship_cost)
+            .ok_or_else(|| SellerPriceError::Unresolved("shipping total overflow".into()))?;
     }
-    Some((total, any_fiat_quoted))
+    Ok((total, any_fiat_quoted))
 }
 
 /// Cryptographically / economically verify an incoming buyer payment proof across
@@ -760,15 +840,30 @@ pub(super) async fn verify_incoming_seller_payment(
     method: Option<&str>,
     proof: &str,
 ) -> bool {
+    // Fail closed: never auto-confirm an order whose authoritative seller total could not be
+    // verified against the merchant's catalog/FX/shipping rules.
+    if order.price_unverified {
+        log::warn!(
+            "Skipping auto-verification for seller order {}: authoritative total is unverified",
+            order.order_id
+        );
+        return false;
+    }
+
     let trimmed = proof.trim();
     if trimmed.is_empty()
         || trimmed == "manual_payment"
+        || trimmed == "manual_bch_payment"
+        || trimmed == "manual_scruple_payment"
         || trimmed.starts_with("nwc_settled:")
+        || trimmed.starts_with("spark_settled:")
+        || trimmed.starts_with("manual_settled:")
     {
         return false;
     }
 
-    // 1. Direct Cashu ecash token — enforce trusted mint + sat unit BEFORE claiming.
+    // 1. Direct Cashu ecash token — enforce trusted mint, sat unit, sufficient amount,
+    // and anti-replay BEFORE swapping/claiming.
     if trimmed.starts_with("cashu") {
         #[cfg(feature = "cashu")]
         {
@@ -776,7 +871,9 @@ pub(super) async fn verify_incoming_seller_payment(
                 return false;
             }
             let accepted_mints = seller_accepted_cashu_mints();
-            if let Err(reason) = validate_seller_cashu_token_meta(trimmed, &accepted_mints) {
+            if let Err(reason) =
+                validate_seller_cashu_token_meta(trimmed, order.amount_sats, &accepted_mints)
+            {
                 log::warn!(
                     "Rejecting Cashu proof for order {} before claim: {}",
                     order.order_id,
@@ -784,8 +881,20 @@ pub(super) async fn verify_incoming_seller_payment(
                 );
                 return false;
             }
+            use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+            let token_fp = format!("cashu:{}", Sha256::hash(trimmed.as_bytes()));
+            if is_proof_consumed_by_other_order(&token_fp, &order.order_id).await {
+                log::warn!(
+                    "Rejected replayed Cashu proof on seller order {}",
+                    order.order_id
+                );
+                return false;
+            }
             match crate::stores::cashu::receive_tokens(trimmed.to_string()).await {
-                Ok(received_sats) if received_sats >= order.amount_sats => return true,
+                Ok(received_sats) if received_sats >= order.amount_sats => {
+                    record_consumed_proof_for_order(&token_fp, &order.order_id).await;
+                    return true;
+                }
                 Ok(received_sats) => {
                     log::warn!(
                         "Seller Cashu proof for order {} underpaid: received {} < expected {} sats",
@@ -818,11 +927,22 @@ pub(super) async fn verify_incoming_seller_payment(
             let Some(expected_grains) = order.amount_grains.filter(|&g| g > 0) else {
                 return false;
             };
-            // Cross-order anti-replay: reject if the exact raw token or ANY note nullifier inside
-            // it was already used by another seller order.
+            // Cross-order anti-replay against durable verified proofs AND verified SELLER_ORDERS
+            // (never unverified buyer claims, preventing attacker tx/token DoS pollution).
+            let candidate_nfs = crate::stores::scruple::extract_token_nullifiers_offline(trimmed);
+            for nf in &candidate_nfs {
+                if is_proof_consumed_by_other_order(&format!("xsl_nf:{nf}"), &order.order_id).await
+                {
+                    log::warn!(
+                        "Rejected replayed Scruple eCash nullifier on seller order {}",
+                        order.order_id
+                    );
+                    return false;
+                }
+            }
             let mut excluded_nullifiers: Vec<String> = Vec::new();
             for other in SELLER_ORDERS.peek().iter() {
-                if other.order_id == order.order_id {
+                if other.order_id == order.order_id || other.payment_verified_at.is_none() {
                     continue;
                 }
                 if let Some(ref other_proof) = other.payment_proof {
@@ -853,7 +973,13 @@ pub(super) async fn verify_incoming_seller_payment(
             )
             .await
             {
-                Ok(_) => return true,
+                Ok(_) => {
+                    for nf in &candidate_nfs {
+                        record_consumed_proof_for_order(&format!("xsl_nf:{nf}"), &order.order_id)
+                            .await;
+                    }
+                    return true;
+                }
                 Err(e) => {
                     log::warn!(
                         "Seller Scruple eCash verification failed for order {}: {}",
@@ -879,10 +1005,20 @@ pub(super) async fn verify_incoming_seller_payment(
             let Some(expected_grains) = order.amount_grains.filter(|&g| g > 0) else {
                 return false;
             };
+            let norm_txid = trimmed.to_ascii_lowercase();
+            let fp = format!("xsl_l1:{norm_txid}");
+            if is_proof_consumed_by_other_order(&fp, &order.order_id).await {
+                log::warn!(
+                    "Rejected replayed Scruple L1 txid {} on seller order {}",
+                    trimmed,
+                    order.order_id
+                );
+                return false;
+            }
             let excluded_txids: Vec<String> = SELLER_ORDERS
                 .peek()
                 .iter()
-                .filter(|o| o.order_id != order.order_id)
+                .filter(|o| o.order_id != order.order_id && o.payment_verified_at.is_some())
                 .filter_map(|o| o.payment_proof.clone())
                 .filter(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
                 .collect();
@@ -905,7 +1041,7 @@ pub(super) async fn verify_incoming_seller_payment(
             let Some(addr) = expected_addr else {
                 return false;
             };
-            let min_ts = i64::try_from(order.created_at).ok();
+            let min_ts = i64::try_from(order.created_at.saturating_sub(300)).ok();
             match crate::stores::scruple::verify_l1_payment_with_constraints(
                 trimmed,
                 &addr,
@@ -915,7 +1051,10 @@ pub(super) async fn verify_incoming_seller_payment(
             )
             .await
             {
-                Ok(Some((paid, true))) if paid >= expected_grains => return true,
+                Ok(Some((paid, true))) if paid >= expected_grains => {
+                    record_consumed_proof_for_order(&fp, &order.order_id).await;
+                    return true;
+                }
                 Ok(other) => {
                     log::info!(
                         "Seller Scruple L1 tx {} for order {} not yet confirmed: {:?}",
@@ -950,8 +1089,19 @@ pub(super) async fn verify_incoming_seller_payment(
             let Some(expected_bch_sats) = order.amount_bch_sats.filter(|&s| s > 0) else {
                 return false;
             };
+            let norm_txid = trimmed.to_ascii_lowercase();
+            let fp = format!("bch:{norm_txid}");
+            if is_proof_consumed_by_other_order(&fp, &order.order_id).await {
+                log::warn!(
+                    "Rejected replayed BCH L1 txid {} on seller order {} (durable anti-replay)",
+                    trimmed,
+                    order.order_id
+                );
+                return false;
+            }
             let already_used = SELLER_ORDERS.peek().iter().any(|o| {
                 o.order_id != order.order_id
+                    && o.payment_verified_at.is_some()
                     && o.payment_proof
                         .as_deref()
                         .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
@@ -964,22 +1114,24 @@ pub(super) async fn verify_incoming_seller_payment(
                 );
                 return false;
             }
-            // Accept explicit per-order BCH payment option, OR fall back to all derived external
-            // addresses in the merchant's own wallet (covering direct Pay Now orders & rotations).
-            let mut candidate_addrs: Vec<String> = Vec::new();
-            if let Some(addr) = order.bch_onchain_option() {
-                candidate_addrs.push(addr);
-            }
-            if candidate_addrs.is_empty() {
-                candidate_addrs = crate::stores::bch::all_own_receive_addresses();
-            }
-            if candidate_addrs.is_empty() {
+            // Security invariant: automatic BCH confirmation REQUIRES an order-unique fresh HD
+            // receive address issued via Type-2 PaymentRequest. Direct Pay-Now orders paying a
+            // shared public tip address require explicit merchant review in Seller Studio so
+            // unrelated public tips/deposits can never auto-confirm an unpaid order.
+            let Some(order_bch_addr) = order.bch_onchain_option() else {
+                log::info!(
+                    "Seller BCH L1 tx {} for order {} requires manual merchant verification (no order-unique HD address issued)",
+                    trimmed,
+                    order.order_id
+                );
                 return false;
-            }
+            };
+            let min_ts = Some(order.created_at.saturating_sub(300));
             match crate::stores::bch::verify_bch_payment(
                 trimmed,
-                &candidate_addrs,
+                &[order_bch_addr],
                 expected_bch_sats,
+                min_ts,
                 true,
             )
             .await
@@ -989,6 +1141,7 @@ pub(super) async fn verify_incoming_seller_payment(
                         && !v.double_spend_detected
                         && v.paid_sats >= expected_bch_sats =>
                 {
+                    record_consumed_proof_for_order(&fp, &order.order_id).await;
                     return true;
                 }
                 Ok(v) => {
@@ -1034,6 +1187,15 @@ pub(super) async fn verify_incoming_seller_payment(
         use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
         let computed_hash = Sha256::hash(&preimage_bytes);
         if computed_hash.as_byte_array() == invoice.payment_hash().as_byte_array() {
+            let fp = format!("ln:{computed_hash}");
+            if is_proof_consumed_by_other_order(&fp, &order.order_id).await {
+                log::warn!(
+                    "Rejected replayed Lightning preimage on seller order {}",
+                    order.order_id
+                );
+                return false;
+            }
+            record_consumed_proof_for_order(&fp, &order.order_id).await;
             return true;
         }
     }
@@ -1053,10 +1215,14 @@ pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) 
                 if trimmed == "manual_payment" {
                     continue;
                 }
-                if let Some(hash) = trimmed.strip_prefix("nwc_settled:") {
+                if let Some(hash) = trimmed
+                    .strip_prefix("nwc_settled:")
+                    .or_else(|| trimmed.strip_prefix("spark_settled:"))
+                    .or_else(|| trimmed.strip_prefix("manual_settled:"))
+                {
                     if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
                         return Err(
-                            "Invalid NWC settlement reference: expected 64 hex chars after 'nwc_settled:'"
+                            "Invalid settlement reference: expected 64 hex chars after prefix"
                                 .to_string(),
                         );
                     }
@@ -1086,7 +1252,7 @@ pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) 
         "scruple_ecash" => {
             for token in payment_proof.split(',') {
                 let trimmed = token.trim();
-                if trimmed == "manual_payment" {
+                if trimmed == "manual_payment" || trimmed == "manual_scruple_payment" {
                     continue;
                 }
                 if !trimmed.starts_with("scashA") {
@@ -1101,7 +1267,7 @@ pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) 
         "scruple_onchain" => {
             for txid in payment_proof.split(',') {
                 let trimmed = txid.trim();
-                if trimmed == "manual_payment" {
+                if trimmed == "manual_payment" || trimmed == "manual_scruple_payment" {
                     continue;
                 }
                 if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1114,7 +1280,7 @@ pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) 
         "bch_onchain" | "bch" | "bitcoincash" => {
             for txid in payment_proof.split(',') {
                 let trimmed = txid.trim();
-                if trimmed == "manual_payment" {
+                if trimmed == "manual_payment" || trimmed == "manual_bch_payment" {
                     continue;
                 }
                 if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1127,7 +1293,7 @@ pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) 
         "scruple" => {
             for part in payment_proof.split(',') {
                 let trimmed = part.trim();
-                if trimmed == "manual_payment" {
+                if trimmed == "manual_payment" || trimmed == "manual_scruple_payment" {
                     continue;
                 }
                 if trimmed.starts_with("scashA") {
@@ -1163,12 +1329,13 @@ fn seller_accepted_cashu_mints() -> Vec<String> {
 
 /// Fail-closed pre-redemption check for buyer-submitted Cashu ecash payment proofs.
 ///
-/// Rejects unparseable tokens, non-`sat` units (such as `msat` or `usd`), and any
-/// mint not explicitly trusted by the seller so an attacker cannot satisfy an order
-/// with worthless self-minted or testnet ecash.
+/// Rejects unparseable tokens, non-`sat` units (such as `msat` or `usd`), any mint
+/// not explicitly trusted by the seller, and underpaid tokens (`value < expected_sats`)
+/// BEFORE calling `receive_tokens()` so underpaid tokens are never swapped/claimed.
 #[cfg(feature = "cashu")]
 pub(crate) fn validate_seller_cashu_token_meta(
     token_str: &str,
+    expected_sats: u64,
     accepted_mints: &[String],
 ) -> Result<()> {
     use cdk::nuts::{CurrencyUnit, Token};
@@ -1192,6 +1359,16 @@ pub(crate) fn validate_seller_cashu_token_meta(
         .any(|m| crate::stores::cashu::mint_matches(m, &mint_url))
     {
         return Err(format!("untrusted Cashu mint '{mint_url}'"));
+    }
+    let token_sats = u64::from(
+        token
+            .value()
+            .map_err(|e| format!("invalid Cashu token amount: {e}"))?,
+    );
+    if token_sats < expected_sats {
+        return Err(format!(
+            "underpaid Cashu token ({token_sats} < expected {expected_sats} sats); left unswapped"
+        ));
     }
     Ok(())
 }
@@ -1343,7 +1520,7 @@ mod merchant_check_tests {
 
     #[cfg(feature = "cashu")]
     #[test]
-    fn cashu_shop_order_rejects_untrusted_mint_and_non_sat_unit() {
+    fn cashu_shop_order_rejects_untrusted_mint_non_sat_unit_and_underpay() {
         let trusted = vec!["https://mint.example.com".to_string()];
 
         let ok_tok = encode_test_cashu_token(
@@ -1351,14 +1528,21 @@ mod merchant_check_tests {
             cdk::nuts::CurrencyUnit::Sat,
             500,
         );
-        assert!(validate_seller_cashu_token_meta(&ok_tok, &trusted).is_ok());
+        assert!(validate_seller_cashu_token_meta(&ok_tok, 500, &trusted).is_ok());
+
+        let underpay_err =
+            validate_seller_cashu_token_meta(&ok_tok, 501, &trusted).unwrap_err();
+        assert!(
+            underpay_err.contains("underpaid") && underpay_err.contains("unswapped"),
+            "unexpected error: {underpay_err}"
+        );
 
         let evil_tok = encode_test_cashu_token(
             "https://evil-attacker-mint.example.net",
             cdk::nuts::CurrencyUnit::Sat,
             500,
         );
-        let err = validate_seller_cashu_token_meta(&evil_tok, &trusted).unwrap_err();
+        let err = validate_seller_cashu_token_meta(&evil_tok, 500, &trusted).unwrap_err();
         assert!(err.contains("untrusted"), "unexpected error: {err}");
 
         let msat_tok = encode_test_cashu_token(
@@ -1366,10 +1550,22 @@ mod merchant_check_tests {
             cdk::nuts::CurrencyUnit::Msat,
             500,
         );
-        let err = validate_seller_cashu_token_meta(&msat_tok, &trusted).unwrap_err();
+        let err = validate_seller_cashu_token_meta(&msat_tok, 500, &trusted).unwrap_err();
         assert!(err.contains("unsupported Cashu unit"), "unexpected error: {err}");
 
-        let err = validate_seller_cashu_token_meta(&ok_tok, &[]).unwrap_err();
+        let err = validate_seller_cashu_token_meta(&ok_tok, 500, &[]).unwrap_err();
         assert!(err.contains("no trusted Cashu mints"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_payment_proof_accepts_checkout_settlement_sentinels() {
+        let hash = "ab".repeat(32);
+        assert!(validate_payment_proof("lightning", &format!("spark_settled:{hash}")).is_ok());
+        assert!(validate_payment_proof("lightning", &format!("manual_settled:{hash}")).is_ok());
+        assert!(validate_payment_proof("lightning", &format!("nwc_settled:{hash}")).is_ok());
+        assert!(validate_payment_proof("lightning", "manual_payment").is_ok());
+        assert!(validate_payment_proof("lightning", "spark_settled:short").is_err());
+        assert!(validate_payment_proof("bch_onchain", "manual_bch_payment").is_ok());
+        assert!(validate_payment_proof("scruple_onchain", "manual_scruple_payment").is_ok());
     }
 }

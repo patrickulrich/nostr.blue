@@ -550,6 +550,9 @@ pub(crate) fn verify_live_bch_tip(
     seen_outpoints: &mut HashSet<(String, u32)>,
 ) -> Option<u64> {
     let parsed = nostrblue_protocol::bch_tips::parse_bch_tip_event(event).ok()?;
+    if !parsed.recipient_pubkey.eq_ignore_ascii_case(recipient_pk) {
+        return None;
+    }
     let addrs = cached_bch_recipient_addresses(recipient_pk);
     if addrs.is_empty() {
         #[cfg(feature = "bch")]

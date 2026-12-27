@@ -324,7 +324,12 @@ class MainActivity : WryActivity() {
         val data = intent.data ?: return
         val scheme = data.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme != "scruple" && scheme != "scash" && scheme != "scruple-ecash") return
-        val route = "/scruplewallet"
+        val rawUri = data.toString().trim()
+        val route = if (rawUri.isNotEmpty() && rawUri.length <= 4096) {
+            "/scruplewallet?uri=${Uri.encode(rawUri)}"
+        } else {
+            "/scruplewallet"
+        }
         synchronized(lock) {
             pendingNotificationRoute = route
         }
@@ -764,7 +769,7 @@ class MainActivity : WryActivity() {
                 }
 
                 val allowedSchemes = if (isFossFlavor()) {
-                    setOf("https", "http", "mailto", "nostr", "bitcoin", "lightning", "cashu", "payto", "scruple", "scash", "scruple-ecash")
+                    setOf("https", "http", "mailto", "nostr", "bitcoin", "bitcoincash", "lightning", "cashu", "payto", "scruple", "scash", "scruple-ecash", "spark")
                 } else {
                     setOf("https", "http", "mailto", "nostr")
                 }
@@ -1061,7 +1066,8 @@ class MainActivity : WryActivity() {
          */
         @JvmStatic
         fun requestHealthConnectPermissions(context: Context): String = try {
-            HealthConnectBridge.requestPermissions(context)
+            val activeActivity = synchronized(lock) { instance } ?: (context as? android.app.Activity)
+            HealthConnectBridge.requestPermissions(activeActivity ?: context)
             "ok"
         } catch (e: Throwable) {
             Log.e(TAG, "requestHealthConnectPermissions failed", e)

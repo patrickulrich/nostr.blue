@@ -235,7 +235,7 @@ pub fn AddToPlaylistSheet(props: AddToPlaylistSheetProps) -> Element {
                                             let d_tag_value = format!(
                                                 "{}-{}",
                                                 crate::utils::slugify(&title),
-                                                chrono::Utc::now().timestamp()
+                                                crate::platform::timestamp::now_secs()
                                             );
                                             let result = nostr_music::publish_playlist(
                                                 d_tag_value,

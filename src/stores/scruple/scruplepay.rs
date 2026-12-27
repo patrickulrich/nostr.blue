@@ -295,6 +295,9 @@ async fn scruplepay_http_json(
                 );
             }
             crate::platform::http::http_client()?
+        } else if crate::platform::http::is_full_proxy_active() {
+            // Route through SOCKS5h remote DNS without leaking hostnames via host OS clearnet DNS.
+            crate::platform::http::http_client()?
         } else {
             let addrs = crate::platform::http::resolve_and_validate_public_host(
                 host,
@@ -848,19 +851,25 @@ where
                 return;
             };
             let port = parsed.port_or_known_default().unwrap_or(443);
-            if !host.ends_with(".onion")
-                && crate::platform::http::resolve_and_validate_public_host(
+            let client = if host.ends_with(".onion") || crate::platform::http::is_full_proxy_active() {
+                let Ok(c) = crate::platform::http::streaming_http_client() else {
+                    return;
+                };
+                c
+            } else {
+                let Ok(addrs) = crate::platform::http::resolve_and_validate_public_host(
                     host,
                     port,
                     nostrblue_scruple::ecash::is_non_public_ip,
                 )
                 .await
-                .is_err()
-            {
-                return;
-            }
-            let Ok(client) = crate::platform::http::streaming_http_client() else {
-                return;
+                else {
+                    return;
+                };
+                let Ok(c) = crate::platform::http::pinned_streaming_http_client(host, &addrs) else {
+                    return;
+                };
+                c
             };
             let Ok(mut resp) = client
                 .get(&sse_url)

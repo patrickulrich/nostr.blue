@@ -55,8 +55,12 @@ pub async fn enqueue_counts_for_visible(
         );
         return;
     }
+    const MAX_ENGAGED_IDS: usize = 10_000;
     {
         let mut engaged = ENGAGED_IDS.write();
+        if engaged.len() >= MAX_ENGAGED_IDS {
+            engaged.clear();
+        }
         for id in &event_ids {
             engaged.insert(id.clone());
         }
@@ -279,9 +283,10 @@ pub fn spawn_coalesced_count_flush(
     if nonce == 0 || pending.peek().is_empty() {
         return;
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     spawn(async move {
         crate::platform::timer::sleep_ms(500).await;
-        if flush_nonce.is_stale(nonce) {
+        if flush_nonce.is_stale(nonce) || !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
         let batch: Vec<EventId> = {
@@ -293,6 +298,9 @@ pub fn spawn_coalesced_count_flush(
             return;
         }
         let local = crate::services::aggregation::fetch_local_db_counts(&batch).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         if !local.is_empty() {
             crate::hooks::merge_global_interactions_batch(&local);
         }
@@ -301,11 +309,15 @@ pub fn spawn_coalesced_count_flush(
             std::time::Duration::from_secs(5),
         )
         .await
+            && crate::stores::auth_store::session_current(session_gen)
             && !remote.is_empty()
         {
             crate::hooks::merge_global_interactions_batch(&remote);
         }
-        if !pending.peek().is_empty() && !flush_nonce.is_stale(nonce) {
+        if crate::stores::auth_store::session_current(session_gen)
+            && !pending.peek().is_empty()
+            && !flush_nonce.is_stale(nonce)
+        {
             flush_nonce.bump();
         }
     });

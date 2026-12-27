@@ -166,10 +166,10 @@ pub(super) fn classify_one_zap_poll_receipt(
             });
             match option {
                 Some(option) => {
-                    if let Some(req) = parsed_req.as_ref() {
+                    if let Some(sender) = verified.sender {
                         vote_senders.insert(
                             receipt.id,
-                            (req.pubkey.to_hex(), receipt.created_at.as_secs()),
+                            (sender.to_hex(), receipt.created_at.as_secs()),
                         );
                     }
                     votes.push(crate::utils::nips::zap_poll::ZapPollVote {

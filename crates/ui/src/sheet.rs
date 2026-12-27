@@ -79,6 +79,10 @@ pub fn Sheet(props: DialogRootProps) -> Element {
         }
     }
 
+    let close_sheet = use_callback(move |()| {
+        take_or_pass.call(false);
+    });
+
     rsx! {
         document::Link { rel: "stylesheet", href: asset!("./sheet.css") }
         dialog::DialogRoot {
@@ -89,7 +93,7 @@ pub fn Sheet(props: DialogRootProps) -> Element {
             default_open: props.default_open,
             on_open_change: take_or_pass,
             attributes,
-            OverlayShown { overlay }
+            OverlayShown { overlay, on_close: Some(close_sheet) }
             {props.children}
         }
     }

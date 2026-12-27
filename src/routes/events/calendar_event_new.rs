@@ -369,7 +369,8 @@ pub fn CalendarEventNew(
     let mut edit_d_tag = use_signal(|| None::<String>);
     let mut show_discard = use_signal(|| false);
     let mut is_edit_mode = use_signal(|| false);
-    let mut draft_loaded = use_signal(|| false);
+    let mut draft_checked = use_signal(|| false);
+    let mut draft_restored = use_signal(|| false);
     let mut original_snapshot = use_signal(|| None::<OriginalScheduleSnapshot>);
     let mut notify_attendees = use_signal(|| true);
     let mut notify_message = use_signal(String::new);
@@ -396,12 +397,16 @@ pub fn CalendarEventNew(
     let unsaved = use_unsaved_changes(content_hash);
     let can_publish = use_memo(move || !title().trim().is_empty() && !is_publishing());
 
-    // Fetch host's NIP-52 calendars and NIP-29 groups once signed in.
+    // Fetch host's NIP-52 calendars and NIP-29 groups once client, signer, and user relays are ready.
     use_effect(move || {
-        if !auth_store::AUTH_STATE.read().is_authenticated {
+        let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+        let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let auth = auth_store::AUTH_STATE.read().clone();
+        if !client_ready || !has_signer || !relays_ready || !auth.is_authenticated {
             return;
         }
-        if let Some(pk) = auth_store::get_pubkey() {
+        if let Some(pk) = auth.pubkey {
             spawn(async move {
                 let (cals_res, groups_res) = futures::join!(
                     calendar_store::fetch_calendars(&pk),
@@ -659,16 +664,18 @@ pub fn CalendarEventNew(
     let has_prefill_time = time.is_some();
     let is_duplicate = duplicate.is_some();
     use_effect(move || {
+        let pk_opt = auth_store::AUTH_STATE.read().pubkey.clone();
         if edit_naddr.is_none()
             && duplicate.is_none()
-            && !*draft_loaded.read()
+            && !*draft_checked.read()
             && !*is_edit_mode.read()
+            && let Some(pk) = pk_opt
         {
-            draft_loaded.set(true);
-            if let Some(pk) = auth_store::get_pubkey()
-                && let Some(draft) = calendar_draft_store::read_calendar_draft(&pk)
+            draft_checked.set(true);
+            if let Some(draft) = calendar_draft_store::read_calendar_draft(&pk)
                 && !draft.title.is_empty()
             {
+                draft_restored.set(true);
                 title.set(draft.title);
                 summary.set(draft.summary);
                 content.set(draft.content);
@@ -1499,7 +1506,7 @@ pub fn CalendarEventNew(
                 "Publishing…".to_string()
             }
         });
-    let draft_badge = if *draft_loaded.read() && !*is_edit_mode.read() {
+    let draft_badge = if *draft_restored.read() && !*is_edit_mode.read() {
         Some(ComposerDraftBadge::Saved("Draft restored".to_string()))
     } else if *unsaved.is_dirty.read() {
         Some(ComposerDraftBadge::Dirty)

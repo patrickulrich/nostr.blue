@@ -156,12 +156,15 @@ pub fn Modal(props: ModalProps) -> Element {
     // The caller's radius, if it brings one, is the panel's.
     let radius = if caller_class.contains("rounded-") { "" } else { " rounded-lg" };
     let (overlay_class, max_height) = (props.anchor.overlay_class(), props.anchor.max_height_class());
-    // A `DialogTitle` in the content takes precedence over this name.
-    let name = props
-        .title
-        .clone()
-        .or_else(|| props.label.clone())
-        .unwrap_or_else(|| "Dialog".to_string());
+    // Explicit `label` names the dialog when no `DialogTitle` is rendered;
+    // when `props.title` is set, `ModalHeader` renders `<DialogTitle>` which
+    // wires `aria-labelledby`, and `DialogContent` falls back to `"Dialog"`
+    // only if neither `DialogTitle` nor `label` is provided.
+    let explicit_label = if props.title.is_some() {
+        None
+    } else {
+        props.label.clone()
+    };
     let close = use_callback(move |()| {
         if dismissible
             && let Some(on_close) = on_close
@@ -179,8 +182,11 @@ pub fn Modal(props: ModalProps) -> Element {
             style: "z-index: {overlay.z_index()}",
             DialogContent {
                 class: "bg-card border border-border shadow-xl {max_height} overflow-auto{radius} {width} {caller_class}",
-                aria_label: name,
-                OverlayShown { overlay }
+                aria_label: explicit_label,
+                OverlayShown {
+                    overlay,
+                    on_close: dismissible.then_some(close),
+                }
                 if let Some(title) = props.title.clone() {
                     ModalHeader { title, on_close: close }
                 }

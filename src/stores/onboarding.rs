@@ -398,14 +398,29 @@ pub fn store_standalone_scruple_mnemonic(words: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Load the optional standalone 24-word Scruple mnemonic for the active account,
+/// failing closed on secure storage backend errors.
+#[allow(dead_code)]
+pub fn try_load_standalone_scruple_mnemonic() -> Result<Option<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(None);
+    };
+    match secure_storage::lookup_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk))) {
+        secure_storage::SecretLookup::Found(s) => {
+            let trimmed = s.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(ZeroizeString(trimmed)))
+        }
+        secure_storage::SecretLookup::NotFound => Ok(None),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading standalone Scruple mnemonic from secure storage: {e}"
+        )),
+    }
+}
+
 /// Load the optional standalone 24-word Scruple mnemonic for the active account.
 #[allow(dead_code)]
 pub fn load_standalone_scruple_mnemonic() -> Option<ZeroizeString> {
-    let pk = active_pubkey_scope()?;
-    secure_storage::get_secret(&scoped_key(KEY_SCRUPLE_MNEMONIC, Some(&pk)))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(ZeroizeString)
+    try_load_standalone_scruple_mnemonic().ok().flatten()
 }
 
 /// Validate and normalize a 12- or 24-word BIP-39 phrase (verifying checksum).
@@ -532,7 +547,7 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
 
         // Preserve any prior 24-word Scruple phrase into the standalone Scruple slot
         // if that slot is still empty so a cross-device V3 collision cannot orphan Scruple keys.
-        if is_24_word_phrase(prev) && load_standalone_scruple_mnemonic().is_none() {
+        if is_24_word_phrase(prev) && try_load_standalone_scruple_mnemonic()?.is_none() {
             store_standalone_scruple_mnemonic(prev)?;
         }
 
@@ -619,9 +634,16 @@ pub fn archive_legacy_cashu_keys(
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
     if let Some(privkey) = p2pk_privkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
         let key = scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk));
-        let mut list: Vec<String> = secure_storage::get_secret(&key)
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
+        let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+            secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Cashu P2PK keys: {e}"))?,
+            secure_storage::SecretLookup::NotFound => Vec::new(),
+            secure_storage::SecretLookup::Error(e) => {
+                return Err(format!(
+                    "Refusing to overwrite legacy Cashu P2PK archive on storage error: {e}"
+                ));
+            }
+        };
         let lower = privkey.to_ascii_lowercase();
         if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&lower)) {
             list.push(lower);
@@ -633,9 +655,16 @@ pub fn archive_legacy_cashu_keys(
     }
     if let Some(seed) = seed_hex.map(str::trim).filter(|s| !s.is_empty()) {
         let key = scoped_key(KEY_LEGACY_SEEDS, Some(&pk));
-        let mut list: Vec<String> = secure_storage::get_secret(&key)
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
+        let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+            secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Cashu seeds: {e}"))?,
+            secure_storage::SecretLookup::NotFound => Vec::new(),
+            secure_storage::SecretLookup::Error(e) => {
+                return Err(format!(
+                    "Refusing to overwrite legacy Cashu seed archive on storage error: {e}"
+                ));
+            }
+        };
         let lower = seed.to_ascii_lowercase();
         if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&lower)) {
             list.push(lower);
@@ -724,9 +753,16 @@ pub fn archive_legacy_bch_mnemonic(mnemonic: &str) -> Result<(), String> {
     let valid = validate_funds_mnemonic(mnemonic)?;
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
     let key = scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk));
-    let mut list: Vec<String> = secure_storage::get_secret(&key)
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
+    let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+            .map_err(|e| format!("Corrupt archived legacy BCH mnemonics: {e}"))?,
+        secure_storage::SecretLookup::NotFound => Vec::new(),
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to overwrite legacy BCH mnemonic archive on storage error: {e}"
+            ));
+        }
+    };
     if !list.iter().any(|existing| existing == &*valid) {
         list.push(valid.0.clone());
         let json = serde_json::to_string(&list)
@@ -812,9 +848,16 @@ pub fn archive_legacy_spark_mnemonic(mnemonic: &str) -> Result<(), String> {
     let valid = validate_funds_mnemonic(mnemonic)?;
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
     let key = scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk));
-    let mut list: Vec<String> = secure_storage::get_secret(&key)
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
+    let mut list: Vec<String> = match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => serde_json::from_str(&json)
+            .map_err(|e| format!("Corrupt archived legacy Spark mnemonics: {e}"))?,
+        secure_storage::SecretLookup::NotFound => Vec::new(),
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to overwrite legacy Spark mnemonic archive on storage error: {e}"
+            ));
+        }
+    };
     if !list.iter().any(|existing| existing == &*valid) {
         list.push(valid.0.clone());
         let json = serde_json::to_string(&list)
@@ -952,6 +995,8 @@ impl OnboardingDiscovery {
         self.has_funds_key
             || self.has_cashu_wallet_event
             || self.has_scruple_tip_config
+            || self.has_bch_address
+            || self.has_legacy_bch_wallet_event
             || self.has_legacy_mostro_mnemonic
     }
 

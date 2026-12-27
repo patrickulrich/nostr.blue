@@ -205,11 +205,11 @@ impl OrderStatus {
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "pending" => Some(OrderStatus::Pending),
-            "confirmed" => Some(OrderStatus::Confirmed),
-            "processing" => Some(OrderStatus::Processing),
-            "completed" => Some(OrderStatus::Completed),
+        match s.trim().to_lowercase().as_str() {
+            "pending" | "invoiced" => Some(OrderStatus::Pending),
+            "confirmed" | "accepted" | "paid" => Some(OrderStatus::Confirmed),
+            "processing" | "shipped" => Some(OrderStatus::Processing),
+            "completed" | "complete" | "delivered" => Some(OrderStatus::Completed),
             "cancelled" | "canceled" => Some(OrderStatus::Cancelled),
             _ => None,
         }
@@ -1003,6 +1003,10 @@ pub struct ShopOrder {
     /// True if buyer requested a refund / dispute resolution.
     #[serde(default)]
     pub refund_requested: bool,
+    /// True if seller-side authoritative catalog/shipping/FX price verification could not
+    /// complete when the order arrived (blocks automatic payment confirmation fail-closed).
+    #[serde(default)]
+    pub price_unverified: bool,
 }
 
 impl ShopOrder {

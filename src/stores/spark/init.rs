@@ -103,35 +103,46 @@ pub async fn clear_api_key_override() -> Result<(), String> {
     }
 }
 
-/// Parse the active native SOCKS5/Tor proxy URL (returns `None` on WASM).
+/// Parse the active native SOCKS5/Tor proxy URL (returns `Ok(None)` on WASM or when disabled).
+/// Fails closed if a non-empty proxy URL is configured but cannot be parsed.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_native_proxy() -> Option<SparkProxyConfig> {
-    let raw = crate::stores::settings_store::get_proxy_url()?;
+fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
+    let Some(raw) = crate::stores::settings_store::get_proxy_url() else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let normalized = if trimmed.contains("://") {
         trimmed.replace("onion://", "socks5h://")
     } else {
         format!("socks5h://{trimmed}")
     };
-    let parsed = url::Url::parse(&normalized).ok()?;
-    let host = parsed.host_str()?.to_string();
+    let parsed = url::Url::parse(&normalized).map_err(|e| {
+        format!("Invalid proxy URL configured for Spark wallet (refusing direct clearnet fallback): {e}")
+    })?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            "Configured proxy URL is missing a host (refusing direct clearnet fallback)".to_string()
+        })?
+        .to_string();
     let port = parsed.port().unwrap_or(9050);
     let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
     let password = parsed.password().map(ToString::to_string);
-    Some(SparkProxyConfig {
+    Ok(Some(SparkProxyConfig {
         host,
         port,
         username,
         password,
-    })
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn resolve_native_proxy() -> Option<SparkProxyConfig> {
-    None
+fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
+    Ok(None)
 }
 
 /// Resolve the currently selected BIP-39 mnemonic and active [`SparkKeySource`].
@@ -327,7 +338,7 @@ fn build_init_config(mnemonic: ZeroizeString) -> Result<SparkInitConfig, String>
         api_key: api_key.map(Zeroizing::new),
         lnurl_domain: custom_domain,
         private_enabled_default: private_default,
-        proxy: resolve_native_proxy(),
+        proxy: resolve_native_proxy()?,
     })
 }
 
@@ -593,6 +604,21 @@ pub async fn switch_key_source(source: SparkKeySource) -> Result<(), String> {
 /// `UserPrefsBlob`, and reconnect Spark under the imported key.
 pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
     let valid = onboarding::validate_funds_mnemonic(words)?;
+    // Archive any previously stored distinct standalone Spark mnemonic before overwriting
+    // so importing a second phrase or restoring from NIP-78 never orphans prior funds.
+    if let Some(prev) = onboarding::try_load_standalone_spark_mnemonic()?
+        && prev.trim() != valid.trim()
+    {
+        onboarding::archive_legacy_spark_mnemonic(&prev).map_err(|e| {
+            format!("Refusing to overwrite existing standalone Spark phrase: {e}")
+        })?;
+        if dioxus_core::Runtime::try_current().is_some() {
+            SPARK_WALLET
+                .resolve()
+                .legacy_spark_mnemonics_count()
+                .set(onboarding::load_legacy_spark_mnemonics().len());
+        }
+    }
     onboarding::store_standalone_spark_mnemonic(&valid)?;
     disconnect_wallet().await;
     if dioxus_core::Runtime::try_current().is_some() {
@@ -684,35 +710,56 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
         .map_err(|e| format!("Failed syncing standalone balance: {e}"))?;
 
     let mut transfer_auth = None;
-    if transfer_lightning_address && snap.lightning_address.is_some() {
-        match standalone_engine
-            .authorize_lightning_address_transfer(&unified_id_pk)
-            .await
-        {
-            Ok(auth) => transfer_auth = Some(auth),
-            Err(e) => {
-                let _ = standalone_engine.disconnect(None).await;
-                return Err(format!("Failed authorizing Lightning Address transfer: {e}"));
+    let migrate_res: Result<(u64, Option<_>), String> = async {
+        if transfer_lightning_address && snap.lightning_address.is_some() {
+            let auth = standalone_engine
+                .authorize_lightning_address_transfer(&unified_id_pk)
+                .await
+                .map_err(|e| format!("Failed authorizing Lightning Address transfer: {e}"))?;
+            transfer_auth = Some(auth);
+        }
+
+        let swept_sats = snap.balance_sats;
+        if swept_sats > 0 {
+            let row = standalone_engine
+                .execute_send(
+                    &target_spark_addr,
+                    Some(swept_sats),
+                    None,
+                    SparkOnchainSpeed::Medium,
+                    false,
+                )
+                .await
+                .map_err(|e| format!("Failed sweeping {swept_sats} sats to Unified wallet: {e}"))?;
+            match row.status {
+                nostrblue_spark::SparkPaymentStatus::Completed => {}
+                nostrblue_spark::SparkPaymentStatus::Pending => {
+                    return Err(format!(
+                        "Sweep of {swept_sats} sats is still pending (id: {}). Wait for confirmation before switching keys.",
+                        row.id
+                    ));
+                }
+                nostrblue_spark::SparkPaymentStatus::Failed => {
+                    return Err(format!(
+                        "Sweep of {swept_sats} sats failed on Spark (id: {}).",
+                        row.id
+                    ));
+                }
             }
         }
+        Ok((swept_sats, transfer_auth))
     }
+    .await;
 
-    let swept_sats = snap.balance_sats;
-    if swept_sats > 0
-        && let Err(e) = standalone_engine
-            .execute_send(
-                &target_spark_addr,
-                Some(swept_sats),
-                None,
-                SparkOnchainSpeed::Medium,
-                false,
-            )
-            .await
-    {
-        let _ = standalone_engine.disconnect(None).await;
-        return Err(format!("Failed sweeping {swept_sats} sats to Unified wallet: {e}"));
-    }
     let _ = standalone_engine.disconnect(None).await;
+    let (swept_sats, transfer_auth) = match migrate_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(_op);
+            let _ = init_wallet().await;
+            return Err(err);
+        }
+    };
 
     // 3. Switch preferences to Unified Funding Key and connect.
     update_spark_prefs(|p| p.key_source = SparkKeySource::UnifiedFundingKey);
@@ -760,40 +807,64 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
     let _op = acquire_operation("Scanning & sweeping archived Spark key…").await;
     disconnect_wallet().await;
 
-    let legacy_fp = spark_seed_fingerprint_8hex(&legacy).map_err(|e| e.to_string())?;
-    let (legacy_engine, _) = SparkEngineClient::connect(
-        build_init_config(legacy)?,
-        format!("spark_legacy_sweep_{legacy_fp}"),
-        true,
-        None,
-    )
-    .await
-    .map_err(|e| format!("Failed opening archived Spark key: {e}"))?;
-    let _ = legacy_engine.sync_wallet().await;
-    let snap = legacy_engine
-        .snapshot(true)
+    let sweep_res: Result<u64, String> = async {
+        let legacy_fp = spark_seed_fingerprint_8hex(&legacy).map_err(|e| e.to_string())?;
+        let (legacy_engine, _) = SparkEngineClient::connect(
+            build_init_config(legacy)?,
+            format!("spark_legacy_sweep_{legacy_fp}"),
+            true,
+            None,
+        )
         .await
-        .map_err(|e| format!("Failed reading archived Spark balance: {e}"))?;
+        .map_err(|e| format!("Failed opening archived Spark key: {e}"))?;
+        let inner: Result<u64, String> = async {
+            let _ = legacy_engine.sync_wallet().await;
+            let snap = legacy_engine
+                .snapshot(true)
+                .await
+                .map_err(|e| format!("Failed reading archived Spark balance: {e}"))?;
 
-    let mut swept = 0u64;
-    if snap.balance_sats > 0 {
-        legacy_engine
-            .execute_send(
-                &target_spark_addr,
-                Some(snap.balance_sats),
-                None,
-                SparkOnchainSpeed::Medium,
-                false,
-            )
-            .await
-            .map_err(|e| format!("Failed sweeping archived Spark balance: {e}"))?;
-        swept = snap.balance_sats;
+            let mut swept = 0u64;
+            if snap.balance_sats > 0 {
+                let row = legacy_engine
+                    .execute_send(
+                        &target_spark_addr,
+                        Some(snap.balance_sats),
+                        None,
+                        SparkOnchainSpeed::Medium,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| format!("Failed sweeping archived Spark balance: {e}"))?;
+                match row.status {
+                    nostrblue_spark::SparkPaymentStatus::Completed => {
+                        swept = snap.balance_sats;
+                    }
+                    nostrblue_spark::SparkPaymentStatus::Pending => {
+                        return Err(format!(
+                            "Sweep of {} sats is still pending (id: {}). Check your wallet before retrying.",
+                            snap.balance_sats, row.id
+                        ));
+                    }
+                    nostrblue_spark::SparkPaymentStatus::Failed => {
+                        return Err(format!(
+                            "Sweep of {} sats failed on Spark (id: {}).",
+                            snap.balance_sats, row.id
+                        ));
+                    }
+                }
+            }
+            Ok(swept)
+        }
+        .await;
+        let _ = legacy_engine.disconnect(None).await;
+        inner
     }
-    let _ = legacy_engine.disconnect(None).await;
+    .await;
 
     drop(_op);
     let _ = init_wallet().await;
-    Ok(swept)
+    sweep_res
 }
 
 /// Safely publish the active Spark Lightning Address (`user@domain`) to Nostr:

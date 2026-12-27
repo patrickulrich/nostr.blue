@@ -3152,18 +3152,6 @@ pub async fn migrate_retired_ecash_notes(fed_id_hex: &str) -> Result<usize, Stri
     .await
 }
 
-/// Verify on-chain via `scruple-electrum` with full DSProof / confirmation / SPV Merkle
-/// detail (used by Marketplace merchants verifying Kind-17 L1 receipts).
-#[cfg(feature = "marketplace")]
-pub async fn verify_l1_payment_detailed(
-    txid: &str,
-    expected_address: &str,
-    min_amount_grains: u64,
-) -> Result<Option<nostrblue_scruple::onchain::L1PaymentVerification>, String> {
-    verify_l1_payment_detailed_with_constraints(txid, expected_address, min_amount_grains, None, &[])
-        .await
-}
-
 /// Verify on-chain via `scruple-electrum` with strict anti-replay (`min_timestamp_secs`,
 /// `excluded_txids`), fail-closed 0-conf DSProof checks, and SPV dual-root Merkle + header
 /// verification.

@@ -22,7 +22,9 @@ use crate::components::nsite_card::NsiteIconOrb;
 use crate::components::PopoverBackdrop;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
-use crate::services::nsite::broker::{handle_rpc_request, BridgeInboundMessage};
+use crate::services::nsite::broker::{
+    cancel_site_consents, handle_rpc_request, BridgeInboundMessage,
+};
 use crate::services::nsite::{
     generate_bridge_nonce, iframe_url_for_site, NSITE_HOST_BRIDGE_JS,
 };
@@ -62,9 +64,15 @@ pub fn SiteBrowser(address: String) -> Element {
     let mut bridge_close_tx = use_signal(|| None::<oneshot::Sender<()>>);
     let guard = use_stale_guard();
 
-    // Ensure JS bridge cleans up its window listener & MessagePort on unmount.
+    // Ensure JS bridge cleans up its window listener, MessagePort, and any
+    // pending consent prompt on unmount.
     use_drop(move || {
         guard.bump();
+        if let Ok(m) = manifest_sig.try_peek()
+            && let Some(manifest) = m.as_ref()
+        {
+            cancel_site_consents(&manifest.site_key());
+        }
         if let Ok(mut w) = bridge_close_tx.try_write()
             && let Some(tx) = w.take()
         {
@@ -83,6 +91,9 @@ pub fn SiteBrowser(address: String) -> Element {
             error.set(None);
             frame_src.set(None);
             bridge_connected.set(false);
+            if let Some(manifest) = manifest_sig.peek().as_ref() {
+                cancel_site_consents(&manifest.site_key());
+            }
             if let Some(prev_tx) = bridge_close_tx.write().take() {
                 let _ = prev_tx.send(());
             }
@@ -644,10 +655,12 @@ fn spawn_host_bridge(
                 }
             };
             if should_close {
+                cancel_site_consents(&site_key);
                 let _ = eval.send(serde_json::json!({ "kind": "close" }));
                 break;
             }
             let Some(msg) = next_msg else {
+                cancel_site_consents(&site_key);
                 break;
             };
             if msg.kind == "connected" {
@@ -655,7 +668,16 @@ fn spawn_host_bridge(
                 continue;
             }
             if msg.kind == "rpc" {
-                let resp = handle_rpc_request(&site_key, &site_title, msg).await;
+                let rpc_fut = handle_rpc_request(&site_key, &site_title, msg);
+                pin_mut!(rpc_fut);
+                let resp = match select(rpc_fut, &mut close_rx).await {
+                    Either::Left((resp, _)) => resp,
+                    Either::Right((_, _)) => {
+                        cancel_site_consents(&site_key);
+                        let _ = eval.send(serde_json::json!({ "kind": "close" }));
+                        break;
+                    }
+                };
                 if eval.send(resp).is_err() {
                     break;
                 }

@@ -833,7 +833,7 @@ pub fn SettingsPayments() -> Element {
                                         }
                                         div { class: "flex items-center gap-2.5 shrink-0",
                                             Link {
-                                                to: Route::ScrupleWallet { tab: None },
+                                                to: Route::ScrupleWallet { tab: None, uri: None },
                                                 class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
                                                 "Open Scruple"
                                                 ExternalLinkIcon { class: "w-3.5 h-3.5" }

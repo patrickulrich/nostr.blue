@@ -368,17 +368,7 @@ pub fn BchActivityTab() -> Element {
                                                                     let _ = bch::set_utxo_frozen(&key, next).await;
                                                                 });
                                                             },
-                                                            if is_pending_spent {
-                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold",
-                                                                "Pending spend"
-                                                            }
-                                                        }
-                                                        if is_immature {
-                                                            span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-semibold",
-                                                                "Immature coinbase"
-                                                            }
-                                                        }
-                                                        if is_frozen { "Unfreeze" } else { "Freeze" }
+                                                            if is_frozen { "Unfreeze" } else { "Freeze" }
                                                         }
                                                     }
                                                 }

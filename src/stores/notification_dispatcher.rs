@@ -83,6 +83,7 @@ struct DispatcherInner {
     /// listener loop (paired with a `Weak` so ABA pointer reuse is impossible).
     active_client_ptr: usize,
     active_client: Option<std::sync::Weak<Client>>,
+    active_generation: u64,
 }
 
 /// Forward a non-Event control frame (`Eose` or `Closed`) to any registered
@@ -184,6 +185,7 @@ impl NotificationDispatcher {
                 frame_subscribers: HashMap::new(),
                 active_client_ptr: 0,
                 active_client: None,
+                active_generation: 0,
             })),
         };
         let _ = DISPATCHER.set(dispatcher);
@@ -206,7 +208,6 @@ impl NotificationDispatcher {
         tokio::sync::mpsc::UnboundedReceiver<SubFrame>,
     )> {
         let ptr = (client as *const Client) as usize;
-        let client_gen = crate::stores::nostr_client::client_generation();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches_active = inner.active_client_ptr == ptr
             && inner
@@ -217,6 +218,7 @@ impl NotificationDispatcher {
         if !matches_active {
             return None;
         }
+        let client_gen = inner.active_generation;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let id = inner.next_id;
         inner.next_id += 1;
@@ -249,8 +251,12 @@ impl NotificationDispatcher {
         sub_id: SubscriptionId,
     ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let client_gen = crate::stores::nostr_client::client_generation();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let client_gen = if inner.active_generation != 0 {
+            inner.active_generation
+        } else {
+            crate::stores::nostr_client::client_generation()
+        };
         let id = inner.next_id;
         inner.next_id += 1;
         inner.subscribers.entry(sub_id).or_default().push((id, client_gen, tx));
@@ -303,6 +309,7 @@ impl NotificationDispatcher {
                             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                             guard.active_client_ptr = Arc::as_ptr(&client) as usize;
                             guard.active_client = Some(Arc::downgrade(&client));
+                            guard.active_generation = generation;
                         }
                         // Backfill floods (reconnects, negentropy syncs) deliver
                         // hundreds of events per second. Per-event work here
@@ -526,6 +533,7 @@ impl NotificationDispatcher {
                             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                             guard.active_client_ptr = 0;
                             guard.active_client = None;
+                            guard.active_generation = 0;
                         }
                         if let Some(dispatcher) = NotificationDispatcher::instance() {
                             dispatcher.drain_subscribers_up_to(generation);
@@ -560,6 +568,7 @@ impl NotificationDispatcher {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_client_ptr = Arc::as_ptr(&client) as usize;
                     guard.active_client = Some(Arc::downgrade(&client));
+                    guard.active_generation = generation;
                 }
                 let mut recent = RecentEvents::new();
                 loop {
@@ -715,6 +724,7 @@ impl NotificationDispatcher {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_client_ptr = 0;
                     guard.active_client = None;
+                    guard.active_generation = 0;
                 }
                 // See the native loop: drain only subscribers registered on the
                 // shut-down generation so brand-new subscriptions on the rebuilt

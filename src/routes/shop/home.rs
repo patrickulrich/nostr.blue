@@ -109,13 +109,18 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
     let mut pending_profile_pks = use_signal(Vec::<String>::new);
     let mut hydrated_profile_pks = use_signal(HashSet::<String>::new);
 
+    let mut batch_debounce_task: CopyValue<Option<dioxus_core::Task>> =
+        use_hook(|| CopyValue::new(None));
     use_effect(move || {
         let rev_count = pending_review_coords.read().len();
         let pk_count = pending_profile_pks.read().len();
         if rev_count == 0 && pk_count == 0 {
             return;
         }
-        spawn(async move {
+        if let Some(prev) = batch_debounce_task.write().take() {
+            prev.cancel();
+        }
+        let task = spawn(async move {
             crate::platform::timer::sleep_ms(160).await;
             let coords_batch: Vec<String> = {
                 let mut q = pending_review_coords.write();
@@ -134,6 +139,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                 let _ = profiles::fetch_profiles_batch(pks_batch).await;
             }
         });
+        batch_debounce_task.set(Some(task));
     });
 
     // Standardized DB-first paginated feed for Kind 30402 marketplace listings.

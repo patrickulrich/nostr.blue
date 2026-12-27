@@ -814,24 +814,26 @@ pub fn pinned_http_client(
     privacy_unpooled: bool,
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, String> {
+    let host_is_proxied =
+        is_full_proxy_active() || host.trim().to_ascii_lowercase().ends_with(".onion");
     if privacy_unpooled {
         match &*PROXY_PRIVACY_CLIENT
             .read()
             .unwrap_or_else(|e| e.into_inner())
         {
-            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::Proxied(proxied) if host_is_proxied => return Ok(proxied.clone()),
             ProxyClientState::FailedClosed(reason) => {
                 return Err(format!("Proxy misconfigured — failing closed: {reason}"));
             }
-            ProxyClientState::Direct => {}
+            _ => {}
         }
     } else {
         match &*PROXY_CLIENT.read().unwrap_or_else(|e| e.into_inner()) {
-            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::Proxied(proxied) if host_is_proxied => return Ok(proxied.clone()),
             ProxyClientState::FailedClosed(reason) => {
                 return Err(format!("Proxy misconfigured — failing closed: {reason}"));
             }
-            ProxyClientState::Direct => {}
+            _ => {}
         }
     }
 
@@ -849,6 +851,40 @@ pub fn pinned_http_client(
     builder
         .build()
         .map_err(|e| format!("Failed to build pinned HTTP client: {e}"))
+}
+
+/// Build a streaming (no total timeout) HTTP client pinned to pre-validated DNS `addrs`
+/// (closing DNS-rebinding TOCTOU on SSE/streaming connections) with redirects disabled.
+/// Honors full-proxy / `.onion` routing and fails closed when proxy is misconfigured.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pinned_streaming_http_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    let host_is_proxied =
+        is_full_proxy_active() || host.trim().to_ascii_lowercase().ends_with(".onion");
+    match &*PROXY_STREAM_CLIENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        ProxyClientState::Proxied(proxied) if host_is_proxied => return Ok(proxied.clone()),
+        ProxyClientState::FailedClosed(reason) => {
+            return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+        }
+        _ => {}
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if !addrs.is_empty() {
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        builder = builder.resolve_to_addrs(host_clean, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build pinned streaming HTTP client: {e}"))
 }
 
 /// Zero-redirect bounded browser `fetch()` helper for Web WASM security-sensitive endpoints

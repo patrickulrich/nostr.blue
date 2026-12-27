@@ -10,6 +10,7 @@
 //!   (`nostr_client::get_signer()`) or `WalletPaymentCoordinator` (`playstore`-safe).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use dioxus::prelude::*;
@@ -25,10 +26,18 @@ use crate::stores::{auth_store, nostr_client, relay};
 /// relay routing, Blossom servers, DM/auth/payment payloads, nsite manifests,
 /// or encrypted app prefs — never auto-approved!
 const HIGH_RISK_KINDS: &[u16] = &[
-    0, 3, 5, 13, 14, 62, 1059, 7375, 7376, 10000, 10001, 10002, 10003, 10009, 10013, 10019, 10022,
-    10026, 10050, 10051, 10063, 15128, 15129, 17375, 22242, 23194, 24133, 24242, 27235, 30078,
-    35128, 35129,
+    0, 3, 4, 5, 13, 14, 62, 443, 444, 445, 1059, 7374, 7375, 7376, 10000, 10001, 10002, 10003,
+    10004, 10005, 10006, 10007, 10009, 10013, 10019, 10022, 10026, 10050, 10051, 10063, 15128,
+    15129, 17375, 22242, 23194, 24133, 24242, 27235, 30000, 30001, 30002, 30003, 30078, 30443,
+    34128, 35128, 35129,
 ];
+
+static NEXT_CONSENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_host_consent_id() -> String {
+    let seq = NEXT_CONSENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("nsite-consent-{seq}")
+}
 
 /// Incoming RPC message received from `public/nsite-host-bridge.js`.
 #[derive(Clone, Debug, Deserialize)]
@@ -81,7 +90,9 @@ pub struct PendingConsentRequest {
 pub static PENDING_NSITE_CONSENT: GlobalSignal<Option<PendingConsentRequest>> =
     Signal::global(|| None);
 
-static CONSENT_WAITERS: LazyLock<Mutex<HashMap<String, oneshot::Sender<ConsentDecision>>>> =
+type ConsentWaiterMap = HashMap<String, (String, oneshot::Sender<ConsentDecision>)>;
+
+static CONSENT_WAITERS: LazyLock<Mutex<ConsentWaiterMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Per-site exponential deny cooldown: `site_key -> (consecutive_denials, blocked_until_secs)`.
@@ -92,12 +103,41 @@ static DENY_COOLDOWNS: LazyLock<Mutex<HashMap<String, (u32, u64)>>> =
 pub fn reset_broker_state() {
     *PENDING_NSITE_CONSENT.write() = None;
     if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
-        for (_, tx) in waiters.drain() {
+        for (_, (_, tx)) in waiters.drain() {
             let _ = tx.send(ConsentDecision::Deny);
         }
     }
     if let Ok(mut cd) = DENY_COOLDOWNS.lock() {
         cd.clear();
+    }
+}
+
+/// Cancel and deny any pending consent prompts originating from `site_key`
+/// (e.g. when the user navigates away from or reloads the sandboxed site).
+pub fn cancel_site_consents(site_key: &str) {
+    if site_key.is_empty() {
+        return;
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        let should_clear = PENDING_NSITE_CONSENT
+            .peek()
+            .as_ref()
+            .is_some_and(|p| p.site_key == site_key);
+        if should_clear {
+            *PENDING_NSITE_CONSENT.write() = None;
+        }
+    }
+    if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
+        let ids: Vec<String> = waiters
+            .iter()
+            .filter(|(_, (sk, _))| sk == site_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some((_, tx)) = waiters.remove(&id) {
+                let _ = tx.send(ConsentDecision::Deny);
+            }
+        }
     }
 }
 
@@ -111,7 +151,7 @@ pub fn respond_to_consent(request_id: &str, decision: ConsentDecision) {
         *PENDING_NSITE_CONSENT.write() = None;
     }
     if let Ok(mut waiters) = CONSENT_WAITERS.lock()
-        && let Some(tx) = waiters.remove(request_id)
+        && let Some((_, tx)) = waiters.remove(request_id)
     {
         let _ = tx.send(decision);
     }
@@ -148,8 +188,12 @@ fn clear_denial(site_key: &str) {
 }
 
 fn is_already_granted(site_key: &str, method: &str, event_kind: Option<u16>) -> bool {
-    // Payments, NIP-44 decryption, and high-risk kinds NEVER auto-approve.
-    if method == "pay" || method == "value" || method == "nip44.decrypt" {
+    // Payments, NIP-44 encrypt/decrypt, and high-risk kinds NEVER auto-approve.
+    if method == "pay"
+        || method == "value"
+        || method == "nip44.decrypt"
+        || method == "nip44.encrypt"
+    {
         return false;
     }
     if method == "signEvent"
@@ -173,9 +217,10 @@ fn is_already_granted(site_key: &str, method: &str, event_kind: Option<u16>) -> 
 
 async fn request_user_consent(prompt: PendingConsentRequest) -> ConsentDecision {
     let id = prompt.request_id.clone();
+    let site_key = prompt.site_key.clone();
     let (tx, rx) = oneshot::channel();
     if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
-        waiters.insert(id.clone(), tx);
+        waiters.insert(id.clone(), (site_key, tx));
     }
     *PENDING_NSITE_CONSENT.write() = Some(prompt);
     match rx.await {
@@ -354,6 +399,17 @@ async fn dispatch_rpc(
                 .or_else(|_| PublicKey::from_bech32(peer_hex))
                 .map_err(|e| format!("Invalid peer pubkey: {e}"))?;
 
+            // Block self-encryption (prevents sandboxed apps from using the host signer as a
+            // NIP-44 encryption oracle targeting the user's own account pubkey).
+            let own_pk = auth_store::get_pubkey()
+                .and_then(|pk| PublicKey::from_bech32(&pk).or_else(|_| PublicKey::from_hex(&pk)).ok())
+                .ok_or("No active public key")?;
+            if peer == own_pk {
+                return Err(
+                    "Sandboxed apps cannot NIP-44 encrypt to your own account pubkey".to_string(),
+                );
+            }
+
             ensure_consent(
                 site_key,
                 site_title,
@@ -365,7 +421,7 @@ async fn dispatch_rpc(
                     &peer.to_hex()[..8]
                 ),
                 None,
-                false,
+                true,
             )
             .await?;
 
@@ -451,7 +507,7 @@ async fn dispatch_rpc(
 
             // Stage 2: ALWAYS prompt per transaction (never auto-approved).
             let decision = request_user_consent(PendingConsentRequest {
-                request_id: format!("{site_key}:{req_id}"),
+                request_id: next_host_consent_id(),
                 site_key: site_key.to_string(),
                 site_title: site_title.to_string(),
                 method: "pay".to_string(),
@@ -517,7 +573,7 @@ async fn dispatch_rpc(
 async fn ensure_consent(
     site_key: &str,
     site_title: &str,
-    req_id: &str,
+    _req_id: &str,
     method: &str,
     event_kind: Option<u16>,
     summary: String,
@@ -528,7 +584,7 @@ async fn ensure_consent(
         return Ok(());
     }
     let decision = request_user_consent(PendingConsentRequest {
-        request_id: format!("{site_key}:{req_id}"),
+        request_id: next_host_consent_id(),
         site_key: site_key.to_string(),
         site_title: site_title.to_string(),
         method: method.to_string(),

@@ -355,11 +355,31 @@ pub static DM_HAS_MORE_HISTORY: GlobalSignal<bool> = Signal::global(|| false);
 
 const DM_REMOTE_SIGNER_DB_UNWRAP_CAP: usize = 25;
 
+const SEEN_DM_WRAP_IDS_CAPACITY: usize = 32_768;
+
+struct BoundedDmSeenSet(lru::LruCache<EventId, ()>);
+
+impl BoundedDmSeenSet {
+    fn new(cap: usize) -> Self {
+        Self(lru::LruCache::new(
+            std::num::NonZeroUsize::new(cap).expect("non-zero LRU capacity"),
+        ))
+    }
+
+    fn insert(&mut self, id: EventId) -> bool {
+        self.0.put(id, ()).is_none()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Seen DM event IDs (NIP-17 kind-1059 wraps and NIP-04 kind-4 messages) for
 /// deduplicating backward pagination pages across NIP-59's 48-hour timestamp
-/// randomization window.
-static SEEN_DM_WRAP_IDS: std::sync::LazyLock<Mutex<std::collections::HashSet<EventId>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+/// randomization window. Bounded LRU so long-running sessions stay O(1) memory.
+static SEEN_DM_WRAP_IDS: std::sync::LazyLock<Mutex<BoundedDmSeenSet>> =
+    std::sync::LazyLock::new(|| Mutex::new(BoundedDmSeenSet::new(SEEN_DM_WRAP_IDS_CAPACITY)));
 
 /// Oldest legacy NIP-04 kind-4 DM timestamp seen so far in this session,
 /// enabling `load_older_dms` to paginate legacy NIP-04 history alongside NIP-17.

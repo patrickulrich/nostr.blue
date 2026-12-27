@@ -26,6 +26,9 @@ struct Layer {
     /// Whether this showing has already taken a close request ([`leave`]
     /// takes the entry, so a new showing starts clear).
     closing: Cell<bool>,
+    /// Close callback invoked when an external dismissal trigger (e.g. Android
+    /// hardware Back) asks to dismiss the topmost open overlay.
+    on_close: Option<Callback<()>>,
 }
 
 thread_local! {
@@ -59,7 +62,7 @@ fn allow_close_again(id: u64) {
 }
 
 /// Put an overlay on the stack, and return its `z-index`.
-fn enter(id: u64, base: usize) -> usize {
+fn enter(id: u64, base: usize, on_close: Option<Callback<()>>) -> usize {
     SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
         let z = shown.last().map_or(base, |top| base.max(top.z + 1));
@@ -67,9 +70,31 @@ fn enter(id: u64, base: usize) -> usize {
             id,
             z,
             closing: Cell::new(false),
+            on_close,
         });
         z
     })
+}
+
+/// Update the close callback stored for an already-shown overlay.
+fn update_close(id: u64, on_close: Option<Callback<()>>) {
+    SHOWN.with(|shown| {
+        if let Some(layer) = shown.borrow_mut().iter_mut().find(|layer| layer.id == id) {
+            layer.on_close = on_close;
+        }
+    });
+}
+
+/// Request dismissal of the topmost open `Modal` or `Sheet` on the overlay stack.
+/// Returns `true` if a dismissible overlay handled the request.
+pub fn request_close_topmost() -> bool {
+    let cb = SHOWN.with(|shown| shown.borrow().last().and_then(|top| top.on_close));
+    if let Some(cb) = cb {
+        cb.call(());
+        true
+    } else {
+        false
+    }
 }
 
 /// Take an overlay off the stack.
@@ -161,12 +186,16 @@ impl Overlay {
 
 /// Put an overlay on the stack for as long as this is mounted.
 #[component]
-pub fn OverlayShown(overlay: Overlay) -> Element {
+pub fn OverlayShown(
+    overlay: Overlay,
+    #[props(default)] on_close: Option<Callback<()>>,
+) -> Element {
     let (id, base_z, mut shown) = (overlay.id, overlay.base_z, overlay.shown);
     use_hook(|| {
-        enter(id, base_z);
+        enter(id, base_z, on_close);
         shown.set(true);
     });
+    update_close(id, on_close);
     use_drop(move || {
         leave(id);
         if let Ok(mut w) = shown.try_write() {
@@ -213,10 +242,14 @@ pub fn use_focus_return(overlay: Overlay) {
     let recording = use_hook(|| Rc::new(RefCell::new(None::<Eval>)));
     let for_effect = recording.clone();
     use_effect(move || {
+        let mut recording = for_effect.borrow_mut();
         if !(overlay.shown)() {
+            // Overlay closed while remaining mounted: return focus now.
+            if let Some(previous) = recording.take() {
+                let _ = previous.send(true);
+            }
             return;
         }
-        let mut recording = for_effect.borrow_mut();
         // Shown again before the last recording was answered: that one must
         // not act.
         if let Some(previous) = recording.take() {
@@ -374,6 +407,6 @@ mod tests {
             next.set(id.wrapping_add(1));
             id
         });
-        (id, enter(id, base))
+        (id, enter(id, base, None))
     }
 }

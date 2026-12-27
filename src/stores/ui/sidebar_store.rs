@@ -582,7 +582,7 @@ impl SidebarItem {
             #[cfg(not(feature = "cashu"))]
             SidebarItem::Cashu => None,
             #[cfg(feature = "scruple")]
-            SidebarItem::ScrupleWallet => Some(Route::ScrupleWallet { tab: None }),
+            SidebarItem::ScrupleWallet => Some(Route::ScrupleWallet { tab: None, uri: None }),
             #[cfg(not(feature = "scruple"))]
             SidebarItem::ScrupleWallet => None,
             #[cfg(feature = "bch")]

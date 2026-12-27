@@ -156,7 +156,8 @@ pub fn format_relative_time_ex(
         SpanUnit::Now => "just now".to_string(),
         // Past a week the short form names the day instead of counting.
         SpanUnit::Weeks(_) | SpanUnit::Months(_) | SpanUnit::Years(_) if !use_long_format => {
-            let dt = DateTime::from_timestamp(ts as i64, 0).unwrap_or_else(Utc::now);
+            let dt = DateTime::from_timestamp(ts as i64, 0)
+                .unwrap_or_else(|| DateTime::from_timestamp(now as i64, 0).unwrap_or(DateTime::UNIX_EPOCH));
             dt.format("%b %d").to_string()
         }
         _ => elapsed_phrase(diff, include_ago),
@@ -230,7 +231,7 @@ pub fn calculate_end_time(preset: &str, custom_time: &str) -> Option<Timestamp> 
                 if let Some(local_dt) = Local.from_local_datetime(&naive_dt).earliest() {
                     let utc_dt = local_dt.with_timezone(&Utc);
                     let timestamp = utc_dt.timestamp();
-                    if timestamp >= 0 && timestamp > Utc::now().timestamp() {
+                    if timestamp >= 0 && timestamp > crate::platform::timestamp::now_secs() as i64 {
                         Some(Timestamp::from(timestamp as u64))
                     } else {
                         None

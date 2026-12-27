@@ -83,7 +83,7 @@ pub fn inject_shim_into_html(
 /// Generate a random 128-bit lowercase hex handshake nonce.
 pub fn generate_bridge_nonce() -> String {
     let mut buf = [0u8; 16];
-    let _ = getrandom::getrandom(&mut buf);
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable for nsite bridge nonce");
     hex::encode(buf)
 }
 

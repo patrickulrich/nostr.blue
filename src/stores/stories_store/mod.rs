@@ -577,7 +577,7 @@ mod tests {
     fn expired_stories_are_dropped_at_parse_time() {
         use nostr::event::{EventBuilder, Tag};
         let keys = nostr::prelude::Keys::generate();
-        let expired = (chrono::Utc::now().timestamp() - 10) as u64;
+        let expired = crate::platform::timestamp::now_secs().saturating_sub(10);
         let event = EventBuilder::new(nostr::event::Kind::Custom(wire::KIND_PICTURE), "")
             .tags(vec![
                 Tag::custom("L", vec![wire::STORY_LABEL]),
@@ -593,7 +593,7 @@ mod tests {
     fn unexpired_story_parses_with_media_and_overlays() {
         use nostr::event::{EventBuilder, Tag};
         let keys = nostr::prelude::Keys::generate();
-        let expires = chrono::Utc::now().timestamp() as u64 + 3600;
+        let expires = crate::platform::timestamp::now_secs() + 3600;
         let overlay = wire::StoryText {
             text: "hi #there".to_string(),
             ..Default::default()

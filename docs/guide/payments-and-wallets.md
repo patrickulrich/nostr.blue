@@ -110,10 +110,11 @@ Bitcoin Cash (`/bchwallet`) is an **opt-in**, self-custodial BIP-44 L1 wallet (`
 | Capability | `web` / `desktop` / `mobile` (FOSS APK) | `playstore` (Google Play AAB) |
 |---|---|---|
 | Cashu (`cashu` / `cashu_native`) | Enabled | **Compiled out** |
+| Spark Lightning (`spark` / `spark_native`) | Enabled (opt-in, `/sparkwallet`) | **Compiled out** (zero `nostrblue-spark` or `/sparkwallet`) |
 | Bitcoin Cash (`bch` / `bch_native`) | Enabled (opt-in) | **Compiled out** (zero `nostrblue-bch`, `/bchwallet`, or Fulcrum signing) |
 | Scruple (`scruple` / `scruple_native`) | Enabled (opt-in) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |
 | Mostro P2P (`mostro`) | Enabled | **Compiled out** |
-| External payment URI `href`s (`external_payment_uris`) | Enabled (`lightning:`, `bitcoin:`, `bitcoincash:`, `cashu:`, `payto:`, `scruple:`, `scash:`) | **Compiled out** (NWC + QR/Copy only; enforced by `tests/source_hygiene.rs` Rule 15 & `scripts/verify-android-variants.sh`) |
+| External payment URI `href`s (`external_payment_uris`) | Enabled (`lightning:`, `bitcoin:`, `bitcoincash:`, `cashu:`, `payto:`, `scruple:`, `scash:`, `scruple-ecash:`, `spark:`) | **Compiled out** (NWC + QR/Copy only; enforced by `tests/source_hygiene.rs` Rule 15 & `scripts/verify-android-variants.sh`) |
 | Offline feed/token/order display | Full | Read-only offline parsing (`nostrblue-protocol`), dynamic CashAddr/L1 QR/Copy + manual txid, Profile CashAddr editing, Pay Later |
 
 ---

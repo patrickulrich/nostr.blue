@@ -930,7 +930,9 @@ pub fn start_live_bch_tip_subscription() {
                 {
                     return;
                 }
-                if parse_bch_tip_event(event).is_ok() {
+                if let Ok(parsed) = parse_bch_tip_event(event)
+                    && parsed.recipient_pubkey.eq_ignore_ascii_case(&pk_hex)
+                {
                     let own_addrs = super::init::all_own_receive_addresses();
                     if !own_addrs.is_empty() {
                         super::verifier::enqueue_bch_tip_verification(&[(
@@ -938,7 +940,6 @@ pub fn start_live_bch_tip_subscription() {
                             own_addrs,
                         )]);
                     }
-                    super::monitors::trigger_debounced_sync();
                 }
             },
         )));

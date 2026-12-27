@@ -9,6 +9,11 @@ use nostr_sdk::prelude::{Event, Filter, FromBech32, Kind, Metadata, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
+fn now_utc() -> DateTime<Utc> {
+    DateTime::from_timestamp(crate::platform::timestamp::now_secs() as i64, 0)
+        .unwrap_or(DateTime::UNIX_EPOCH)
+}
 /// Birthday information per NIP-24
 /// Each field is optional to allow partial dates
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -123,7 +128,7 @@ impl Profile {
                     .and_then(|secs| DateTime::from_timestamp(secs as i64, 0))
             })
             .unwrap_or(self.fetched_at);
-        Utc::now()
+        now_utc()
             .signed_duration_since(last_check)
             .num_seconds()
             .max(0)
@@ -248,6 +253,9 @@ pub fn clear_cache() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     if dioxus_core::Runtime::try_current().is_some() {
+        PROFILE_REQUEST_QUEUE.write().clear();
+        PROFILE_FETCH_ERRORED.write().clear();
+        RECENT_FEED_PUBKEYS.write().clear();
         PROFILE_REGISTRY.resolve().clear_entries();
         bump_cache_version();
     }
@@ -726,7 +734,7 @@ fn empty_profile(pubkey: &str) -> Profile {
         bot: None,
         birthday: None,
         event_created_at: None,
-        fetched_at: Utc::now(),
+        fetched_at: now_utc(),
         last_revalidated_at: None,
         raw_metadata_json: None,
     }
@@ -860,7 +868,7 @@ pub fn parse_profile_event(event: &Event) -> Result<Profile, String> {
         bot,
         birthday,
         event_created_at: Some(event.created_at.as_secs()),
-        fetched_at: Utc::now(),
+        fetched_at: now_utc(),
         last_revalidated_at: None,
         raw_metadata_json: Some(content.clone()),
     })
@@ -1163,7 +1171,7 @@ pub fn mark_profiles_revalidated(pubkeys: impl IntoIterator<Item = String>) {
     let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for pubkey in pubkeys {
         if let Some(profile) = cache.get_mut(&pubkey) {
-            profile.last_revalidated_at = Some(Utc::now());
+            profile.last_revalidated_at = Some(now_utc());
         }
     }
 }
@@ -1255,7 +1263,7 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
         bot,
         birthday,
         event_created_at: None,
-        fetched_at: Utc::now(),
+        fetched_at: now_utc(),
         last_revalidated_at: None,
         raw_metadata_json: None,
     }
@@ -1812,19 +1820,19 @@ mod tests {
     }
 
     fn days_before_now(days: i64) -> DateTime<Utc> {
-        Utc::now() - chrono::Duration::seconds(days * 86_400)
+        now_utc() - chrono::Duration::seconds(days * 86_400)
     }
 
     #[test]
     fn needs_revalidation_prefers_recent_network_check() {
         let mut profile = test_profile_with(Some("alice"));
         // DB-warmed shape: data a month old, inserted now, never checked.
-        profile.fetched_at = Utc::now();
+        profile.fetched_at = now_utc();
         profile.event_created_at = Some(days_before_now(30).timestamp() as u64);
         assert!(profile.needs_revalidation());
         // A completed check stamps `last_revalidated_at` and throttles —
         // regardless of how old the underlying data is.
-        profile.last_revalidated_at = Some(Utc::now());
+        profile.last_revalidated_at = Some(now_utc());
         assert!(!profile.needs_revalidation());
         profile.last_revalidated_at = Some(days_before_now(2));
         assert!(profile.needs_revalidation());
@@ -1835,11 +1843,11 @@ mod tests {
         // DB-warmed entry: inserted moments ago, but the source event is a
         // month old — insertion time must not mask stale data.
         let mut warmed = test_profile_with(Some("alice"));
-        warmed.fetched_at = Utc::now();
+        warmed.fetched_at = now_utc();
         warmed.event_created_at = Some(days_before_now(30).timestamp() as u64);
         assert!(warmed.needs_revalidation());
         // Fresh network snapshot: event roughly now.
-        warmed.event_created_at = Some(Utc::now().timestamp() as u64);
+        warmed.event_created_at = Some(now_utc().timestamp() as u64);
         assert!(!warmed.needs_revalidation());
     }
 
@@ -1848,7 +1856,7 @@ mod tests {
         // Stubs/seeds without an event timestamp keep the classic
         // insertion-age behavior.
         let mut fresh = test_profile_with(Some("alice"));
-        fresh.fetched_at = Utc::now();
+        fresh.fetched_at = now_utc();
         assert!(!fresh.needs_revalidation());
         fresh.fetched_at = days_before_now(2);
         assert!(fresh.needs_revalidation());
@@ -1872,7 +1880,7 @@ mod tests {
         let pubkey = "stamp-test-7f3a1c".to_string();
         let mut stale = test_profile_with(Some("alice"));
         stale.pubkey = pubkey.clone();
-        stale.fetched_at = Utc::now();
+        stale.fetched_at = now_utc();
         stale.event_created_at = Some(days_before_now(30).timestamp() as u64);
         assert!(stale.needs_revalidation());
         PROFILE_CACHE
@@ -1948,8 +1956,8 @@ mod tests {
     fn snapshot_settles_requires_identity_and_freshness() {
         // Identity-bearing and fresh: settles.
         let mut fresh = test_profile_with(Some("alice"));
-        fresh.fetched_at = Utc::now();
-        fresh.event_created_at = Some(Utc::now().timestamp() as u64);
+        fresh.fetched_at = now_utc();
+        fresh.event_created_at = Some(now_utc().timestamp() as u64);
         assert!(snapshot_settles(&fresh));
 
         // Identity-bearing but stale source event (the DB-warmup stale
@@ -1960,8 +1968,8 @@ mod tests {
 
         // Sparse (no identity): never settles, even when fresh.
         let mut sparse = test_profile_with(None);
-        sparse.fetched_at = Utc::now();
-        sparse.event_created_at = Some(Utc::now().timestamp() as u64);
+        sparse.fetched_at = now_utc();
+        sparse.event_created_at = Some(now_utc().timestamp() as u64);
         assert!(!snapshot_settles(&sparse));
     }
 
@@ -2183,7 +2191,7 @@ mod tests {
             .unwrap();
 
         upsert_profile_from_event(&ev1);
-        let stamp = Utc::now();
+        let stamp = now_utc();
         {
             let mut cache = PROFILE_CACHE.lock().unwrap();
             if let Some(entry) = cache.get_mut(&pk_hex) {

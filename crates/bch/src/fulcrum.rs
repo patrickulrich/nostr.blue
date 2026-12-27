@@ -359,6 +359,9 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
     /// Broadcast a signed raw BCH transaction hex, cleanly separating definite pre-mempool
     /// rejection (`BroadcastRejected`) from ambiguous transport/timeout outcomes (`BroadcastAmbiguous`).
     pub async fn broadcast_transaction(&self, raw_tx_hex: &str) -> BchResult<String> {
+        let expected_txid = hex::decode(raw_tx_hex.trim())
+            .ok()
+            .map(|raw| compute_txid_hex(&raw));
         match self
             .transport
             .call("blockchain.transaction.broadcast", vec![json!(raw_tx_hex)])
@@ -374,7 +377,14 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
                             "unexpected non-txid broadcast response: {val}"
                         ))
                     })?;
-                Ok(txid)
+                if let Some(ref expected) = expected_txid
+                    && !txid.eq_ignore_ascii_case(expected)
+                {
+                    return Err(BchError::BroadcastAmbiguous(format!(
+                        "Fulcrum server returned mismatched txid {txid} != signed {expected}"
+                    )));
+                }
+                Ok(expected_txid.unwrap_or(txid))
             }
             Err(BchError::Electrum { code, message, .. }) => {
                 if is_already_broadcast_message(&message)
@@ -507,7 +517,40 @@ impl<'a, T: BchFulcrumTransport> FulcrumClient<'a, T> {
     }
 }
 
-/// Decode an 80-byte Bitcoin Cash block header hex into hash, Merkle root (LE), and Unix timestamp.
+/// Expand Bitcoin compact `nBits` into a 32-byte big-endian target, returning `None`
+/// if the encoding is invalid, zero, negative, or overflows 256 bits.
+fn compact_bits_to_target_be(bits: u32) -> Option<[u8; 32]> {
+    let exponent = (bits >> 24) as usize;
+    let mantissa = bits & 0x007f_ffff;
+    if mantissa == 0 || (bits & 0x0080_0000) != 0 {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    if exponent <= 3 {
+        let shifted = mantissa >> (8 * (3 - exponent));
+        if shifted == 0 {
+            return None;
+        }
+        target[29] = ((shifted >> 16) & 0xff) as u8;
+        target[30] = ((shifted >> 8) & 0xff) as u8;
+        target[31] = (shifted & 0xff) as u8;
+    } else {
+        if exponent > 32 {
+            return None;
+        }
+        let start = 32 - exponent;
+        if start + 3 > 32 {
+            return None;
+        }
+        target[start] = ((mantissa >> 16) & 0xff) as u8;
+        target[start + 1] = ((mantissa >> 8) & 0xff) as u8;
+        target[start + 2] = (mantissa & 0xff) as u8;
+    }
+    Some(target)
+}
+
+/// Decode an 80-byte Bitcoin Cash block header hex into hash, Merkle root (LE), and Unix timestamp,
+/// verifying that the SHA256d block hash satisfies its declared `nBits` Proof-of-Work target.
 pub fn decode_block_header(height: u64, header_hex: &str) -> BchResult<BlockHeaderInfo> {
     let raw = hex::decode(header_hex.trim())
         .map_err(|e| BchError::InvalidTx(format!("invalid block header hex: {e}")))?;
@@ -517,15 +560,24 @@ pub fn decode_block_header(height: u64, header_hex: &str) -> BchResult<BlockHead
             raw.len()
         )));
     }
-    let mut hash = *sha256d::Hash::hash(&raw).as_byte_array();
-    hash.reverse();
+    let mut hash_be = *sha256d::Hash::hash(&raw).as_byte_array();
+    hash_be.reverse();
+    let bits = u32::from_le_bytes(raw[72..76].try_into().expect("4 bytes"));
+    let target_be = compact_bits_to_target_be(bits).ok_or_else(|| {
+        BchError::InvalidTx(format!("invalid block header nBits 0x{bits:08x}"))
+    })?;
+    if hash_be.as_slice() > target_be.as_slice() {
+        return Err(BchError::InvalidTx(format!(
+            "block header at height {height} fails Proof-of-Work target (nBits 0x{bits:08x})"
+        )));
+    }
     let merkle_root_le_hex = hex::encode(&raw[36..68]);
     let timestamp = u64::from(u32::from_le_bytes(
         raw[68..72].try_into().expect("4 bytes"),
     ));
     Ok(BlockHeaderInfo {
         height,
-        block_hash: hex::encode(hash),
+        block_hash: hex::encode(hash_be),
         merkle_root_le_hex,
         timestamp,
     })
@@ -533,6 +585,7 @@ pub fn decode_block_header(height: u64, header_hex: &str) -> BchResult<BlockHead
 
 /// Verify an Electrum SPV Merkle inclusion proof against the block header's internal-order
 /// (`merkle_root_le_hex`) Merkle root using Bitcoin's SHA256d Merkle construction.
+/// Enforces post-loop `index == 0` and rejects CVE-2012-2459 duplicate-left-sibling inner nodes.
 pub fn verify_spv_merkle_inclusion(
     txid_display_hex: &str,
     proof: &BchMerkleProof,
@@ -553,11 +606,21 @@ pub fn verify_spv_merkle_inclusion(
             concat[..32].copy_from_slice(&current);
             concat[32..].copy_from_slice(&sibling);
         } else {
+            // In Bitcoin's Merkle construction a trailing odd node is duplicated only on the
+            // RIGHT (when index is even); an identical LEFT sibling is an invalid duplicate-node
+            // collision (CVE-2012-2459).
+            if sibling == current {
+                return Ok(false);
+            }
             concat[..32].copy_from_slice(&sibling);
             concat[32..].copy_from_slice(&current);
         }
         current = *sha256d::Hash::hash(&concat).as_byte_array();
         index >>= 1;
+    }
+
+    if index != 0 {
+        return Ok(false);
     }
 
     Ok(current.as_slice() == expected.as_slice())
@@ -606,6 +669,8 @@ mod tests {
         let mut header = [0u8; 80];
         header[36..68].copy_from_slice(&root_le);
         header[68..72].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        // Maximum easy compact target (`0x207fffff`) so the synthetic header satisfies PoW.
+        header[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
         let info = decode_block_header(800_000, &hex::encode(header)).unwrap();
         assert_eq!(info.timestamp, 1_700_000_000);
         assert_eq!(info.merkle_root_le_hex, hex::encode(root_le));
@@ -614,6 +679,36 @@ mod tests {
         tx0_display.reverse();
         let mut tx1_display = tx1_le;
         tx1_display.reverse();
+
+        // High-bit overflow in `pos` (leaving index != 0 after branch loop) must fail
+        let overflow_pos_proof = BchMerkleProof {
+            block_height: 800_000,
+            pos: 2,
+            merkle: vec![hex::encode(tx1_display)],
+        };
+        assert!(!verify_spv_merkle_inclusion(
+            &hex::encode(tx0_display),
+            &overflow_pos_proof,
+            &info.merkle_root_le_hex
+        )
+        .unwrap());
+
+        // CVE-2012-2459 duplicate left sibling must fail
+        let mut dup_pair = [0u8; 64];
+        dup_pair[..32].copy_from_slice(&tx0_le);
+        dup_pair[32..].copy_from_slice(&tx0_le);
+        let dup_root_le = *sha256d::Hash::hash(&dup_pair).as_byte_array();
+        let dup_left_proof = BchMerkleProof {
+            block_height: 800_000,
+            pos: 1,
+            merkle: vec![hex::encode(tx0_display)],
+        };
+        assert!(!verify_spv_merkle_inclusion(
+            &hex::encode(tx0_display),
+            &dup_left_proof,
+            &hex::encode(dup_root_le)
+        )
+        .unwrap());
 
         let proof_tx0 = BchMerkleProof {
             block_height: 800_000,

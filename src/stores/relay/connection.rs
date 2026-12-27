@@ -296,7 +296,7 @@ pub async fn force_reconnect_relay(client: &Client, url: &RelayUrl) -> Result<()
 ///   — not scheduled at all. One `client.connect()` wakes every inactive
 ///   member.
 pub async fn revive_stale_pool(client: &Client) {
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = crate::platform::timestamp::now_secs();
     let mut zombie_urls: Vec<RelayUrl> = Vec::new();
     {
         // Inspect READ|WRITE members plus any GOSSIP member (DM inbox, Mostro,

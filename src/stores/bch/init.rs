@@ -25,7 +25,11 @@ use super::signals::{
     project_engine_state_granular, BchPrefsData, BchWalletStatus, BchWalletStoreStoreExt,
     BCH_WALLET,
 };
-use super::storage::{PlatformBchClock, PlatformBchStorage};
+use super::storage::{
+    bch_wallet_storage_key, legacy_bch_wallet_storage_key, PlatformBchClock, PlatformBchStorage,
+};
+use nostrblue_bch::BchStorage;
+use sha2::{Digest, Sha256};
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publish_queue::{self, types::QueueEventType};
 use crate::stores::{auth_store, onboarding, user_prefs};
@@ -34,20 +38,33 @@ pub(crate) type BchEngine = BchWalletEngine<PlatformBchStorage, PlatformBchClock
 
 pub(crate) struct BchEngineHolder {
     pub owner_pubkey: String,
+    pub seed_fingerprint: String,
     pub engine: BchEngine,
+}
+
+fn bch_seed_fingerprint_8hex(mnemonic: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nostrblue-bch-seed-fp-v1:");
+    hasher.update(mnemonic.trim().as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..4])
 }
 
 pub(crate) static BCH_ENGINE: LazyLock<Mutex<Option<BchEngineHolder>>> =
     LazyLock::new(|| Mutex::new(None));
+static BCH_ENGINE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Drop the in-memory BCH wallet engine immediately (called on logout / account switch).
 pub fn clear_engine() {
+    let clear_gen = BCH_ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if let Ok(mut guard) = BCH_ENGINE.try_lock() {
         *guard = None;
     } else {
-        crate::platform::spawn::spawn_cleanup_catch_unwind("bch_clear_engine", async {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("bch_clear_engine", async move {
             let mut guard = BCH_ENGINE.lock().await;
-            *guard = None;
+            if BCH_ENGINE_GEN.load(std::sync::atomic::Ordering::SeqCst) == clear_gen {
+                *guard = None;
+            }
         });
     }
 }
@@ -223,19 +240,6 @@ pub async fn init_wallet() -> Result<(), String> {
     let pk = active_pubkey_hex().ok_or("Sign in to initialize Bitcoin Cash Wallet")?;
     let _op = acquire_operation("Opening Bitcoin Cash wallet…").await;
 
-    {
-        let guard = BCH_ENGINE.lock().await;
-        if let Some(holder) = guard.as_ref()
-            && holder.owner_pubkey == pk
-        {
-            sync_signals_from_holder(holder);
-            if dioxus_core::Runtime::try_current().is_some() {
-                BCH_WALLET.resolve().status().set(BchWalletStatus::Ready);
-            }
-            return Ok(());
-        }
-    }
-
     let Some(mnemonic) = onboarding::load_funds_mnemonic() else {
         if dioxus_core::Runtime::try_current().is_some() {
             BCH_WALLET
@@ -245,6 +249,24 @@ pub async fn init_wallet() -> Result<(), String> {
         }
         return Ok(());
     };
+    let seed_fp = bch_seed_fingerprint_8hex(&mnemonic);
+
+    {
+        let mut guard = BCH_ENGINE.lock().await;
+        if let Some(holder) = guard.as_ref()
+            && holder.owner_pubkey == pk
+            && holder.seed_fingerprint == seed_fp
+        {
+            sync_signals_from_holder(holder);
+            if dioxus_core::Runtime::try_current().is_some() {
+                BCH_WALLET.resolve().status().set(BchWalletStatus::Ready);
+            }
+            return Ok(());
+        } else if guard.is_some() {
+            // Different account or rotated Funding Key (e.g. 12w -> 24w upgrade).
+            *guard = None;
+        }
+    }
 
     if dioxus_core::Runtime::try_current().is_some() {
         let store = BCH_WALLET.resolve();
@@ -254,7 +276,33 @@ pub async fn init_wallet() -> Result<(), String> {
 
     let storage = Arc::new(PlatformBchStorage);
     let clock = Arc::new(PlatformBchClock);
-    let storage_key = format!("bch_wallet_{pk}");
+    let storage_key = bch_wallet_storage_key(&pk, &seed_fp);
+    // One-time transparent migration from legacy pubkey-only `bch_wallet_{pk}` blob:
+    // copy into the seed-fingerprinted key ONLY if the legacy blob decrypts cleanly under
+    // the current seed. After a 12w -> 24w upgrade the legacy blob belongs to the old seed
+    // and fails AEAD open — leaving it untouched prevents permanently bricking `/bchwallet`.
+    if matches!(storage.load_blob(&storage_key).await, Ok(None)) {
+        let legacy_key = legacy_bch_wallet_storage_key(&pk);
+        if let Ok(Some(legacy_blob)) = storage.load_blob(&legacy_key).await {
+            if BchEngine::load_or_create(
+                &mnemonic,
+                BchNetwork::Mainnet,
+                legacy_key.clone(),
+                storage.clone(),
+                clock.clone(),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = storage.save_blob(&storage_key, &legacy_blob).await;
+                log::info!("Migrated legacy BCH wallet blob to seed-scoped key for {pk}");
+            } else {
+                log::info!(
+                    "Legacy BCH wallet blob for {pk} belongs to a superseded Funding Key; initializing fresh seed-scoped BCH wallet"
+                );
+            }
+        }
+    }
     let engine = BchEngine::load_or_create(&mnemonic, BchNetwork::Mainnet, storage_key, storage, clock)
         .await
         .map_err(|e| {
@@ -275,8 +323,13 @@ pub async fn init_wallet() -> Result<(), String> {
     let watched_shs = engine.watched_scripthashes();
     {
         let mut guard = BCH_ENGINE.lock().await;
+        if !auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+        BCH_ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let holder = BchEngineHolder {
             owner_pubkey: pk.clone(),
+            seed_fingerprint: seed_fp,
             engine,
         };
         sync_signals_from_holder(&holder);
@@ -325,6 +378,9 @@ pub async fn init_wallet() -> Result<(), String> {
         }
     }
 
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     ensure_background_monitors_started();
 
     // Non-intrusive metadata probe for an existing legacy NIP-44 `d = "bchnostr/tip-wallet"`
@@ -873,18 +929,20 @@ pub async fn clear_stranded_receipt(txid: &str) {
 }
 
 /// Verify an on-chain BCH transaction paying any of `expected_addresses` (`>= min_sats`)
-/// using Fulcrum raw-tx parsing, DSProof check, and optional SPV Merkle verification.
+/// using Fulcrum raw-tx parsing, DSProof check, optional `min_timestamp` anti-replay floor,
+/// and optional SPV Merkle verification.
 #[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub async fn verify_bch_payment(
     txid: &str,
     expected_addresses: &[String],
     min_sats: u64,
+    min_timestamp: Option<u64>,
     require_spv_if_confirmed: bool,
 ) -> Result<BchPaymentVerification, String> {
     let transport = get_or_connect_transport(custom_server_pref().as_deref())
         .await
         .map_err(|e| e.to_string())?;
-    verify_payment_to_address(
+    let verification = verify_payment_to_address(
         &transport,
         BchNetwork::Mainnet,
         txid,
@@ -893,7 +951,16 @@ pub async fn verify_bch_payment(
         require_spv_if_confirmed,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(min_ts) = min_timestamp
+        && let Some(bt) = verification.block_time
+        && bt < min_ts
+    {
+        return Err(format!(
+            "Transaction was confirmed before this order was created (block_time={bt} < min_ts={min_ts}; possible historical tx replay)"
+        ));
+    }
+    Ok(verification)
 }
 
 /// Clear non-fatal error banner in `/bchwallet`.

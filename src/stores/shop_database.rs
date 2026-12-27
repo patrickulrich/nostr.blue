@@ -19,13 +19,15 @@ use crate::platform::indexeddb::IdbKvDb;
 #[cfg(target_arch = "wasm32")]
 const DB_NAME_PREFIX: &str = "nostr_blue_shop_";
 #[cfg(target_arch = "wasm32")]
-const DB_VERSION: u32 = 2;
+const DB_VERSION: u32 = 3;
 #[cfg(target_arch = "wasm32")]
 const STORE_SHOP_ORDERS: &str = "shop_orders";
 #[cfg(target_arch = "wasm32")]
 const STORE_SHOP_RECEIPTS: &str = "shop_receipts";
 #[cfg(target_arch = "wasm32")]
 const STORE_SHOP_PRESETS: &str = "shop_presets";
+#[cfg(target_arch = "wasm32")]
+const STORE_CONSUMED_PROOFS: &str = "shop_consumed_proofs";
 
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_ORDERS_BLOB_PREFIX: &str = "shop_orders_v2";
@@ -33,6 +35,8 @@ const NATIVE_ORDERS_BLOB_PREFIX: &str = "shop_orders_v2";
 const NATIVE_RECEIPTS_BLOB_PREFIX: &str = "shop_receipts_v1";
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_PRESETS_BLOB_PREFIX: &str = "shop_presets_local_v1";
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_CONSUMED_PROOFS_BLOB_PREFIX: &str = "shop_consumed_proofs_v1";
 
 const CART_STORAGE_PREFIX: &str = "nostr_blue_shop_cart_v2";
 #[cfg(target_arch = "wasm32")]
@@ -86,9 +90,13 @@ pub struct ShopDatabase {
     #[cfg(not(target_arch = "wasm32"))]
     presets_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
+    consumed_proofs_blob_key: String,
+    #[cfg(not(target_arch = "wasm32"))]
     orders: std::sync::Mutex<std::collections::HashMap<String, ShopOrder>>,
     #[cfg(not(target_arch = "wasm32"))]
     receipts: std::sync::Mutex<std::collections::HashMap<String, PersistedShopReceipt>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    consumed_proofs: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 // IndexedDB's connection on wasm32 is single-threaded; sharing it behind an Arc
@@ -107,7 +115,12 @@ impl ShopDatabase {
             let db = IdbKvDb::open(
                 &db_name,
                 DB_VERSION,
-                &[STORE_SHOP_ORDERS, STORE_SHOP_RECEIPTS, STORE_SHOP_PRESETS],
+                &[
+                    STORE_SHOP_ORDERS,
+                    STORE_SHOP_RECEIPTS,
+                    STORE_SHOP_PRESETS,
+                    STORE_CONSUMED_PROOFS,
+                ],
                 &[],
             )
             .await
@@ -120,6 +133,8 @@ impl ShopDatabase {
             let orders_blob_key = format!("{NATIVE_ORDERS_BLOB_PREFIX}:{scope}");
             let receipts_blob_key = format!("{NATIVE_RECEIPTS_BLOB_PREFIX}:{scope}");
             let presets_blob_key = format!("{NATIVE_PRESETS_BLOB_PREFIX}:{scope}");
+            let consumed_proofs_blob_key =
+                format!("{NATIVE_CONSUMED_PROOFS_BLOB_PREFIX}:{scope}");
 
             let orders_map: std::collections::HashMap<String, ShopOrder> =
                 match crate::platform::secure_storage::lookup_blob(&orders_blob_key).await {
@@ -151,17 +166,37 @@ impl ShopDatabase {
                     }
                 };
 
+            let consumed_proofs_map: std::collections::HashMap<String, String> =
+                match crate::platform::secure_storage::lookup_blob(&consumed_proofs_blob_key).await
+                {
+                    crate::platform::secure_storage::BlobLookup::Found(json) => {
+                        serde_json::from_str(&json).unwrap_or_default()
+                    }
+                    crate::platform::secure_storage::BlobLookup::NotFound => {
+                        std::collections::HashMap::new()
+                    }
+                    crate::platform::secure_storage::BlobLookup::Error(e) => {
+                        log::warn!(
+                            "Shop consumed proofs load failed ({consumed_proofs_blob_key}): {e}"
+                        );
+                        std::collections::HashMap::new()
+                    }
+                };
+
             log::info!(
-                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} receipts)",
+                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} receipts, {} consumed proofs)",
                 orders_map.len(),
                 receipts_map.len(),
+                consumed_proofs_map.len(),
             );
             Ok(Self {
                 orders_blob_key,
                 receipts_blob_key,
                 presets_blob_key,
+                consumed_proofs_blob_key,
                 orders: std::sync::Mutex::new(orders_map),
                 receipts: std::sync::Mutex::new(receipts_map),
+                consumed_proofs: std::sync::Mutex::new(consumed_proofs_map),
             })
         }
     }
@@ -299,6 +334,51 @@ impl ShopDatabase {
         {
             let _ = crate::platform::secure_storage::delete_blob(&self.presets_blob_key).await;
             Ok(())
+        }
+    }
+
+    /// Look up which `order_id` already consumed a verified payment proof fingerprint
+    /// (e.g., `bch:<txid>`, `xsl_l1:<txid>`, `xsl_nf:<nullifier>`, `cashu_s:<sha256>`, `ln:<hash>`).
+    pub async fn get_consumed_proof_owner(&self, fingerprint: &str) -> Result<Option<String>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db.get(STORE_CONSUMED_PROOFS, fingerprint).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let guard = self
+                .consumed_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Ok(guard.get(fingerprint).cloned())
+        }
+    }
+
+    /// Durably bind a **verified** payment proof fingerprint to `order_id` so it cannot
+    /// be replayed across orders or across app restarts.
+    pub async fn record_consumed_proof(
+        &self,
+        fingerprint: &str,
+        order_id: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db
+                .put(STORE_CONSUMED_PROOFS, fingerprint, order_id)
+                .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let json = {
+                let mut guard = self
+                    .consumed_proofs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(fingerprint.to_string(), order_id.to_string());
+                serde_json::to_string(&*guard)
+                    .map_err(|e| format!("Failed to serialize consumed shop proofs: {e}"))?
+            };
+            crate::platform::secure_storage::set_blob(&self.consumed_proofs_blob_key, &json).await
         }
     }
 }

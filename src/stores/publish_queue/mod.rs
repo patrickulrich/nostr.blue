@@ -89,17 +89,16 @@ fn replaces(existing: &QueuedEvent, incoming: &QueuedEvent, is_addressable: bool
         && (!is_addressable || existing.d_tag == incoming.d_tag)
 }
 
-/// Resolve the active account's lowercase hex pubkey, falling back to
-/// `SIGNER_INFO` when `set_signer()` triggers `load_from_storage()` before
-/// `write_auth_state()` completes on multi-threaded native runtimes.
+/// Resolve the active account's lowercase hex pubkey, preferring `SIGNER_INFO`
+/// (which is populated before `set_signer()` triggers `load_from_storage()`)
+/// over `AUTH_STATE` so mid-login / account-switch loads never resolve the
+/// outgoing account's pubkey.
 fn active_account_pubkey() -> Option<String> {
-    crate::stores::auth_store::get_pubkey()
-        .or_else(|| {
-            crate::stores::signer::SIGNER_INFO
-                .peek()
-                .as_ref()
-                .map(|i| i.public_key.clone())
-        })
+    crate::stores::signer::SIGNER_INFO
+        .peek()
+        .as_ref()
+        .map(|i| i.public_key.clone())
+        .or_else(crate::stores::auth_store::get_pubkey)
         .map(|pk| pk.to_ascii_lowercase())
 }
 
@@ -694,19 +693,27 @@ pub fn forget_in_memory() {
     *queue.events().write() = Vec::new();
 }
 
-/// Load the persisted queue for the signed-in account.
+/// Load the persisted queue for the signed-in account, aborting before writing
+/// `PUBLISH_QUEUE` if `session_gen` changed while reading storage.
 ///
 /// The persisted store is shared across accounts (one IndexedDB database /
 /// one file), and every queued event carries its signer's pubkey: only the
 /// current account's events are in memory, so another account's signed,
 /// undelivered events are never published from this session. They stay in
 /// the store for that account's next login. Signed out, nothing is loaded.
-pub async fn load_from_storage() {
+pub async fn load_from_storage_for_session(session_gen: u64) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let account = active_account_pubkey()
         .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.peek());
     let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                log::debug!("load_from_storage_for_session: session changed while loading, discarding");
+                return;
+            }
             let queue = PUBLISH_QUEUE.resolve();
             // Only this account's events may be in memory, whichever side they
             // arrive from. Logout empties the queue ([`forget_in_memory`]); a
@@ -799,7 +806,27 @@ pub async fn enqueue_and_await(
     metadata: HashMap<String, String>,
 ) -> StdResult<String, String> {
     let mut published_event_id = event.id.to_hex();
-    let mut queue_id = enqueue(event.clone(), event_type, target_relays, metadata).await;
+    let outcome = enqueue_inner(event.clone(), event_type, target_relays, metadata).await;
+    let mut queue_id = match outcome {
+        EnqueueOutcome::Queued(id) => {
+            kick_processor();
+            id
+        }
+        EnqueueOutcome::Superseded(newer_queue_id) => {
+            if let Some(newer_eid) = {
+                let binding = PUBLISH_QUEUE.resolve().events();
+                let queue_events = binding.read();
+                queue_events
+                    .iter()
+                    .find(|e| e.id == newer_queue_id)
+                    .map(|e| e.event_id.clone())
+            } {
+                published_event_id = newer_eid;
+            }
+            kick_processor();
+            newer_queue_id
+        }
+    };
 
     if let Err(e) = processor::process_once_guarded().await {
         return Err(format!("Publish queue processing failed: {}", e));

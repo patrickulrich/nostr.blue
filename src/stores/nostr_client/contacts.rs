@@ -64,6 +64,15 @@ fn maybe_bump_contacts_version(pubkey: &str, contacts: &[EnrichedContact]) -> bo
     changed
 }
 
+/// Clear the last-broadcast follow set snapshot (called on logout / invalidation
+/// so `is_following_cached` never leaks the outgoing account's follows).
+pub(super) fn clear_last_broadcast_set() {
+    let mut last = LAST_BROADCAST_SET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *last = None;
+}
+
 /// Synchronous check against the most recently loaded follow set for the
 /// current account (zero network, zero async). Used by privacy gates such as
 /// `LinkPreviewPolicy::FollowsOnly` and local WoT scoring.
@@ -154,9 +163,12 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
                     drop(cache);
                     let start_gen = get_cache_generation();
                     let pk = normalized_pubkey.clone();
-                    dioxus::prelude::spawn(async move {
-                        let _ = fetch_enriched_contacts_from_relay_with_gen(pk, start_gen).await;
-                    });
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "contacts_bg_refresh",
+                        async move {
+                            let _ = fetch_enriched_contacts_from_relay_with_gen(pk, start_gen).await;
+                        },
+                    );
                 } else {
                     log::debug!("Skipping background refresh - cooldown not elapsed");
                 }
@@ -175,9 +187,14 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
             .clone()
     };
 
+    let start_gen = get_cache_generation();
     let pk_for_init = normalized_pubkey.clone();
     let result = cell
-        .get_or_init(|| async move { fetch_contacts_from_relay(pk_for_init).await })
+        .get_or_init(|| async move {
+            fetch_enriched_contacts_from_relay_with_gen(pk_for_init, start_gen)
+                .await
+                .map(|enriched| enriched.into_iter().map(|c| c.pubkey).collect())
+        })
         .await
         .clone();
 
@@ -190,13 +207,6 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
     }
 
     result
-}
-/// Internal: Fetch enriched contacts from relay with full NIP-02 data
-/// Parses p-tags per nostr-sdk pattern: ["p", pubkey, relay_hint?, petname?]
-async fn fetch_enriched_contacts_from_relay(
-    pubkey_str: String,
-) -> std::result::Result<Vec<EnrichedContact>, String> {
-    fetch_enriched_contacts_from_relay_impl(pubkey_str, None).await
 }
 /// Internal: Fetch enriched contacts with generation check for background refresh
 /// Dioxus pattern: Check generation before write to prevent stale overwrites (memory_cache.rs:45-88)
@@ -330,14 +340,6 @@ async fn fetch_enriched_contacts_from_relay_impl(
         let _ = current_gen;
         Ok(Vec::new())
     }
-}
-/// Fetch contacts directly from relay, bypassing cache (backward compatible API)
-/// For enriched data with relay hints/petnames, use internal functions
-pub(crate) async fn fetch_contacts_from_relay(
-    pubkey_str: String,
-) -> std::result::Result<Vec<String>, String> {
-    let enriched = fetch_enriched_contacts_from_relay(pubkey_str).await?;
-    Ok(enriched.iter().map(|c| c.pubkey.clone()).collect())
 }
 /// Whether a contact-list tag names `target`.
 fn tag_names_contact(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> bool {

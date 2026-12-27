@@ -42,7 +42,7 @@
   display: flex;
   box-sizing: border-box;
   flex-direction: column;
-  border: 1px solid var(--primary-color-6);
+  border: 1px solid var(--color-border);
   margin: 0;
   background: var(--color-background);
   box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
@@ -214,14 +214,14 @@
 
 .sheet-title {
   margin: 0;
-  color: var(--secondary-color-4);
+  color: var(--color-foreground);
   font-size: 1.125rem;
   font-weight: 600;
 }
 
 .sheet-description {
   margin: 0.35rem 0 0;
-  color: var(--secondary-color-5);
+  color: var(--color-muted-foreground);
   font-size: 0.875rem;
 }
 
@@ -230,5 +230,13 @@
   .sheet-root {
     animation: none !important;
     transition: none !important;
+  }
+
+  .sheet-root[data-state="open"] {
+    opacity: 1;
+  }
+
+  .sheet-root[data-state="open"] .sheet {
+    transform: none;
   }
 }

@@ -120,6 +120,7 @@ pub fn get_contacts_cache() -> &'static Mutex<Option<CachedContacts>> {
 /// Invalidate the contacts cache (call after follow/unfollow)
 pub fn invalidate_contacts_cache() {
     increment_cache_generation();
+    super::contacts::clear_last_broadcast_set();
     let mut cache = get_contacts_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -240,26 +240,47 @@ pub async fn execute_quoted_withdraw(
         });
     }
 
+    // Deterministic quote-bound idempotency key reused across the optional leaf-consolidation
+    // retry so transient post-submission errors can never double-withdraw on-chain.
+    let idem_key = {
+        let mut h = blake3::Hasher::new();
+        h.update(b"nostrblue-spark-coop-exit-v1:");
+        h.update(confirmed.destination_address.as_bytes());
+        h.update(&confirmed.gross_sats.to_le_bytes());
+        h.update(&confirmed.fee_sats.to_le_bytes());
+        h.update(&confirmed.net_sats.to_le_bytes());
+        format!("exit-{}", &h.finalize().to_hex()[..32])
+    };
+
     let send_res = sdk
         .send_payment(SendPaymentRequest {
             prepare_response: prep,
             options: Some(SendPaymentOptions::BitcoinAddress {
                 confirmation_speed: confirmed.speed.into(),
             }),
-            idempotency_key: None,
+            idempotency_key: Some(idem_key.clone()),
         })
         .await;
 
     match send_res {
-        Ok(resp) => Ok(SparkWithdrawOutcome::Completed(Box::new(payment_to_row(
-            &resp.payment,
-        )))),
+        Ok(resp) => {
+            let row = payment_to_row(&resp.payment);
+            if matches!(row.status, crate::SparkPaymentStatus::Failed) {
+                return Err(SparkError::Sdk(format!(
+                    "On-chain cooperative exit failed (id: {})",
+                    row.id
+                )));
+            }
+            Ok(SparkWithdrawOutcome::Completed(Box::new(row)))
+        }
         Err(err) => {
             let lower = err.to_string().to_ascii_lowercase();
-            let looks_like_fragmentation = lower.contains("insufficient")
-                || lower.contains("leaf")
-                || lower.contains("leaves")
-                || lower.contains("swap");
+            let looks_like_fragmentation = (lower.contains("leaf") || lower.contains("leaves"))
+                && (lower.contains("fragment")
+                    || lower.contains("too many")
+                    || lower.contains("consolidat")
+                    || lower.contains("insufficient")
+                    || lower.contains("swap"));
             if !looks_like_fragmentation {
                 return Err(err.into());
             }
@@ -300,12 +321,17 @@ pub async fn execute_quoted_withdraw(
                     options: Some(SendPaymentOptions::BitcoinAddress {
                         confirmation_speed: confirmed.speed.into(),
                     }),
-                    idempotency_key: None,
+                    idempotency_key: Some(idem_key),
                 })
                 .await?;
-            Ok(SparkWithdrawOutcome::Completed(Box::new(payment_to_row(
-                &resp.payment,
-            ))))
+            let row = payment_to_row(&resp.payment);
+            if matches!(row.status, crate::SparkPaymentStatus::Failed) {
+                return Err(SparkError::Sdk(format!(
+                    "On-chain cooperative exit failed after consolidation (id: {})",
+                    row.id
+                )));
+            }
+            Ok(SparkWithdrawOutcome::Completed(Box::new(row)))
         }
     }
 }

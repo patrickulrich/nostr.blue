@@ -91,6 +91,9 @@ pub(crate) fn public_resource_gate(client_ready: bool) -> ResourceGate {
 /// Snapshot of the authenticated gate's signals. Call from inside the
 /// resource's future-fn so the resource re-runs whenever one of them flips.
 fn read_gate_signals() -> (bool, bool, bool, bool) {
+    // Subscribe to `NOSTR_CLIENT` so client rebuilds (login/logout/proxy switch)
+    // automatically restart active resources against the new pool.
+    let _client_sub = nostr_client::NOSTR_CLIENT.read();
     let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let auth_restoring = *crate::stores::user_prefs::AUTH_RESTORING.read();
@@ -162,6 +165,7 @@ where
 {
     let fetcher = lazy_fetcher(fetcher);
     let resource = use_resource(move || {
+        let _client_sub = nostr_client::NOSTR_CLIENT.read();
         let gate = public_resource_gate(*nostr_client::CLIENT_INITIALIZED.read());
         let fut = if gate == ResourceGate::Fetch {
             Some((fetcher.lock().unwrap_or_else(|e| e.into_inner()))())

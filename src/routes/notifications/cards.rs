@@ -1708,7 +1708,7 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
                                 }
                             }
                             Link {
-                                to: Route::ScrupleWallet { tab: None },
+                                to: Route::ScrupleWallet { tab: None, uri: None },
                                 class: "inline-flex items-center gap-1.5 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
                                 "View in Scruple Wallet"
                             }

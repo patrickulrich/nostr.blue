@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn without_stories_removes_labelled_media_and_keeps_everything_else() {
-        let future = (chrono::Utc::now().timestamp() + 3600) as u64;
+        let future = nostr::types::Timestamp::now().as_secs() + 3600;
         let expiration = Tag::expiration(nostr::types::Timestamp::from(future));
         // A story is a story without an expiration tag: grids drop it, the
         // rail's own predicate admits it.

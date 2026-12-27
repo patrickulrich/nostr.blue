@@ -106,35 +106,44 @@ object HealthConnectBridge {
      * outside the app so there is no callback into native code.
      */
     fun requestPermissions(context: Context) {
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= 34) {
-                // On Android 14+ health permissions are platform runtime
-                // permissions: the PermissionController contract extends the
-                // androidx RequestMultiplePermissions contract here, whose
-                // intent is only valid through registerForActivityResult —
-                // startActivity() on it throws ActivityNotFoundException.
-                // Use the platform permission dialog instead.
-                val activity = context as? android.app.Activity
-                if (activity != null) {
-                    val perms = PERMISSIONS.map { it.toString() }.toTypedArray()
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            // On Android 14+ health permissions are platform runtime
+            // permissions: the PermissionController contract extends the
+            // androidx RequestMultiplePermissions contract here, whose
+            // intent is only valid through registerForActivityResult —
+            // startActivity() on it throws ActivityNotFoundException.
+            // Use the platform permission dialog instead.
+            val activity = context as? android.app.Activity
+                ?: throw IllegalStateException(
+                    "Health Connect permission dialog requires an active Activity (got ${context.javaClass.name})"
+                )
+            val perms = PERMISSIONS.map { it.toString() }.toTypedArray()
+            activity.runOnUiThread {
+                try {
                     activity.requestPermissions(perms, PERMISSIONS_REQUEST_CODE)
-                } else {
-                    android.util.Log.e(
-                        TAG,
-                        "requestPermissions: context is not an Activity (${context.javaClass.name})",
-                    )
+                } catch (t: Throwable) {
+                    android.util.Log.w(TAG, "Health Connect permission request failed", t)
                 }
-                return
             }
-            // Android 8-13: Health Connect ships as a separate app; its
-            // permission-activity intent resolves via the manifest <queries>.
-            val intent: Intent = PermissionController
-                .createRequestPermissionResultContract()
-                .createIntent(context, PERMISSIONS)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return
+        }
+        // Android 8-13: Health Connect ships as a separate app; its
+        // permission-activity intent resolves via the manifest <queries>.
+        val intent: Intent = PermissionController
+            .createRequestPermissionResultContract()
+            .createIntent(context, PERMISSIONS)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val activity = context as? android.app.Activity
+        if (activity != null) {
+            activity.runOnUiThread {
+                try {
+                    activity.startActivity(intent)
+                } catch (t: Throwable) {
+                    android.util.Log.w(TAG, "Health Connect permission activity launch failed", t)
+                }
+            }
+        } else {
             context.startActivity(intent)
-        } catch (t: Throwable) {
-            android.util.Log.w(TAG, "Health Connect permission request failed", t)
         }
     }
 

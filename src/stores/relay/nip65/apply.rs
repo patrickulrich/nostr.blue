@@ -248,6 +248,7 @@ pub(super) async fn init_relay_lists_for_pubkey(
     user_pubkey: PublicKey,
     client: Arc<Client>,
 ) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     log::info!(
         "Loading relay lists for Settings UI for {}",
         user_pubkey.to_hex()
@@ -255,6 +256,10 @@ pub(super) async fn init_relay_lists_for_pubkey(
     let existing = USER_RELAY_METADATA.peek().clone();
     match fetch_relay_list(user_pubkey, client.clone()).await {
         Ok(fetched) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                log::debug!("init_relay_lists_for_pubkey: session changed during fetch, aborting");
+                return Ok(());
+            }
             let metadata = merge_relay_list_metadata(fetched, existing.as_ref());
             log::info!(
                 "Loaded {} general relays and {} DM relays",
@@ -270,11 +275,18 @@ pub(super) async fn init_relay_lists_for_pubkey(
             }
             crate::services::admission_policy::refresh_relay_mirrors();
             apply_metadata_relays_to_pool(&client, &metadata).await;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             crate::services::search_relays::invalidate_search_relay_cache().await;
             log::debug!("Invalidated search relay cache after NIP-65 update");
             Ok(())
         }
         Err(e) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                log::debug!("init_relay_lists_for_pubkey: session changed during error fallback, aborting");
+                return Ok(());
+            }
             let has_real_existing = existing
                 .as_ref()
                 .is_some_and(|m| m.updated_at > 0 || m.dm_relays_updated_at > 0);
@@ -290,6 +302,9 @@ pub(super) async fn init_relay_lists_for_pubkey(
 
             let blocked = BLOCKED_RELAYS.peek().clone();
             for dm_relay_url in default_dm_relays() {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return Ok(());
+                }
                 let normalized = dm_relay_url.trim_end_matches('/');
                 if blocked
                     .iter()
@@ -309,6 +324,9 @@ pub(super) async fn init_relay_lists_for_pubkey(
                 }
             }
 
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             let default = RelayListMetadata {
                 relays: default_relays(),
                 dm_relays: default_dm_relays(),
@@ -375,9 +393,13 @@ pub(super) fn write_own_list(
 /// signal writes — a `GlobalSignal::write()` guard must never be held across
 /// a yield point (Dioxus `BorrowMutError`).
 pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
+    let session_gen = crate::stores::auth_store::session_generation();
     let newest = nip51_lists::fold_newest_per_kind(events);
     let mut to_apply: Vec<(u16, u64, nip51_lists::MergedRelayList)> = Vec::new();
     for (kind, event) in newest {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         if !nip51_lists::OWN_RELAY_LIST_KINDS.iter().any(|k| k.as_u16() == kind) {
             continue;
         }
@@ -395,7 +417,13 @@ pub(super) async fn apply_own_nip51_lists(events: Vec<nostr::event::Event>) {
             continue;
         }
         let merged = nip51_lists::merge_relay_list_event(&event).await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         to_apply.push((kind, created_at, merged));
+    }
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
     }
 
     for (kind, created_at, merged) in to_apply {
@@ -813,6 +841,11 @@ pub async fn start_relay_list_subscription() {
     .await
     {
         Ok(sub) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                log::debug!("start_relay_list_subscription: session changed while subscribing, shutting down stale handle");
+                sub.shutdown().await;
+                return;
+            }
             let sub_id = sub.id().clone();
             *RELAY_LIST_SUBSCRIPTION_ID.write() = Some(sub_id.clone());
             *RELAY_LIST_SUBSCRIPTION

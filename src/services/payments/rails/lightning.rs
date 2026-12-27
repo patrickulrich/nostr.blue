@@ -172,11 +172,30 @@ pub async fn pay_webln(target: &PaymentTarget) -> CoordinatorPayOutcome {
             reference: None,
             fee: None,
         },
-        Err(reason) => CoordinatorPayOutcome::Failed {
-            rail_id: rail_id.to_string(),
-            before_publish: true,
-            reason,
-        },
+        Err(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            let definitely_before_publish = lower.contains("cancelled by user")
+                || lower.contains("canceled by user")
+                || lower.contains("user rejected")
+                || lower.contains("no webln provider")
+                || lower.contains("webln not available")
+                || lower.contains("enable failed")
+                || lower.contains("invalid invoice");
+            if definitely_before_publish {
+                CoordinatorPayOutcome::Failed {
+                    rail_id: rail_id.to_string(),
+                    before_publish: true,
+                    reason,
+                }
+            } else {
+                CoordinatorPayOutcome::Ambiguous {
+                    rail_id: rail_id.to_string(),
+                    reason: format!(
+                        "WebLN payment outcome is uncertain ({reason}). Check your WebLN wallet before retrying."
+                    ),
+                }
+            }
+        }
     }
 }
 

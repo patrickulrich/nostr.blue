@@ -28,8 +28,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
-  border: 1px solid var(--light, var(--primary-color-6))
-    var(--dark, var(--primary-color-7));
+  border: 1px solid var(--color-border);
   border-radius: 0.5rem;
   margin-top: -4rem;
   box-shadow: 0 4px 12px rgb(0 0 0 / 15%);
@@ -159,12 +158,12 @@
 
 .toast-title {
   margin-bottom: 4px;
-  color: var(--secondary-color-4);
+  color: var(--color-foreground);
   font-weight: 600;
 }
 
 .toast-description {
-  color: var(--secondary-color-3);
+  color: var(--color-muted-foreground);
   font-size: 0.875rem;
 }
 
@@ -174,7 +173,7 @@
   border: none;
   margin: 0;
   background: none;
-  color: var(--secondary-color-3);
+  color: var(--color-muted-foreground);
   cursor: pointer;
   font-size: 18px;
   line-height: 1;
