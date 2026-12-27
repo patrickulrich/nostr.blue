@@ -1204,6 +1204,7 @@ pub trait EngagementPort: Send + Sync {
         scope: VideoFeedCacheScope,
         events: Vec<nostr::event::Event>,
     ) -> LocalBoxFuture<'static, ()>;
+    fn invalidate_interaction_counts(&self, event_id: &str);
 }
 
 static ENGAGEMENT_PORT: LazyLock<Mutex<Option<Arc<dyn EngagementPort>>>> =
@@ -1521,6 +1522,90 @@ pub fn register_pinboard_query_port(port: Arc<dyn PinboardQueryPort>) {
 
 pub fn pinboard_query_port() -> Option<Arc<dyn PinboardQueryPort>> {
     PINBOARD_QUERY_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// ─── 19. App-Wide Terms Accepted Hooks & Resolver ───────────────────────
+
+pub type AppTermsAcceptedHook = fn(Option<&str>);
+
+static APP_TERMS_ACCEPTED_HOOKS: LazyLock<Mutex<Vec<AppTermsAcceptedHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_app_terms_accepted_hook(hook: AppTermsAcceptedHook) {
+    APP_TERMS_ACCEPTED_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+pub fn run_app_terms_accepted_hooks(pubkey_hex: Option<&str>) {
+    let hooks = APP_TERMS_ACCEPTED_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for hook in hooks {
+        hook(pubkey_hex);
+    }
+}
+
+pub type TermsAcceptanceResolver = fn(
+    bool,
+    fn() -> bool,
+    LocalBoxFuture<'static, Result<bool, String>>,
+) -> LocalBoxFuture<'static, Result<bool, String>>;
+
+static TERMS_ACCEPTANCE_RESOLVER: LazyLock<Mutex<Option<TermsAcceptanceResolver>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_terms_acceptance_resolver(resolver: TermsAcceptanceResolver) {
+    *TERMS_ACCEPTANCE_RESOLVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+}
+
+pub async fn resolve_terms_acceptance(
+    local_cached: bool,
+    blob_says_accepted: fn() -> bool,
+    legacy_read: LocalBoxFuture<'static, Result<bool, String>>,
+) -> Result<bool, String> {
+    let resolver = *TERMS_ACCEPTANCE_RESOLVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match resolver {
+        Some(f) => f(local_cached, blob_says_accepted, legacy_read).await,
+        None => {
+            if local_cached || blob_says_accepted() {
+                Ok(true)
+            } else {
+                legacy_read.await
+            }
+        }
+    }
+}
+
+// ─── 20. Mostro Key Sync Port (for Onboarding & Cashu Migration) ────────
+
+pub trait MostroKeySyncPort: Send + Sync {
+    fn has_dedicated_mostro_mnemonic(&self) -> bool;
+    fn stored_mnemonic(&self) -> Option<String>;
+    fn restore_mnemonic(&self, words: &str) -> Result<(), String>;
+    fn import_mnemonic(&self, words: &str) -> Result<(), String>;
+}
+
+static MOSTRO_KEY_SYNC_PORT: LazyLock<Mutex<Option<Arc<dyn MostroKeySyncPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_mostro_key_sync_port(port: Arc<dyn MostroKeySyncPort>) {
+    *MOSTRO_KEY_SYNC_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn mostro_key_sync_port() -> Option<Arc<dyn MostroKeySyncPort>> {
+    MOSTRO_KEY_SYNC_PORT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()

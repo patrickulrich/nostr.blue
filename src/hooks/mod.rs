@@ -4,9 +4,8 @@ pub use use_comment_thread::{
 };
 
 #[cfg(feature = "cashu")]
-pub mod use_selected_mint;
-#[cfg(feature = "cashu")]
-pub use use_selected_mint::use_selected_mint;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::hooks::use_selected_mint;
 
 pub use nostrblue_core::hooks::use_composer_editor;
 pub use nostrblue_core::hooks::use_global_interaction;

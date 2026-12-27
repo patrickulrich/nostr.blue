@@ -114,7 +114,7 @@ PY
         tree_out="$(cargo tree --no-default-features --features playstore --edges normal --prefix none)"
         for forbidden in \
             "cdk " "cdk-common " "cdk-redb " \
-            "mostro-core " "nostrblue-mostro " "nostrblue-mostro-ui " \
+            "mostro-core " "nostrblue-mostro " "nostrblue-mostro-ui " "nostrblue-wallets-ui " \
             "nostrblue-bch " \
             "nostrblue-spark " "breez-sdk-spark " "spark-wallet " "spark " "flashnet " \
             "frost-core " "frost-secp256k1-tr " \

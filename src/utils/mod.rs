@@ -89,6 +89,7 @@ pub use format::{
     format_bytes, format_relative_time_or, format_sats_compact, html_escape, truncate_pubkey,
 };
 #[cfg(feature = "cashu")]
+#[allow(unused_imports)]
 pub use format::{format_sats_with_separator, shorten_url};
 #[allow(unused_imports)]
 pub use list_kinds::{get_item_count, get_list_type_name};

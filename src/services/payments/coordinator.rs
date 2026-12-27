@@ -161,12 +161,15 @@ pub fn evaluate_available_rails(target: &PaymentTarget) -> Vec<AvailableRailOpti
             (PaymentAsset::BtcSats, rail_ids::EXTERNAL_QR) => {
                 rails::lightning::evaluate_external_qr(spec, target)
             }
+            #[cfg(feature = "scruple")]
             (PaymentAsset::ScrupleGrains, rail_ids::SCRUPLE_ECASH) => {
                 rails::scruple_ecash::evaluate(spec, target)
             }
+            #[cfg(feature = "scruple")]
             (PaymentAsset::ScrupleGrains, rail_ids::SCRUPLE_ONCHAIN) => {
                 rails::scruple_onchain::evaluate(spec, target)
             }
+            #[cfg(feature = "bch")]
             (PaymentAsset::BchSats, rail_ids::BCH_ONCHAIN) => {
                 rails::bch_onchain::evaluate(spec, target)
             }
@@ -189,6 +192,7 @@ pub fn evaluate_available_rails(target: &PaymentTarget) -> Vec<AvailableRailOpti
 ///
 /// Validates BOLT11 invoices strictly against `expected_sats` before sending.
 /// Never auto-retries on `CoordinatorPayOutcome::Ambiguous`.
+#[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(unused_variables))]
 pub async fn pay_via_rail(
     rail_id: &str,
     target: &PaymentTarget,
@@ -253,8 +257,11 @@ pub async fn pay_via_rail(
         rail_ids::CASHU_LIGHTNING => {
             rails::cashu::pay_lightning_melt(target, selected_mint).await
         }
+        #[cfg(feature = "scruple")]
         rail_ids::SCRUPLE_ECASH => rails::scruple_ecash::pay(target, selected_mint).await,
+        #[cfg(feature = "scruple")]
         rail_ids::SCRUPLE_ONCHAIN => rails::scruple_onchain::pay(target).await,
+        #[cfg(feature = "bch")]
         rail_ids::BCH_ONCHAIN => rails::bch_onchain::pay(target).await,
         other => CoordinatorPayOutcome::Failed {
             rail_id: other.to_string(),

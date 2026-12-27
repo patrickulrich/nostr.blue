@@ -22,13 +22,13 @@ pub mod blossom;
 pub use nostrblue_faith::routes as faith;
 pub mod bookmarks;
 #[cfg(feature = "cashu")]
-pub mod cashu_wallet;
+pub use nostrblue_wallets_ui::routes::cashu_wallet;
 #[cfg(feature = "scruple")]
-pub mod scruple_wallet;
+pub use nostrblue_wallets_ui::routes::scruple_wallet;
 #[cfg(feature = "bch")]
-pub mod bch_wallet;
+pub use nostrblue_wallets_ui::routes::bch_wallet;
 #[cfg(feature = "spark")]
-pub mod spark_wallet;
+pub use nostrblue_wallets_ui::routes::spark_wallet;
 pub use nostrblue_social_spaces::routes::chats;
 pub use nostrblue_knowledge_base::routes::citations;
 #[cfg(feature = "code_hosting")]

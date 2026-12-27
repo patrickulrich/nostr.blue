@@ -25,7 +25,8 @@ pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 #[cfg(feature = "ai_chat")]
 pub use nostrblue_ai_chat::components::ai_settings_panel;
 #[cfg(feature = "cashu")]
-pub mod animated_qr;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::animated_qr;
 #[allow(unused_imports)]
 pub use nostrblue_knowledge_base::components::article_card;
 pub use nostrblue_shared_ui::components::article_content;
@@ -52,13 +53,17 @@ pub use nostrblue_knowledge_base::components::book_picker_modal;
 pub mod bookmark_item_card;
 pub use bookmark_item_card::{classify_bookmark_event, BookmarkCategory, BookmarkItemCard};
 #[cfg(feature = "cashu")]
-pub mod cashu;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::cashu;
 #[cfg(feature = "scruple")]
-pub mod scruple;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::scruple;
 #[cfg(feature = "bch")]
-pub mod bch;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::bch;
 #[cfg(feature = "spark")]
-pub mod spark;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::spark;
 pub mod scruple_token_card;
 pub use scruple_token_card::ScrupleTokenCard;
 #[cfg(feature = "chess")]
@@ -225,9 +230,11 @@ pub mod stories;
 pub use stories::StoriesRail;
 pub mod threaded_comment;
 #[cfg(feature = "cashu")]
-pub mod token_list;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::token_list;
 #[cfg(feature = "cashu")]
-pub mod transaction_history;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::transaction_history;
 #[cfg(feature = "scripture")]
 #[allow(unused_imports)]
 pub use nostrblue_faith::components::quran_edition_picker_modal;
@@ -241,7 +248,8 @@ pub use nostrblue_shared_ui::components::wallet_selector;
 #[allow(unused_imports)]
 pub use wallet_selector::WalletRailPicker;
 #[cfg(feature = "cashu")]
-pub mod wallet_balance_card;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::components::wallet_balance_card;
 pub mod webbookmark_card;
 pub mod webbookmark_modal;
 pub mod relay_discovery_card;
@@ -297,6 +305,7 @@ pub use blossom_server_select::BlossomServerSelect;
 pub use zap_visibility_selector::ZapVisibilitySelector;
 pub use lightning_invoice_panel::LightningInvoicePanel;
 #[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
+#[allow(unused_imports)]
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{
@@ -376,6 +385,7 @@ pub use share_modal::PendingImageAttachment;
 pub use share_modal::{ShareKind, ShareModal, ShareTarget};
 pub use sidebar_customizer_modal::SidebarCustomizerModal;
 #[cfg(feature = "cashu")]
+#[allow(unused_imports)]
 pub use cashu::{
     CashuAddMintModal, CashuCreateRequestModal, CashuMintDiscoveryModal, CashuOptimizeModal,
     CashuPayRequestModal, CashuReceiveLightningModal, CashuReceiveModal, CashuSendLightningModal,
@@ -397,10 +407,13 @@ pub use link_preview::LinkPreview;
 pub use report_modal::ReportModal;
 pub use right_discovery_sidebar::RightDiscoverySidebar;
 #[cfg(feature = "cashu")]
+#[allow(unused_imports)]
 pub use token_list::TokenList;
 #[cfg(feature = "cashu")]
+#[allow(unused_imports)]
 pub use transaction_history::TransactionHistory;
 #[cfg(feature = "cashu")]
+#[allow(unused_imports)]
 pub use wallet_balance_card::WalletBalanceCard;
 pub use nostrblue_ui::modal;
 pub use nostrblue_ui::overlay;

@@ -85,15 +85,15 @@ pub use nostrblue_core::stores::bookmarks;
 pub use nostrblue_events_places::stores::calendar_store;
 pub mod close_friends_store;
 #[cfg(feature = "cashu")]
-pub mod cashu;
+pub use nostrblue_wallets_ui::stores::cashu;
 #[cfg(feature = "cashu")]
-pub mod cashu_cdk_bridge;
+pub use nostrblue_wallets_ui::stores::cashu_cdk_bridge;
 #[cfg(feature = "scruple")]
-pub mod scruple;
+pub use nostrblue_wallets_ui::stores::scruple;
 #[cfg(feature = "bch")]
-pub mod bch;
+pub use nostrblue_wallets_ui::stores::bch;
 #[cfg(feature = "spark")]
-pub mod spark;
+pub use nostrblue_wallets_ui::stores::spark;
 pub use nostrblue_knowledge_base::stores::directory_store;
 pub mod dvm_store;
 pub use nostrblue_core::stores::edit_cache;
@@ -105,7 +105,8 @@ pub use nostrblue_knowledge_base::stores::embedding_store;
 #[cfg(feature = "code_hosting")]
 pub use nostrblue_code::stores::grasp_servers;
 #[cfg(feature = "cashu")]
-pub mod indexeddb_database;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::stores::indexeddb_database;
 pub use nostrblue_core::stores::nostr_client;
 #[cfg(feature = "native")]
 pub use nostrblue_core::stores::ndb;
@@ -131,7 +132,8 @@ pub use nostrblue_core::stores::sub_assembler;
 pub use nostrblue_core::stores::subscription_coordinator;
 pub use nostrblue_core::stores::memory_trim;
 #[cfg(feature = "cashu")]
-pub mod wallet_database;
+#[allow(unused_imports)]
+pub use nostrblue_wallets_ui::stores::wallet_database;
 #[cfg(feature = "weather")]
 pub use nostrblue_weather::stores as weather;
 pub mod webbookmarks;

@@ -16,6 +16,7 @@ pub mod nostr_client;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod notification_dispatcher;
 pub mod nwc_store;
+pub mod onboarding_keys;
 pub mod payto_targets_cache;
 pub mod profiles;
 pub mod publish_queue;

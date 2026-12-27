@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **25 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **26 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,7 +28,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 25 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 26 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
@@ -56,6 +56,7 @@ crates/                   # 25 workspace library crates + standalone lazy WASM s
 ├── video-live/           # nostrblue-video-live: Video, Verts & NIP-53 Live Streaming vertical (`/videos`, `/videos/verts`, `/videos/live`, video/live composers, `LiveMiniPlayer`, `VideoCard`, `LiveStreamViewer`, `live_store`, `video_store`)
 ├── social-spaces/        # nostrblue-social-spaces: NIP-72 Communities, NIP-29 Relay Groups, NIP-28 Public Chats & Topics vertical (`/chats`, `/communities`, `/groups`, `/topics`, `CommunityViewer`, `ChannelChat`, `GroupQueryPort`, `channel_store`, `community_store`, `group_store`, `pinned_communities`, `topic_store`, `topic_draft_store`)
 ├── events-places/        # nostrblue-events-places: NIP-52 Calendar Events, Places, DeFlock & Maps vertical (`/events`, `/calendar`, `/maps`, `/places`, `/deflock`, `MapCanvas`/`MiniMap`, `CalendarEventViewer`, `PlaceViewer`, `calendar_store`, `places_store`, `deflock_store`, `downloads::maps`, `trip_companion_store`, `ics`; sub-feature `places`)
+├── wallets-ui/           # nostrblue-wallets-ui: Self-custodial multi-asset wallet UI, stores & rails (`/cashuwallet`, `/scruplewallet`, `/sparkwallet`, `/bchwallet`, `stores/{cashu,scruple,spark,bch}`, CDK IndexedDB/redb `WalletDatabase`, `services/payments/rails/{cashu,scruple_*,spark,bch_onchain}`; optional dep enabled by `cashu`/`scruple`/`bch`/`spark`, 100% excluded from `playstore`)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/

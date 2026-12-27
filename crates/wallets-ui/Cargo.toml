@@ -1,0 +1,202 @@
+[package]
+name = "nostrblue-wallets-ui"
+version = "0.8.24"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Self-custodial multi-asset wallet UI, stores, and payment rails (Cashu, Scruple, Spark, Bitcoin Cash) for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web", "cashu", "scruple", "bch", "spark"]
+cashu = [
+    "dep:cdk",
+    "dep:cdk-common",
+    "nostr/nip60",
+    "nostrblue-protocol/cashu",
+    "nostrblue-core/cashu",
+    "nostrblue-shared-ui/cashu",
+]
+cashu_native = ["cashu", "dep:cdk-redb"]
+scruple = [
+    "dep:nostrblue-scruple",
+    "nostrblue-core/scruple",
+    "nostrblue-shared-ui/scruple",
+]
+scruple_native = [
+    "scruple",
+    "nostrblue-scruple/native-prover",
+    "dep:tokio-tungstenite",
+    "dep:tokio-socks",
+]
+bch = [
+    "dep:nostrblue-bch",
+    "nostrblue-core/bch",
+    "nostrblue-shared-ui/bch",
+]
+bch_native = [
+    "bch",
+    "dep:tokio-tungstenite",
+    "dep:tokio-socks",
+]
+spark = [
+    "dep:nostrblue-spark",
+    "nostrblue-core/spark",
+    "nostrblue-shared-ui/spark",
+]
+spark_native = ["spark", "nostrblue-spark/native"]
+marketplace = ["nostrblue-core/marketplace", "nostrblue-shared-ui/marketplace"]
+mostro = ["nostrblue-core/mostro", "nostrblue-shared-ui/mostro"]
+test-support = []
+external_payment_uris = [
+    "nostrblue-core/external_payment_uris",
+    "nostrblue-shared-ui/external_payment_uris",
+    "nostrblue-platform/external_payment_uris",
+]
+mobile_platform = [
+    "nostrblue-core/mobile_platform",
+    "nostrblue-shared-ui/mobile_platform",
+    "nostrblue-platform/mobile_platform",
+]
+web = [
+    "nostrblue-core/web",
+    "nostrblue-shared-ui/web",
+    "nostrblue-platform/web",
+    "dioxus/web",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "dep:indexed_db_futures",
+    "dep:serde-wasm-bindgen",
+    "chrono/wasmbind",
+    "uuid/js",
+    "getrandom/js",
+    "external_payment_uris",
+]
+native = [
+    "nostrblue-core/native",
+    "nostrblue-shared-ui/native",
+    "nostrblue-platform/native",
+    "tokio/rt-multi-thread",
+    "tokio/fs",
+    "getrandom/std",
+]
+desktop = [
+    "nostrblue-core/desktop",
+    "nostrblue-shared-ui/desktop",
+    "nostrblue-platform/desktop",
+    "dioxus/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-core/mobile",
+    "nostrblue-shared-ui/mobile",
+    "nostrblue-platform/mobile",
+    "dioxus/mobile",
+    "native",
+    "mobile_platform",
+]
+
+[dependencies]
+nostrblue-core = { path = "../core", default-features = false }
+nostrblue-shared-ui = { path = "../shared-ui", default-features = false }
+nostrblue-protocol = { path = "../protocol", default-features = false }
+nostrblue-platform = { path = "../platform", default-features = false }
+nostrblue-icons = { path = "../icons" }
+nostrblue-ui = { path = "../ui" }
+
+nostrblue-scruple = { path = "../scruple", default-features = false, optional = true }
+nostrblue-bch = { path = "../bch", optional = true }
+nostrblue-spark = { path = "../spark", optional = true }
+
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
+cdk-redb = { version = "=0.18.8", optional = true }
+
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+tokio-socks = { version = "0.5", optional = true }
+
+dioxus = { workspace = true, features = ["router", "lib"] }
+dioxus-core = { workspace = true }
+dioxus-stores = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr-sdk = { workspace = true }
+nostr-blossom = { workspace = true }
+ammonia = { workspace = true }
+async-trait = "0.1"
+base64 = { workspace = true }
+bech32 = { workspace = true }
+bip39 = { workspace = true }
+bitcoin = "0.32"
+bitcoin_hashes = { workspace = true }
+chrono = { workspace = true, default-features = true }
+futures = { workspace = true, features = ["async-await"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+lightning-invoice = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+qrcode = { version = "0.15", default-features = false }
+rand = { workspace = true }
+reqwest = { workspace = true }
+secp256k1 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+sha2 = { workspace = true }
+thiserror = "2.0"
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+universal-time = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+indexed_db_futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Storage",
+    "Performance",
+    "console",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Headers",
+    "ErrorEvent",
+    "CloseEvent",
+    "WebSocket",
+    "BinaryType",
+    "Event",
+    "EventTarget",
+    "IdbFactory",
+    "IdbDatabase",
+    "IdbOpenDbRequest",
+    "IdbObjectStore",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "IdbCursorWithValue",
+    "IdbKeyRange",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+    "MessageEvent",
+] }
+
+[dev-dependencies]
+nostrblue-core = { path = "../core", default-features = false, features = ["test-support"] }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
+ciborium = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

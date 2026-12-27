@@ -233,18 +233,6 @@ pub fn register_all() {
                 }
             }
         });
-        #[cfg(feature = "scruple")]
-        nostrblue_shared_ui::register_scruplepay_checkout_modal_renderer(|props| {
-            rsx! {
-                crate::components::scruple::ScruplePayCheckoutModal {
-                    open: props.open,
-                    origin: props.origin,
-                    invoice_id: props.invoice_id,
-                    on_close: props.on_close,
-                    on_settled: props.on_settled,
-                }
-            }
-        });
         nostrblue_shared_ui::register_reply_composer_renderer(|props| {
             rsx! {
                 crate::components::ReplyComposer {
@@ -457,15 +445,6 @@ pub fn register_all() {
                 }
             }
         });
-        #[cfg(feature = "cashu")]
-        nostrblue_shared_ui::register_cashu_send_lightning_modal_renderer(|props| {
-            rsx! {
-                crate::components::CashuSendLightningModal {
-                    initial_invoice: Some(props.initial_invoice),
-                    on_close: props.on_close,
-                }
-            }
-        });
         #[cfg(feature = "weather")]
         nostrblue_shared_ui::register_weather_radar_controls_renderer(|props| {
             rsx! {
@@ -515,11 +494,27 @@ pub fn register_all() {
         lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
         lifecycle::register_engagement_port(Arc::new(RootEngagementPort));
 
+        lifecycle::register_terms_acceptance_resolver(|local_cached, blob_says, legacy_read| {
+            Box::pin(async move {
+                crate::stores::user_prefs::migration::resolve_terms_acceptance(
+                    local_cached,
+                    blob_says,
+                    legacy_read,
+                )
+                .await
+            })
+        });
+
         #[cfg(feature = "mostro")]
         lifecycle::register_mostro_host_port(Arc::new(RootMostroHostPort));
 
-        #[cfg(feature = "cashu")]
-        lifecycle::register_cashu_ecash_port(Arc::new(RootCashuEcashPort));
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        nostrblue_wallets_ui::init();
 
         #[cfg(feature = "ai_chat")]
         nostrblue_ai_chat::init();
@@ -542,12 +537,6 @@ pub fn register_all() {
         nostrblue_video_live::init();
         nostrblue_social_spaces::init();
         nostrblue_events_places::init();
-
-        #[cfg(feature = "cashu")]
-        {
-            lifecycle::register_cashu_reclaim_hook(cashu_reclaim_proof);
-            lifecycle::register_cashu_blossom_pay_hook(cashu_blossom_pay);
-        }
 
         #[cfg(feature = "chess")]
         lifecycle::register_chess_relays_provider(
@@ -834,55 +823,6 @@ fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
     })
 }
 
-#[cfg(feature = "cashu")]
-fn cashu_reclaim_proof(
-    proof: nostr_blossom::client::BlossomPaymentProof,
-) -> lifecycle::LocalBoxFuture<'static, ()> {
-    Box::pin(async move {
-        match crate::stores::cashu::receive::receive_tokens(proof.proof).await {
-            Ok(reclaimed_sats) => {
-                log::info!(
-                    "Reclaimed {} sats from unconsumed Blossom Cashu payment proof",
-                    reclaimed_sats
-                );
-            }
-            Err(e) => {
-                log::debug!(
-                    "Blossom Cashu proof reclaim did not recover funds (likely already redeemed): {e}"
-                );
-            }
-        }
-    })
-}
-
-#[cfg(feature = "cashu")]
-fn cashu_blossom_pay(
-    mints: Vec<String>,
-    amount: u64,
-) -> lifecycle::LocalBoxFuture<'static, Result<nostr_blossom::client::BlossomPaymentProof, String>> {
-    Box::pin(async move {
-        let mint = mints
-            .iter()
-            .find(|m| crate::stores::cashu::get_mint_spendable_balance(m) >= amount)
-            .ok_or_else(|| {
-                format!(
-                    "No accepted mint with sufficient spendable balance. Server accepts: {}",
-                    mints.join(", ")
-                )
-            })?
-            .clone();
-        let token = crate::stores::cashu::send::send_tokens(mint, amount).await?;
-        if !token.starts_with("cashuB") {
-            let _ = crate::stores::cashu::receive::receive_tokens(token).await;
-            return Err("Wallet produced an unsupported token version".to_string());
-        }
-        Ok(nostr_blossom::client::BlossomPaymentProof {
-            method: "cashu".to_string(),
-            proof: token,
-        })
-    })
-}
-
 struct RootPlaybackPort;
 
 fn audio_req_to_music_track(
@@ -1037,37 +977,6 @@ impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
                 .current_track
                 .as_ref()
                 .is_some_and(|t| t.id == id)
-    }
-}
-
-#[cfg(feature = "cashu")]
-struct RootCashuEcashPort;
-
-#[cfg(feature = "cashu")]
-impl lifecycle::CashuEcashPort for RootCashuEcashPort {
-    fn get_mints_with_balances(&self) -> Vec<(String, u64)> {
-        crate::stores::cashu::mint_mgmt::get_mints()
-            .into_iter()
-            .map(|m| {
-                let bal = crate::stores::cashu::mint_mgmt::get_mint_spendable_balance(&m);
-                (m, bal)
-            })
-            .collect()
-    }
-
-    fn send_tokens(
-        &self,
-        mint: String,
-        amount: u64,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async move { crate::stores::cashu::send::send_tokens(mint, amount).await })
-    }
-
-    fn receive_tokens(
-        &self,
-        token: String,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
-        Box::pin(async move { crate::stores::cashu::receive::receive_tokens(token).await })
     }
 }
 
@@ -2255,6 +2164,10 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 .collect();
             let _ = crate::feeds::cache::store_feed_items(&key, &items).await;
         })
+    }
+
+    fn invalidate_interaction_counts(&self, event_id: &str) {
+        crate::services::aggregation::invalidate_interaction_counts(event_id);
     }
 }
 
