@@ -54,6 +54,9 @@ pub fn register_all() {
         nostrblue_core::services::payments::coordinator::register_payment_coordinator_backend(
             Arc::new(crate::services::payments::coordinator::RootPaymentCoordinatorBackend),
         );
+        nostrblue_core::utils::nips_registry::registry::register_nips_docs_dir_url(
+            crate::utils::nips_registry::registry::docs_dir_url(),
+        );
         nostrblue_shared_ui::components::emoji_picker::register_emoji_asset_urls(
             EMOJI_CATALOG_ASSET.to_string(),
             EMOJI_SUBDIVISIONS_ASSET.to_string(),
@@ -244,11 +247,62 @@ pub fn register_all() {
                 }
             }
         });
+        nostrblue_shared_ui::register_reply_composer_renderer(|props| {
+            rsx! {
+                crate::components::ReplyComposer {
+                    target: props.target,
+                    root_event: props.root_event,
+                    on_close: props.on_close,
+                    on_success: props.on_success,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_nostr_mention_dialog_renderer(|props| {
+            let on_select = props.on_select;
+            rsx! {
+                crate::components::NostrMentionDialog {
+                    open: props.open,
+                    on_select: move |sel: crate::components::MentionSelection| {
+                        on_select.call(nostrblue_shared_ui::MentionSelection { uri: sel.uri });
+                    },
+                }
+            }
+        });
+        nostrblue_shared_ui::register_event_reaction_button_renderer(|props| {
+            rsx! {
+                RootEventReactionButton {
+                    event_id: props.event_id,
+                    author_pubkey: props.author_pubkey,
+                    has_signer: props.has_signer,
+                    icon_class: props.icon_class,
+                    button_class: props.button_class,
+                    count_class: props.count_class,
+                    pill_style: props.pill_style,
+                    min_like_count: props.min_like_count,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_coordinate_comments_section_renderer(|props| {
+            rsx! {
+                RootCoordinateCommentsSection {
+                    root: props.root,
+                    coordinate: props.coordinate,
+                    reply_root: props.reply_root,
+                    pending_reply: props.pending_reply,
+                    on_count_change: props.on_count_change,
+                    cached_muted_posts: props.cached_muted_posts,
+                    cached_blocked_users: props.cached_blocked_users,
+                    cached_muted_words: props.cached_muted_words,
+                    trailing: props.trailing,
+                }
+            }
+        });
 
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
         lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
+        lifecycle::register_engagement_port(Arc::new(RootEngagementPort));
 
         #[cfg(feature = "cashu")]
         lifecycle::register_cashu_ecash_port(Arc::new(RootCashuEcashPort));
@@ -261,6 +315,8 @@ pub fn register_all() {
 
         #[cfg(feature = "marketplace")]
         nostrblue_shop::init();
+
+        nostrblue_knowledge_base::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -1386,6 +1442,294 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
                 let _ = (txid, addr, expected_grains, min_ts, excluded_txids);
                 Err("Scruple wallet is not enabled".to_string())
             }
+        })
+    }
+}
+
+#[component]
+fn RootEventReactionButton(props: nostrblue_shared_ui::EventReactionButtonProps) -> Element {
+    let mut reaction = crate::hooks::use_reaction(props.event_id.clone(), props.author_pubkey.clone(), None);
+    let min_like_count = props.min_like_count;
+    use_effect(use_reactive(&min_like_count, move |floor| {
+        let current = *reaction.like_count.peek();
+        if floor > current {
+            reaction.like_count.set(floor);
+        }
+    }));
+
+    if props.pill_style {
+        let is_liked = *reaction.is_liked.read();
+        let like_count = (*reaction.like_count.read()).max(props.min_like_count);
+        let is_pending = matches!(*reaction.state.read(), crate::hooks::ReactionState::Pending);
+        let btn_class = if !props.button_class.is_empty() {
+            props.button_class.clone()
+        } else if is_liked {
+            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30 transition cursor-pointer disabled:opacity-50".to_string()
+        } else {
+            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent border border-border/60 transition cursor-pointer disabled:opacity-50".to_string()
+        };
+        return rsx! {
+            button {
+                r#type: "button",
+                class: "{btn_class}",
+                disabled: !props.has_signer || is_pending,
+                onclick: move |_| reaction.toggle_like.call(()),
+                crate::components::icons::HeartIcon {
+                    class: props.icon_class.clone(),
+                    filled: is_liked,
+                }
+                if like_count > 0 {
+                    span { class: "tabular-nums {props.count_class}", "{like_count}" }
+                }
+            }
+        };
+    }
+
+    rsx! {
+        crate::components::ReactionButton {
+            reaction,
+            has_signer: props.has_signer,
+            icon_class: props.icon_class,
+            button_class: props.button_class,
+            count_class: props.count_class,
+        }
+    }
+}
+
+#[component]
+fn RootCoordinateCommentsSection(
+    props: nostrblue_shared_ui::CoordinateCommentsSectionProps,
+) -> Element {
+    let root_id = use_memo(use_reactive(&props.root.id, Some));
+    let coord_memo = use_memo(use_reactive(&props.coordinate, |c| c));
+    let comment_thread = crate::hooks::use_comment_thread_for_coordinate(root_id, coord_memo);
+
+    let pending_reply_opt = props.pending_reply;
+    use_effect(move || {
+        if let Some(mut pending) = pending_reply_opt {
+            let has_pending = pending.read().is_some();
+            if has_pending
+                && let Some(ev) = pending.write().take()
+            {
+                comment_thread.add.call(ev);
+            }
+        }
+    });
+
+    let on_count_change = props.on_count_change;
+    use_effect(move || {
+        let total = comment_thread.known_total();
+        if let Some(cb) = on_count_change {
+            cb.call(total);
+        }
+    });
+
+    rsx! {
+        crate::components::viewers::comment_thread_section::CommentThreadSection {
+            thread: comment_thread,
+            root: props.root,
+            reply_root: props.reply_root,
+            cached_muted_posts: props.cached_muted_posts,
+            cached_blocked_users: props.cached_blocked_users,
+            cached_muted_words: props.cached_muted_words,
+            trailing: props.trailing,
+        }
+    }
+}
+
+struct RootEngagementPort;
+
+impl RootEngagementPort {
+    fn article_cache_key(scope: lifecycle::ArticleFeedCacheScope) -> crate::feeds::cache::FeedCacheKey {
+        match scope {
+            lifecycle::ArticleFeedCacheScope::Following { pubkey } => {
+                crate::feeds::cache::FeedCacheKey::Articles { pubkey }
+            }
+            lifecycle::ArticleFeedCacheScope::Global { wot_only: false } => {
+                crate::feeds::cache::FeedCacheKey::ArticlesGlobal
+            }
+            lifecycle::ArticleFeedCacheScope::Global { wot_only: true } => {
+                crate::feeds::cache::FeedCacheKey::ArticlesGlobal.with_fingerprint("wot")
+            }
+        }
+    }
+}
+
+impl lifecycle::EngagementPort for RootEngagementPort {
+    fn fetch_interaction_counts_batch(
+        &self,
+        event_ids: Vec<nostr::event::EventId>,
+        timeout_secs: u64,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<
+            std::collections::HashMap<
+                String,
+                nostrblue_core::services::interaction_counts::InteractionCounts,
+            >,
+            String,
+        >,
+    > {
+        Box::pin(async move {
+            crate::services::aggregation::fetch_interaction_counts_batch(
+                event_ids,
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .await
+        })
+    }
+
+    fn fetch_local_db_counts(
+        &self,
+        event_ids: Vec<nostr::event::EventId>,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        std::collections::HashMap<
+            String,
+            nostrblue_core::services::interaction_counts::InteractionCounts,
+        >,
+    > {
+        Box::pin(async move {
+            crate::services::aggregation::fetch_local_db_counts(&event_ids).await
+        })
+    }
+
+    fn prime_zap_recipient_pubkeys(
+        &self,
+        pubkeys: Vec<nostr::key::PublicKey>,
+    ) -> lifecycle::LocalBoxFuture<'static, ()> {
+        Box::pin(async move {
+            crate::services::aggregation::prime_zap_recipient_pubkeys(&pubkeys).await;
+        })
+    }
+
+    fn allowed_zap_recipients(&self, event: &nostr::event::Event) -> Vec<nostr::key::PublicKey> {
+        crate::services::aggregation::allowed_zap_recipients(event)
+    }
+
+    fn verified_zap_for_recipients(
+        &self,
+        receipt: &nostr::event::Event,
+        target_event_id: Option<&nostr::event::EventId>,
+        allowed: &[nostr::key::PublicKey],
+    ) -> Option<lifecycle::VerifiedZapSummary> {
+        let zap = crate::services::aggregation::verified_zap_for_recipients(
+            receipt,
+            target_event_id,
+            allowed,
+        )?;
+        Some(lifecycle::VerifiedZapSummary {
+            amount_sats: zap.amount_sats(),
+            sender: zap.sender,
+            comment: None,
+        })
+    }
+
+    fn verified_zap_for_coordinate_recipients(
+        &self,
+        receipt: &nostr::event::Event,
+        expected_coord: Option<&str>,
+        allowed: Option<&[nostr::key::PublicKey]>,
+    ) -> Option<(lifecycle::VerifiedZapSummary, String)> {
+        let (zap, coord) = crate::services::aggregation::verified_zap_for_coordinate_recipients(
+            receipt,
+            expected_coord,
+            allowed,
+        )?;
+        Some((
+            lifecycle::VerifiedZapSummary {
+                amount_sats: zap.amount_sats(),
+                sender: zap.sender,
+                comment: None,
+            },
+            coord,
+        ))
+    }
+
+    fn verified_zap_with_comment_for_coordinate(
+        &self,
+        receipt: &nostr::event::Event,
+        expected_coord: Option<&str>,
+        allowed: Option<&[nostr::key::PublicKey]>,
+    ) -> Option<(lifecycle::VerifiedZapSummary, String)> {
+        let (zap, coord, comment) =
+            crate::services::aggregation::verified_zap_with_comment_for_coordinate(
+                receipt,
+                expected_coord,
+                allowed,
+            )?;
+        Some((
+            lifecycle::VerifiedZapSummary {
+                amount_sats: zap.amount_sats(),
+                sender: zap.sender,
+                comment,
+            },
+            coord,
+        ))
+    }
+
+    fn search_articles(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Vec<nostr::event::Event>, String>> {
+        Box::pin(async move {
+            let contacts = crate::services::search::content_search::get_contact_pubkeys().await;
+            let results = crate::services::search::content_search::search_articles(
+                &query, limit, &contacts,
+            )
+            .await?;
+            Ok(results.into_iter().map(|r| r.event).collect())
+        })
+    }
+
+    fn fetch_user_interests(&self) -> lifecycle::LocalBoxFuture<'static, Vec<String>> {
+        Box::pin(async move { crate::stores::calendar_store::fetch_user_interests().await })
+    }
+
+    fn push_optimistic_event(&self, event: nostr::event::Event) {
+        crate::feeds::cache::push_optimistic_feed_item(crate::feeds::types::FeedItem::original(
+            event,
+        ));
+    }
+
+    fn drain_optimistic_articles(&self) -> Vec<nostr::event::Event> {
+        crate::feeds::cache::drain_optimistic_feed_items_matching(|item| {
+            item.event().kind == nostr::event::Kind::LongFormTextNote
+        })
+        .into_iter()
+        .map(|item| item.event().clone())
+        .collect()
+    }
+
+    fn load_cached_article_feed(
+        &self,
+        scope: lifecycle::ArticleFeedCacheScope,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Vec<nostr::event::Event>> {
+        Box::pin(async move {
+            let key = Self::article_cache_key(scope);
+            crate::feeds::cache::load_cached_feed(&key, limit)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.event().clone())
+                .collect()
+        })
+    }
+
+    fn store_cached_article_feed(
+        &self,
+        scope: lifecycle::ArticleFeedCacheScope,
+        events: Vec<nostr::event::Event>,
+    ) -> lifecycle::LocalBoxFuture<'static, ()> {
+        Box::pin(async move {
+            let key = Self::article_cache_key(scope);
+            let items: Vec<crate::feeds::types::FeedItem> = events
+                .into_iter()
+                .map(crate::feeds::types::FeedItem::original)
+                .collect();
+            let _ = crate::feeds::cache::store_feed_items(&key, &items).await;
         })
     }
 }

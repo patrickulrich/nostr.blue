@@ -14,7 +14,7 @@ pub mod about_donate;
 pub mod address_viewer;
 #[cfg(feature = "ai_chat")]
 pub use nostrblue_ai_chat::routes as ai_chat;
-pub mod articles;
+pub use nostrblue_knowledge_base::routes::articles;
 pub mod attestations;
 pub mod badges;
 pub mod blossom;
@@ -30,7 +30,7 @@ pub mod bch_wallet;
 #[cfg(feature = "spark")]
 pub mod spark_wallet;
 pub mod chats;
-pub mod citations;
+pub use nostrblue_knowledge_base::routes::citations;
 #[cfg(feature = "code_hosting")]
 pub mod code;
 pub mod community;
@@ -51,7 +51,7 @@ pub mod music;
 #[cfg(feature = "nests")]
 pub mod nests;
 pub mod games;
-pub mod nips;
+pub use nostrblue_knowledge_base::routes::nips;
 pub mod note_new;
 pub mod notifications;
 #[cfg(feature = "mostro")]
@@ -87,7 +87,7 @@ pub mod voice;
 pub mod weather;
 pub mod webbookmarks;
 pub mod welcome;
-pub mod wiki;
+pub use nostrblue_knowledge_base::routes::wiki;
 pub mod zapgoals;
 #[cfg(feature = "places")]
 pub mod places;

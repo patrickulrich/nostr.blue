@@ -4,41 +4,19 @@
 //! `upstream_url_for`) lives in `nostrblue_protocol::nips_registry::registry`
 //! and is re-exported here unchanged.
 
-pub use nostrblue_protocol::nips_registry::registry::*;
+pub use nostrblue_core::utils::nips_registry::registry::*;
 
 use dioxus::prelude::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
-/// External bundled directory containing the 156 per-spec markdown/AsciiDoc files.
+/// External bundled directory containing the 157 per-spec markdown/AsciiDoc files.
 /// Keeps ~1 MiB of documentation out of the compiled WASM `.rodata` section while
 /// working across web (`fetch`), desktop (bundle fs), and Android (`AssetManager`).
 static NIPS_DOCS_DIR: Asset = asset!("/assets/docs/nips");
 
-static NOTES_CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
-
-fn notes_cache() -> &'static Mutex<HashMap<&'static str, String>> {
-    NOTES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Lazy-load the markdown body for a supported spec from the bundled
-/// `/assets/docs/nips` directory, caching loaded specs in memory for instant
-/// repeat opens.
-pub async fn load_spec_notes(spec: &SupportedSpec) -> Result<Option<String>, String> {
-    let Some(filename) = spec.notes_file else {
-        return Ok(None);
-    };
-    if let Ok(cache) = notes_cache().lock()
-        && let Some(cached) = cache.get(filename)
-    {
-        return Ok(Some(cached.clone()));
-    }
-    let asset_url = format!("{NIPS_DOCS_DIR}/{filename}");
-    let content = crate::platform::dom::read_bundled_text_asset(&asset_url).await?;
-    if let Ok(mut cache) = notes_cache().lock() {
-        cache.insert(filename, content.clone());
-    }
-    Ok(Some(content))
+/// Resolved URL of the bundled `/assets/docs/nips` asset directory, registered
+/// with `nostrblue-core` at startup so extracted crates can lazy-load spec docs.
+pub fn docs_dir_url() -> String {
+    NIPS_DOCS_DIR.to_string()
 }
 
 #[cfg(test)]

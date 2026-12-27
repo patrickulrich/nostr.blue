@@ -1,16 +1,16 @@
-pub mod article_viewer;
+pub use nostrblue_knowledge_base::components::viewers::article_viewer;
 pub mod attestation_viewer;
 pub mod availability_viewer;
 pub mod bookmark_set_viewer;
 pub mod comment_thread_section;
 pub mod community_viewer;
-pub mod directory_viewer;
+pub use nostrblue_knowledge_base::components::viewers::directory_viewer;
 pub mod badge_viewer;
 pub mod calendar_collection_viewer;
 pub mod calendar_event_viewer;
 #[cfg(feature = "chess")]
 pub mod chess_pgn_viewer;
-pub mod citation_viewer;
+pub use nostrblue_knowledge_base::components::viewers::citation_viewer;
 #[cfg(feature = "code_hosting")]
 pub mod code_discussion_viewer;
 #[cfg(feature = "code_hosting")]
@@ -46,8 +46,8 @@ pub mod podcast_nostr_viewer;
 pub mod poll_viewer;
 pub mod profile;
 pub mod profile_viewer;
-pub mod publication_section_viewer;
-pub mod publication_viewer;
+pub use nostrblue_knowledge_base::components::viewers::publication_section_viewer;
+pub use nostrblue_knowledge_base::components::viewers::publication_viewer;
 pub mod radio_viewer;
 pub mod recipe_viewer;
 #[cfg(feature = "marketplace")]
@@ -59,8 +59,8 @@ pub mod video_viewer;
 pub mod viewer_shell;
 pub mod voice_viewer;
 pub mod webbookmark_viewer;
-pub mod wiki_author_viewer;
-pub mod wiki_viewer;
+pub use nostrblue_knowledge_base::components::viewers::wiki_author_viewer;
+pub use nostrblue_knowledge_base::components::viewers::wiki_viewer;
 pub mod workout_viewer;
 
 pub use article_viewer::ArticleViewer;
@@ -123,6 +123,7 @@ pub use video_viewer::VideoViewer;
 pub use viewer_shell::{ViewerHeader, ViewerShell};
 pub use voice_viewer::VoiceViewer;
 pub use webbookmark_viewer::WebBookmarkViewer;
+#[allow(unused_imports)]
 pub use wiki_author_viewer::WikiAuthorViewer;
 pub use wiki_viewer::WikiViewer;
 pub use workout_viewer::WorkoutViewer;

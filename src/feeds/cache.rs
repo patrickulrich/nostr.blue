@@ -28,6 +28,7 @@ pub static OPTIMISTIC_FEED_INSERTS: GlobalSignal<Vec<FeedItem>> = Signal::global
 
 pub fn push_optimistic_feed_item(item: FeedItem) {
     OPTIMISTIC_FEED_INSERTS.write().push(item);
+    nostrblue_core::lifecycle::bump_optimistic_feed_rev();
 }
 
 /// Drop every optimistic feed insert. Called at logout: the items are the

@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **18 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **19 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,7 +28,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 18 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 19 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
@@ -49,6 +49,7 @@ crates/                   # 18 workspace library crates + standalone lazy WASM s
 ├── faith/                # nostrblue-faith: Faith & Scripture vertical (Bible & Quran readers, search, journal, highlights, audio via PlaybackCommandPort, VerseCardModal; feature `scripture`)
 ├── ai-chat/              # nostrblue-ai-chat: AI Chat vertical (`/ai-chat`, QuickAiDrawer, PPQ/Routstr/BYOK/MCP settings, Nostr & MCP tools, encrypted provider/chat persistence; feature `ai_chat`; BYOK-only on `playstore`)
 ├── shop/                 # nostrblue-shop: Decentralized Marketplace vertical (NIP-99, Event Markets, read-only NIP-15, multi-asset checkout & seller studio via ShopWalletSettlementPort; feature `marketplace`; zero wallet crate deps)
+├── knowledge-base/       # nostrblue-knowledge-base: Knowledge Base vertical (NIP-23 Articles, NIP-54 Wiki, NKBIP-01/08 Publications, NKBIP-03 Citations, NKBIP-04 Directories, semantic embeddings, and 8-family `/nips` Protocol Specs directory via EngagementPort & shared-ui ports)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
@@ -83,14 +84,14 @@ android/
 | Notifications | `/notifications` | `routes/notifications/`, `stores/ui/notifications.rs` |
 | DMs & MLS Groups (NIP-17 / NIP-EE) | `/dms` | `stores/social/dms/`, `stores/social/marmot_store.rs`, `crates/marmot/` |
 | Channels / Communities / Groups / Topics | `/chats`, `/communities`, `/groups`, `/topics` | `stores/social/{channel,community,group,topic}_store*` |
-| Notes / Articles / Publications | `/note/:id`, `/articles`, `/publications`, `/publications/new?:edit`, `/publications/search?:query` | `components/note_card.rs`, `routes/articles/`, `components/viewers/{publication,publication_section,directory}_viewer.rs`, `stores/content/publication_store.rs` |
+| Notes / Articles / Publications / Citations | `/note/:id`, `/articles`, `/publications`, `/publications/new?:edit`, `/publications/search?:query`, `/citations` | `components/note_card.rs`, `crates/knowledge-base/` (`routes/{articles,citations}`, `components/{article_card,publication,citation,viewers}`, `stores/{article_progress,publication_store,citation_store,directory_store,embedding_store}`) |
 | Videos / Verts / Live Streams | `/videos` | `routes/video/`, `components/video_card.rs`, `components/live/` |
 | Music / Podcasts (`podcasts`) / Radio | `/music`, `/podcast`, `/radio` | `routes/{music,podcast,radio}/`, `stores/audio/` |
 | Nests (NIP-53, `nests`) | `/nests` | `routes/nests/`, `components/nests/`, `crates/nests-audio/` |
 | Code Hosting (NIP-34, `code_hosting`) | `/code` | `routes/code/`, `components/code/`, `services/git_hosting/` |
 | Marketplace (NIP-99, Event Markets, read-only NIP-15, `marketplace`) | `/marketplace`, `/marketplace/{merchants,store/:npub,events,collections,legacy}` | `crates/shop/` (`routes/`, `components/`, `stores/{shop_store,shop_database}`), `crates/core/src/utils/nips/nip99.rs`, `crates/protocol/src/nips/{nip15,nip99_commerce}.rs` |
 | P2P Exchange (`mostro`) | `/mostro` | `routes/mostro/`, `components/mostro/`, `stores/mostro/`, `crates/mostro/` |
-| Wiki / Recipes / Pinboards / Events | `/wiki`, `/wiki/new?:edit&:fork&:topic`, `/recipes`, `/pinboards`, `/events`, `/calendar` | `routes/{wiki,recipes,pin,events}/`, `stores/content/wiki_store.rs` |
+| Wiki / Recipes / Pinboards / Events | `/wiki`, `/wiki/new?:edit&:fork&:topic`, `/recipes`, `/pinboards`, `/events`, `/calendar` | `crates/knowledge-base/` (`routes/wiki/`, `components/wiki/`, `stores/wiki_store.rs`), `routes/{recipes,pin,events}/` |
 | Photos / Stories / Voice / Polls / Workouts | `/photos`, `/story/new`, `/voicemessages`, `/polls`, `/workouts` | `components/{stories,voice,poll,workout}/` |
 | Games / Chess (`chess` only gates chess routes) | `/games`, `/games/view/:naddr`, `/games/submit`, `/games/chess` | `routes/games/`, `stores/games/`, `crates/protocol/src/games.rs`, `crates/chess/` |
 | NIP-5A Sites & NIP-5D Napplets | `/sites`, `/sites/new`, `/sites/open/:address` | `routes/sites/`, `stores/nsite/`, `services/nsite/`, `crates/protocol/src/nsite.rs`, `public/{sw,nsite-shim,nsite-host-bridge}.js` |
@@ -101,7 +102,7 @@ android/
 | Attestations & Trusted Lists | `/attestations` | `routes/attestations.rs`, `components/attestations/`, `stores/social/attestation_store.rs` |
 | Payments & Wallets Portal / Cashu (`cashu`) / Scruple (`scruple`) | `/settings/payments`, `/cashuwallet`, `/scruplewallet` | `routes/settings/settings_payments.rs`, `services/payments/{asset,coordinator,rails/*}.rs`, `components/wallet_selector.rs`, `crates/protocol/src/wallet_keys.rs`, `routes/{cashu_wallet,scruple_wallet}.rs`, `stores/{cashu,scruple}/` |
 | Badges / Packs / Citations / Highlights / Zap Goals / Bookmarks | `/badges`, `/packs`, `/citations`, `/highlights`, `/zapgoals`, `/webbookmarks` | `routes/`, `stores/` |
-| Profile / Settings / NIPs Browser | `/profile/:pubkey`, `/settings`, `/nips`, `/nips/new?:edit` | `components/viewers/profile/`, `routes/settings/`, `routes/nips/` |
+| Profile / Settings / NIPs Browser | `/profile/:pubkey`, `/settings`, `/nips`, `/nips/new?:edit` | `components/viewers/profile/`, `routes/settings/`, `crates/knowledge-base/src/routes/nips/` |
 
 ---
 

@@ -25,8 +25,10 @@ pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 pub use nostrblue_ai_chat::components::ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;
-pub mod article_card;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::article_card;
 pub use nostrblue_shared_ui::components::article_content;
+#[allow(unused_imports)]
 pub use nostrblue_shared_ui::components::markdown_enhancements;
 pub mod attestations;
 pub mod ratings;
@@ -44,7 +46,8 @@ pub use nostrblue_shared_ui::components::blossom_server_manager;
 pub use blossom_server_manager::BlossomServerManager;
 pub mod followers_modal;
 pub mod funds_key_modal;
-pub mod book_picker_modal;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::book_picker_modal;
 pub mod bookmark_item_card;
 pub use bookmark_item_card::{classify_bookmark_event, BookmarkCategory, BookmarkItemCard};
 #[cfg(feature = "cashu")]
@@ -59,7 +62,8 @@ pub mod scruple_token_card;
 pub use scruple_token_card::ScrupleTokenCard;
 #[cfg(feature = "chess")]
 pub mod chess;
-pub mod citation;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::citation;
 pub use nostrblue_shared_ui::components::client_initializing;
 pub mod close_friends_modal;
 pub use close_friends_modal::CloseFriendsModal;
@@ -136,8 +140,10 @@ pub mod mobile_search_slideout;
 #[cfg(feature = "nests")]
 pub mod nests;
 pub use nostrblue_shared_ui::components::nip05_badge;
-pub mod nip_card;
-pub mod supported_spec_card;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::nip_card;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::supported_spec_card;
 pub mod note_card;
 #[cfg(feature = "scripture")]
 #[allow(unused_imports)]
@@ -251,10 +257,12 @@ pub use rtt_badge::RttBadge;
 pub use stale_relay_hint::StaleRelayHint;
 #[cfg(feature = "ai_chat")]
 pub use ai_settings_panel::AiSettingsPanel;
+#[allow(unused_imports)]
 pub use article_card::{
     ArticleCard, ArticleCardSkeleton, ArticleCardVariant, ArticleFrontPageSkeleton,
     ArticleStreamRowSkeleton,
 };
+#[allow(unused_imports)]
 pub use article_content::ArticleContent;
 pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
@@ -325,13 +333,17 @@ pub use threaded_comment::ThreadedComment;
 pub use video_card::VideoCard;
 pub use webbookmark_card::{WebBookmarkCard, WebBookmarkCardSkeleton};
 pub use webbookmark_modal::{BookmarkModalMode, WebBookmarkModal};
+#[allow(unused_imports)]
 pub use viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
 pub use zap_goal_card::ZapGoalCard;
 pub use zap_modal::ZapModal;
 pub use payto_section::{PayToChips, PayToTargetPanel};
-pub mod article_cover_uploader;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::article_cover_uploader;
+#[allow(unused_imports)]
 pub use article_cover_uploader::ArticleCoverUploader;
-pub mod publish_confirm_dialog;
+pub use nostrblue_shared_ui::components::publish_confirm_dialog;
+#[allow(unused_imports)]
 pub use publish_confirm_dialog::{PublishConfig, PublishConfirmDialog};
 pub use nostrblue_shared_ui::components::markdown_toolbar;
 #[allow(unused_imports)]
@@ -349,6 +361,7 @@ pub use nostrblue_shared_ui::components::image_upload_dialog;
 #[allow(unused_imports)]
 pub use emoji_pack_manager_modal::EmojiPackManagerModal;
 pub use emoji_picker::EmojiPicker;
+#[allow(unused_imports)]
 pub use image_upload_dialog::{ImageInsertData, ImageUploadDialog};
 pub use profile_editor_modal::ProfileEditorModal;
 pub mod sidebar_customizer_modal;
@@ -370,6 +383,7 @@ pub use dvm_selector_modal::DvmSelectorModal;
 pub use edit_post::EditPostView;
 pub use edit_proposal::EditProposalCard;
 pub use edit_status::EditStatus;
+#[allow(unused_imports)]
 pub use markdown_editor::MarkdownEditor;
 pub use note_menu::NoteMenu;
 pub use nwc_setup_modal::NwcSetupModal;
@@ -389,7 +403,9 @@ pub use nostrblue_ui::overlay;
 #[allow(unused_imports)]
 pub use modal::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalHeader};
 pub use nostrblue_ui::toast;
+#[allow(unused_imports)]
 pub use book_picker_modal::{BookPickerModal, BookSelection};
+#[allow(unused_imports)]
 pub use citation::{CitationPickerModal, CitationSelection};
 #[cfg(feature = "code_hosting")]
 #[allow(unused_imports)]
@@ -401,7 +417,9 @@ pub use code::{
 pub use external_content_card::ExternalContentList;
 pub use external_identities::ExternalIdentitiesSection;
 pub use nip05_badge::Nip05Badge;
+#[allow(unused_imports)]
 pub use nip_card::{CustomNipCard, NipCardSkeleton};
+#[allow(unused_imports)]
 pub use supported_spec_card::SupportedSpecCard;
 pub use profile_badges::ProfileBadgesSection;
 #[cfg(feature = "mostro")]
@@ -482,7 +500,9 @@ pub use poll::{PollCard, PollCreatorModal, PollOptionData, PollOptionList, PollT
 pub mod workout;
 pub use workout::{ExerciseTemplateCard, ExerciseTypeIcon, WorkoutCard};
 
-pub mod publication;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::publication;
+#[allow(unused_imports)]
 pub use publication::{
     AsciiDocContent, CitationMetadata, PublicationCardCompact, PublicationCardSkeleton,
     PublicationDownloadMenu, PublicationGrid, PublicationProgress, PublicationSectionContent,
@@ -507,7 +527,9 @@ pub use voice::{VoiceMessageCard, VoiceMessageCardSkeleton};
 pub use voice::VoiceRecorder;
 pub use voice::VoiceReplyComposer;
 
-pub mod wiki;
+#[allow(unused_imports)]
+pub use nostrblue_knowledge_base::components::wiki;
+#[allow(unused_imports)]
 pub use wiki::{
     WikiBacklinks, WikiCardSearchResult, WikiCardSkeleton, WikiDownloadMenu, WikiForwardLinks,
     WikiGrid, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton,

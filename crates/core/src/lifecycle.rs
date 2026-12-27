@@ -1036,3 +1036,117 @@ pub fn shop_wallet_settlement_port() -> Option<Arc<dyn ShopWalletSettlementPort>
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+
+// ─── 10. Engagement, Feed Cache & Search Port (KB / Audio / Video / Social) ──
+
+/// Monotonic revision bumped whenever root's `OPTIMISTIC_FEED_INSERTS` receives
+/// a new local event so vertical feeds (`crates/knowledge-base`, etc.) react
+/// without statically importing `crate::feeds::cache`.
+pub static OPTIMISTIC_FEED_REV: GlobalSignal<u64> = Signal::global(|| 0);
+
+pub fn bump_optimistic_feed_rev() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        let next = OPTIMISTIC_FEED_REV.peek().wrapping_add(1);
+        *OPTIMISTIC_FEED_REV.write() = next;
+    }
+}
+
+/// Verified NIP-57 zap summary returned across the `EngagementPort` boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedZapSummary {
+    pub amount_sats: u64,
+    pub sender: Option<PublicKey>,
+    pub comment: Option<String>,
+}
+
+/// Scope identifier for cached article feeds stored in root `feeds::cache`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArticleFeedCacheScope {
+    Following { pubkey: String },
+    Global { wot_only: bool },
+}
+
+impl ArticleFeedCacheScope {
+    pub fn to_string_key(&self) -> String {
+        match self {
+            Self::Following { pubkey } => format!("articles:{pubkey}"),
+            Self::Global { wot_only: false } => "articles_global".to_string(),
+            Self::Global { wot_only: true } => "articles_global:wot".to_string(),
+        }
+    }
+}
+
+/// Host-implemented engagement aggregation, verified zap checks, article feed
+/// caching/optimistic inserts, article search, and user-interest lookup.
+pub trait EngagementPort: Send + Sync {
+    fn fetch_interaction_counts_batch(
+        &self,
+        event_ids: Vec<EventId>,
+        timeout_secs: u64,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<std::collections::HashMap<String, crate::services::interaction_counts::InteractionCounts>, String>,
+    >;
+    fn fetch_local_db_counts(
+        &self,
+        event_ids: Vec<EventId>,
+    ) -> LocalBoxFuture<
+        'static,
+        std::collections::HashMap<String, crate::services::interaction_counts::InteractionCounts>,
+    >;
+    fn prime_zap_recipient_pubkeys(
+        &self,
+        pubkeys: Vec<PublicKey>,
+    ) -> LocalBoxFuture<'static, ()>;
+    fn allowed_zap_recipients(&self, event: &nostr::event::Event) -> Vec<PublicKey>;
+    fn verified_zap_for_recipients(
+        &self,
+        receipt: &nostr::event::Event,
+        target_event_id: Option<&EventId>,
+        allowed: &[PublicKey],
+    ) -> Option<VerifiedZapSummary>;
+    fn verified_zap_for_coordinate_recipients(
+        &self,
+        receipt: &nostr::event::Event,
+        expected_coord: Option<&str>,
+        allowed: Option<&[PublicKey]>,
+    ) -> Option<(VerifiedZapSummary, String)>;
+    fn verified_zap_with_comment_for_coordinate(
+        &self,
+        receipt: &nostr::event::Event,
+        expected_coord: Option<&str>,
+        allowed: Option<&[PublicKey]>,
+    ) -> Option<(VerifiedZapSummary, String)>;
+    fn search_articles(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<Vec<nostr::event::Event>, String>>;
+    fn fetch_user_interests(&self) -> LocalBoxFuture<'static, Vec<String>>;
+    fn push_optimistic_event(&self, event: nostr::event::Event);
+    fn drain_optimistic_articles(&self) -> Vec<nostr::event::Event>;
+    fn load_cached_article_feed(
+        &self,
+        scope: ArticleFeedCacheScope,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Vec<nostr::event::Event>>;
+    fn store_cached_article_feed(
+        &self,
+        scope: ArticleFeedCacheScope,
+        events: Vec<nostr::event::Event>,
+    ) -> LocalBoxFuture<'static, ()>;
+}
+
+static ENGAGEMENT_PORT: LazyLock<Mutex<Option<Arc<dyn EngagementPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_engagement_port(port: Arc<dyn EngagementPort>) {
+    *ENGAGEMENT_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn engagement_port() -> Option<Arc<dyn EngagementPort>> {
+    ENGAGEMENT_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}

@@ -7155,6 +7155,7 @@ dependencies = [
  "nostrblue-core",
  "nostrblue-faith",
  "nostrblue-icons",
+ "nostrblue-knowledge-base",
  "nostrblue-marmot",
  "nostrblue-mostro",
  "nostrblue-nests-audio",
@@ -7358,6 +7359,36 @@ name = "nostrblue-icons"
 version = "0.8.24"
 dependencies = [
  "dioxus",
+]
+
+[[package]]
+name = "nostrblue-knowledge-base"
+version = "0.8.24"
+dependencies = [
+ "chrono",
+ "dioxus",
+ "dioxus-stores",
+ "futures",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-services-api",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "urlencoding",
+ "uuid",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

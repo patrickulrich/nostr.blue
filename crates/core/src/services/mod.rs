@@ -1,4 +1,5 @@
 pub mod admission_policy;
+pub mod interaction_counts;
 pub mod nip05;
 pub mod payments;
 pub mod search;

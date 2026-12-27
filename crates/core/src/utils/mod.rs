@@ -1,3 +1,4 @@
+pub mod asciidoc;
 pub mod audio;
 pub mod bolt11;
 pub mod calendar_time;
@@ -7,6 +8,7 @@ pub mod debounced_collector;
 pub mod format;
 pub mod list_encryption;
 pub mod nips;
+pub mod nips_registry;
 pub mod profile_prefetch;
 pub mod relay;
 pub mod route_for_kind;
@@ -34,7 +36,16 @@ pub use nips::nipa3;
 pub use nips::nip101e;
 
 pub use nostrblue_protocol::nkbips;
-pub use nostrblue_protocol::parsing;
+pub use nkbips::nkbip03;
+pub use nkbips::nkbip04;
+pub use nkbips::nkbip06;
+pub use nkbips::nkbip08;
+pub mod parsing {
+    pub use super::asciidoc;
+    pub use nostrblue_protocol::parsing::{
+        asciidoc_markdown, content_parser, djot, markdown, mention_extractor, nostr_entities,
+    };
+}
 pub use nostrblue_protocol::recipes;
 pub use nostrblue_protocol::{
     article_meta, content_filter, data_state, duration, error, event, generate_option_id,

@@ -1,5 +1,6 @@
 pub use nostrblue_core::stores::map_store;
 pub mod content;
+#[allow(unused_imports)]
 pub use content::article_progress;
 pub use content::citation_store;
 #[cfg(feature = "code_hosting")]
@@ -91,14 +92,14 @@ pub mod scruple;
 pub mod bch;
 #[cfg(feature = "spark")]
 pub mod spark;
-pub mod directory_store;
+pub use nostrblue_knowledge_base::stores::directory_store;
 pub mod dvm_store;
 pub use nostrblue_core::stores::edit_cache;
 pub use nostrblue_core::stores::entity_store;
 pub use nostrblue_core::stores::event_cache;
 pub mod fitness_store;
 pub use nostrblue_core::stores::eose_tracker;
-pub mod embedding_store;
+pub use nostrblue_knowledge_base::stores::embedding_store;
 #[cfg(feature = "code_hosting")]
 pub mod grasp_servers;
 #[cfg(feature = "cashu")]

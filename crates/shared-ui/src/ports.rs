@@ -667,3 +667,163 @@ pub fn ScruplePayCheckoutModal(props: ScruplePayCheckoutModalProps) -> Element {
         None => rsx! {},
     }
 }
+
+// ─── ReplyComposer Port ─────────────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct ReplyComposerProps {
+    pub target: NostrEvent,
+    #[props(default = None)]
+    pub root_event: Option<NostrEvent>,
+    pub on_close: EventHandler<()>,
+    pub on_success: EventHandler<NostrEvent>,
+}
+
+type ReplyComposerRenderer = fn(ReplyComposerProps) -> Element;
+
+static REPLY_COMPOSER_RENDERER: LazyLock<Mutex<Option<ReplyComposerRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_reply_composer_renderer(renderer: ReplyComposerRenderer) {
+    *REPLY_COMPOSER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn ReplyComposer(props: ReplyComposerProps) -> Element {
+    let renderer = *REPLY_COMPOSER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── NostrMentionDialog Port ────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionSelection {
+    pub uri: String,
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct NostrMentionDialogProps {
+    pub open: Signal<bool>,
+    pub on_select: EventHandler<MentionSelection>,
+}
+
+type NostrMentionDialogRenderer = fn(NostrMentionDialogProps) -> Element;
+
+static NOSTR_MENTION_DIALOG_RENDERER: LazyLock<Mutex<Option<NostrMentionDialogRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_nostr_mention_dialog_renderer(renderer: NostrMentionDialogRenderer) {
+    *NOSTR_MENTION_DIALOG_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
+    let renderer = *NOSTR_MENTION_DIALOG_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── EventReactionButton Port ───────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct EventReactionButtonProps {
+    pub event_id: String,
+    pub author_pubkey: String,
+    pub has_signer: bool,
+    #[props(default = "h-4 w-4".to_string())]
+    pub icon_class: String,
+    #[props(default = String::new())]
+    pub button_class: String,
+    #[props(default = "text-xs".to_string())]
+    pub count_class: String,
+    /// When `true`, renders a rounded pill toggle button (e.g. Custom NIP engagement bar).
+    #[props(default = false)]
+    pub pill_style: bool,
+    /// Optional coordinate-level reaction floor (e.g. NIP-23 `#a` reactions).
+    #[props(default = 0)]
+    pub min_like_count: usize,
+}
+
+type EventReactionButtonRenderer = fn(EventReactionButtonProps) -> Element;
+
+static EVENT_REACTION_BUTTON_RENDERER: LazyLock<Mutex<Option<EventReactionButtonRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_event_reaction_button_renderer(renderer: EventReactionButtonRenderer) {
+    *EVENT_REACTION_BUTTON_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn EventReactionButton(props: EventReactionButtonProps) -> Element {
+    let renderer = *EVENT_REACTION_BUTTON_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── CoordinateCommentsSection Port ─────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct CoordinateCommentsSectionProps {
+    pub root: NostrEvent,
+    #[props(default)]
+    pub coordinate: Option<nostr::nips::nip01::Coordinate>,
+    #[props(default)]
+    pub reply_root: Option<NostrEvent>,
+    /// Optional signal where the parent writes a newly posted reply event;
+    /// the host wrapper consumes it via `.take()` and appends to the live thread.
+    #[props(default)]
+    pub pending_reply: Option<Signal<Option<NostrEvent>>>,
+    /// Optional callback invoked when the known comment total changes.
+    #[props(default)]
+    pub on_count_change: Option<EventHandler<usize>>,
+    #[props(default = None)]
+    pub cached_muted_posts: Option<std::rc::Rc<std::collections::HashSet<String>>>,
+    #[props(default = None)]
+    pub cached_blocked_users: Option<std::rc::Rc<std::collections::HashSet<String>>>,
+    #[props(default = None)]
+    pub cached_muted_words: Option<std::rc::Rc<std::collections::HashSet<String>>>,
+    #[props(default)]
+    pub trailing: Option<Element>,
+}
+
+type CoordinateCommentsSectionRenderer = fn(CoordinateCommentsSectionProps) -> Element;
+
+static COORDINATE_COMMENTS_SECTION_RENDERER: LazyLock<
+    Mutex<Option<CoordinateCommentsSectionRenderer>>,
+> = LazyLock::new(|| Mutex::new(None));
+
+pub fn register_coordinate_comments_section_renderer(renderer: CoordinateCommentsSectionRenderer) {
+    *COORDINATE_COMMENTS_SECTION_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn CoordinateCommentsSection(props: CoordinateCommentsSectionProps) -> Element {
+    let renderer = *COORDINATE_COMMENTS_SECTION_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}

@@ -21,7 +21,9 @@ pub use nips::nip101e;
 pub use nostrblue_protocol::nkbips;
 pub use nkbips::nkbip03;
 pub use nkbips::nkbip04;
+#[allow(unused_imports)]
 pub use nkbips::nkbip06;
+#[allow(unused_imports)]
 pub use nkbips::nkbip08;
 
 pub mod audio;
@@ -30,6 +32,7 @@ pub use audio::podcast;
 pub use audio::radio;
 
 pub mod parsing;
+#[allow(unused_imports)]
 pub use parsing::asciidoc;
 pub use parsing::content_parser;
 pub use parsing::markdown;
@@ -75,6 +78,7 @@ pub use nostrblue_core::utils::sdk_compat;
 
 pub use data_state::DataState;
 pub use error::log_fetch_error;
+#[allow(unused_imports)]
 pub use format::{
     format_bytes, format_relative_time_or, format_sats_compact, html_escape, truncate_pubkey,
 };

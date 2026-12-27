@@ -1,6 +1,7 @@
 pub mod account_roster;
 pub mod auth_store;
 pub mod bookmarks;
+pub mod content;
 pub mod edit_cache;
 pub mod entity_store;
 pub mod eose_tracker;
@@ -29,6 +30,8 @@ pub mod subscription_coordinator;
 pub mod subscription_manager;
 pub mod ui;
 
+pub use content::draft_store;
+pub use content::local_draft_store;
 pub use media::blossom_payment;
 pub use media::blossom_store;
 pub use media::blossom_uri;

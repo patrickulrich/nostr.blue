@@ -2,6 +2,7 @@
 
 use crate::routes::Route;
 use dioxus::prelude::*;
+#[allow(unused_imports)]
 pub use nostrblue_shared_ui::components::viewer_shell::ViewerLoading;
 
 fn route_to_target(route: Option<Route>) -> Option<NavigationTarget> {
