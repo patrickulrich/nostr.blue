@@ -420,6 +420,20 @@ pub fn register_all() {
             }
         });
 
+        #[cfg(feature = "marketplace")]
+        nostrblue_shared_ui::register_shop_product_card_renderer(|props| {
+            rsx! {
+                crate::components::shop::ProductCard {
+                    product: props.product,
+                }
+            }
+        });
+        nostrblue_shared_ui::register_live_stream_recipe_panel_renderer(|props| {
+            rsx! {
+                RootLiveStreamRecipePanel { coord: props.coord }
+            }
+        });
+
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
@@ -450,6 +464,8 @@ pub fn register_all() {
 
         #[cfg(feature = "mostro")]
         nostrblue_mostro_ui::init();
+
+        nostrblue_video_live::init();
 
         #[cfg(feature = "cashu")]
         {
@@ -1681,6 +1697,25 @@ impl RootEngagementPort {
             }
         }
     }
+
+    fn video_cache_key(scope: lifecycle::VideoFeedCacheScope) -> crate::feeds::cache::FeedCacheKey {
+        match scope {
+            lifecycle::VideoFeedCacheScope::VideosFollowing { pubkey } => {
+                crate::feeds::cache::FeedCacheKey::Videos { pubkey }
+            }
+            lifecycle::VideoFeedCacheScope::VideosGlobal { wot_only } => {
+                let fp = if wot_only { "wot" } else { "all" };
+                crate::feeds::cache::FeedCacheKey::VideosGlobal.with_fingerprint(fp)
+            }
+            lifecycle::VideoFeedCacheScope::VertsFollowing { pubkey } => {
+                crate::feeds::cache::FeedCacheKey::Verts { pubkey }
+            }
+            lifecycle::VideoFeedCacheScope::VertsGlobal { wot_only } => {
+                let fp = if wot_only { "wot" } else { "all" };
+                crate::feeds::cache::FeedCacheKey::VertsGlobal.with_fingerprint(fp)
+            }
+        }
+    }
 }
 
 impl lifecycle::EngagementPort for RootEngagementPort {
@@ -1700,6 +1735,29 @@ impl lifecycle::EngagementPort for RootEngagementPort {
     > {
         Box::pin(async move {
             crate::services::aggregation::fetch_interaction_counts_batch(
+                event_ids,
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .await
+        })
+    }
+
+    fn fetch_interaction_counts_batch_micro(
+        &self,
+        event_ids: Vec<nostr::event::EventId>,
+        timeout_secs: u64,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<
+            std::collections::HashMap<
+                String,
+                nostrblue_core::services::interaction_counts::InteractionCounts,
+            >,
+            String,
+        >,
+    > {
+        Box::pin(async move {
+            crate::services::aggregation::fetch_interaction_counts_batch_micro(
                 event_ids,
                 std::time::Duration::from_secs(timeout_secs),
             )
@@ -1733,6 +1791,26 @@ impl lifecycle::EngagementPort for RootEngagementPort {
 
     fn allowed_zap_recipients(&self, event: &nostr::event::Event) -> Vec<nostr::key::PublicKey> {
         crate::services::aggregation::allowed_zap_recipients(event)
+    }
+
+    fn verified_zap_to(
+        &self,
+        receipt: &nostr::event::Event,
+        target_event_id: &nostr::event::EventId,
+        recipient_pubkey: &nostr::key::PublicKey,
+    ) -> Option<lifecycle::VerifiedZapSummary> {
+        let zap = crate::services::aggregation::verified_zap_to(
+            receipt,
+            target_event_id,
+            recipient_pubkey,
+        )
+        .ok()?;
+        Some(lifecycle::VerifiedZapSummary {
+            amount_sats: zap.amount_sats(),
+            amount_msats: zap.amount_msats,
+            sender: zap.sender,
+            comment: None,
+        })
     }
 
     fn verified_zap_for_recipients(
@@ -1896,6 +1974,143 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 .collect();
             let _ = crate::feeds::cache::store_feed_items(&key, &items).await;
         })
+    }
+
+    fn load_cached_video_feed(
+        &self,
+        scope: lifecycle::VideoFeedCacheScope,
+        limit: usize,
+    ) -> lifecycle::LocalBoxFuture<'static, Vec<nostr::event::Event>> {
+        Box::pin(async move {
+            let key = Self::video_cache_key(scope);
+            crate::feeds::cache::load_cached_feed(&key, limit)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.event().clone())
+                .collect()
+        })
+    }
+
+    fn store_cached_video_feed(
+        &self,
+        scope: lifecycle::VideoFeedCacheScope,
+        events: Vec<nostr::event::Event>,
+    ) -> lifecycle::LocalBoxFuture<'static, ()> {
+        Box::pin(async move {
+            let key = Self::video_cache_key(scope);
+            let items: Vec<crate::feeds::types::FeedItem> = events
+                .into_iter()
+                .map(crate::feeds::types::FeedItem::original)
+                .collect();
+            let _ = crate::feeds::cache::store_feed_items(&key, &items).await;
+        })
+    }
+}
+
+#[component]
+fn RootLiveStreamRecipePanel(coord: String) -> Element {
+    let mut recipe = use_signal(|| None::<crate::stores::recipe_store::CachedRecipe>);
+    let mut loading = use_signal(|| true);
+    let mut checked = use_signal(Vec::<usize>::new);
+    let guard = crate::hooks::use_stale_guard();
+
+    use_effect(use_reactive(&coord, move |c| {
+        if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
+        let stamp = guard.bump();
+        loading.set(true);
+        spawn(async move {
+            let naddr = nostr::nips::nip01::Coordinate::parse(&c)
+                .ok()
+                .and_then(|co| nostr::nips::nip19::ToBech32::to_bech32(&co).ok())
+                .unwrap_or(c);
+            if let Ok(found) = crate::stores::recipe_store::fetch_recipe_by_naddr(&naddr).await
+                && !guard.is_stale(stamp)
+            {
+                recipe.set(found);
+            }
+            if !guard.is_stale(stamp) {
+                loading.set(false);
+            }
+        });
+    }));
+
+    if *loading.read() {
+        return rsx! {
+            div { class: "h-28 rounded-xl bg-muted animate-pulse" }
+        };
+    }
+
+    let Some(ref r) = *recipe.read() else {
+        return rsx! {
+            p { class: "text-xs text-muted-foreground py-4", "Attached recipe could not be loaded." }
+        };
+    };
+
+    let parsed = r.parsed.clone().unwrap_or_else(|| {
+        nostrblue_protocol::recipes::recipe::parse_recipe_lenient(&r.event.content)
+    });
+
+    rsx! {
+        div { class: "space-y-4 rounded-xl border border-border/80 bg-card p-4",
+            div { class: "flex items-center justify-between gap-2",
+                h3 { class: "text-sm font-bold text-foreground truncate", "{r.metadata.title}" }
+                Link {
+                    to: crate::routes::Route::RecipeDetail { naddr: r.naddr.clone() },
+                    class: "text-xs font-semibold text-primary hover:underline shrink-0",
+                    "Full Recipe →"
+                }
+            }
+            div { class: "grid sm:grid-cols-2 gap-4",
+                div { class: "space-y-1.5",
+                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
+                        "Ingredients"
+                    }
+                    ul { class: "space-y-1.5 text-xs",
+                        for (idx, ing) in parsed.ingredients.iter().enumerate() {
+                            if let Some(sub) = ing.strip_prefix("### ") {
+                                li { key: "lr-sub-{idx}", class: "font-bold text-primary pt-1", "{sub}" }
+                            } else {
+                                {
+                                    let is_checked = checked.read().contains(&idx);
+                                    rsx! {
+                                        li { key: "lr-ing-{idx}", class: "flex items-start gap-2",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: is_checked,
+                                                onchange: move |_| {
+                                                    let mut list = checked.write();
+                                                    if list.contains(&idx) {
+                                                        list.retain(|&x| x != idx);
+                                                    } else {
+                                                        list.push(idx);
+                                                    }
+                                                },
+                                            }
+                                            span { class: if is_checked { "line-through text-muted-foreground" } else { "text-foreground" },
+                                                "{ing}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "space-y-1.5",
+                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
+                        "Steps"
+                    }
+                    ol { class: "space-y-2 text-xs text-foreground/90 list-decimal list-inside",
+                        for (idx, step) in parsed.directions.iter().filter(|d| !d.starts_with("### ")).enumerate() {
+                            li { key: "lr-dir-{idx}", "{step}" }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

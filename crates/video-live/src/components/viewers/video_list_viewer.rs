@@ -7,7 +7,6 @@ use super::ViewerShell;
 use crate::components::icons::{FilmIcon, PlayIcon, SpinnerIcon, VideoIcon};
 use crate::components::{ResilientImage, UserAvatar};
 use crate::hooks::{use_author_metadata, use_stale_guard, use_viewer_event, ViewerEventRef};
-use crate::routes::Route;
 use crate::stores::video_store::{
     fetch_video_curation_set_events, parse_video_curation_set, set_verts_playlist_handoff,
     VideoCurationSet, VertsPlaylistHandoff, VertsSessionSource,
@@ -132,7 +131,7 @@ pub fn VideoListViewer(naddr: String) -> Element {
                         }
                         if !author_hex.is_empty() {
                             Link {
-                                to: Route::AddressViewer { address: author_hex.clone() },
+                                to: crate::route_paths::address(&(author_hex.clone())),
                                 class: "inline-flex items-center gap-2 pt-1 text-sm text-muted-foreground hover:text-foreground transition",
                                 UserAvatar {
                                     picture: author_picture.clone(),
@@ -167,11 +166,9 @@ pub fn VideoListViewer(naddr: String) -> Element {
                                         initial_index: 0,
                                         has_more: false,
                                         oldest_timestamp: None,
-                                        back_route: Some(Route::AddressViewer {
-                                            address: back_naddr.clone(),
-                                        }),
+                                        back_route: Some(crate::route_paths::address(&(back_naddr.clone())).into()),
                                     });
-                                    nav.push(Route::VideosVerts {});
+                                    nav.push(crate::route_paths::videos_verts());
                                 }
                             },
                             PlayIcon { class: "w-4 h-4".to_string() }
@@ -204,7 +201,7 @@ pub fn VideoListViewer(naddr: String) -> Element {
                                 rsx! {
                                     Link {
                                         key: "{ev.id}",
-                                        to: Route::AddressViewer { address: route_id },
+                                        to: crate::route_paths::address(&(route_id)),
                                         class: "group block rounded-xl overflow-hidden bg-card border border-border/60 hover:border-border transition",
                                         div { class: "relative aspect-video bg-muted overflow-hidden",
                                             if let Some(poster) = thumb {

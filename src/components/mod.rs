@@ -20,6 +20,7 @@ pub use nostrblue_shared_ui::components::status_pill;
 pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
 pub use nostrblue_ui::action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
+#[allow(unused_imports)]
 pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
 #[cfg(feature = "ai_chat")]
 pub use nostrblue_ai_chat::components::ai_settings_panel;
@@ -96,7 +97,7 @@ pub mod pin_board_form;
 #[cfg(feature = "marketplace")]
 #[allow(unused_imports)]
 pub use nostrblue_shop::components::shop_product_form;
-pub mod video_composer_form;
+pub use nostrblue_video_live::components::video_composer_form;
 pub use nostrblue_shared_ui::components::zap_visibility_selector;
 pub use nostrblue_shared_ui::components::lightning_invoice_panel;
 pub use nostrblue_shared_ui::components::load_more_notice;
@@ -137,7 +138,7 @@ pub use nostrblue_shared_ui::components::markdown_editor;
 pub mod marmot_groups_panel;
 pub use nostrblue_shared_ui::components::media;
 pub use nostrblue_shared_ui::components::media_uploader;
-pub mod mention_autocomplete;
+pub use nostrblue_shared_ui::components::mention_autocomplete;
 pub mod mobile_search_slideout;
 #[cfg(feature = "nests")]
 pub mod nests;
@@ -232,8 +233,8 @@ pub use nostrblue_faith::components::quran_edition_picker_modal;
 #[cfg(feature = "scripture")]
 #[allow(unused_imports)]
 pub use nostrblue_faith::components::translation_picker_modal;
-pub mod video;
-pub mod video_card;
+pub use nostrblue_video_live::components::video;
+pub use nostrblue_video_live::components::video_card;
 #[allow(unused_imports)]
 pub use nostrblue_shared_ui::components::wallet_selector;
 #[allow(unused_imports)]
@@ -288,6 +289,7 @@ pub use orders_view::{
 #[cfg(feature = "marketplace")]
 #[allow(unused_imports)]
 pub use shop_product_form::ShopProductForm;
+#[allow(unused_imports)]
 pub use video_composer_form::VideoComposerForm;
 pub use global_toast_drainer::GlobalToastDrainer;
 pub use blossom_server_select::BlossomServerSelect;

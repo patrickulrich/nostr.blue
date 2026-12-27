@@ -5,7 +5,6 @@
 
 use crate::components::icons::{MaximizeIcon, XIcon};
 use crate::components::{LiveStreamPlayer, UserAvatar};
-use crate::routes::Route;
 use crate::stores::live_store::{self, LiveMiniPlayerStateStoreExt, LIVE_MINI_PLAYER};
 use dioxus::prelude::*;
 
@@ -38,7 +37,7 @@ pub fn LiveMiniPlayer() -> Element {
             // Compact title bar
             div { class: "px-3 py-2 bg-card/95 border-b border-border flex items-center justify-between gap-2",
                 Link {
-                    to: Route::AddressViewer { address: naddr.clone() },
+                    to: crate::route_paths::address(&(naddr.clone())),
                     onclick: move |_| live_store::close_mini_player(),
                     class: "flex items-center gap-2 min-w-0 flex-1 group",
                     UserAvatar {
@@ -58,7 +57,7 @@ pub fn LiveMiniPlayer() -> Element {
                 }
                 div { class: "flex items-center gap-1 shrink-0",
                     Link {
-                        to: Route::AddressViewer { address: naddr },
+                        to: crate::route_paths::address(&(naddr)),
                         onclick: move |_| live_store::close_mini_player(),
                         class: "p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                         title: "Return to full stream",

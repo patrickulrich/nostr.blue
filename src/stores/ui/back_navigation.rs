@@ -72,8 +72,7 @@ pub static ADDRESS_FULL_VIEWPORT_MODE: GlobalSignal<bool> = Signal::global(|| fa
 pub static ADDRESS_CUSTOM_HEADER_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
 pub static PHOTOS_WIDE_MODE: GlobalSignal<bool> = Signal::global(|| false);
 pub static PHOTO_COMMENTS_SHEET_OPEN: GlobalSignal<bool> = Signal::global(|| false);
-pub static VIDEO_CUSTOM_HEADER_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
-pub static VERTS_OVERLAY_OPEN: GlobalSignal<bool> = Signal::global(|| false);
+pub use nostrblue_core::stores::ui::{VERTS_OVERLAY_OPEN, VIDEO_CUSTOM_HEADER_ACTIVE};
 pub static CLOSE_FRIENDS_MODAL_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 /// Monotonic counter bumped when the user re-taps `Home` while already on
 /// `Route::Home`, signalling the Home view to scroll smoothly to top and

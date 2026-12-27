@@ -25,7 +25,6 @@ use crate::routes::video::live_discovery::{
     filter_live_streams_by_status, load_live_directory_page, load_local_db_live_streams,
     sort_live_streams, LiveStreamSortOrder, LiveStreamStatusFilter,
 };
-use crate::routes::Route;
 use crate::stores::social::wot_store;
 use crate::stores::video_store::VIDEO_OPEN_FEED_WOT_ONLY;
 use crate::stores::{live_store, profiles};
@@ -621,7 +620,7 @@ pub fn VideosLive() -> Element {
                             }
                             if let Some(ref tag) = active_tag {
                                 Link {
-                                    to: Route::VideosLiveTag { tag: tag.clone() },
+                                    to: crate::route_paths::videos_live_tag(&(tag.clone())),
                                     class: "text-xs font-semibold text-primary hover:underline",
                                     "View full #{tag} archive →"
                                 }
@@ -783,7 +782,7 @@ fn FeaturedStreamHero(
                         } else {
                             div { class: "relative aspect-video w-full group",
                                 Link {
-                                    to: Route::AddressViewer { address: naddr.clone() },
+                                    to: crate::route_paths::address(&(naddr.clone())),
                                     class: "block w-full h-full",
                                     if let Some(ref img_url) = cover_url {
                                         img {
@@ -857,9 +856,7 @@ fn FeaturedStreamHero(
                         }
 
                         Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(&host_pk),
-                            },
+                            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&host_pk))),
                             class: "flex items-center gap-2.5 group",
                             div { class: "p-0.5 rounded-full ring-2 ring-red-500 shrink-0",
                                 UserAvatar {
@@ -882,7 +879,7 @@ fn FeaturedStreamHero(
                         }
 
                         Link {
-                            to: Route::AddressViewer { address: naddr.clone() },
+                            to: crate::route_paths::address(&(naddr.clone())),
                             class: "block",
                             h2 { class: "text-lg sm:text-xl font-bold leading-snug line-clamp-2 hover:text-primary transition",
                                 "{meta.title.as_deref().unwrap_or(\"Live Stream\")}"
@@ -902,7 +899,7 @@ fn FeaturedStreamHero(
                                 for tag in meta.tags.iter().take(5) {
                                     Link {
                                         key: "{tag}",
-                                        to: Route::VideosLiveTag { tag: tag.clone() },
+                                        to: crate::route_paths::videos_live_tag(&(tag.clone())),
                                         class: "text-xs px-2.5 py-0.5 rounded-full bg-accent hover:bg-accent/80 text-primary transition",
                                         "#{tag}"
                                     }
@@ -913,7 +910,7 @@ fn FeaturedStreamHero(
 
                     div { class: "flex items-center gap-2 pt-2",
                         Link {
-                            to: Route::AddressViewer { address: naddr },
+                            to: crate::route_paths::address(&(naddr)),
                             class: "flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold text-center transition shadow-xs",
                             "Watch Stream & Chat →"
                         }

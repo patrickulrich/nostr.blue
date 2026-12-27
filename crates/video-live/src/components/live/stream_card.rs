@@ -14,7 +14,6 @@ use crate::components::{
     UserAvatar,
 };
 use crate::hooks::use_author_metadata;
-use crate::routes::Route;
 use crate::stores::event_cache::{self, CoordinateKey};
 use crate::stores::live_store;
 use crate::stores::profiles;
@@ -278,7 +277,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                             label: "Stream actions".to_string(),
                             is_open: menu_open,
                             Link {
-                                to: Route::AddressViewer { address: naddr.clone() },
+                                to: crate::route_paths::address(&(naddr.clone())),
                                 class: MENU_ITEM_CLASS,
                                 onclick: move |_| menu_open.set(false),
                                 "Open Stream & Chat"
@@ -370,7 +369,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                                 "Close preview"
                             }
                             Link {
-                                to: Route::AddressViewer { address: naddr.clone() },
+                                to: crate::route_paths::address(&(naddr.clone())),
                                 class: "font-semibold text-primary hover:underline",
                                 if is_replay { "Open Full Replay →" } else { "Watch with Live Chat →" }
                             }
@@ -379,7 +378,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                 } else {
                     div { class: "relative bg-black group",
                         Link {
-                            to: Route::AddressViewer { address: naddr.clone() },
+                            to: crate::route_paths::address(&(naddr.clone())),
                             class: "block",
                             if let Some(ref img_url) = cover_url {
                                 img {
@@ -445,7 +444,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
             // Body: title, summary, speakers/mods, hashtags, and Watch CTA
             div { class: "p-4 space-y-2.5",
                 Link {
-                    to: Route::AddressViewer { address: naddr.clone() },
+                    to: crate::route_paths::address(&(naddr.clone())),
                     class: "block group",
                     h3 { class: "font-bold text-base sm:text-lg leading-snug group-hover:text-primary transition line-clamp-2",
                         "{meta.title.as_deref().unwrap_or(\"Untitled Live Stream\")}"
@@ -475,7 +474,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                             for tag in meta.tags.iter().take(4) {
                                 Link {
                                     key: "{tag}",
-                                    to: Route::VideosLiveTag { tag: tag.clone() },
+                                    to: crate::route_paths::videos_live_tag(&(tag.clone())),
                                     class: "text-xs bg-accent hover:bg-accent/80 text-primary px-2 py-0.5 rounded-full transition",
                                     onclick: move |e: Event<MouseData>| e.stop_propagation(),
                                     "#{tag}"
@@ -486,7 +485,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                         div {}
                     }
                         Link {
-                            to: Route::AddressViewer { address: naddr.clone() },
+                            to: crate::route_paths::address(&(naddr.clone())),
                             class: "shrink-0 inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:underline",
                             onclick: move |e: Event<MouseData>| e.stop_propagation(),
                             if effective_status == StreamStatus::Live {
@@ -524,9 +523,7 @@ fn StreamParticipantChip(pubkey: String, role_label: String) -> Element {
         .and_then(|m| m.picture.as_ref().map(|u| u.to_string()));
     rsx! {
         Link {
-            to: Route::AddressViewer {
-                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey),
-            },
+            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&pubkey))),
             onclick: move |e: MouseEvent| e.stop_propagation(),
             class: "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted/70 hover:bg-accent text-xs transition",
             UserAvatar {

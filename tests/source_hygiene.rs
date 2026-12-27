@@ -563,7 +563,7 @@ const BROWSER_GLOBALS: &[&str] = &[
     "sessionStorage",
 ];
 const NUMBER_ONLY_EVAL_FILES: &[(&str, &str)] = &[
-    ("components/mention_autocomplete.rs", "interpolates a list index"),
+    ("crates/shared-ui/src/components/mention_autocomplete.rs", "interpolates a list index"),
     ("crates/audio/src/components/music/player/expanded_seek_bar.rs", "interpolates a pointer coordinate"),
     ("crates/audio/src/components/podcast/transcript.rs", "interpolates a cue index"),
     ("stores/ui/scroll_restore.rs", "interpolates a scroll offset"),
@@ -1647,7 +1647,7 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
                 path.as_str(),
                 "components/pin_board_form.rs"
                     | "crates/shop/src/components/shop_product_form.rs"
-                    | "components/video_composer_form.rs"
+                    | "crates/video-live/src/components/video_composer_form.rs"
                     | "crates/code/src/components/code/file_form.rs"
                     | "components/composer/shell.rs"
                     | "crates/shared-ui/src/components/composer/shell.rs"

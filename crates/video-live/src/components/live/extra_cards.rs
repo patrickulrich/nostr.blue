@@ -11,7 +11,6 @@ use crate::components::icons::WavesIcon;
 use crate::components::live::stream_card::LiveStreamCard;
 use crate::components::{RichContent, StreamStatus, UserAvatar};
 use crate::hooks::{use_author_metadata, use_stale_guard};
-use crate::routes::Route;
 use crate::stores::event_cache::{self, CoordinateKey};
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles;
@@ -179,7 +178,7 @@ pub fn LiveStreamCoordRenderer(address: String) -> Element {
                     span { "{err}" }
                     if let Some((_, _, ref naddr)) = parsed {
                         Link {
-                            to: Route::AddressViewer { address: naddr.clone() },
+                            to: crate::route_paths::address(&(naddr.clone())),
                             class: "text-primary font-medium hover:underline shrink-0",
                             "Open link →"
                         }
@@ -223,7 +222,7 @@ pub fn LiveStreamBubble(event: Event) -> Element {
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: naddr },
+            to: crate::route_paths::address(&(naddr)),
             class: "shrink-0 inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-card hover:bg-accent border border-red-500/40 transition shadow-2xs max-w-[240px]",
             div { class: "relative shrink-0",
                 div { class: "p-0.5 rounded-full ring-2 ring-red-500",
@@ -324,7 +323,7 @@ pub fn LiveChatContextCard(event: Event) -> Element {
         div { class: "space-y-2",
             if let Some((_, _, ref naddr)) = parsed_coord {
                 Link {
-                    to: Route::AddressViewer { address: naddr.clone() },
+                    to: crate::route_paths::address(&(naddr.clone())),
                     onclick: move |e: MouseEvent| e.stop_propagation(),
                     class: "flex items-center gap-2.5 px-3 py-2 rounded-lg bg-muted/60 hover:bg-accent border border-border/70 transition text-xs",
                     VideoCameraAlt2Icon { class: "w-4 h-4 text-primary shrink-0".to_string() }
@@ -405,7 +404,7 @@ pub fn LiveRaidCard(event: Event, #[props(default = false)] compact: bool) -> El
                 }
                 if let Some(ref naddr) = target_naddr {
                     Link {
-                        to: Route::AddressViewer { address: naddr.clone() },
+                        to: crate::route_paths::address(&(naddr.clone())),
                         class: "px-2.5 py-1 rounded-full bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold transition shrink-0",
                         "Join Raid →"
                     }
@@ -479,7 +478,7 @@ pub fn LiveClipCard(event: Event, #[props(default = false)] compact: bool) -> El
                 }
                 if let Some(ref naddr) = stream_naddr {
                     Link {
-                        to: Route::AddressViewer { address: naddr.clone() },
+                        to: crate::route_paths::address(&(naddr.clone())),
                         class: "text-xs font-medium text-primary hover:underline shrink-0",
                         "Stream →"
                     }
@@ -535,7 +534,7 @@ fn NestLiveBubble(item: crate::stores::live_store::FollowingLiveNest) -> Element
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: naddr },
+            to: crate::route_paths::address(&(naddr)),
             class: "shrink-0 inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-card hover:bg-accent border border-violet-500/40 transition shadow-2xs max-w-[240px]",
             div { class: "relative shrink-0",
                 div { class: "p-0.5 rounded-full ring-2 ring-violet-500",
@@ -646,7 +645,7 @@ pub fn HomeLiveNowRail() -> Element {
     let nests_link: Element = if has_nests {
         rsx! {
             Link {
-                to: Route::NestsHome {},
+                to: crate::route_paths::nests_home(),
                 class: "text-xs font-medium text-violet-500 hover:underline",
                 "Nests →"
             }
@@ -677,7 +676,7 @@ pub fn HomeLiveNowRail() -> Element {
                     {nests_link}
                     if has_streams {
                         Link {
-                            to: Route::VideosLive {},
+                            to: crate::route_paths::videos_live(),
                             class: "text-xs font-medium text-primary hover:underline",
                             "See all →"
                         }

@@ -107,6 +107,7 @@ web-sys = { workspace = true, optional = true, features = [
     "Element",
     "HtmlElement",
     "HtmlInputElement",
+    "HtmlTextAreaElement",
     "HtmlVideoElement",
     "HtmlCanvasElement",
     "CanvasRenderingContext2d",

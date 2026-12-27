@@ -8,7 +8,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **22 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **23 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
 - **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
 - **Static asset pipeline** (`npm run build:assets`, 10 steps):
@@ -28,7 +28,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 ## 2. Workspace Layout
 
 ```text
-crates/                   # 22 workspace library crates + standalone lazy WASM sidecars
+crates/                   # 23 workspace library crates + standalone lazy WASM sidecars
 ├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
@@ -53,6 +53,7 @@ crates/                   # 22 workspace library crates + standalone lazy WASM s
 ├── audio/                # nostrblue-audio: Audio vertical (Music, Podcasts 2.0, Radio, persistent player, V4V streaming/boosts, and unified offline media downloads; `podcasts`, `android_auto`, `mobile_platform`)
 ├── code/                 # nostrblue-code: Decentralized Git Code Hosting vertical (NIP-34 repos, issues, PRs, reviews, discussions, bounties, NIP-C0 snippets, GRASP, Pages; owns native `git2` dep; feature `code_hosting`)
 ├── mostro-ui/            # nostrblue-mostro-ui: Mostro P2P Exchange UI vertical (`/mostro`, `/settings/mostro`, P2P orders, encrypted trade chat, disputes, daemon health, deep links; zero wallet crate deps; feature `mostro`; 100% excluded from `playstore`)
+├── video-live/           # nostrblue-video-live: Video, Verts & NIP-53 Live Streaming vertical (`/videos`, `/videos/verts`, `/videos/live`, video/live composers, `LiveMiniPlayer`, `VideoCard`, `LiveStreamViewer`, `live_store`, `video_store`)
 └── weather/              # nostrblue-weather: Weather vertical (OpenMeteo, NWS alerts, RainViewer radar, stores, components, routes)
 
 src/
@@ -88,7 +89,7 @@ android/
 | DMs & MLS Groups (NIP-17 / NIP-EE) | `/dms` | `stores/social/dms/`, `stores/social/marmot_store.rs`, `crates/marmot/` |
 | Channels / Communities / Groups / Topics | `/chats`, `/communities`, `/groups`, `/topics` | `stores/social/{channel,community,group,topic}_store*` |
 | Notes / Articles / Publications / Citations | `/note/:id`, `/articles`, `/publications`, `/publications/new?:edit`, `/publications/search?:query`, `/citations` | `components/note_card.rs`, `crates/knowledge-base/` (`routes/{articles,citations}`, `components/{article_card,publication,citation,viewers}`, `stores/{article_progress,publication_store,citation_store,directory_store,embedding_store}`) |
-| Videos / Verts / Live Streams | `/videos` | `routes/video/`, `components/video_card.rs`, `components/live/` |
+| Videos / Verts / Live Streams | `/videos`, `/videos/verts`, `/videos/live` | `crates/video-live/` (`routes/`, `components/{video,live,video_card,video_composer_form,viewers}/`, `stores/{live_store,video_store}`) |
 | Music / Podcasts (`podcasts`) / Radio | `/music`, `/podcast`, `/radio` | `crates/audio/` (`routes/{music,podcast,radio}/`, `components/{music,podcast,downloads,viewers}/`, `stores/{audio,downloads}/`, `services/{podcasts,music_explore}`, `utils/audio/{radio,v4v_payment}`) |
 | Nests (NIP-53, `nests`) | `/nests` | `routes/nests/`, `components/nests/`, `crates/nests-audio/` |
 | Code Hosting (NIP-34, `code_hosting`) | `/code` | `crates/code/` (`routes/code/`, `components/{code,viewers}/`, `services/{git_hosting,git_worker,pages}`, `stores/{code_store,grasp_servers}`, `utils/{nip34,nip5a,permissions}`, `hooks/use_code_*`) |

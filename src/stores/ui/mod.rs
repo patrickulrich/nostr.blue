@@ -9,6 +9,7 @@ pub mod back_navigation;
 pub mod create_menu_store;
 pub use nostrblue_core::stores::ui::emoji_store;
 pub use nostrblue_core::stores::ui::i18n;
+#[allow(unused_imports)]
 pub use nostrblue_core::stores::ui::mention_mru;
 pub use nostrblue_core::stores::ui::notices;
 pub mod notifications;

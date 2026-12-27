@@ -38,6 +38,7 @@ pub mod markdown_enhancements;
 pub mod markdown_toolbar;
 pub mod media;
 pub mod media_uploader;
+pub mod mention_autocomplete;
 pub mod new_items_notice;
 pub mod nip05_badge;
 pub mod note_follow_report_banner;
@@ -100,6 +101,7 @@ pub use markdown_toolbar::{
 pub use markdown_toolbar::set_textarea_cursor;
 pub use media::{GalleryIndicator, ImageGrid, MediaLightbox};
 pub use media_uploader::MediaUploader;
+pub use mention_autocomplete::MentionAutocomplete;
 pub use new_items_notice::NewItemsNotice;
 pub use nip05_badge::Nip05Badge;
 pub use note_follow_report_banner::NoteFollowReportBanner;

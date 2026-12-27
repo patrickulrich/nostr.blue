@@ -18,8 +18,7 @@ use crate::hooks::{
     use_author_metadata, use_mute_block_cache, use_relay_subscription, use_relay_subscription_to,
     use_stale_guard,
 };
-use crate::routes::Route;
-use crate::services::aggregation;
+use crate::lifecycle::engagement_port;
 use crate::stores::nostr_client::{self, get_client, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::relay::coverage::{cleanup_ephemeral_relays, connect_ephemeral_relays};
@@ -189,7 +188,9 @@ pub fn LiveChat(
         use_effect(use_reactive(&recip_for_prime, move |recips| {
             if !recips.is_empty() {
                 spawn(async move {
-                    aggregation::prime_zap_recipient_pubkeys(&recips).await;
+                    if let Some(port) = engagement_port() {
+                        port.prime_zap_recipient_pubkeys(recips).await;
+                    }
                 });
             }
         }));
@@ -265,8 +266,10 @@ pub fn LiveChat(
                     }
                     ephemeral_relays.set(resolved_relays.clone());
 
-                    if !allowed.is_empty() {
-                        aggregation::prime_zap_recipient_pubkeys(&allowed).await;
+                    if !allowed.is_empty()
+                        && let Some(port) = engagement_port()
+                    {
+                        port.prime_zap_recipient_pubkeys(allowed.clone()).await;
                     }
 
                     let filter = build_room_filter(&tag);
@@ -297,18 +300,18 @@ pub fn LiveChat(
                                 .into_iter()
                                 .filter(|ev| {
                                     if ev.kind == Kind::ZapReceipt {
-                                        if let Some((zap, _, _)) =
-                                            aggregation::verified_zap_with_comment_for_coordinate(
+                                        if let Some((zap, _)) = engagement_port().and_then(|p| {
+                                            p.verified_zap_with_comment_for_coordinate(
                                                 ev,
                                                 Some(&tag),
                                                 Some(&allowed),
                                             )
-                                        {
+                                        }) {
                                             if let Some(ref cb) = on_verified_zap {
                                                 cb.call(LiveZapContribution {
                                                     receipt_id: ev.id.to_hex(),
                                                     sender_pubkey: zap.sender.map(|s| s.to_hex()),
-                                                    sats: zap.amount_sats(),
+                                                    sats: zap.amount_sats,
                                                 });
                                             }
                                             return true;
@@ -838,14 +841,17 @@ fn ChatZapCard(
     stream_coord: String,
     allowed_recipients: Vec<PublicKey>,
 ) -> Element {
-    let Some((zap, _, comment)) = aggregation::verified_zap_with_comment_for_coordinate(
-        &event,
-        Some(&stream_coord),
-        Some(&allowed_recipients),
-    ) else {
+    let Some((zap, _)) = engagement_port().and_then(|p| {
+        p.verified_zap_with_comment_for_coordinate(
+            &event,
+            Some(&stream_coord),
+            Some(&allowed_recipients),
+        )
+    }) else {
         return rsx! {};
     };
-    let sats = zap.amount_sats();
+    let comment = zap.comment;
+    let sats = zap.amount_sats;
     let sender_hex = zap.sender.map(|pk| pk.to_hex());
     let sender_meta = use_author_metadata(sender_hex.clone().unwrap_or_default());
     let sender_name = match sender_hex.as_deref() {
@@ -878,9 +884,7 @@ fn ChatZapCard(
                 div { class: "flex items-center gap-2 min-w-0",
                     if let Some(ref pk) = sender_hex {
                         Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(pk),
-                            },
+                            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(pk))),
                             class: "flex items-center gap-2 min-w-0",
                             UserAvatar {
                                 picture: sender_pic,
@@ -1003,9 +1007,7 @@ fn ChatMessage(
         } else {
             div { class: "group/msg flex gap-2.5 items-start",
                 Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                    },
+                    to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey))),
                     class: "shrink-0 mt-0.5",
                     UserAvatar {
                         picture: author_picture,
@@ -1021,9 +1023,7 @@ fn ChatMessage(
                     }
                     div { class: "flex items-center gap-1.5 flex-wrap",
                         Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                            },
+                            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey))),
                             class: "font-semibold text-xs hover:underline truncate max-w-[150px]",
                             "{author_name}"
                         }
@@ -1103,16 +1103,18 @@ fn ingest_room_event(
     mut sink: RoomIngestSink,
 ) {
     if event.kind == Kind::ZapReceipt {
-        if let Some((zap, _, _)) = aggregation::verified_zap_with_comment_for_coordinate(
-            event,
-            Some(a_tag),
-            Some(allowed_recipients),
-        ) {
+        if let Some((zap, _)) = engagement_port().and_then(|p| {
+            p.verified_zap_with_comment_for_coordinate(
+                event,
+                Some(a_tag),
+                Some(allowed_recipients),
+            )
+        }) {
             if let Some(ref cb) = sink.on_verified_zap {
                 cb.call(LiveZapContribution {
                     receipt_id: event.id.to_hex(),
                     sender_pubkey: zap.sender.map(|s| s.to_hex()),
-                    sats: zap.amount_sats(),
+                    sats: zap.amount_sats,
                 });
             }
         } else {

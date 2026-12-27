@@ -8,7 +8,7 @@
 //! - Dual-arm outbox + GOSSIP-only `urls::VIDEO` specialty relay fan-out
 
 use nostrblue_protocol::CompactSortExt;
-use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
+use crate::lifecycle::{engagement_port, VideoFeedCacheScope};
 use crate::hooks::{FeedPage, Paint};
 use crate::stores::social::wot_store;
 use crate::stores::video_store::is_video_broken_peek;
@@ -18,7 +18,6 @@ use crate::utils::video_kinds::{
     dedupe_video_events, get_video_url, horizontal_kinds, is_horizontal_video, is_vertical_video,
     vertical_kinds,
 };
-use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, EventId, Filter, PublicKey, SingleLetterTag, Timestamp};
 use std::collections::HashSet;
@@ -363,11 +362,14 @@ pub async fn page(
     let first = until.is_none();
     let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
     let apply_wot = params.source.is_open_feed() && params.wot_only && wot_store::is_wot_active();
-    let wot_fp = if apply_wot { "wot" } else { "all" };
 
-    let cache_key: Option<FeedCacheKey> = match &params.source {
-        VideoHubSource::Following => Some(FeedCacheKey::Videos { pubkey: pubkey_str }),
-        VideoHubSource::Discover => Some(FeedCacheKey::VideosGlobal.with_fingerprint(wot_fp)),
+    let cache_scope: Option<VideoFeedCacheScope> = match &params.source {
+        VideoHubSource::Following => Some(VideoFeedCacheScope::VideosFollowing {
+            pubkey: pubkey_str,
+        }),
+        VideoHubSource::Discover => Some(VideoFeedCacheScope::VideosGlobal {
+            wot_only: apply_wot,
+        }),
         _ => None,
     };
 
@@ -375,17 +377,12 @@ pub async fn page(
     let mut cached_cursor: Option<u64> = None;
 
     if first
-        && let Some(ref key) = cache_key
+        && let Some(ref scope) = cache_scope
+        && let Some(port) = engagement_port()
     {
-        let cached_items = feed_cache::load_cached_feed(key, 100)
-            .await
-            .unwrap_or_default();
-        if !cached_items.is_empty() {
-            let cached_events = filter_video_events(
-                cached_items.iter().map(|i| i.event().clone()).collect(),
-                false,
-                apply_wot,
-            );
+        let cached_raw = port.load_cached_video_feed(scope.clone(), 100).await;
+        if !cached_raw.is_empty() {
+            let cached_events = filter_video_events(cached_raw, false, apply_wot);
             cached_cursor = cached_events.iter().map(|e| e.created_at.as_secs()).min();
             stream_buf = cached_events;
             if !stream_buf.is_empty() {
@@ -483,19 +480,19 @@ pub async fn page(
     });
 
     if first {
-        let store_key = if did_fallback {
-            Some(FeedCacheKey::VideosGlobal.with_fingerprint(wot_fp))
+        let store_scope = if did_fallback {
+            Some(VideoFeedCacheScope::VideosGlobal {
+                wot_only: apply_wot,
+            })
         } else {
-            cache_key
+            cache_scope
         };
-        if let Some(key) = store_key {
-            let feed_items: Vec<FeedItem> = page
-                .items
-                .iter()
-                .map(|e| FeedItem::original(e.clone()))
-                .collect();
+        if let Some(scope) = store_scope
+            && let Some(port) = engagement_port()
+        {
+            let evs = page.items.clone();
             spawn(async move {
-                let _ = feed_cache::store_feed_items(&key, &feed_items).await;
+                port.store_cached_video_feed(scope, evs).await;
             });
         }
     }

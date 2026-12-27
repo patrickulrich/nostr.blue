@@ -79,9 +79,9 @@ pub mod sites;
 pub mod terms;
 pub mod topics;
 pub mod trending;
-pub mod video;
-pub mod video_new_landscape;
-pub mod video_new_portrait;
+pub use nostrblue_video_live::routes::video;
+pub use nostrblue_video_live::routes::video_new_landscape;
+pub use nostrblue_video_live::routes::video_new_portrait;
 pub mod voice;
 #[cfg(feature = "weather")]
 pub mod weather;

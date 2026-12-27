@@ -27,7 +27,6 @@ use crate::routes::video::video_feed::{
     self, extract_top_hashtags, load_shorts_for_source, VideoFeedParams, VideoFeedSide,
     VideoHubSource,
 };
-use crate::routes::Route;
 use crate::stores::social::{live_store, wot_store};
 use crate::stores::video_store::{
     fetch_user_video_lists, set_verts_playlist_handoff, VideoCurationSet, VertsPlaylistHandoff,
@@ -481,10 +480,10 @@ pub fn Videos() -> Element {
                                                         .iter()
                                                         .map(|e| e.created_at.as_secs())
                                                         .min(),
-                                                    back_route: Some(Route::Videos {}),
+                                                    back_route: Some(crate::route_paths::videos().into()),
                                                 });
                                             }
-                                            nav.push(Route::VideosVerts {});
+                                            nav.push(crate::route_paths::videos_verts());
                                         }
                                     },
                                     span { "Open Verts player" }
@@ -539,9 +538,9 @@ pub fn Videos() -> Element {
                                                                             .iter()
                                                                             .map(|e| e.created_at.as_secs())
                                                                             .min(),
-                                                                        back_route: Some(Route::Videos {}),
+                                                                        back_route: Some(crate::route_paths::videos().into()),
                                                                     });
-                                                                    nav.push(Route::VideosVerts {});
+                                                                    nav.push(crate::route_paths::videos_verts());
                                                                 },
                                                             }
                                                         }
@@ -569,7 +568,7 @@ pub fn Videos() -> Element {
                                     }
                                 }
                                 Link {
-                                    to: Route::VideosLive {},
+                                    to: crate::route_paths::videos_live(),
                                     class: "inline-flex items-center gap-1 text-xs sm:text-sm font-medium text-primary hover:text-primary/80 transition",
                                     span { "All live streams" }
                                     ArrowRightLineIcon { class: "w-3.5 h-3.5".to_string() }

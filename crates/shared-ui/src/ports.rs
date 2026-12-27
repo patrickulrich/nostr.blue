@@ -978,3 +978,61 @@ pub fn SettingsShell(props: SettingsShellProps) -> Element {
         None => rsx! { {props.children} },
     }
 }
+
+// ─── ShopProductCard Port (for Live Stream Shop tab) ────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct ShopProductCardProps {
+    pub product: nostrblue_core::utils::nips::nip99::Product,
+}
+
+type ShopProductCardRenderer = fn(ShopProductCardProps) -> Element;
+
+static SHOP_PRODUCT_CARD_RENDERER: LazyLock<Mutex<Option<ShopProductCardRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_shop_product_card_renderer(renderer: ShopProductCardRenderer) {
+    *SHOP_PRODUCT_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn ShopProductCard(props: ShopProductCardProps) -> Element {
+    let renderer = *SHOP_PRODUCT_CARD_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── LiveStreamRecipePanel Port ─────────────────────────────────────────
+
+#[derive(Props, Clone, PartialEq)]
+pub struct LiveStreamRecipePanelProps {
+    pub coord: String,
+}
+
+type LiveStreamRecipePanelRenderer = fn(LiveStreamRecipePanelProps) -> Element;
+
+static LIVE_STREAM_RECIPE_PANEL_RENDERER: LazyLock<Mutex<Option<LiveStreamRecipePanelRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_live_stream_recipe_panel_renderer(renderer: LiveStreamRecipePanelRenderer) {
+    *LIVE_STREAM_RECIPE_PANEL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn LiveStreamRecipePanel(props: LiveStreamRecipePanelProps) -> Element {
+    let renderer = *LIVE_STREAM_RECIPE_PANEL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}

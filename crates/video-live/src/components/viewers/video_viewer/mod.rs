@@ -15,7 +15,6 @@ use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, EyeOffIcon, RefreshIcon, SpinnerIcon, VideoIcon,
 };
 use crate::hooks::{use_viewer_event, ViewerEventRef};
-use crate::routes::Route;
 use crate::stores::{event_cache, nostr_client};
 use crate::utils::video_kinds::is_vertical_video;
 use dioxus::prelude::*;
@@ -41,7 +40,7 @@ pub fn VideoViewer(video_id: String) -> Element {
         if nav.can_go_back() {
             nav.go_back();
         } else {
-            nav.push(Route::Videos {});
+            nav.push(crate::route_paths::videos());
         }
     };
 
@@ -192,7 +191,7 @@ pub fn VideoViewer(video_id: String) -> Element {
                 key: "short-{event.id}",
                 single_event: Some(event),
                 open_panel_by_default_on_desktop: true,
-                fallback_back_route: Some(Route::Videos {}),
+                fallback_back_route: Some(crate::route_paths::videos().into()),
             }
         }
     } else {

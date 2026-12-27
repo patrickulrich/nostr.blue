@@ -14,7 +14,6 @@ use crate::routes::video::live_discovery::{
     LiveStreamStatusFilter,
 };
 use crate::routes::video::videos_live::stream_feed_key;
-use crate::routes::Route;
 use crate::stores::live_store;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp};
@@ -109,7 +108,7 @@ pub fn VideosLiveTag(tag: String) -> Element {
                 div { class: "px-4 sm:px-6 py-4 flex items-center justify-between max-w-[1600px] mx-auto",
                     div { class: "flex items-center gap-3",
                         Link {
-                            to: Route::VideosLive {},
+                            to: crate::route_paths::videos_live(),
                             class: "hover:bg-accent p-2 rounded-full transition",
                             ArrowLeftIcon { class: "w-5 h-5" }
                         }

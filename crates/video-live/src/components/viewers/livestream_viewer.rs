@@ -19,16 +19,15 @@ use crate::components::live::chat::LiveZapContribution;
 use crate::components::live::stream_card::{format_stream_duration, format_stream_subtitle};
 use crate::components::live::{LiveClipCard, LiveRaidCard};
 use crate::components::{
-    LiveChat, LiveStreamPlayer, Modal, SensitiveGuard, ShareModal, ShareTarget, StreamStatus,
-    UserAvatar, ZapModal,
+    LiveChat, LiveStreamPlayer, LiveStreamRecipePanel, Modal, SensitiveGuard, ShareModal,
+    ShareTarget, ShopProductCard, StreamStatus, UserAvatar, ZapModal,
 };
 use nostrblue_ui::{DialogTitle, ModalSize};
 use crate::hooks::{
     use_author_metadata, use_follow_action, use_relay_subscription, use_relay_subscription_to,
     use_stale_guard,
 };
-use crate::routes::Route;
-use crate::services::aggregation;
+use crate::lifecycle::engagement_port;
 use crate::stores::event_cache::{self, CoordinateKey};
 use crate::stores::live_store::{self, LiveMiniPlayerStateStoreExt, LIVE_MINI_PLAYER};
 use crate::stores::nostr_client::{
@@ -409,7 +408,9 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                 let lud16 = goal_profile.as_ref().and_then(|p| p.lud16.clone());
                 let lud06 = goal_profile.as_ref().and_then(|p| p.lud06.clone());
 
-                aggregation::prime_zap_recipient_pubkeys(&[goal_ev.pubkey]).await;
+                if let Some(port) = engagement_port() {
+                    port.prime_zap_recipient_pubkeys(vec![goal_ev.pubkey]).await;
+                }
                 let zap_filter = Filter::new()
                     .kind(Kind::ZapReceipt)
                     .event(eid)
@@ -421,17 +422,19 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                     return;
                 }
                 let mut raised_sats = 0u64;
-                for receipt in &receipts {
-                    if let Ok(zap) = aggregation::verified_zap_to(receipt, &eid, &goal_ev.pubkey) {
-                        let sats = zap.amount_sats();
-                        raised_sats = raised_sats.saturating_add(sats);
-                        zap_contributions.write().entry(receipt.id.to_hex()).or_insert(
-                            LiveZapContribution {
-                                receipt_id: receipt.id.to_hex(),
-                                sender_pubkey: zap.sender.map(|s| s.to_hex()),
-                                sats,
-                            },
-                        );
+                if let Some(port) = engagement_port() {
+                    for receipt in &receipts {
+                        if let Some(zap) = port.verified_zap_to(receipt, &eid, &goal_ev.pubkey) {
+                            let sats = zap.amount_sats;
+                            raised_sats = raised_sats.saturating_add(sats);
+                            zap_contributions.write().entry(receipt.id.to_hex()).or_insert(
+                                LiveZapContribution {
+                                    receipt_id: receipt.id.to_hex(),
+                                    sender_pubkey: zap.sender.map(|s| s.to_hex()),
+                                    sats,
+                                },
+                            );
+                        }
                     }
                 }
                 resolved_goal.set(Some(ResolvedZapGoal {
@@ -637,7 +640,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                 poster_m,
                 is_replay_m,
             );
-            navigator.push(Route::VideosLive {});
+            navigator.push(crate::route_paths::videos_live());
         }
     });
     {
@@ -677,7 +680,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
             div { class: "shrink-0 bg-background/95 backdrop-blur-sm border-b border-border px-4 py-3 pt-safe-top lg:pt-3",
                 div { class: "flex items-center gap-3",
                     Link {
-                        to: Route::VideosLive {},
+                        to: crate::route_paths::videos_live(),
                         class: "p-2 hover:bg-accent rounded-lg transition-colors shrink-0",
                         title: "Back to Live Streams",
                         ArrowLeftIcon { class: "w-5 h-5".to_string() }
@@ -841,9 +844,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                         div { class: "flex flex-wrap items-center justify-between gap-3",
                                             div { class: "flex items-center gap-3 min-w-0 flex-1",
                                                 Link {
-                                                    to: Route::AddressViewer {
-                                                        address: crate::utils::nips::nip19_urls::profile_route_id(&host_pubkey_hex),
-                                                    },
+                                                    to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&host_pubkey_hex))),
                                                     class: "flex items-center gap-3 min-w-0 group",
                                                     div {
                                                         class: if eff == StreamStatus::Live {
@@ -1130,7 +1131,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                                 for tag in meta.tags.iter() {
                                                                     Link {
                                                                         key: "{tag}",
-                                                                        to: Route::VideosLiveTag { tag: tag.clone() },
+                                                                        to: crate::route_paths::videos_live_tag(&(tag.clone())),
                                                                         class: "px-2.5 py-0.5 bg-accent hover:bg-accent/80 text-primary rounded-full text-xs font-medium transition",
                                                                         "#{tag}"
                                                                     }
@@ -1185,7 +1186,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                     } else {
                                                         div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                                                             for prod in shop_list.iter() {
-                                                                crate::components::shop::ProductCard {
+                                                                ShopProductCard {
                                                                     key: "{prod.naddr}",
                                                                     product: prod.clone(),
                                                                 }
@@ -1374,9 +1375,7 @@ fn TopZapperPill(rank: usize, entry: TopZapperEntry) -> Element {
     } else {
         rsx! {
             Link {
-                to: Route::AddressViewer {
-                    address: crate::utils::nips::nip19_urls::profile_route_id(&entry.bucket_key),
-                },
+                to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&entry.bucket_key))),
                 class: "shrink-0 inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full border hover:border-primary transition text-xs {ring}",
                 UserAvatar {
                     picture: pic,
@@ -1407,9 +1406,7 @@ fn ViewerParticipantBadge(pubkey: String, role: LiveParticipantRole) -> Element 
         .and_then(|m| m.picture.as_ref().map(|u| u.to_string()));
     rsx! {
         Link {
-            to: Route::AddressViewer {
-                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey),
-            },
+            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&pubkey))),
             class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-muted/70 hover:bg-accent text-xs transition",
             UserAvatar {
                 picture: pic,
@@ -1851,114 +1848,6 @@ fn render_no_stream_placeholder(
                 }
                 p { class: "text-white text-lg font-bold", "{message}" }
                 p { class: "text-zinc-300 text-xs mt-1.5", "{sub}" }
-            }
-        }
-    }
-}
-
-/// Collapsible Cook Live Recipe Panel rendered inside `LiveStreamViewer` when a NIP-53
-/// stream attaches a `30023:<pk>:<d>` recipe coordinate in its `a` tags.
-#[component]
-fn LiveStreamRecipePanel(coord: String) -> Element {
-    let mut recipe = use_signal(|| None::<crate::stores::recipe_store::CachedRecipe>);
-    let mut loading = use_signal(|| true);
-    let mut checked = use_signal(Vec::<usize>::new);
-    let guard = use_stale_guard();
-
-    use_effect(use_reactive(&coord, move |c| {
-        if !*CLIENT_INITIALIZED.read() {
-            return;
-        }
-        let stamp = guard.bump();
-        loading.set(true);
-        spawn(async move {
-            let naddr = nostr::nips::nip01::Coordinate::parse(&c)
-                .ok()
-                .and_then(|co| nostr::nips::nip19::ToBech32::to_bech32(&co).ok())
-                .unwrap_or(c);
-            if let Ok(found) = crate::stores::recipe_store::fetch_recipe_by_naddr(&naddr).await
-                && !guard.is_stale(stamp)
-            {
-                recipe.set(found);
-            }
-            if !guard.is_stale(stamp) {
-                loading.set(false);
-            }
-        });
-    }));
-
-    if *loading.read() {
-        return rsx! {
-            div { class: "h-28 rounded-xl bg-muted animate-pulse" }
-        };
-    }
-
-    let Some(ref r) = *recipe.read() else {
-        return rsx! {
-            p { class: "text-xs text-muted-foreground py-4", "Attached recipe could not be loaded." }
-        };
-    };
-
-    let parsed = r.parsed.clone().unwrap_or_else(|| {
-        nostrblue_protocol::recipes::recipe::parse_recipe_lenient(&r.event.content)
-    });
-
-    rsx! {
-        div { class: "space-y-4 rounded-xl border border-border/80 bg-card p-4",
-            div { class: "flex items-center justify-between gap-2",
-                h3 { class: "text-sm font-bold text-foreground truncate", "{r.metadata.title}" }
-                Link {
-                    to: Route::RecipeDetail { naddr: r.naddr.clone() },
-                    class: "text-xs font-semibold text-primary hover:underline shrink-0",
-                    "Full Recipe →"
-                }
-            }
-            div { class: "grid sm:grid-cols-2 gap-4",
-                div { class: "space-y-1.5",
-                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
-                        "Ingredients"
-                    }
-                    ul { class: "space-y-1.5 text-xs",
-                        for (idx, ing) in parsed.ingredients.iter().enumerate() {
-                            if let Some(sub) = ing.strip_prefix("### ") {
-                                li { key: "lr-sub-{idx}", class: "font-bold text-primary pt-1", "{sub}" }
-                            } else {
-                                {
-                                    let is_checked = checked.read().contains(&idx);
-                                    rsx! {
-                                        li { key: "lr-ing-{idx}", class: "flex items-start gap-2",
-                                            input {
-                                                r#type: "checkbox",
-                                                checked: is_checked,
-                                                onchange: move |_| {
-                                                    let mut list = checked.write();
-                                                    if list.contains(&idx) {
-                                                        list.retain(|&x| x != idx);
-                                                    } else {
-                                                        list.push(idx);
-                                                    }
-                                                },
-                                            }
-                                            span { class: if is_checked { "line-through text-muted-foreground" } else { "text-foreground" },
-                                                "{ing}"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "space-y-1.5",
-                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
-                        "Steps"
-                    }
-                    ol { class: "space-y-2 text-xs text-foreground/90 list-decimal list-inside",
-                        for (idx, step) in parsed.directions.iter().filter(|d| !d.starts_with("### ")).enumerate() {
-                            li { key: "lr-dir-{idx}", "{step}" }
-                        }
-                    }
-                }
             }
         }
     }

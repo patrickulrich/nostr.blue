@@ -10,13 +10,10 @@ use crate::components::icons::{
 };
 use crate::components::video::{VideoPreloadMode, VideoSurface, VideoSurfaceMode};
 use crate::components::{
-    NoteFollowReportBanner, PinSaveButton, ReactionButton, ResilientImage, SensitiveGuard,
+    EventReactionButton, NoteFollowReportBanner, PinSaveButton, ResilientImage, SensitiveGuard,
     UserAvatar, WotAuthorCue, ZapModal,
 };
-use crate::hooks::{
-    get_global_interaction, use_author_metadata, use_reaction, UseGlobalInteraction,
-};
-use crate::routes::Route;
+use crate::hooks::{get_global_interaction, use_author_metadata, UseGlobalInteraction};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::video_store::video_identity_key;
 use crate::stores::{bookmarks, profiles};
@@ -92,7 +89,6 @@ pub fn VideoCard(event: Event) -> Element {
     let is_bookmarked =
         bookmarks::is_bookmarked(&identity_key) || bookmarks::is_bookmarked(&event_id);
     let has_signer = *HAS_SIGNER.read();
-    let reaction = use_reaction(event_id.clone(), author_pubkey.clone(), None);
     let mut reply_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
     let author_metadata = use_author_metadata(author_pubkey.clone());
@@ -198,9 +194,7 @@ pub fn VideoCard(event: Event) -> Element {
         article { class: "border-b border-border hover:bg-accent/5 transition",
             div { class: "px-4 pt-3.5 pb-2.5 flex items-center gap-3",
                 Link {
-                    to: Route::AddressViewer {
-                        address: profile_route_id(&author_pubkey),
-                    },
+                    to: crate::route_paths::address(&(profile_route_id(&author_pubkey))),
                     class: "flex items-center gap-2.5 flex-1 min-w-0",
                     UserAvatar {
                         picture: author_picture.clone(),
@@ -220,7 +214,7 @@ pub fn VideoCard(event: Event) -> Element {
                 }
                 if is_vertical {
                     Link {
-                        to: Route::AddressViewer { address: watch_addr.clone() },
+                        to: crate::route_paths::address(&(watch_addr.clone())),
                         class: "text-[11px] font-semibold px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary/20 transition shrink-0",
                         "Short"
                     }
@@ -293,7 +287,7 @@ pub fn VideoCard(event: Event) -> Element {
                 div { class: "px-4 pt-3 pb-2",
                     if let Some(ref title_text) = title {
                         Link {
-                            to: Route::AddressViewer { address: watch_addr.clone() },
+                            to: crate::route_paths::address(&(watch_addr.clone())),
                             class: "block hover:text-primary transition",
                             h3 { class: "font-bold text-base leading-snug mb-1", "{title_text}" }
                         }
@@ -308,7 +302,7 @@ pub fn VideoCard(event: Event) -> Element {
 
             div { class: "px-4 pb-3.5 pt-1 flex items-center gap-5 text-muted-foreground",
                 Link {
-                    to: Route::AddressViewer { address: watch_addr },
+                    to: crate::route_paths::address(&(watch_addr)),
                     class: "inline-flex items-center gap-1.5 hover:text-primary transition",
                     MessageCircleIcon { class: "w-5 h-5".to_string(), filled: false }
                     if *reply_count.read() > 0 {
@@ -330,8 +324,9 @@ pub fn VideoCard(event: Event) -> Element {
                         span { class: "text-xs tabular-nums", "{repost_count.read()}" }
                     }
                 }
-                ReactionButton {
-                    reaction: reaction.clone(),
+                EventReactionButton {
+                    event_id: event_id.clone(),
+                    author_pubkey: author_pubkey.clone(),
                     has_signer,
                     icon_class: "w-5 h-5".to_string(),
                     count_class: "text-xs".to_string(),

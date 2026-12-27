@@ -10,11 +10,9 @@ use crate::components::composer::{
     ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerTagChips,
     ComposerWidth, SegmentedOption,
 };
-use crate::components::icons::{ChevronDownIcon, ChevronUpIcon};
+use crate::components::icons::{ChevronDownIcon, ChevronUpIcon, RadioIcon};
 use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::routes::Route;
-use crate::stores::create_menu_store::CreateAction;
 use crate::stores::{live_store, nostr_client};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
@@ -104,7 +102,7 @@ pub fn LiveStreamNew() -> Element {
                     log::info!("Live stream published successfully: {naddr}");
                     unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
-                    navigator.push(Route::AddressViewer { address: naddr });
+                    navigator.push(crate::route_paths::address(&(naddr)));
                 }
                 Err(e) => {
                     log::error!("Failed to publish live stream: {e}");
@@ -123,11 +121,12 @@ pub fn LiveStreamNew() -> Element {
 
     rsx! {
         ComposerShell {
-            action: Some(CreateAction::Live),
+            action_icon: Some(rsx! { RadioIcon { class: "w-4 h-4".to_string() } }),
+            action_accent: Some("bg-red-500/12 text-red-600 dark:text-red-400"),
             title: "Live Stream Studio".to_string(),
             subtitle: Some("NIP-53 Kind 30311 · Live broadcast".to_string()),
             width: ComposerWidth::Standard,
-            back_route: Some(Route::VideosLive {}),
+            back_route: Some(crate::route_paths::videos_live().into()),
             submit_label,
             submitting_label: "Publishing…".to_string(),
             can_submit: can_publish,

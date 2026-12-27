@@ -1419,9 +1419,12 @@ fn ProfileFeedList(props: ProfileFeedListProps) -> Element {
                                                         .iter()
                                                         .map(|e| e.created_at.as_secs())
                                                         .min(),
-                                                    back_route: Some(crate::routes::Route::AddressViewer {
-                                                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
-                                                    }),
+                                                    back_route: Some(
+                                                        nostrblue_core::route_paths::address(
+                                                            &crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                                                        )
+                                                        .into(),
+                                                    ),
                                                 },
                                             );
                                             nav.push(crate::routes::Route::VideosVerts {});

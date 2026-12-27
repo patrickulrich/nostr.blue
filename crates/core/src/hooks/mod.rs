@@ -3,7 +3,9 @@ pub mod use_content_filter;
 pub mod use_fetch_event_by_id;
 pub mod use_file_picker;
 pub mod use_follow_action;
+pub mod use_global_interaction;
 pub mod use_infinite_scroll;
+pub mod use_lists;
 pub mod use_long_press;
 pub mod use_mute_block_cache;
 pub mod use_new_feed_items;
@@ -14,6 +16,7 @@ pub mod use_profile_typeahead;
 pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
 pub mod use_viewer_event;
+pub mod use_viewport_engagement;
 pub mod use_windowed_list;
 
 pub use nostrblue_ui::{use_stale_guard, StaleGuard};
@@ -22,7 +25,15 @@ pub use use_content_filter::{use_content_filter, use_content_filter_with_reposte
 pub use use_fetch_event_by_id::use_fetch_event_by_id;
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_follow_action::{use_follow_action, FollowAction, FollowMenuItem};
+pub use use_global_interaction::{
+    apply_global_interaction_delta, clear_global_interactions, enqueue_interaction_fetch,
+    get_global_interaction, merge_global_interaction_max, merge_global_interactions_batch,
+    peek_global_interaction, remove_from_interaction_queue, update_global_user_reaction,
+    update_global_user_repost, GlobalInteractionProcessor, UseGlobalInteraction,
+    LARGE_INTERACTION_BATCH_SKIP,
+};
 pub use use_infinite_scroll::{use_infinite_scroll_gated, use_infinite_scroll_with_generation};
+pub use use_lists::{use_user_lists, UserList};
 pub use use_long_press::{use_long_press, DEFAULT_LONG_PRESS_MS};
 pub use use_mute_block_cache::use_mute_block_cache;
 pub use use_new_feed_items::{
@@ -44,6 +55,10 @@ pub use use_relay_subscription::{
 };
 pub use use_unsaved_changes::{calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges};
 pub use use_viewer_event::{use_viewer_event, ViewerEventRef, ViewerEventResource};
+pub use use_viewport_engagement::{
+    clear_engaged, enqueue_counts_for_visible, spawn_coalesced_count_flush,
+    use_viewport_engagement_observer, ViewportEngagementHandle,
+};
 pub use use_windowed_list::{
     compute_chat_tail_window, use_windowed_list_scoped, use_windowed_list_split, WindowConfig,
     WindowSlice, WindowedListHandle,

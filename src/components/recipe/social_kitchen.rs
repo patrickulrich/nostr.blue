@@ -1015,7 +1015,7 @@ pub fn RecipeBitesShelf(#[props(default = 12)] limit: usize) -> Element {
                 initial_index,
                 has_more: true,
                 oldest_timestamp: oldest,
-                back_route: Some(Route::RecipesHome {}),
+                back_route: Some(nostrblue_core::route_paths::recipes_home().into()),
             });
         }
         nav.push(Route::VideosVerts {});

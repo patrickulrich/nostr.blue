@@ -153,4 +153,4 @@ pub use nostrblue_mostro_ui::stores::private_app_data;
 pub mod downloads;
 
 pub mod user_prefs;
-pub mod video_store;
+pub use nostrblue_video_live::stores::video_store;

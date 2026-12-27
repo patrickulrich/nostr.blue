@@ -6,7 +6,7 @@ pub use nostrblue_core::stores::social::content_policy;
 pub mod dms;
 pub mod group_store;
 pub use nostrblue_core::stores::social::lists_store;
-pub mod live_store;
+pub use nostrblue_video_live::stores::live_store;
 pub mod marmot_store;
 #[cfg(feature = "nests")]
 pub mod nest_room_store;

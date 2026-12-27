@@ -1,11 +1,8 @@
-use crate::services::aggregation::{
-    fetch_interaction_counts_batch_micro, fetch_local_db_counts, InteractionCounts,
-};
+use crate::services::interaction_counts::InteractionCounts;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 static INTERACTION_QUEUE: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
 /// O(1) per-event reactive interaction cache backed by `SelectorScope::hash_child_unmapped`.
@@ -217,7 +214,10 @@ pub async fn process_interaction_queue() {
         return;
     }
 
-    let local_counts = fetch_local_db_counts(&parsed).await;
+    let Some(port) = crate::lifecycle::engagement_port() else {
+        return;
+    };
+    let local_counts = port.fetch_local_db_counts(parsed.clone()).await;
     if !crate::stores::auth_store::session_current(session_gen) {
         return;
     }
@@ -233,7 +233,7 @@ pub async fn process_interaction_queue() {
         return;
     }
 
-    if let Ok(counts) = fetch_interaction_counts_batch_micro(parsed, Duration::from_secs(5)).await
+    if let Ok(counts) = port.fetch_interaction_counts_batch_micro(parsed, 5).await
         && crate::stores::auth_store::session_current(session_gen)
     {
         merge_global_interactions_batch(&counts);

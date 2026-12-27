@@ -26,7 +26,7 @@ pub use nostrblue_code::components::viewers::code_snippet_viewer;
 pub mod emoji_pack_viewer;
 pub mod exercise_template_viewer;
 pub mod highlight_viewer;
-pub mod livestream_viewer;
+pub use nostrblue_video_live::components::viewers::livestream_viewer;
 pub use nostrblue_audio::components::viewers::music_track_viewer;
 #[cfg(feature = "nests")]
 pub mod nest_viewer;
@@ -54,8 +54,8 @@ pub mod recipe_viewer;
 pub use nostrblue_shop::components::viewers::shop_collection_viewer;
 #[cfg(feature = "marketplace")]
 pub use nostrblue_shop::components::viewers::shop_product_viewer;
-pub mod video_list_viewer;
-pub mod video_viewer;
+pub use nostrblue_video_live::components::viewers::video_list_viewer;
+pub use nostrblue_video_live::components::viewers::video_viewer;
 pub mod viewer_shell;
 pub mod voice_viewer;
 pub mod webbookmark_viewer;

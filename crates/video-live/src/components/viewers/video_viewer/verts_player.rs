@@ -25,20 +25,18 @@ use crate::components::video::{
     video_seek_to, video_toggle_play_pause, SaveToVideoListModal, VideoPlaybackSnapshot,
     VideoPreloadMode, VideoSurface, VideoSurfaceMode,
 };
-use crate::components::viewers::CommentThreadSection;
 use crate::components::{
-    PinSaveButton, PopoverBackdrop, ReplyComposer, ReportModal, ShareModal, ShareTarget, Sheet,
-    SheetContent, SheetSide, UserAvatar, WotTogglePill, ZapModal,
+    CoordinateCommentsSection, PinSaveButton, PopoverBackdrop, ReplyComposer, ReportModal,
+    ShareModal, ShareTarget, Sheet, SheetContent, SheetSide, UserAvatar, WotTogglePill, ZapModal,
 };
-use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
 use crate::hooks::{
-    use_author_metadata, use_comment_thread_for_coordinate, use_follow_action, use_long_press,
-    use_mute_block_cache, use_stale_guard, use_user_lists,
+    use_author_metadata, use_follow_action, use_long_press, use_mute_block_cache,
+    use_stale_guard, use_user_lists,
 };
+use crate::lifecycle::{engagement_port, VideoFeedCacheScope};
 use crate::platform::clipboard::copy_to_clipboard;
 use crate::platform::timer::sleep_ms;
 use crate::platform::timestamp::now_millis;
-use crate::routes::Route;
 use crate::stores::social::wot_store;
 use crate::stores::ui::back_navigation::{VERTS_OVERLAY_OPEN, VIDEO_CUSTOM_HEADER_ACTIVE};
 use crate::stores::ui::settings_store::{update_video_settings, SETTINGS};
@@ -55,7 +53,6 @@ use crate::utils::video_kinds::{
     dedupe_video_events, format_video_duration, is_vertical_video, parse_video_event, ParsedVideo,
     PlaybackPreference, PointerScrollPager, VideoCreditTarget,
 };
-use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Coordinate, Event, EventId};
@@ -102,7 +99,7 @@ pub(crate) struct VertsPlayerProps {
     pub open_panel_by_default_on_desktop: bool,
     /// Optional explicit fallback route when browser history has no prior entry.
     #[props(default)]
-    pub fallback_back_route: Option<Route>,
+    pub fallback_back_route: Option<NavigationTarget>,
 }
 
 #[component]
@@ -275,29 +272,22 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             loading.set(true);
             scroll_pager.write().reset();
 
-            let cache_key: Option<FeedCacheKey> = match &src {
-                VertsSessionSource::Following => {
-                    auth_store::get_pubkey().map(|pk| FeedCacheKey::Verts { pubkey: pk })
-                }
-                VertsSessionSource::Discover => {
-                    let fp = if wot && wot_store::is_wot_active() {
-                        "wot"
-                    } else {
-                        "all"
-                    };
-                    Some(FeedCacheKey::VertsGlobal.with_fingerprint(fp))
-                }
+            let cache_scope: Option<VideoFeedCacheScope> = match &src {
+                VertsSessionSource::Following => auth_store::get_pubkey()
+                    .map(|pk| VideoFeedCacheScope::VertsFollowing { pubkey: pk }),
+                VertsSessionSource::Discover => Some(VideoFeedCacheScope::VertsGlobal {
+                    wot_only: wot && wot_store::is_wot_active(),
+                }),
                 _ => None,
             };
 
             spawn(async move {
-                if let Some(ref key) = cache_key {
-                    let cached = feed_cache::load_cached_feed(key, 50)
-                        .await
-                        .unwrap_or_default();
+                if let Some(ref scope) = cache_scope
+                    && let Some(port) = engagement_port()
+                {
+                    let cached = port.load_cached_video_feed(scope.clone(), 50).await;
                     let cached_evs: Vec<Event> = cached
-                        .iter()
-                        .map(|i| i.event().clone())
+                        .into_iter()
                         .filter(|e| {
                             is_vertical_video(e.kind.as_u16())
                                 && !crate::utils::stories::is_story_event(e)
@@ -332,11 +322,11 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                             empty_message.set(Some("No vertical videos available in this feed.".to_string()));
                         } else {
                             events.set(fetched.clone());
-                            if let Some(key) = cache_key {
-                                let items: Vec<FeedItem> =
-                                    fetched.iter().map(|e| FeedItem::original(e.clone())).collect();
+                            if let Some(scope) = cache_scope
+                                && let Some(port) = engagement_port()
+                            {
                                 spawn(async move {
-                                    let _ = feed_cache::store_feed_items(&key, &items).await;
+                                    port.store_cached_video_feed(scope, fetched).await;
                                 });
                             }
                         }
@@ -526,7 +516,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         }
     }));
 
-    let comment_thread = use_comment_thread_for_coordinate(active_event_id_sig, active_coord_sig);
+    let mut pending_comment_reply = use_signal(|| None::<Event>);
+    let mut thread_comment_total = use_signal(|| 0usize);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     // Dual-pointer `#e` + `#a` interaction summary for the active short.
@@ -681,7 +672,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
         .is_some_and(|p| !p.captions.direct.is_empty() || !p.captions.pending.is_empty());
 
     let interaction_snap = interaction.read().clone();
-    let displayed_comments = interaction_snap.comments.max(comment_thread.known_total());
+    let displayed_comments = interaction_snap.comments.max(*thread_comment_total.read());
     let events_snapshot = events.read().clone();
     let source_snapshot = source.read().clone();
     let is_open_source = matches!(
@@ -773,7 +764,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             } else if let Some(ref target) = fallback {
                 nav.push(target.clone());
             } else {
-                nav.push(Route::Videos {});
+                nav.push(crate::route_paths::videos());
             }
         }
     };
@@ -1402,7 +1393,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                         onclick: move |e| e.stop_propagation(),
                                         div { class: "flex items-center gap-2.5",
                                             Link {
-                                                to: Route::AddressViewer { address: profile_route_id(&active_author_pk) },
+                                                to: crate::route_paths::address(&(profile_route_id(&active_author_pk))),
                                                 class: "flex items-center gap-2 min-w-0",
                                                 UserAvatar {
                                                     picture: author_picture.clone(),
@@ -1718,7 +1709,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                             event: ev.clone(),
                             parsed: parsed.clone(),
                             active_tab: *panel_tab.read(),
-                            comment_thread,
+                            pending_comment_reply,
+                            on_comment_count: move |total| thread_comment_total.set(total),
                             cached_muted_posts: cached_muted_posts.read().clone(),
                             cached_blocked_users: cached_blocked_users.read().clone(),
                             cached_muted_words: cached_muted_words.read().clone(),
@@ -1754,7 +1746,8 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                                 event: ev.clone(),
                                 parsed: parsed.clone(),
                                 active_tab: *panel_tab.read(),
-                                comment_thread,
+                                pending_comment_reply,
+                                on_comment_count: move |total| thread_comment_total.set(total),
                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                 cached_muted_words: cached_muted_words.read().clone(),
@@ -1791,7 +1784,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         on_close: move |_| show_comment_composer.set(false),
                         on_success: move |new_comment: Event| {
                             show_comment_composer.set(false);
-                            comment_thread.add.call(new_comment);
+                            pending_comment_reply.set(Some(new_comment));
                             interaction.with_mut(|s| s.comments = s.comments.saturating_add(1));
                         },
                     }
@@ -1864,7 +1857,8 @@ fn VertsSidePanelBody(
     event: Event,
     parsed: crate::utils::video_kinds::ParsedVideo,
     active_tab: SidePanelTab,
-    comment_thread: crate::hooks::CommentThread,
+    pending_comment_reply: Signal<Option<Event>>,
+    on_comment_count: EventHandler<usize>,
     cached_muted_posts: Option<std::rc::Rc<HashSet<String>>>,
     cached_blocked_users: Option<std::rc::Rc<HashSet<String>>>,
     cached_muted_words: Option<std::rc::Rc<HashSet<String>>>,
@@ -1920,9 +1914,11 @@ fn VertsSidePanelBody(
         div { class: "flex-1 overflow-y-auto scrollbar-styled",
             if active_tab == SidePanelTab::Comments {
                 div { class: "pb-6",
-                    CommentThreadSection {
-                        thread: comment_thread,
+                    CoordinateCommentsSection {
                         root: event.clone(),
+                        coordinate: event.coordinate(),
+                        pending_reply: Some(pending_comment_reply),
+                        on_count_change: Some(on_comment_count),
                         cached_muted_posts,
                         cached_blocked_users,
                         cached_muted_words,
@@ -1992,19 +1988,13 @@ fn VertsSidePanelBody(
                                     {
                                         let target_route = match &credit.target {
                                             VideoCreditTarget::Person { pubkey_hex } => {
-                                                Route::AddressViewer {
-                                                    address: profile_route_id(pubkey_hex),
-                                                }
+                                                crate::route_paths::address(&(profile_route_id(pubkey_hex)))
                                             }
                                             VideoCreditTarget::Video { coordinate } => {
-                                                Route::AddressViewer {
-                                                    address: coordinate.clone(),
-                                                }
+                                                crate::route_paths::address(&(coordinate.clone()))
                                             }
                                             VideoCreditTarget::Event { event_id } => {
-                                                Route::AddressViewer {
-                                                    address: event_id.clone(),
-                                                }
+                                                crate::route_paths::address(&(event_id.clone()))
                                             }
                                         };
                                         rsx! {
@@ -2047,7 +2037,7 @@ fn VertsSidePanelBody(
                             onclick: {
                                 let addr = route_id.clone();
                                 move |_| {
-                                    nav.push(Route::AddressViewer { address: addr.clone() });
+                                    nav.push(crate::route_paths::address(&(addr.clone())));
                                 }
                             },
                             ExternalLinkIcon { class: "w-4 h-4 text-muted-foreground".to_string() }

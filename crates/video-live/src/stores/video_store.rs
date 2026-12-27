@@ -5,10 +5,7 @@
 use nostrblue_protocol::CompactSortExt;
 use crate::platform::storage;
 use crate::platform::timestamp::now_secs;
-use crate::routes::Route;
-use crate::services::aggregation::{
-    allowed_zap_recipients, verified_zap_for_coordinate_recipients, verified_zap_for_recipients,
-};
+use crate::lifecycle::engagement_port;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::list_encryption;
@@ -97,7 +94,7 @@ pub struct VertsPlaylistHandoff {
     pub initial_index: usize,
     pub has_more: bool,
     pub oldest_timestamp: Option<u64>,
-    pub back_route: Option<Route>,
+    pub back_route: Option<NavigationTarget>,
 }
 
 /// Persisted watch-progress record for resuming long-form videos and drawing
@@ -156,7 +153,7 @@ pub fn video_identity_key(event: &Event) -> String {
     }
 }
 
-/// Seed a 0ms playlist handoff before navigating to `Route::VideosVerts {}`.
+/// Seed a 0ms playlist handoff before navigating to `crate::route_paths::videos_verts()`.
 pub fn set_verts_playlist_handoff(handoff: VertsPlaylistHandoff) {
     *VERTS_PLAYLIST_HANDOFF.write() = Some(handoff);
 }
@@ -407,7 +404,9 @@ pub async fn fetch_video_interaction_summary(event: &Event) -> VideoInteractionS
 
     let mut seen: HashSet<EventId> = HashSet::new();
     let current_pk = auth_store::get_pubkey().and_then(|s| nostr::key::PublicKey::parse(&s).ok());
-    let allowed_recipients = allowed_zap_recipients(event);
+    let allowed_recipients = engagement_port()
+        .map(|p| p.allowed_zap_recipients(event))
+        .unwrap_or_else(|| vec![event.pubkey]);
 
     let mut summary = VideoInteractionSummary::default();
     let mut likers: HashSet<nostr::key::PublicKey> = HashSet::new();
@@ -442,24 +441,22 @@ pub async fn fetch_video_interaction_summary(event: &Event) -> VideoInteractionS
                 summary.comments += 1;
             }
             Kind::ZapReceipt => {
-                let verified = verified_zap_for_recipients(
-                    &ev,
-                    Some(&event.id),
-                    &allowed_recipients,
-                )
-                .or_else(|| {
-                    coord_str.as_deref().and_then(|c| {
-                        verified_zap_for_coordinate_recipients(
-                            &ev,
-                            Some(c),
-                            Some(&allowed_recipients),
-                        )
-                        .map(|(z, _)| z)
-                    })
+                let verified = engagement_port().and_then(|p| {
+                    p.verified_zap_for_recipients(&ev, Some(&event.id), &allowed_recipients)
+                        .or_else(|| {
+                            coord_str.as_deref().and_then(|c| {
+                                p.verified_zap_for_coordinate_recipients(
+                                    &ev,
+                                    Some(c),
+                                    Some(&allowed_recipients),
+                                )
+                                .map(|(z, _)| z)
+                            })
+                        })
                 });
                 if let Some(zap) = verified {
                     summary.zaps += 1;
-                    summary.zap_sats = summary.zap_sats.saturating_add(zap.amount_sats());
+                    summary.zap_sats = summary.zap_sats.saturating_add(zap.amount_sats);
                     if current_pk.is_some_and(|me| zap.sender == Some(me)) {
                         summary.user_zapped = true;
                     }

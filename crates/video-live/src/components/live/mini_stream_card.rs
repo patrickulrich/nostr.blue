@@ -15,7 +15,6 @@ use crate::components::{
     UserAvatar, WotAuthorCue,
 };
 use crate::hooks::use_author_metadata;
-use crate::routes::Route;
 use crate::stores::event_cache::{self, CoordinateKey};
 use crate::stores::live_store;
 use crate::stores::nostr_client::HAS_SIGNER;
@@ -163,7 +162,7 @@ pub fn MiniLiveStreamCard(
                 SensitiveGuard {
                     reason: meta.content_warning.clone().map(Some),
                     Link {
-                        to: Route::AddressViewer { address: naddr.clone() },
+                        to: crate::route_paths::address(&(naddr.clone())),
                         class: "block w-full h-full",
                         if let Some(ref img_url) = cover_url {
                             img {
@@ -259,9 +258,7 @@ pub fn MiniLiveStreamCard(
             // Metadata footer: avatar + title + host + tags + 3-dot menu
             div { class: "flex items-start gap-2.5",
                 Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                    },
+                    to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey))),
                     class: "shrink-0 mt-0.5",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
                     div {
@@ -279,16 +276,14 @@ pub fn MiniLiveStreamCard(
                 }
                 div { class: "flex-1 min-w-0",
                     Link {
-                        to: Route::AddressViewer { address: naddr.clone() },
+                        to: crate::route_paths::address(&(naddr.clone())),
                         class: "block",
                         h3 { class: "font-semibold text-sm leading-snug line-clamp-2 mb-0.5 group-hover:text-primary transition",
                             "{meta.title.as_deref().unwrap_or(\"Untitled Live Stream\")}"
                         }
                     }
                     Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                        },
+                        to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey))),
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "text-xs text-muted-foreground hover:text-foreground transition flex items-center gap-1 truncate",
                         span { class: "truncate", "{display_name}" }
@@ -307,7 +302,7 @@ pub fn MiniLiveStreamCard(
                         for tag in meta.tags.iter().take(2) {
                             Link {
                                 key: "{tag}",
-                                to: Route::VideosLiveTag { tag: tag.clone() },
+                                to: crate::route_paths::videos_live_tag(&(tag.clone())),
                                 onclick: move |e: Event<MouseData>| e.stop_propagation(),
                                 class: "text-[11px] bg-accent hover:bg-accent/80 text-muted-foreground hover:text-foreground px-1.5 py-0.5 rounded transition truncate max-w-[110px]",
                                 "#{tag}"

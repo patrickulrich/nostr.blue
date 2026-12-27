@@ -11,7 +11,7 @@
 
 use crate::components::icons::{
     AlertTriangleIcon, CameraIcon, ClockIcon, FilmIcon, PlusIcon, SparklesIcon, SpinnerIcon,
-    TrashIcon,
+    TrashIcon, VideoIcon,
 };
 use crate::components::toast::show_queued_toast;
 use crate::components::{
@@ -20,8 +20,6 @@ use crate::components::{
 };
 use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::platform::dom::extract_video_upload_metadata_script;
-use crate::routes::Route;
-use crate::stores::create_menu_store::CreateAction;
 use crate::stores::media::{blossom_store, imeta};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::utils::video_kinds::format_video_duration;
@@ -64,10 +62,17 @@ impl VideoKind {
         matches!(self, Self::Short)
     }
 
-    fn action(self) -> CreateAction {
+    fn action_icon(self) -> Element {
         match self {
-            Self::Video => CreateAction::Video,
-            Self::Short => CreateAction::Vert,
+            Self::Video => rsx! { VideoIcon { class: "w-4 h-4".to_string() } },
+            Self::Short => rsx! { FilmIcon { class: "w-4 h-4".to_string() } },
+        }
+    }
+
+    fn action_accent(self) -> &'static str {
+        match self {
+            Self::Video => "bg-blue-500/12 text-blue-600 dark:text-blue-400",
+            Self::Short => "bg-rose-500/12 text-rose-600 dark:text-rose-400",
         }
     }
 
@@ -92,10 +97,10 @@ impl VideoKind {
         }
     }
 
-    fn back_route(self) -> Route {
+    fn back_route(self) -> NavigationTarget {
         match self {
-            Self::Video => Route::Videos {},
-            Self::Short => Route::VideosVerts {},
+            Self::Video => crate::route_paths::videos().into(),
+            Self::Short => crate::route_paths::videos_verts().into(),
         }
     }
 
@@ -508,7 +513,8 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
 
     rsx! {
         ComposerShell {
-            action: Some(kind.action()),
+            action_icon: Some(kind.action_icon()),
+            action_accent: Some(kind.action_accent()),
             title: kind.heading().to_string(),
             subtitle: Some(kind.subtitle().to_string()),
             width: ComposerWidth::Standard,

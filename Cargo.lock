@@ -7169,6 +7169,7 @@ dependencies = [
  "nostrblue-shop",
  "nostrblue-spark",
  "nostrblue-ui",
+ "nostrblue-video-live",
  "nostrblue-weather",
  "nostrdb",
  "nwc",
@@ -7817,6 +7818,33 @@ version = "0.8.24"
 dependencies = [
  "dioxus",
  "nostrblue-icons",
+]
+
+[[package]]
+name = "nostrblue-video-live"
+version = "0.8.24"
+dependencies = [
+ "base64 0.22.1",
+ "dioxus",
+ "dioxus-core",
+ "dioxus-stores",
+ "futures",
+ "log",
+ "lru",
+ "nostr",
+ "nostr-sdk",
+ "nostrblue-core",
+ "nostrblue-icons",
+ "nostrblue-platform",
+ "nostrblue-protocol",
+ "nostrblue-shared-ui",
+ "nostrblue-ui",
+ "serde",
+ "serde_json",
+ "universal-time",
+ "url",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]

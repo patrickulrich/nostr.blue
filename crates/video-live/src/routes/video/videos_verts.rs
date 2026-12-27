@@ -3,7 +3,6 @@
 //! [`VertsPlayer`].
 
 use crate::components::viewers::video_viewer::VertsPlayer;
-use crate::routes::Route;
 use crate::stores::{nostr_client, video_store};
 use dioxus::prelude::*;
 
@@ -18,7 +17,7 @@ pub fn VideosVerts() -> Element {
             VertsPlayer {
                 handoff,
                 open_panel_by_default_on_desktop: false,
-                fallback_back_route: Some(Route::Videos {}),
+                fallback_back_route: Some(crate::route_paths::videos().into()),
             }
         }
     }

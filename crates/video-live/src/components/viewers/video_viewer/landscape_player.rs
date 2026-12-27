@@ -27,17 +27,13 @@ use crate::components::video::{
     video_set_quality_level, video_toggle_fullscreen, video_toggle_pip, video_toggle_play_pause,
     SaveToVideoListModal, VideoPreloadMode, VideoQualityLevel, VideoSurface, VideoSurfaceMode,
 };
-use crate::components::viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
-use crate::components::viewers::CommentThreadSection;
 use crate::components::{
-    Nip05Badge, NoteFollowReportBanner, PinSaveButton, PublishQueueIndicator, ReplyComposer,
-    ReportModal, ResilientImage, SensitiveGuard, ShareModal, ShareTarget, UserAvatar, ZapModal,
+    CoordinateCommentsSection, Nip05Badge, NoteFollowReportBanner, PinSaveButton,
+    ProfileTrustBadge, ProfileTrustSheet, PublishQueueIndicator, ReplyComposer, ReportModal,
+    ResilientImage, SensitiveGuard, ShareModal, ShareTarget, UserAvatar, ZapModal,
 };
-use crate::hooks::{
-    use_author_metadata, use_comment_thread_for_coordinate, use_follow_action, use_stale_guard,
-};
+use crate::hooks::{use_author_metadata, use_follow_action, use_stale_guard};
 use crate::platform::clipboard::copy_to_clipboard;
-use crate::routes::Route;
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::ui::back_navigation::VIDEO_CUSTOM_HEADER_ACTIVE;
 use crate::stores::ui::settings_store::{update_video_settings, SETTINGS};
@@ -154,9 +150,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
     }));
 
     // Comments thread (both `#e` and addressable `#a` via coordinate).
-    let root_id_sig = use_memo(use_reactive(&event.id, Some));
-    let root_coord_sig = use_memo(use_reactive(&event, move |ev: Event| ev.coordinate()));
-    let comment_thread = use_comment_thread_for_coordinate(root_id_sig, root_coord_sig);
+    let mut pending_comment_reply = use_signal(|| None::<Event>);
 
     let mute_snap = nostr_client::MUTE_LIST_CACHE.read().clone();
     let cached_muted_posts = mute_snap
@@ -198,7 +192,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
         if nav.can_go_back() {
             nav.go_back();
         } else {
-            nav.push(Route::Videos {});
+            nav.push(crate::route_paths::videos());
         }
     };
 
@@ -672,7 +666,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                             ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         }
                         Link {
-                            to: Route::Videos {},
+                            to: crate::route_paths::videos(),
                             class: "inline-flex items-center gap-1.5 text-sm font-semibold text-muted-foreground hover:text-foreground transition shrink-0",
                             VideoIcon { class: "w-4 h-4 text-primary".to_string() }
                             span { "Videos" }
@@ -715,9 +709,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                             // Creator identity + Trust Badge + Follow CTA
                             div { class: "flex items-center gap-3 min-w-0 flex-wrap",
                                 Link {
-                                    to: Route::AddressViewer {
-                                        address: profile_route_id(&author_pk),
-                                    },
+                                    to: crate::route_paths::address(&(profile_route_id(&author_pk))),
                                     class: "flex items-center gap-2.5 min-w-0 group",
                                     UserAvatar {
                                         picture: author_picture.clone(),
@@ -1055,7 +1047,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                                     for tag in parsed.hashtags.iter() {
                                         Link {
                                             key: "lt-{tag}",
-                                            to: Route::Hashtag { tag: tag.clone() },
+                                            to: crate::route_paths::hashtag(&(tag.clone())),
                                             class: "text-xs font-medium px-2.5 py-0.5 rounded-full bg-background/80 hover:bg-accent text-primary border border-border/60 transition",
                                             "#{tag}"
                                         }
@@ -1081,7 +1073,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                                                 VideoCreditTarget::Video { coordinate } => rsx! {
                                                     Link {
                                                         key: "cred-{i}",
-                                                        to: Route::AddressViewer { address: coordinate.clone() },
+                                                        to: crate::route_paths::address(&(coordinate.clone())),
                                                         class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-background hover:bg-accent border border-border/60 text-xs font-medium transition",
                                                         "{credit.label}"
                                                     }
@@ -1089,7 +1081,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                                                 VideoCreditTarget::Event { event_id } => rsx! {
                                                     Link {
                                                         key: "cred-{i}",
-                                                        to: Route::AddressViewer { address: event_id.clone() },
+                                                        to: crate::route_paths::address(&(event_id.clone())),
                                                         class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-background hover:bg-accent border border-border/60 text-xs font-medium transition",
                                                         "{credit.label}"
                                                     }
@@ -1103,10 +1095,11 @@ pub fn LandscapePlayer(event: Event) -> Element {
 
                         // NIP-22 Comments Section
                         div { class: "pt-2",
-                            CommentThreadSection {
-                                thread: comment_thread,
+                            CoordinateCommentsSection {
                                 root: event.clone(),
+                                coordinate: event.coordinate(),
                                 reply_root: Some(event.clone()),
+                                pending_reply: Some(pending_comment_reply),
                                 cached_muted_posts,
                                 cached_blocked_users,
                                 cached_muted_words,
@@ -1134,7 +1127,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                         div { class: "flex items-center justify-between",
                             h2 { class: "text-sm font-bold tracking-tight", "Up Next" }
                             Link {
-                                to: Route::Videos {},
+                                to: crate::route_paths::videos(),
                                 class: "text-xs font-medium text-primary hover:underline",
                                 "Browse all"
                             }
@@ -1182,7 +1175,7 @@ pub fn LandscapePlayer(event: Event) -> Element {
                     on_close: move |_| show_comment_composer.set(false),
                     on_success: move |new_comment: Event| {
                         show_comment_composer.set(false);
-                        comment_thread.add.call(new_comment);
+                        pending_comment_reply.set(Some(new_comment));
                         interaction.with_mut(|s| s.comments = s.comments.saturating_add(1));
                     },
                 }
@@ -1238,9 +1231,7 @@ fn CreditCreatorChip(pubkey: String, role: Option<String>) -> Element {
     let pic = meta.read().as_ref().and_then(|m| m.picture.clone());
     rsx! {
         Link {
-            to: Route::AddressViewer {
-                address: profile_route_id(&pubkey),
-            },
+            to: crate::route_paths::address(&(profile_route_id(&pubkey))),
             class: "inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-background hover:bg-accent border border-border/60 text-xs transition",
             UserAvatar {
                 picture: pic,
@@ -1271,7 +1262,7 @@ fn UpNextVideoRow(event: Event) -> Element {
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: route_addr },
+            to: crate::route_paths::address(&(route_addr)),
             class: "flex gap-2.5 group rounded-lg p-1 -m-1 hover:bg-accent/50 transition",
             div { class: "relative w-40 aspect-video rounded-lg overflow-hidden bg-muted shrink-0 border border-border/50",
                 if let Some(ref thumb) = parsed.thumbnail {

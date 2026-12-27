@@ -297,18 +297,17 @@ pub fn spawn_coalesced_count_flush(
         if batch.is_empty() {
             return;
         }
-        let local = crate::services::aggregation::fetch_local_db_counts(&batch).await;
+        let Some(port) = crate::lifecycle::engagement_port() else {
+            return;
+        };
+        let local = port.fetch_local_db_counts(batch.clone()).await;
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
         if !local.is_empty() {
             crate::hooks::merge_global_interactions_batch(&local);
         }
-        if let Ok(remote) = crate::services::aggregation::fetch_interaction_counts_batch_micro(
-            batch,
-            std::time::Duration::from_secs(5),
-        )
-        .await
+        if let Ok(remote) = port.fetch_interaction_counts_batch_micro(batch, 5).await
             && crate::stores::auth_store::session_current(session_gen)
             && !remote.is_empty()
         {

@@ -22,7 +22,6 @@ use crate::components::{
 };
 use crate::hooks::{get_global_interaction, use_author_metadata, UseGlobalInteraction};
 use crate::platform::clipboard::copy_to_clipboard;
-use crate::routes::Route;
 use crate::stores::social::live_store;
 use crate::stores::video_store::{
     add_video_to_curation_set, create_video_curation_set, fetch_user_video_lists,
@@ -288,7 +287,7 @@ pub fn LandscapeVideoCard(
             SensitiveGuard {
                 reason: parsed.content_warning.clone(),
                 Link {
-                    to: Route::AddressViewer { address: route_id.clone() },
+                    to: crate::route_paths::address(&(route_id.clone())),
                     class: "block",
                     div { class: "relative aspect-video bg-muted rounded-xl overflow-hidden mb-2.5",
                         if *is_hovering.read() && hover_progressive_url.is_some() {
@@ -347,11 +346,9 @@ pub fn LandscapeVideoCard(
             div { class: "flex gap-2.5 items-start",
                 Link {
                     to: if let Some(ref live) = host_live {
-                        Route::AddressViewer { address: live.naddr.clone() }
+                        crate::route_paths::address(&(live.naddr.clone()))
                     } else {
-                        Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
-                        }
+                        crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pk)))
                     },
                     class: "relative shrink-0 mt-0.5",
                     title: if host_live.is_some() {
@@ -380,7 +377,7 @@ pub fn LandscapeVideoCard(
                 }
                 div { class: "min-w-0 flex-1",
                     Link {
-                        to: Route::AddressViewer { address: route_id.clone() },
+                        to: crate::route_paths::address(&(route_id.clone())),
                         class: "block",
                         h3 {
                             class: if featured {
@@ -393,9 +390,7 @@ pub fn LandscapeVideoCard(
                     }
                     div { class: "flex items-center gap-1 mt-1 text-xs text-muted-foreground min-w-0",
                         Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
-                            },
+                            to: crate::route_paths::address(&(crate::utils::nips::nip19_urls::profile_route_id(&author_pk))),
                             class: "truncate hover:text-foreground transition-colors",
                             "{display_name}"
                         }
@@ -698,7 +693,7 @@ pub fn VertsGridCard(
                     }
                 } else {
                     Link {
-                        to: Route::AddressViewer { address: route_id.clone() },
+                        to: crate::route_paths::address(&(route_id.clone())),
                         class: "block",
                         {card_visual}
                     }
@@ -718,7 +713,7 @@ pub fn VertsGridCard(
                         }
                     } else {
                         Link {
-                            to: Route::AddressViewer { address: route_id.clone() },
+                            to: crate::route_paths::address(&(route_id.clone())),
                             class: "block",
                             p { class: "text-xs sm:text-sm font-medium line-clamp-2 leading-snug group-hover:text-primary transition-colors",
                                 "{title}"
@@ -754,7 +749,7 @@ pub fn VertsGridCard(
                                     let target_addr = route_id.clone();
                                     move |_| {
                                         menu_open.set(false);
-                                        nav.push(Route::AddressViewer { address: target_addr.clone() });
+                                        nav.push(crate::route_paths::address(&(target_addr.clone())));
                                     }
                                 },
                                 ExternalLinkIcon { class: "w-4 h-4".to_string() }

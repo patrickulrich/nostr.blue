@@ -1098,10 +1098,27 @@ impl ArticleFeedCacheScope {
     }
 }
 
-/// Host-implemented engagement aggregation, verified zap checks, article feed
+/// Cache scope for Video & Verts feeds persisted via `feeds::cache`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoFeedCacheScope {
+    VideosFollowing { pubkey: String },
+    VideosGlobal { wot_only: bool },
+    VertsFollowing { pubkey: String },
+    VertsGlobal { wot_only: bool },
+}
+
+/// Host-implemented engagement aggregation, verified zap checks, feed
 /// caching/optimistic inserts, article search, and user-interest lookup.
 pub trait EngagementPort: Send + Sync {
     fn fetch_interaction_counts_batch(
+        &self,
+        event_ids: Vec<EventId>,
+        timeout_secs: u64,
+    ) -> LocalBoxFuture<
+        'static,
+        Result<std::collections::HashMap<String, crate::services::interaction_counts::InteractionCounts>, String>,
+    >;
+    fn fetch_interaction_counts_batch_micro(
         &self,
         event_ids: Vec<EventId>,
         timeout_secs: u64,
@@ -1121,6 +1138,12 @@ pub trait EngagementPort: Send + Sync {
         pubkeys: Vec<PublicKey>,
     ) -> LocalBoxFuture<'static, ()>;
     fn allowed_zap_recipients(&self, event: &nostr::event::Event) -> Vec<PublicKey>;
+    fn verified_zap_to(
+        &self,
+        receipt: &nostr::event::Event,
+        target_event_id: &EventId,
+        recipient_pubkey: &PublicKey,
+    ) -> Option<VerifiedZapSummary>;
     fn verified_zap_for_recipients(
         &self,
         receipt: &nostr::event::Event,
@@ -1164,6 +1187,16 @@ pub trait EngagementPort: Send + Sync {
     fn store_cached_article_feed(
         &self,
         scope: ArticleFeedCacheScope,
+        events: Vec<nostr::event::Event>,
+    ) -> LocalBoxFuture<'static, ()>;
+    fn load_cached_video_feed(
+        &self,
+        scope: VideoFeedCacheScope,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Vec<nostr::event::Event>>;
+    fn store_cached_video_feed(
+        &self,
+        scope: VideoFeedCacheScope,
         events: Vec<nostr::event::Event>,
     ) -> LocalBoxFuture<'static, ()>;
 }
