@@ -7,7 +7,7 @@ pub mod shell;
 mod vanish_modal;
 pub mod home;
 #[cfg(feature = "mostro")]
-pub mod mostro;
+pub use nostrblue_mostro_ui::routes::settings_mostro as mostro;
 pub mod relay_explainers;
 #[cfg(feature = "ai_chat")]
 pub mod settings_ai;

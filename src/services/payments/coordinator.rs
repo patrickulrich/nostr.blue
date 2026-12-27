@@ -90,6 +90,46 @@ impl PaymentCoordinatorBackend for RootPaymentCoordinatorBackend {
             false
         }
     }
+
+    fn preview_cashu_melt(
+        &self,
+        mint_url: String,
+        bolt11: String,
+    ) -> LocalBoxFuture<'static, Result<nostrblue_core::services::payments::coordinator::CashuMeltPreview, String>> {
+        Box::pin(async move {
+            #[cfg(feature = "cashu")]
+            {
+                rails::cashu::preview_cashu_melt(&mint_url, &bolt11).await
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = (mint_url, bolt11);
+                Err("Built-in Cashu wallet is disabled in this build.".to_string())
+            }
+        })
+    }
+
+    fn pay_lightning_melt_with_preview(
+        &self,
+        target: PaymentTarget,
+        preview: nostrblue_core::services::payments::coordinator::CashuMeltPreview,
+    ) -> LocalBoxFuture<'static, CoordinatorPayOutcome> {
+        Box::pin(async move {
+            #[cfg(feature = "cashu")]
+            {
+                rails::cashu::pay_lightning_melt_with_preview(&target, &preview).await
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = (target, preview);
+                CoordinatorPayOutcome::Failed {
+                    rail_id: rail_ids::CASHU_LIGHTNING.to_string(),
+                    before_publish: true,
+                    reason: "Built-in Cashu wallet is disabled in this build.".to_string(),
+                }
+            }
+        })
+    }
 }
 
 /// Evaluate ALL user-enabled payment rails compatible with `target.asset` and

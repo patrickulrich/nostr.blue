@@ -1181,3 +1181,131 @@ pub fn engagement_port() -> Option<Arc<dyn EngagementPort>> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+
+// ─── 13. Mostro Host Port (Wallets, Onboarding & Sidecar Prefs) ─────────
+
+/// Signed Cashu 2-of-3 escrow bundle produced by the host Cashu wallet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MostroCashuSignedBundle {
+    pub token: String,
+    pub mint_url: Option<String>,
+    /// Pairs of `(secret, signature)` matching `CashuProofSignature`.
+    pub signatures: Vec<(String, String)>,
+}
+
+/// Host-implemented bridge keeping `nostrblue-mostro-ui` decoupled from
+/// wallet crates (`cashu`, `spark`, `scruple`), onboarding modals, and
+/// `user_prefs` sidecars.
+pub trait MostroHostPort: Send + Sync {
+    fn has_accepted_app_terms(&self) -> bool;
+    fn load_funds_mnemonic(&self) -> Option<zeroize::Zeroizing<String>>;
+    fn open_funds_key_modal(&self);
+    fn funds_key_modal_open_reactive(&self) -> bool;
+    fn enqueue_mostro_prefs(&self) -> LocalBoxFuture<'static, ()>;
+    fn publish_mostro_prefs_now(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn publish_main_prefs_now(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn resolve_terms_acceptance(
+        &self,
+        cached: bool,
+        blob_says_accepted: fn() -> bool,
+        legacy: LocalBoxFuture<'static, Result<bool, String>>,
+    ) -> LocalBoxFuture<'static, Result<bool, String>>;
+    fn dispatch_trade_os_alert(&self, _title: &str, _body: &str, _now_ts: u64) {}
+
+    // Cashu helpers
+    fn cashu_mints(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cashu_mint_spendable_balance(&self, _mint_url: &str) -> u64 {
+        0
+    }
+    fn cashu_create_mint_quote(
+        &self,
+        _mint_url: String,
+        _sats: u64,
+        _desc: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("Built-in Cashu wallet is disabled in this build.".to_string()) })
+    }
+    fn cashu_mint_all_pending_quotes(&self) -> LocalBoxFuture<'static, (usize, u64)> {
+        Box::pin(async { (0, 0) })
+    }
+    fn cashu_lock_2of3_escrow(
+        &self,
+        _mint_url: String,
+        _amount_sats: u64,
+        _buyer_pk: String,
+        _seller_pk: String,
+        _node_pk: String,
+        _locktime_secs: u64,
+    ) -> LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async {
+            Err("Built-in Cashu wallet is disabled in this build. Paste an externally created 2-of-3 Cashu token below.".to_string())
+        })
+    }
+    fn cashu_sign_escrow_token(
+        &self,
+        _token_str: &str,
+        _trade_secret_hex: &str,
+        _mint_url_hint: Option<String>,
+    ) -> Result<MostroCashuSignedBundle, String> {
+        Err("Built-in Cashu signing is disabled in this build.".to_string())
+    }
+    fn cashu_sweep_escrow_token(
+        &self,
+        _token_str: String,
+        _external_sigs: Vec<(String, String)>,
+        _trade_secret_hex: String,
+        _mint_url_hint: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async {
+            Err("Built-in Cashu wallet is disabled in this build. Copy the token and signatures to sweep with an external Cashu wallet.".to_string())
+        })
+    }
+
+    // Spark helpers
+    fn spark_receive_state(&self) -> (Option<String>, bool) {
+        (None, false)
+    }
+    fn spark_create_bolt11_invoice(
+        &self,
+        _sats: u64,
+        _desc: String,
+        _expiry_secs: u32,
+    ) -> LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("Built-in Spark wallet is disabled in this build.".to_string()) })
+    }
+
+    // Scruple helpers
+    fn scruple_is_wallet_ready(&self) -> bool {
+        false
+    }
+    fn scruple_allocate_receive_address(&self) -> LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("Built-in Scruple wallet is disabled in this build.".to_string()) })
+    }
+    fn scruple_send_l1(
+        &self,
+        _target: String,
+        _grains: u64,
+        _fee_rate_override: Option<u64>,
+        _fast: bool,
+    ) -> LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("Built-in Scruple wallet is disabled in this build.".to_string()) })
+    }
+}
+
+static MOSTRO_HOST_PORT: LazyLock<Mutex<Option<Arc<dyn MostroHostPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_mostro_host_port(port: Arc<dyn MostroHostPort>) {
+    *MOSTRO_HOST_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn mostro_host_port() -> Option<Arc<dyn MostroHostPort>> {
+    MOSTRO_HOST_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}

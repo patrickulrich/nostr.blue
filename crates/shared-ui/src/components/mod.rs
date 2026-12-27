@@ -18,6 +18,7 @@ pub mod author_header;
 pub mod blossom_library_picker;
 pub mod blossom_server_manager;
 pub mod blossom_server_select;
+pub mod chat_timeline;
 pub mod client_initializing;
 pub mod composer;
 pub mod copy_button;
@@ -50,11 +51,13 @@ pub mod qr_scanner;
 pub mod reader_kit;
 pub mod relay_display_name;
 pub mod relay_url_input;
+pub mod report_modal;
 pub mod resilient_image;
 pub mod rtt_badge;
 pub mod sanitized_markdown;
 pub mod sensitive_content;
 pub mod sensitive_guard;
+pub mod settings_ui;
 pub mod shared_states;
 pub mod stale_relay_hint;
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
@@ -71,6 +74,7 @@ pub use author_header::AuthorHeader;
 pub use blossom_library_picker::BlossomLibraryPicker;
 pub use blossom_server_manager::BlossomServerManager;
 pub use blossom_server_select::BlossomServerSelect;
+pub use chat_timeline::ChatTimeline;
 pub use client_initializing::ClientInitializing;
 pub use composer::{
     ComposerAuthCard, ComposerCard, ComposerDraftBadge, ComposerField, ComposerMediaItem,
@@ -109,11 +113,16 @@ pub use qr_code::QrCodeSvg;
 pub use qr_scanner::QrScanner;
 pub use relay_display_name::RelayDisplayName;
 pub use relay_url_input::RelayUrlInput;
+pub use report_modal::ReportModal;
 pub use resilient_image::ResilientImage;
 pub use rtt_badge::RttBadge;
 pub use sanitized_markdown::SanitizedMarkdown;
 pub use sensitive_content::SensitiveContent;
 pub use sensitive_guard::SensitiveGuard;
+pub use settings_ui::{
+    SegmentedChoice, SettingsCountBadge, SettingsNavRow, SettingsPageHeader, SettingsSectionCard,
+    SettingsSegmentedRow, SettingsStatusPill, SettingsToggleRow, SettingsTone,
+};
 pub use shared_states::{
     podcast_index_auth_required, ApiAuthRequiredState, ApiInitializingState,
     PodcastIndexInitializingState,

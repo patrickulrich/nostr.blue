@@ -8,15 +8,7 @@ use crate::services::payments::rails::lightning::{has_lightning_route, validate_
 use nostrblue_protocol::nip99_commerce::format_int_commas;
 use nostrblue_protocol::wallet_keys::{rail_ids, PaymentRailSpec};
 
-/// Preview result for melting Cashu proofs to pay a BOLT11 invoice.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CashuMeltPreview {
-    pub mint_url: String,
-    pub quote_id: String,
-    pub amount_sats: u64,
-    pub fee_reserve_sats: u64,
-}
+pub use nostrblue_core::services::payments::coordinator::CashuMeltPreview;
 
 /// Pick the best Cashu mint with spendable balance >= `amount_sats`,
 /// strictly restricted to `recipient_mints` (normalized).

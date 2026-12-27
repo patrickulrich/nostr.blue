@@ -17,7 +17,7 @@ Authoritative guide for building, extending, and auditing the two distinct Andro
 | **Spark Lightning (`spark` / `spark_native`)** | Enabled opt-in (`nostrblue-spark`, `/sparkwallet`) | **Compiled out** (zero `nostrblue-spark`) |
 | **Bitcoin Cash (`bch` / `bch_native`)** | Enabled opt-in (`nostrblue-bch`, BIP-44 P2PKH + Fulcrum WSS) | **Compiled out** (zero `nostrblue-bch`) |
 | **Scruple (`scruple` / `scruple_native`)** | Enabled opt-in (`nostrblue-scruple`, SIP-0002 eCash + L1 SQIsign) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |
-| **Mostro P2P (`mostro`)** | Enabled (`mostro-core 0.18.0`) | **Compiled out** |
+| **Mostro P2P (`mostro`)** | Enabled (`mostro-core 0.18.0`, `nostrblue-mostro`, `nostrblue-mostro-ui`) | **Compiled out** (zero `mostro-core` / `nostrblue-mostro` / `nostrblue-mostro-ui`) |
 | **Marketplace (NIP-99)** | Enabled (physical goods + Lightning/Spark/Cashu/BCH/Scruple) | Enabled (physical goods; Cashu, Spark, BCH & Scruple wallet rails compiled out; NWC + BIP-21/L1 QR/Copy + Pay Later) |
 | **NWC (NIP-47)** | Enabled | Enabled (non-custodial remote wallet connector) |
 | **External payment URI intents** (`external_payment_uris`) | Enabled (`lightning:`, `bitcoin:`, `bitcoincash:`, `payto:`, `cashu:`, `scruple:`, `scash:`, `scruple-ecash:`, `spark:` in `<queries>`) | **Compiled out** (zero crypto URI `<queries>`; NWC + QR/copy only) |

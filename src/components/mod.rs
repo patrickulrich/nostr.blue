@@ -86,7 +86,8 @@ pub use custom_feeds::CustomFeedManagerModal;
 pub mod chat;
 pub mod chat_message_text;
 #[cfg(feature = "mostro")]
-pub mod encrypted_chat;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::components::encrypted_chat;
 pub use nostrblue_shared_ui::components::qr_code;
 #[cfg(feature = "marketplace")]
 #[allow(unused_imports)]
@@ -174,7 +175,8 @@ pub mod web_vault_modal;
 pub mod nip46_overlay;
 pub mod global_toast_drainer;
 #[cfg(feature = "mostro")]
-pub mod mostro_deeplink_handler;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::components::mostro_deeplink_handler;
 #[allow(unused_imports)]
 pub use nostrblue_shared_ui::components::qr_scanner;
 pub mod photo_card;
@@ -198,7 +200,7 @@ pub mod reply_composer;
 pub use nostrblue_shared_ui::components::resilient_image;
 pub use resilient_image::ResilientImage;
 pub use nostrblue_shared_ui::components::link_preview;
-pub mod report_modal;
+pub use nostrblue_shared_ui::components::report_modal;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use nostrblue_ai_chat::components::routstr_settings_panel;
@@ -273,6 +275,7 @@ pub use shared_states::{ApiAuthRequiredState, ApiInitializingState};
 pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;
 #[cfg(feature = "mostro")]
+#[allow(unused_imports)]
 pub use encrypted_chat::{ChatFlavor, EncryptedChat};
 pub use confirm_modal::ConfirmModal;
 pub use nostrblue_shared_ui::components::blossom_server_select;
@@ -422,7 +425,8 @@ pub use nip_card::{CustomNipCard, NipCardSkeleton};
 pub use supported_spec_card::SupportedSpecCard;
 pub use profile_badges::ProfileBadgesSection;
 #[cfg(feature = "mostro")]
-pub mod mostro;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::components::mostro;
 #[cfg(feature = "mostro")]
 #[allow(unused_imports)]
 pub use mostro::{

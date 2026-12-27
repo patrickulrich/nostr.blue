@@ -5,4 +5,5 @@ pub use nostrblue_core::services::payments::lnurl;
 pub use nostrblue_services_api::mempool;
 pub mod rails;
 #[cfg(feature = "mostro")]
+#[allow(unused_imports)]
 pub use nostrblue_core::services::payments::yadio;

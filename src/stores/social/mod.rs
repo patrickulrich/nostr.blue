@@ -12,7 +12,7 @@ pub mod marmot_store;
 pub mod nest_room_store;
 pub mod ots_store;
 #[cfg(feature = "mostro")]
-pub mod p2p_store;
+pub use nostrblue_mostro_ui::stores::p2p_store;
 pub mod packs_store;
 pub mod pin_boards_store;
 pub mod pinned_communities;

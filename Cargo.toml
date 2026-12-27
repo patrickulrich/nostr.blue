@@ -23,6 +23,7 @@ members = [
     "crates/knowledge-base",
     "crates/audio",
     "crates/code",
+    "crates/mostro-ui",
 ]
 exclude = [
     "vendor/*",
@@ -117,7 +118,7 @@ full = [
     "direct_digital_payments",
     "external_payment_uris",
 ]
-mostro = ["dep:mostro-core", "dep:nostrblue-mostro", "nostrblue-core/mostro", "nostrblue-shared-ui/mostro"]
+mostro = ["dep:mostro-core", "dep:nostrblue-mostro", "dep:nostrblue-mostro-ui", "nostrblue-core/mostro", "nostrblue-shared-ui/mostro"]
 code_hosting = ["dep:nostrblue-code", "nostrblue-services-api/code_hosting", "nostrblue-core/code_hosting", "nostrblue-shared-ui/code_hosting"]
 marketplace = ["dep:nostrblue-shop", "nostrblue-core/marketplace", "nostrblue-shared-ui/marketplace"]
 scripture = ["dep:nostrblue-faith", "nostrblue-core/scripture", "nostrblue-shared-ui/scripture", "nostrblue-audio/scripture"]
@@ -132,20 +133,20 @@ nests = ["dep:nostrblue-nests-audio", "nostrblue-core/nests", "nostrblue-shared-
 play_services = ["nostrblue-platform/play_services", "nostrblue-services-api/play_services", "nostrblue-core/play_services", "nostrblue-shared-ui/play_services"]
 android_auto = ["nostrblue-platform/android_auto", "nostrblue-core/android_auto", "nostrblue-shared-ui/android_auto", "nostrblue-audio/android_auto"]
 direct_digital_payments = ["nostrblue-core/direct_digital_payments", "nostrblue-shared-ui/direct_digital_payments", "nostrblue-ai-chat?/direct_digital_payments", "nostrblue-shop?/direct_digital_payments"]
-external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-core/external_payment_uris", "nostrblue-shared-ui/external_payment_uris", "nostrblue-ai-chat?/external_payment_uris", "nostrblue-shop?/external_payment_uris", "nostrblue-audio/external_payment_uris", "nostrblue-code?/external_payment_uris"]
+external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-core/external_payment_uris", "nostrblue-shared-ui/external_payment_uris", "nostrblue-ai-chat?/external_payment_uris", "nostrblue-shop?/external_payment_uris", "nostrblue-audio/external_payment_uris", "nostrblue-code?/external_payment_uris", "nostrblue-mostro-ui?/external_payment_uris"]
 # Opt-in E2E test harness override: allows pointing the web client at a local
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
 e2e = ["nostrblue-core/e2e", "nostrblue-shared-ui/e2e"]
-cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu", "nostrblue-core/cashu", "nostrblue-shared-ui/cashu", "nostrblue-ai-chat?/cashu", "nostrblue-shop?/cashu", "nostrblue-audio/cashu", "nostrblue-code?/cashu"]
+cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu", "nostrblue-core/cashu", "nostrblue-shared-ui/cashu", "nostrblue-ai-chat?/cashu", "nostrblue-shop?/cashu", "nostrblue-audio/cashu", "nostrblue-code?/cashu", "nostrblue-mostro-ui?/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
-scruple = ["dep:nostrblue-scruple", "nostrblue-core/scruple", "nostrblue-shared-ui/scruple", "nostrblue-shop?/scruple"]
+scruple = ["dep:nostrblue-scruple", "nostrblue-core/scruple", "nostrblue-shared-ui/scruple", "nostrblue-shop?/scruple", "nostrblue-mostro-ui?/scruple"]
 scruple_native = ["scruple", "nostrblue-scruple/native-prover", "dep:tokio-tungstenite", "dep:tokio-socks"]
-bch = ["dep:nostrblue-bch", "nostrblue-core/bch", "nostrblue-shared-ui/bch", "nostrblue-shop?/bch"]
+bch = ["dep:nostrblue-bch", "nostrblue-core/bch", "nostrblue-shared-ui/bch", "nostrblue-shop?/bch", "nostrblue-mostro-ui?/bch"]
 bch_native = ["bch", "dep:tokio-tungstenite", "dep:tokio-socks"]
-spark = ["dep:nostrblue-spark", "nostrblue-core/spark", "nostrblue-shared-ui/spark", "nostrblue-shop?/spark", "nostrblue-audio/spark", "nostrblue-code?/spark"]
+spark = ["dep:nostrblue-spark", "nostrblue-core/spark", "nostrblue-shared-ui/spark", "nostrblue-shop?/spark", "nostrblue-audio/spark", "nostrblue-code?/spark", "nostrblue-mostro-ui?/spark"]
 spark_native = ["spark", "nostrblue-spark/native"]
-mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform", "nostrblue-core/mobile_platform", "nostrblue-shared-ui/mobile_platform", "nostrblue-faith?/mobile_platform", "nostrblue-ai-chat?/mobile_platform", "nostrblue-shop?/mobile_platform", "nostrblue-knowledge-base/mobile_platform", "nostrblue-audio/mobile_platform", "nostrblue-code?/mobile_platform"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform", "nostrblue-core/mobile_platform", "nostrblue-shared-ui/mobile_platform", "nostrblue-faith?/mobile_platform", "nostrblue-ai-chat?/mobile_platform", "nostrblue-shop?/mobile_platform", "nostrblue-knowledge-base/mobile_platform", "nostrblue-audio/mobile_platform", "nostrblue-code?/mobile_platform", "nostrblue-mostro-ui?/mobile_platform"]
 # Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
 # NWC + QR/copy only (no Cashu, no Spark, no Scruple, no BCH, no Mostro,
 # no in-app digital credit top-ups, no external crypto URI intents).
@@ -180,6 +181,7 @@ web = [
     "nostrblue-knowledge-base/web",
     "nostrblue-audio/web",
     "nostrblue-code?/web",
+    "nostrblue-mostro-ui?/web",
     "dioxus/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
     "dep:web-sys", "dep:indexed_db_futures",
@@ -199,10 +201,10 @@ web = [
     "spark",
 ]
 native_audio = ["nostrblue-nests-audio?/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "nostrblue-mostro-ui?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
 # FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
 # (Cashu + Spark + Scruple + BCH + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "nostrblue-core/mobile", "nostrblue-shared-ui/mobile", "nostrblue-faith?/mobile", "nostrblue-ai-chat?/mobile", "nostrblue-shop?/mobile", "nostrblue-knowledge-base/mobile", "nostrblue-audio/mobile", "nostrblue-code?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native", "spark_native"]
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "nostrblue-core/mobile", "nostrblue-shared-ui/mobile", "nostrblue-faith?/mobile", "nostrblue-ai-chat?/mobile", "nostrblue-shop?/mobile", "nostrblue-knowledge-base/mobile", "nostrblue-audio/mobile", "nostrblue-code?/mobile", "nostrblue-mostro-ui?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native", "spark_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
@@ -215,6 +217,7 @@ native = [
     "nostrblue-knowledge-base/native",
     "nostrblue-audio/native",
     "nostrblue-code?/native",
+    "nostrblue-mostro-ui?/native",
     "dep:nostr-ndb", "dep:nostrdb",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
     "dep:env_logger", "dep:rusqlite",
@@ -269,6 +272,7 @@ nostrblue-shop = { path = "crates/shop", default-features = false, optional = tr
 nostrblue-knowledge-base = { path = "crates/knowledge-base", default-features = false }
 nostrblue-audio = { path = "crates/audio", default-features = false }
 nostrblue-code = { path = "crates/code", default-features = false, optional = true }
+nostrblue-mostro-ui = { path = "crates/mostro-ui", default-features = false, optional = true }
 # Real-time Scruple Electrum WebSocket push on native Desktop & FOSS Android (MIT, verified
 # in registry LICENSE; ring-only rustls matching #381). Excluded from WASM and playstore builds.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }

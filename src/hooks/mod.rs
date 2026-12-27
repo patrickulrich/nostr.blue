@@ -16,12 +16,13 @@ pub use nostrblue_core::hooks::use_profile_typeahead;
 pub mod use_reaction;
 pub mod use_viewport_engagement;
 #[cfg(feature = "mostro")]
-pub mod use_mostro_chat_channel;
-#[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
-pub use nostrblue_ai_chat::hooks::{use_provider_state_sync, ProviderStateSync};
+pub use nostrblue_mostro_ui::hooks::use_mostro_chat_channel::{
+    use_mostro_chat_channel, use_mostro_chat_channel_with_mode, ChatChannelMode,
+};
 #[cfg(feature = "mostro")]
-pub mod use_mostro_session;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::hooks::use_mostro_session;
 
 #[allow(unused_imports)]
 pub use nostrblue_core::hooks::{
@@ -60,10 +61,9 @@ pub use use_global_interaction::{
 pub use use_lists::{use_user_lists, UserList};
 pub use payto_targets::use_payto_targets;
 pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState, UseReaction};
-#[cfg(feature = "mostro")]
-pub use use_mostro_chat_channel::{
-    use_mostro_chat_channel, use_mostro_chat_channel_with_mode, ChatChannelMode,
-};
+#[cfg(feature = "ai_chat")]
+#[allow(unused_imports)]
+pub use nostrblue_ai_chat::hooks::{use_provider_state_sync, ProviderStateSync};
 #[cfg(all(feature = "scripture", feature = "ai_chat"))]
 #[allow(unused_imports)]
 pub use nostrblue_faith::hooks::{use_passage_actions, PassageActions};

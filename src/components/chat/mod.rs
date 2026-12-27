@@ -14,7 +14,7 @@
 
 pub mod composer_bar;
 pub mod message_row;
-pub mod timeline;
+pub use nostrblue_shared_ui::components::chat_timeline as timeline;
 
 pub use composer_bar::ChatComposerBar;
 pub use message_row::{ChatMessageRow, ChatReactionChip, ChatReplyContext};

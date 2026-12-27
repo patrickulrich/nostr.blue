@@ -32,7 +32,7 @@ pub use nostrblue_audio::components::viewers::music_track_viewer;
 pub mod nest_viewer;
 pub mod note_viewer;
 #[cfg(feature = "mostro")]
-pub mod p2p_order_viewer;
+pub use nostrblue_mostro_ui::components::viewers::p2p_order_viewer;
 pub mod pack_viewer;
 pub mod photo_viewer;
 pub mod pinboard_viewer;

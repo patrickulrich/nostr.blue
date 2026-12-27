@@ -131,6 +131,15 @@ pub enum CoordinatorPayOutcome {
     },
 }
 
+/// Pre-quoted Cashu → Lightning melt preview (amount + mint fee reserve).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashuMeltPreview {
+    pub mint_url: String,
+    pub quote_id: String,
+    pub amount_sats: u64,
+    pub fee_reserve_sats: u64,
+}
+
 /// Runtime backend registered by the payments/wallets layer to evaluate and
 /// execute multi-rail payments.
 pub trait PaymentCoordinatorBackend: Send + Sync {
@@ -146,6 +155,26 @@ pub trait PaymentCoordinatorBackend: Send + Sync {
     }
     fn cashu_lightning_ready(&self, _min_sats: u64) -> bool {
         false
+    }
+    fn preview_cashu_melt(
+        &self,
+        _mint_url: String,
+        _bolt11: String,
+    ) -> LocalBoxFuture<'static, Result<CashuMeltPreview, String>> {
+        Box::pin(async { Err("Cashu wallet is not enabled.".to_string()) })
+    }
+    fn pay_lightning_melt_with_preview(
+        &self,
+        _target: PaymentTarget,
+        _preview: CashuMeltPreview,
+    ) -> LocalBoxFuture<'static, CoordinatorPayOutcome> {
+        Box::pin(async {
+            CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::CASHU_LIGHTNING.to_string(),
+                before_publish: true,
+                reason: "Cashu wallet is not enabled.".to_string(),
+            }
+        })
     }
 }
 
@@ -226,4 +255,38 @@ pub fn cashu_lightning_ready(min_sats: u64) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     backend.is_some_and(|b| b.cashu_lightning_ready(min_sats))
+}
+
+/// Request a Cashu → Lightning melt quote preview (`fee_reserve_sats`) via the backend.
+pub async fn preview_cashu_melt(
+    mint_url: &str,
+    bolt11: &str,
+) -> Result<CashuMeltPreview, String> {
+    let backend = PAYMENT_COORDINATOR_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match backend {
+        Some(b) => b.preview_cashu_melt(mint_url.to_string(), bolt11.to_string()).await,
+        None => Err("Payment coordinator backend is not initialized.".to_string()),
+    }
+}
+
+/// Execute a Cashu → Lightning melt using a pre-quoted [`CashuMeltPreview`].
+pub async fn pay_lightning_melt_with_preview(
+    target: &PaymentTarget,
+    preview: &CashuMeltPreview,
+) -> CoordinatorPayOutcome {
+    let backend = PAYMENT_COORDINATOR_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match backend {
+        Some(b) => b.pay_lightning_melt_with_preview(target.clone(), preview.clone()).await,
+        None => CoordinatorPayOutcome::Failed {
+            rail_id: rail_ids::CASHU_LIGHTNING.to_string(),
+            before_publish: true,
+            reason: "Payment coordinator backend is not initialized.".to_string(),
+        },
+    }
 }

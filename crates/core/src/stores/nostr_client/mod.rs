@@ -83,7 +83,6 @@ pub use crate::stores::relay::pool::DEFAULT_RELAYS;
 pub use crate::stores::relay::{
     wait_for_user_relays, RelayInfo, RelayPoolStoreStoreExt, RELAY_CONNECTED, RELAY_POOL,
 };
-#[cfg(feature = "code_hosting")]
 pub use crate::stores::relay::USER_RELAYS_APPLIED;
 pub use nostr_sdk::relay::RelayStatus;
 pub use articles::{

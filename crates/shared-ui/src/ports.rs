@@ -888,3 +888,93 @@ pub fn is_target_pinned_reactive(reference: &PinReferencePort) -> bool {
         .unwrap_or_else(|e| e.into_inner());
     checker.is_some_and(|f| f(reference))
 }
+
+// ─── TermsAcceptanceModal Port ──────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermsPort {
+    Cashu,
+    Scruple,
+    Bch,
+    Spark,
+    MostroTrading,
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct TermsAcceptanceModalProps {
+    pub terms: TermsPort,
+    pub on_accept: EventHandler<()>,
+}
+
+type TermsAcceptanceModalRenderer = fn(TermsAcceptanceModalProps) -> Element;
+
+static TERMS_ACCEPTANCE_MODAL_RENDERER: LazyLock<Mutex<Option<TermsAcceptanceModalRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_terms_acceptance_modal_renderer(renderer: TermsAcceptanceModalRenderer) {
+    *TERMS_ACCEPTANCE_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn TermsAcceptanceModal(props: TermsAcceptanceModalProps) -> Element {
+    let renderer = *TERMS_ACCEPTANCE_MODAL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! {},
+    }
+}
+
+// ─── SettingsShell Port ─────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsCategoryPort {
+    Account,
+    Payments,
+    Relays,
+    Media,
+    Appearance,
+    Content,
+    Ai,
+    Notifications,
+    Downloads,
+    Privacy,
+}
+
+#[derive(Props, Clone, PartialEq)]
+pub struct SettingsShellProps {
+    pub active_category: SettingsCategoryPort,
+    pub page_title: String,
+    #[props(default)]
+    pub page_subtitle: Option<String>,
+    #[props(default)]
+    pub back_to: Option<NavigationTarget>,
+    #[props(default)]
+    pub header_right: Option<Element>,
+    pub children: Element,
+}
+
+type SettingsShellRenderer = fn(SettingsShellProps) -> Element;
+
+static SETTINGS_SHELL_RENDERER: LazyLock<Mutex<Option<SettingsShellRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_settings_shell_renderer(renderer: SettingsShellRenderer) {
+    *SETTINGS_SHELL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+#[component]
+pub fn SettingsShell(props: SettingsShellProps) -> Element {
+    let renderer = *SETTINGS_SHELL_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match renderer {
+        Some(f) => f(props),
+        None => rsx! { {props.children} },
+    }
+}

@@ -14,7 +14,7 @@ pub use nostrblue_core::stores::ui::notices;
 pub mod notifications;
 pub use nostrblue_core::stores::ui::online_status;
 #[cfg(feature = "mostro")]
-pub mod p2p_settings;
+pub use nostrblue_mostro_ui::stores::p2p_settings;
 pub mod scroll_restore;
 pub mod search_history;
 pub mod search_results_cache;

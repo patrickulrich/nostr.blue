@@ -70,8 +70,10 @@ pub mod btcmap_account;
 #[cfg(feature = "places")]
 pub mod deflock;
 #[cfg(feature = "mostro")]
-pub mod mostro_push;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::services::mostro_push;
 #[cfg(feature = "mostro")]
-pub mod mostro_deeplink;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::services::mostro_deeplink;
 #[allow(unused_imports)]
 pub use nostrblue_audio::services::music_explore;

@@ -192,6 +192,10 @@ pub fn settings_downloads() -> RoutePath {
     RoutePath("/settings/downloads".to_string())
 }
 
+pub fn settings_notifications() -> RoutePath {
+    RoutePath("/settings/notifications".to_string())
+}
+
 pub fn relay_explorer() -> RoutePath {
     RoutePath("/relays/explore".to_string())
 }

@@ -55,7 +55,7 @@ pub use nostrblue_knowledge_base::routes::nips;
 pub mod note_new;
 pub mod notifications;
 #[cfg(feature = "mostro")]
-pub mod mostro;
+pub use nostrblue_mostro_ui::routes::mostro;
 pub mod packs;
 pub mod photo_new;
 pub mod photos;

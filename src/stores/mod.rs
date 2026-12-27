@@ -23,7 +23,7 @@ pub use audio::podcast_subscription;
 pub use audio::voice_messages_store;
 
 #[cfg(feature = "mostro")]
-pub mod mostro;
+pub use nostrblue_mostro_ui::stores::mostro;
 pub mod social;
 #[allow(unused_imports)]
 pub use social::attestation_store;
@@ -35,6 +35,7 @@ pub use social::live_store;
 #[cfg(feature = "nests")]
 pub use social::nest_room_store;
 #[cfg(feature = "mostro")]
+#[allow(unused_imports)]
 pub use social::p2p_store;
 pub use social::packs_store;
 pub use social::pin_boards_store;
@@ -146,7 +147,8 @@ pub mod deflock_store;
 pub mod deflock_cache_db;
 
 #[cfg(feature = "mostro")]
-pub mod private_app_data;
+#[allow(unused_imports)]
+pub use nostrblue_mostro_ui::stores::private_app_data;
 
 pub mod downloads;
 

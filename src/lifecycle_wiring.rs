@@ -357,11 +357,77 @@ pub fn register_all() {
             is_target_pinned_reactive(&root_ref.d_tag_value())
         });
 
+        #[cfg(any(
+            feature = "cashu",
+            feature = "mostro",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        nostrblue_shared_ui::register_terms_acceptance_modal_renderer(|props| {
+            use crate::components::terms_acceptance_modal::{Terms, TermsAcceptanceModal};
+            use nostrblue_shared_ui::TermsPort;
+            let terms = match props.terms {
+                #[cfg(feature = "cashu")]
+                TermsPort::Cashu => Some(Terms::CashuWallet),
+                #[cfg(feature = "scruple")]
+                TermsPort::Scruple => Some(Terms::ScrupleWallet),
+                #[cfg(feature = "bch")]
+                TermsPort::Bch => Some(Terms::BchWallet),
+                #[cfg(feature = "spark")]
+                TermsPort::Spark => Some(Terms::SparkWallet),
+                #[cfg(feature = "mostro")]
+                TermsPort::MostroTrading => Some(Terms::MostroTrading),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            };
+            match terms {
+                Some(terms) => rsx! {
+                    TermsAcceptanceModal {
+                        terms,
+                        on_accept: props.on_accept,
+                    }
+                },
+                None => rsx! {},
+            }
+        });
+        nostrblue_shared_ui::register_settings_shell_renderer(|props| {
+            use crate::routes::settings::catalog::SettingsCategory;
+            use nostrblue_shared_ui::SettingsCategoryPort as PortCat;
+            let active_category = match props.active_category {
+                PortCat::Account => SettingsCategory::Account,
+                PortCat::Payments => SettingsCategory::Payments,
+                PortCat::Relays | PortCat::Privacy => SettingsCategory::RelaysPrivacy,
+                PortCat::Media | PortCat::Ai => SettingsCategory::Apps,
+                PortCat::Appearance => SettingsCategory::Appearance,
+                PortCat::Content => SettingsCategory::TrustSafety,
+                PortCat::Notifications => SettingsCategory::Notifications,
+                PortCat::Downloads => SettingsCategory::System,
+            };
+            let back_to = props.back_to.and_then(|target| match target {
+                NavigationTarget::Internal(s) => s.parse::<crate::routes::Route>().ok(),
+                NavigationTarget::External(_) => None,
+            });
+            rsx! {
+                crate::routes::settings::shell::SettingsShell {
+                    active_category,
+                    page_title: props.page_title,
+                    page_subtitle: props.page_subtitle,
+                    back_to,
+                    header_right: props.header_right,
+                    {props.children}
+                }
+            }
+        });
+
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
         lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
         lifecycle::register_engagement_port(Arc::new(RootEngagementPort));
+
+        #[cfg(feature = "mostro")]
+        lifecycle::register_mostro_host_port(Arc::new(RootMostroHostPort));
 
         #[cfg(feature = "cashu")]
         lifecycle::register_cashu_ecash_port(Arc::new(RootCashuEcashPort));
@@ -381,18 +447,14 @@ pub fn register_all() {
         #[cfg(feature = "code_hosting")]
         nostrblue_code::init();
 
+        #[cfg(feature = "mostro")]
+        nostrblue_mostro_ui::init();
+
         #[cfg(feature = "cashu")]
         {
             lifecycle::register_cashu_reclaim_hook(cashu_reclaim_proof);
             lifecycle::register_cashu_blossom_pay_hook(cashu_blossom_pay);
         }
-
-        #[cfg(feature = "mostro")]
-        lifecycle::register_p2p_relays_provider(|| {
-            crate::stores::mostro::try_get_node_config()
-                .map(|cfg| cfg.relays)
-                .unwrap_or_default()
-        });
 
         #[cfg(feature = "chess")]
         lifecycle::register_chess_relays_provider(
@@ -1831,5 +1893,364 @@ impl lifecycle::EngagementPort for RootEngagementPort {
                 .collect();
             let _ = crate::feeds::cache::store_feed_items(&key, &items).await;
         })
+    }
+}
+
+#[cfg(all(feature = "mostro", feature = "cashu"))]
+pub(crate) fn xonly_hex_to_cdk_pubkey(xonly_hex: &str) -> Result<cdk::nuts::PublicKey, String> {
+    let trimmed = xonly_hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Expected 64-char x-only hex pubkey, got {} chars",
+            trimmed.len()
+        ));
+    }
+    cdk::nuts::PublicKey::from_hex(format!("02{}", trimmed.to_ascii_lowercase()))
+        .map_err(|e| format!("Invalid Cashu pubkey: {e}"))
+}
+
+#[cfg(all(feature = "mostro", feature = "cashu"))]
+pub(crate) fn build_2of3_escrow_conditions(
+    buyer_xonly_hex: &str,
+    seller_xonly_hex: &str,
+    mostro_xonly_hex: &str,
+    locktime_secs: u64,
+) -> Result<cdk::nuts::SpendingConditions, String> {
+    use cdk::nuts::{Conditions, SigFlag, SpendingConditions};
+    let p_b = xonly_hex_to_cdk_pubkey(buyer_xonly_hex)?;
+    let p_s = xonly_hex_to_cdk_pubkey(seller_xonly_hex)?;
+    let p_m = xonly_hex_to_cdk_pubkey(mostro_xonly_hex)?;
+    if p_b == p_s || p_b == p_m || p_s == p_m {
+        return Err("Buyer, seller, and daemon pubkeys must be distinct.".to_string());
+    }
+    let conditions = Conditions::new(
+        Some(locktime_secs),
+        Some(vec![p_s, p_m]),
+        Some(vec![p_s]),
+        Some(2),
+        Some(SigFlag::SigInputs),
+        Some(1),
+    )
+    .map_err(|e| format!("Invalid 2-of-3 Cashu escrow conditions: {e}"))?;
+    Ok(SpendingConditions::new_p2pk(p_b, Some(conditions)))
+}
+
+#[cfg(feature = "mostro")]
+struct RootMostroHostPort;
+
+#[cfg(feature = "mostro")]
+impl lifecycle::MostroHostPort for RootMostroHostPort {
+    fn has_accepted_app_terms(&self) -> bool {
+        crate::stores::onboarding::has_accepted_app_terms()
+    }
+
+    fn load_funds_mnemonic(&self) -> Option<zeroize::Zeroizing<String>> {
+        crate::stores::onboarding::load_funds_mnemonic()
+            .map(|z| zeroize::Zeroizing::new(z.as_ref().to_string()))
+    }
+
+    fn open_funds_key_modal(&self) {
+        *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+    }
+
+    fn funds_key_modal_open_reactive(&self) -> bool {
+        *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.read()
+    }
+
+    fn enqueue_mostro_prefs(&self) -> lifecycle::LocalBoxFuture<'static, ()> {
+        Box::pin(async {
+            crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+        })
+    }
+
+    fn publish_mostro_prefs_now(&self) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        Box::pin(async { crate::stores::user_prefs::sidecar::publish_mostro_now().await })
+    }
+
+    fn publish_main_prefs_now(&self) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        Box::pin(async { crate::stores::user_prefs::sidecar::publish_main_now().await })
+    }
+
+    fn resolve_terms_acceptance(
+        &self,
+        cached: bool,
+        blob_says_accepted: fn() -> bool,
+        legacy: lifecycle::LocalBoxFuture<'static, Result<bool, String>>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<bool, String>> {
+        Box::pin(async move {
+            crate::stores::user_prefs::migration::resolve_terms_acceptance(
+                cached,
+                blob_says_accepted,
+                legacy,
+            )
+            .await
+        })
+    }
+
+    fn dispatch_trade_os_alert(&self, title: &str, body: &str, now_ts: u64) {
+        crate::stores::ui::notifications::dispatch_category_os_alert(
+            nostrblue_protocol::notification_policy::AlertCategory::Trade,
+            crate::platform::os_notify::NotifyKind::Trade,
+            &format!("mostro-{now_ts}"),
+            None,
+            Some("mostro"),
+            now_ts,
+            None,
+            title,
+            body,
+            Some("/mostro"),
+            true,
+            true,
+            false,
+        );
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_mints(&self) -> Vec<String> {
+        crate::stores::cashu::get_mints()
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_mint_spendable_balance(&self, mint_url: &str) -> u64 {
+        crate::stores::cashu::get_mint_spendable_balance(mint_url)
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_create_mint_quote(
+        &self,
+        mint_url: String,
+        sats: u64,
+        desc: Option<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let quote =
+                crate::stores::cashu::lightning::create_mint_quote(mint_url, sats, desc).await?;
+            Ok(quote.invoice)
+        })
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_mint_all_pending_quotes(&self) -> lifecycle::LocalBoxFuture<'static, (usize, u64)> {
+        Box::pin(async { crate::stores::cashu::mint_all_pending_quotes().await })
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_lock_2of3_escrow(
+        &self,
+        mint_url: String,
+        amount_sats: u64,
+        buyer_pk: String,
+        seller_pk: String,
+        node_pk: String,
+        locktime_secs: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            let conditions =
+                build_2of3_escrow_conditions(&buyer_pk, &seller_pk, &node_pk, locktime_secs)?;
+            crate::stores::cashu::send::send_tokens_with_conditions(
+                mint_url,
+                amount_sats,
+                conditions,
+                false,
+            )
+            .await
+        })
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_sign_escrow_token(
+        &self,
+        token_str: &str,
+        trade_secret_hex: &str,
+        mint_url_hint: Option<String>,
+    ) -> Result<lifecycle::MostroCashuSignedBundle, String> {
+        use cdk::nuts::{SecretKey as CdkSecretKey, Token};
+        use std::str::FromStr;
+
+        let token = Token::from_str(token_str.trim())
+            .map_err(|e| format!("Invalid Cashu escrow token: {e}"))?;
+        let cdk_sk = CdkSecretKey::from_hex(trade_secret_hex)
+            .map_err(|e| format!("Invalid trade secret key: {e}"))?;
+        let secrets = token.token_secrets();
+        if secrets.is_empty() {
+            return Err("Cashu escrow token contains no proofs.".to_string());
+        }
+        let mut signatures = Vec::with_capacity(secrets.len());
+        for secret in secrets {
+            let sig = cdk_sk
+                .sign(&secret.to_bytes())
+                .map_err(|e| format!("Failed to sign Cashu proof secret: {e}"))?;
+            signatures.push((secret.to_string(), sig.to_string()));
+        }
+        let mint_url = token
+            .mint_url()
+            .ok()
+            .map(|u| u.to_string())
+            .or(mint_url_hint);
+        Ok(lifecycle::MostroCashuSignedBundle {
+            token: token_str.trim().to_string(),
+            mint_url,
+            signatures,
+        })
+    }
+
+    #[cfg(feature = "cashu")]
+    fn cashu_sweep_escrow_token(
+        &self,
+        token_str: String,
+        external_sigs: Vec<(String, String)>,
+        trade_secret_hex: String,
+        mint_url_hint: Option<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async move {
+            use cdk::nuts::{P2PKWitness, SecretKey as CdkSecretKey, Token, Witness};
+            use std::str::FromStr;
+
+            let token = Token::from_str(token_str.trim())
+                .map_err(|e| format!("Invalid Cashu token: {e}"))?;
+            let mint_url = token
+                .mint_url()
+                .map(|u| u.to_string())
+                .ok()
+                .or(mint_url_hint)
+                .ok_or("Could not determine Cashu mint URL from token.")?;
+
+            let norm_mint = crate::stores::cashu::normalize_mint_url(&mint_url);
+            if !crate::stores::cashu_cdk_bridge::has_mint(&norm_mint).await {
+                crate::stores::cashu::mint_mgmt::validate_mint_for_wallet(&norm_mint).await?;
+            }
+            let temp_wallet =
+                crate::stores::cashu::internal::create_ephemeral_wallet(&norm_mint, vec![])
+                    .await?;
+            let keysets = crate::stores::cashu::keyset::wallet_keyset_infos(&temp_wallet)
+                .await
+                .map_err(|e| format!("Failed to fetch mint keysets: {e}"))?;
+            let mut proofs = token
+                .proofs(&keysets)
+                .map_err(|e| format!("Failed to decode Cashu proofs from token: {e}"))?;
+            if proofs.is_empty() {
+                return Err("Cashu token contains no proofs.".to_string());
+            }
+
+            for proof in proofs.iter_mut() {
+                let secret_str = proof.secret.to_string();
+                let matching: Vec<String> = external_sigs
+                    .iter()
+                    .filter(|(sec, sig)| *sec == secret_str && !sig.trim().is_empty())
+                    .map(|(_, sig)| sig.trim().to_string())
+                    .collect();
+                if !matching.is_empty() {
+                    match proof.witness.as_mut() {
+                        Some(w) => w.add_signatures(matching),
+                        None => {
+                            proof.witness = Some(Witness::P2PKWitness(P2PKWitness {
+                                signatures: matching,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let my_cdk_sk = CdkSecretKey::from_hex(trade_secret_hex)
+                .map_err(|e| format!("Invalid trade secret key: {e}"))?;
+
+            crate::stores::cashu::receive::receive_proofs_with_extra_keys(
+                &norm_mint,
+                proofs,
+                vec![my_cdk_sk],
+                Some("Mostro Cashu 2-of-3 Escrow".to_string()),
+            )
+            .await
+        })
+    }
+
+    #[cfg(feature = "spark")]
+    fn spark_receive_state(&self) -> (Option<String>, bool) {
+        use crate::stores::spark::{self, SparkWalletStoreStoreExt, SPARK_WALLET};
+        let ln_addr = SPARK_WALLET
+            .resolve()
+            .lightning_address()
+            .read()
+            .as_ref()
+            .map(|a| a.lightning_address.trim().to_string());
+        let ready = spark::is_wallet_ready();
+        (ln_addr, ready)
+    }
+
+    #[cfg(feature = "spark")]
+    fn spark_create_bolt11_invoice(
+        &self,
+        sats: u64,
+        desc: String,
+        expiry_secs: u32,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            crate::stores::spark::create_bolt11_invoice(Some(sats), Some(desc), Some(expiry_secs))
+                .await
+        })
+    }
+
+    #[cfg(feature = "scruple")]
+    fn scruple_is_wallet_ready(&self) -> bool {
+        crate::stores::scruple::is_wallet_ready()
+    }
+
+    #[cfg(feature = "scruple")]
+    fn scruple_allocate_receive_address(&self) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async { crate::stores::scruple::allocate_receive_address().await })
+    }
+
+    #[cfg(feature = "scruple")]
+    fn scruple_send_l1(
+        &self,
+        target: String,
+        grains: u64,
+        fee_rate_override: Option<u64>,
+        fast: bool,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            crate::stores::scruple::send_l1_with_options(&target, grains, fee_rate_override, fast)
+                .await
+                .map(|s| s.txid)
+        })
+    }
+}
+
+#[cfg(all(test, feature = "mostro", feature = "cashu"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_2of3_escrow_conditions_matches_mostro_spec() {
+        use cdk::nuts::{SigFlag, SpendingConditions};
+        let buyer = nostr::key::Keys::generate().public_key().to_hex();
+        let seller = nostr::key::Keys::generate().public_key().to_hex();
+        let daemon = nostr::key::Keys::generate().public_key().to_hex();
+        let locktime = 1_800_000_000u64;
+
+        let cond = build_2of3_escrow_conditions(&buyer, &seller, &daemon, locktime)
+            .expect("valid 2-of-3 conditions");
+        match cond {
+            SpendingConditions::P2PKConditions { data, conditions } => {
+                let c = conditions.expect("must have conditions");
+                assert_eq!(data, xonly_hex_to_cdk_pubkey(&buyer).unwrap());
+                assert_eq!(c.num_sigs, Some(2));
+                assert_eq!(c.sig_flag, SigFlag::SigInputs);
+                assert_eq!(c.locktime, Some(locktime));
+                assert_eq!(c.num_sigs_refund, Some(1));
+                assert_eq!(
+                    c.refund_keys,
+                    Some(vec![xonly_hex_to_cdk_pubkey(&seller).unwrap()])
+                );
+                let extra = c.pubkeys.unwrap();
+                assert_eq!(extra.len(), 2);
+                assert!(extra.contains(&xonly_hex_to_cdk_pubkey(&seller).unwrap()));
+                assert!(extra.contains(&xonly_hex_to_cdk_pubkey(&daemon).unwrap()));
+            }
+            other => panic!("expected P2PKConditions, got {other:?}"),
+        }
+
+        // Duplicate keys must be rejected
+        assert!(build_2of3_escrow_conditions(&buyer, &buyer, &daemon, locktime).is_err());
     }
 }
