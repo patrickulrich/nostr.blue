@@ -3,8 +3,6 @@ use crate::stores::nostr_client;
 use crate::stores::signer::{set_signer_with_pubkey, SignerType};
 use dioxus::signals::ReadableExt;
 use nostr::key::{Keys, PublicKey};
-#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-use nostr::nips::nip06::FromMnemonic;
 #[cfg(target_family = "wasm")]
 use nostr_browser_signer::BrowserSigner;
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
@@ -235,63 +233,77 @@ pub async fn import_key_to_google(nsec: &str, passphrase: &str) {
 pub async fn create_key_with_google(passphrase: &str) {
     use crate::services::cloud_backup;
 
-
-    let state = GOOGLE_BACKUP_STATE.read().clone();
-    let auth = match state {
+    let prev = std::mem::replace(
+        &mut *GOOGLE_BACKUP_STATE.write(),
+        cloud_backup::GoogleBackupState::Working,
+    );
+    let auth = match prev {
         cloud_backup::GoogleBackupState::NoBackup(auth)
         | cloud_backup::GoogleBackupState::Choose { auth, .. } => auth,
-        _ => {
-            *GOOGLE_BACKUP_STATE.write() =
-                cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
+        other => {
+            *GOOGLE_BACKUP_STATE.write() = other;
             return;
         }
     };
 
-    let (words, _keys) = match cloud_backup::crypto::generate_mnemonic_and_keys() {
+    let passphrase_owned = crate::utils::zeroize_string::ZeroizeString(passphrase.to_string());
+    #[cfg(target_arch = "wasm32")]
+    let generated = {
+        // Yield one frame so the `Working` spinner paints before synchronous scrypt KDF runs.
+        crate::platform::timer::sleep_ms(0).await;
+        cloud_backup::crypto::generate_recovery_key(&passphrase_owned)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let generated = {
+        let pass_for_kdf = passphrase_owned.clone();
+        tokio::task::spawn_blocking(move || {
+            cloud_backup::crypto::generate_recovery_key(&pass_for_kdf)
+        })
+        .await
+        .map_err(|e| format!("Key generation task failed: {e}"))
+        .and_then(|res| res)
+    };
+
+    let (ncryptsec, nsec_hex) = match generated {
         Ok(r) => r,
         Err(e) => {
             *GOOGLE_BACKUP_STATE.write() =
-                cloud_backup::GoogleBackupState::Error(format!("Mnemonic generation failed: {}", e));
+                cloud_backup::GoogleBackupState::Error(format!("Recovery key generation failed: {}", e));
             return;
         }
     };
 
-    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::ShowMnemonic {
+    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::ShowRecoveryKey {
         auth,
-        words,
-        acknowledged: false,
-        passphrase: crate::utils::zeroize_string::ZeroizeString(passphrase.to_string()),
+        ncryptsec,
+        nsec_hex,
+        passphrase: passphrase_owned,
     };
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn confirm_mnemonic_and_create() {
+pub async fn confirm_key_and_create() {
     use crate::services::cloud_backup;
 
-
-    let state = GOOGLE_BACKUP_STATE.read().clone();
-    let (auth, words, passphrase) = match state {
-        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, passphrase, .. } => {
-            (auth, words, passphrase)
-        }
-        _ => {
-            *GOOGLE_BACKUP_STATE.write() =
-                cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
+    // Atomically transition to `Working` so double-clicks cannot launch a second
+    // concurrent Google Drive upload (and unlike `use_action`, never aborts an
+    // already-started upload).
+    let prev = std::mem::replace(
+        &mut *GOOGLE_BACKUP_STATE.write(),
+        cloud_backup::GoogleBackupState::Working,
+    );
+    let (auth, nsec_hex, passphrase) = match prev {
+        cloud_backup::GoogleBackupState::ShowRecoveryKey {
+            auth,
+            nsec_hex,
+            passphrase,
+            ..
+        } => (auth, nsec_hex, passphrase),
+        other => {
+            *GOOGLE_BACKUP_STATE.write() = other;
             return;
         }
     };
-
-    *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
-
-    let keys = match nostr::key::Keys::from_mnemonic(&words, None) {
-        Ok(k) => k,
-        Err(e) => {
-            *GOOGLE_BACKUP_STATE.write() =
-                cloud_backup::GoogleBackupState::Error(format!("Key derivation failed: {}", e));
-            return;
-        }
-    };
-    let nsec_hex = crate::utils::zeroize_string::ZeroizeString(keys.secret_key().to_secret_hex());
 
     if let Err(e) =
         cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, &passphrase).await

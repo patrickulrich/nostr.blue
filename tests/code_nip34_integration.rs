@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use futures::StreamExt;
 use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
 use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::Keys;
@@ -28,6 +29,28 @@ async fn setup_relay() -> (Client, String) {
     client.add_relay(&url).await.unwrap();
     client.connect().await;
     (client, url)
+}
+
+async fn collect_stream(
+    client: &Client,
+    filter: Filter,
+    timeout: Duration,
+) -> Vec<nostr::event::Event> {
+    let mut stream = client
+        .stream_events(filter)
+        .timeout(timeout)
+        .await
+        .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some((_url, res)) = stream.next().await {
+        if let Ok(ev) = res
+            && seen.insert(ev.id)
+        {
+            out.push(ev);
+        }
+    }
+    out
 }
 
 #[tokio::test]
@@ -66,28 +89,26 @@ async fn nip34_repo_announcement_and_state_round_trip() {
     client.send_event(&repo_event).to([&url]).await.unwrap();
     client.send_event(&state_event).to([&url]).await.unwrap();
 
-    let fetched_repo = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::GitRepoAnnouncement)
-                .author(owner.public_key())
-                .identifier("demo-repo"),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let fetched_repo = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::GitRepoAnnouncement)
+            .author(owner.public_key())
+            .identifier("demo-repo"),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(fetched_repo.len(), 1);
 
-    let fetched_state = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::Custom(30618))
-                .author(owner.public_key())
-                .identifier("demo-repo"),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let fetched_state = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::Custom(30618))
+            .author(owner.public_key())
+            .identifier("demo-repo"),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(fetched_state.len(), 1);
     let state_ev = fetched_state.iter().next().unwrap();
     let has_head = state_ev
@@ -133,31 +154,29 @@ async fn nip34_issue_status_and_nip22_comment_hydration() {
         .unwrap();
     client.send_event(&closed_status).to([&url]).await.unwrap();
 
-    let comments = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::Comment)
-                .custom_tag(SingleLetterTag::from_char('E').unwrap(), issue.id.to_hex()),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let comments = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(SingleLetterTag::from_char('E').unwrap(), issue.id.to_hex()),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(comments.len(), 1);
 
-    let statuses = client
-        .fetch_events(
-            Filter::new()
-                .kinds(vec![
-                    Kind::GitStatusOpen,
-                    Kind::GitStatusApplied,
-                    Kind::GitStatusClosed,
-                    Kind::GitStatusDraft,
-                ])
-                .event(issue.id),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let statuses = collect_stream(
+        &client,
+        Filter::new()
+            .kinds(vec![
+                Kind::GitStatusOpen,
+                Kind::GitStatusApplied,
+                Kind::GitStatusClosed,
+                Kind::GitStatusDraft,
+            ])
+            .event(issue.id),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses.iter().next().unwrap().kind, Kind::GitStatusClosed);
 }
@@ -190,15 +209,14 @@ async fn nip34_branch_pr_1618_and_update_1619_tip_resolution() {
         .unwrap();
     client.send_event(&pr_update).to([&url]).await.unwrap();
 
-    let updates = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::GitPullRequestUpdate)
-                .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr.id.to_hex()),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let updates = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::GitPullRequestUpdate)
+            .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr.id.to_hex()),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(updates.len(), 1);
     let latest_c = updates
         .iter()
@@ -267,32 +285,31 @@ async fn nip51_watched_repos_10018_and_nip82_releases_and_kanban_30301_30302() {
         .unwrap();
     client.send_event(&card).to([&url]).await.unwrap();
 
-    let fetched_watches = client
-        .fetch_events(Filter::new().kind(Kind::Custom(10018)).author(user.public_key()))
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let fetched_watches = collect_stream(
+        &client,
+        Filter::new().kind(Kind::Custom(10018)).author(user.public_key()),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(fetched_watches.len(), 1);
 
-    let fetched_releases = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::ReleaseArtifactSet)
-                .custom_tag(SingleLetterTag::from_char('a').unwrap(), coord.to_string()),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let fetched_releases = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::ReleaseArtifactSet)
+            .custom_tag(SingleLetterTag::from_char('a').unwrap(), coord.to_string()),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(fetched_releases.len(), 1);
 
-    let fetched_cards = client
-        .fetch_events(
-            Filter::new()
-                .kind(Kind::Custom(30302))
-                .custom_tag(SingleLetterTag::from_char('a').unwrap(), board_coord),
-        )
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
+    let fetched_cards = collect_stream(
+        &client,
+        Filter::new()
+            .kind(Kind::Custom(30302))
+            .custom_tag(SingleLetterTag::from_char('a').unwrap(), board_coord),
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(fetched_cards.len(), 1);
 }

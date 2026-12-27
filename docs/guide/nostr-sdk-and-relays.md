@@ -6,7 +6,7 @@ Authoritative guide for all `nostr-sdk` 0.45 interactions, relay capability sema
 
 ## 1. Nostr SDK Access Decision Table
 
-Raw `client.fetch_events`, `subscribe`, `stream_events`, `notifications`, and `send_event` are **clippy `-D warnings` build failures** outside allowlisted wrapper modules (`clippy.toml`).
+Raw `client.fetch_events`, `subscribe`, `stream_events`, `notifications`, and `send_event` are **clippy `-D warnings` build failures** outside allowlisted wrapper modules (`clippy.toml`). Even inside wrappers, `client.fetch_events` is retired in favor of `nostr_client::streaming::collect_stream_events` and the quorum facade (zero `fetch_events` calls remain in the repo).
 
 | You need to… | Use | Never |
 |---|---|---|
@@ -47,6 +47,7 @@ Components fetching or subscribing **on behalf of a signed-in user** MUST gate o
 - Sign operations are async and may never resolve (dismissed NIP-07, timed-out NIP-46); always handle timeout/dismissal at call sites without hand-rolled retries.
 - Never log private keys or surface a NIP-46 session keypair as the user's pubkey.
 - All encryption (NIP-44, legacy NIP-04, NIP-59 gift-wrap) goes through `BlueSigner`.
+- All NIP-46 remote signer sessions (`restore`, `bunker://`, `nostrconnect://` QR, proxy reapply) construct via `auth_store::nip46::build_nostr_connect` so native SOCKS5/Tor proxy options and `BlueAuthUrlHandler` stay unified.
 
 **Reference implementations**: `routes/home/mod.rs`, `routes/dms.rs` (canonical triple-gate), `hooks/use_lists.rs`, `stores/ui/notifications.rs`, `stores/user_prefs/load.rs`, `stores/auth_store/`.
 
@@ -68,7 +69,7 @@ Components fetching or subscribing **on behalf of a signed-in user** MUST gate o
 | NIP-51 Private Relay Lists | Kinds `10006` (Blocked), `10007` (Search), `10012` (Favorite), `10013` (Outbox), `10086–10089` | Public `relay` tags ∪ NIP-44-encrypted `.content` (never gift-wrap!) | varies |
 
 **SDK 0.45 `RelayCapabilities` rules** (verified against `/home/patrick/nostr` `v0.45`):
-- Plain `fetch_events()` / `subscribe()` query **only `READ`** relays — they **cannot reach `DISCOVERY`-only indexers**. Always use `relay::nip65::fetch_events_from_indexers` for kind `0`/`10002`/`10050`.
+- Plain `stream_events()` / `fetch()` / `subscribe()` query **only `READ`** relays — they **cannot reach `DISCOVERY`-only indexers**. Always use `relay::nip65::fetch_events_from_indexers` for kind `0`/`10002`/`10050`.
 - Plain `send_event(&event)` uses gossip routing (author outbox + p-tag inbox + `WRITE`); `.broadcast()` hits only `WRITE`.
 - User's **own** kind `0`, `10002`, `10050` events MUST also advertise to indexers via `relay::nip65::publish_event_to_indexers` (do NOT give indexers `WRITE`).
 - `client.relays()` returns only `READ|WRITE`; use `.all()` or `.with_capabilities(...)` to include indexers.
@@ -99,7 +100,7 @@ Components fetching or subscribing **on behalf of a signed-in user** MUST gate o
 Two encrypted kind-`30078` blobs share one generic `PrefsBlob` / `BlobSlot` engine (`load.rs`, `save.rs`, `sidecar.rs`):
 
 - **`nostr.blue/prefs`** (`UserPrefsBlob`, NIP-44 to self via main signer): settings, `sidebar`, `fast_pass`, `create_menu`, reactions, AI credentials, notification read-pointer, and terms flags.
-- **`nostr.blue/p2p`** (`MostroPrefsBlob`, NIP-44 to self via Mostro NIP-06 key): Mostro settings, node config, bounded last-50 trade history (+ spillover `nostr.blue/p2p/trades-archive`).
+- **`nostr.blue/p2p`** (`MostroPrefsBlob`, NIP-44 to self via Mostro wallet BIP-32 HD key `m/44'/1237'/38383'/0/0`): Mostro settings, node config, bounded last-50 trade history (+ spillover `nostr.blue/p2p/trades-archive`).
 
 **Rules**:
 1. **Load once**: `user_prefs::migration::load_preferences()` (from `run_post_login_init`) reads unified blobs first and falls back to legacy per-store d-tags only when a blob is absent. Never call legacy loaders directly.

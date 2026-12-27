@@ -1,7 +1,6 @@
 pub mod bch_tips;
 pub mod bch_uri;
 pub mod chess;
-pub mod nip06;
 pub mod nip101e;
 pub mod nip15;
 pub mod nip17_media;

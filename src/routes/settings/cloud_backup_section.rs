@@ -493,7 +493,7 @@ fn CloudBackupSection() -> Element {
             if *show_delete_confirm.read() {
                 ConfirmModal {
                     title: "Delete Cloud Backup".to_string(),
-                    message: "Are you sure you want to delete your cloud backup? If you don't have your mnemonic stored elsewhere, you will permanently lose access to your account.".to_string(),
+                    message: "Are you sure you want to delete your cloud backup? If you don't have your recovery key (ncryptsec / nsec) stored elsewhere, you will permanently lose access to your account.".to_string(),
                     confirm_text: Some("Delete".to_string()),
                     on_confirm: confirm_delete_backup,
                     on_cancel: move |_| show_delete_confirm.set(false),

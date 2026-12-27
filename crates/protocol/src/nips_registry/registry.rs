@@ -458,9 +458,11 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         event: None,
         status: SpecStatus::Unrecommended {
             replacement_route: None,
-            note: "Marked unrecommended upstream for general key derivation; supported for BIP-39 mnemonic import and unified wallet recovery.",
+            note: "Marked unrecommended upstream for Nostr social identities; nostr.blue generates Nostr identities via CSPRNG nsec + NIP-49 ncryptsec and retains BIP-32 m/44'/1237'/... HD derivation solely for self-custodial wallet keys (Cashu P2PK 17375' and Mostro P2P 38383').",
         },
-        impl_notes: None,
+        impl_notes: Some(
+            "Self-contained BIP-32 HD wallet derivation in `nostrblue_protocol::wallet_keys::derive_nostr_hd_key` (zero `nostr/nip06` dependency); Nostr identity creation and Google Cloud Backup use `Keys::generate()` and NIP-49 `ncryptsec`.",
+        ),
     },
     nip_entry("07", "Browser extension signing", None, Some("nip_07.md")),
     nip_entry("09", "Event Deletion", Some("5"), Some("nip_09.md")),

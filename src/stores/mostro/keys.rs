@@ -26,7 +26,7 @@ use nostr::key::Keys;
 use serde::{Deserialize, Serialize};
 
 use crate::platform::storage;
-use crate::utils::nips::nip06;
+use nostrblue_protocol::wallet_keys;
 
 /// NIP-06 account index used by the Mostro protocol convention.
 /// 38383 = `NOSTR_ORDER_EVENT_KIND`, used as the "account" branch in derivation.
@@ -106,7 +106,7 @@ impl MostroKeys {
         if index == 0 {
             Ok(self.identity_keys.clone())
         } else {
-            nip06::derive_at(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, index)
+            wallet_keys::derive_nostr_hd_key(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, index)
         }
     }
 
@@ -126,7 +126,7 @@ impl MostroKeys {
         _trade_privacy_mode: bool,
     ) -> Result<Keys, String> {
         match trade_index {
-            Some(idx) if idx > 0 => nip06::derive_at(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, idx),
+            Some(idx) if idx > 0 => wallet_keys::derive_nostr_hd_key(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, idx),
             _ => Ok(self.identity_keys.clone()),
         }
     }
@@ -323,7 +323,7 @@ fn load() -> Result<Option<MostroKeys>, String> {
 
 /// Generate a fresh 24-word BIP-39 mnemonic, persist it in per-account secure storage, and return the keys.
 fn generate() -> Result<MostroKeys, String> {
-    let m = nip06::generate_mnemonic_24()?;
+    let m = wallet_keys::generate_funding_mnemonic_24()?;
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), &m)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     materialize(&m)
@@ -364,7 +364,7 @@ fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
     };
     *MOSTRO_PRIVACY_MODE.write() = privacy_mode;
 
-    let identity_keys = nip06::derive_at(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let identity_keys = wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
 
     Ok(MostroKeys {
         mnemonic: crate::utils::zeroize_string::ZeroizeString(mnemonic.to_string()),
@@ -417,7 +417,7 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
         return Err(format!("expected 12 or 24 words, got {word_count}"));
     }
     // Validate by attempting to derive. Mostro uses the standard NIP-06 path.
-    let identity_keys = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let identity_keys = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
     drop(identity_keys);
 
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
@@ -448,7 +448,7 @@ pub async fn replace_identity_session(words: &str) -> Result<(), String> {
         return Err(format!("expected 12 or 24 words, got {word_count}"));
     }
     // Pre-validate derivation before touching any local state.
-    let _check = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let _check = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
 
     let account_pk = crate::stores::auth_store::get_pubkey();
     super::reset_identity_session_caches(account_pk.as_deref());
@@ -566,7 +566,7 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
         return Err("backed-up mnemonic has invalid word count".to_string());
     }
     // Validate by deriving (also guards against garbage in the blob).
-    let _ = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let _ = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
     let keys = materialize(trimmed)?;
@@ -632,9 +632,9 @@ mod tests {
     #[test]
     fn test_derive_trade_keys_are_distinct_and_deterministic() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let k0 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let k1 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
-        let k0_again = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k0 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k1 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+        let k0_again = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
         assert_eq!(k0.public_key().to_hex(), k0_again.public_key().to_hex());
         assert_ne!(k0.public_key().to_hex(), k1.public_key().to_hex());
     }
@@ -642,8 +642,8 @@ mod tests {
     #[test]
     fn test_privacy_mode_isolation_and_identity_allocation() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let k3 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 3).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k3 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 3).unwrap();
         let mut mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
@@ -689,7 +689,7 @@ mod tests {
         // Allocating the next protocol trade key in privacy mode derives a fresh
         // per-trade key (index 5 != identity index 0) and advances trade_index
         // only when persistence succeeds (avoids touching disk/localStorage in tests).
-        let k5 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
+        let k5 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
         let next = mk.allocate_next_trade_key_with(|_| Ok(())).unwrap();
         assert_eq!(next.public_key().to_hex(), k5.public_key().to_hex());
         assert_ne!(next.public_key().to_hex(), id.public_key().to_hex());
@@ -701,8 +701,8 @@ mod tests {
     #[test]
     fn test_normal_mode_returns_derived_key_and_increments() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let k5 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k5 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
         let mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
@@ -716,8 +716,8 @@ mod tests {
     #[test]
     fn test_first_trade_key_differs_from_identity() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let trade_key_at_1 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade_key_at_1 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
         assert_ne!(
             trade_key_at_1.public_key().to_hex(),
             id.public_key().to_hex(),
@@ -744,8 +744,8 @@ mod tests {
         // full integration test (storage write + reload) is left to the
         // end-to-end test harness.
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let trade1 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade1 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
 
         // Default trade_index constant.
         let default_index: u32 = 1;
@@ -763,11 +763,11 @@ mod tests {
 
     #[test]
     fn test_24_word_mnemonic_derives_distinct_mostro_identity_and_trade_keys() {
-        let words24 = nip06::generate_mnemonic_24().unwrap();
+        let words24 = wallet_keys::generate_funding_mnemonic_24().unwrap();
         assert_eq!(words24.split_whitespace().count(), 24);
-        let id = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
-        let trade1 = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
-        let trade2 = nip06::derive_at(&words24, None, MOSTRO_ACCOUNT, 0, 2).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(&words24, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let trade1 = wallet_keys::derive_nostr_hd_key(&words24, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+        let trade2 = wallet_keys::derive_nostr_hd_key(&words24, None, MOSTRO_ACCOUNT, 0, 2).unwrap();
         assert_ne!(id.public_key().to_hex(), trade1.public_key().to_hex());
         assert_ne!(trade1.public_key().to_hex(), trade2.public_key().to_hex());
     }

@@ -248,12 +248,13 @@ Surfaces across `nostr.blue` (Nostr notes, long-form articles, protocol specs, w
 `nostr.blue` treats payments as a **user-sovereign, multi-asset, multi-rail system** rather than locking users into a single wallet. A user can turn payments completely off, enable one wallet, or run any combination side-by-side (Cashu Direct/P2PK, Cashu → Lightning melt, Scruple SIP-0002 eCash, Scruple L1 On-Chain, NWC NIP-47, WebLN, BYO Lightning QR/Copy/App, and NIP-A3 `payto`) and choose or override their preferred rail at payment time.
 
 ### A. Unified 24-Word Post-Quantum BIP-39 Funding Key (`crates/protocol/src/wallet_keys.rs`)
-- **Single per-account recovery phrase**: `nostr.blue` stores one **24-word (256-bit) BIP-39 phrase** (`funds_mnemonic`, `FUNDS_SCHEMA_V3 = 3`) in platform secure storage (`src/stores/onboarding.rs`), keeping full backward compatibility for imported legacy 12-word (`FUNDS_SCHEMA_V2`) phrases and remaining completely separate from the 12-word NIP-06 Cloud Backup key. Self-custodial built-in wallets derive deterministically from **non-overlapping paths**:
+- **Single per-account recovery phrase**: `nostr.blue` stores one **24-word (256-bit) BIP-39 phrase** (`funds_mnemonic`, `FUNDS_SCHEMA_V3 = 3`) in platform secure storage (`src/stores/onboarding.rs`), keeping full backward compatibility for imported legacy 12-word (`FUNDS_SCHEMA_V2`) phrases and remaining completely separate from the user's Nostr identity (`nsec` / NIP-49 `ncryptsec` Cloud Backup). Self-custodial built-in wallets derive deterministically from **non-overlapping paths**:
   - Cashu NUT-13 seed: `BIP-39 seed (NUT-13)` (`mnemonic.to_seed("")` — immutable)
   - Cashu NIP-60/61 P2PK receiving key: `m/44'/1237'/17375'/0/0` (immutable)
   - Mostro P2P trade/order keys: `m/44'/1237'/38383'/0/{index}` (immutable)
   - Scruple On-Chain L1 HD (SQIsign): `scruple-hd-v1` (even receive / odd change)
   - Scruple SIP-0002 eCash HD + P2PK: `scruple-ecash-hd-v1` (account 2 P2PK)
+- **Recovery key display pattern** (e.g., `GoogleBackupState::ShowRecoveryKey` in `src/components/login_section.rs`): Show NIP-49 `ncryptsec1…` with `CopyButton` and `platform::download::save_file` (cross-platform web/desktop/Android), gate any revealable raw `nsec1…` behind a `use_stale_guard()` 30s auto-hide timer, clear unconfirmed keys synchronously in `use_drop`, and paint a `Working` spinner before running heavy scrypt KDF.
 - **Never change or reuse an active derivation path**: New self-custodial rails must claim a distinct non-overlapping domain/SLIP-44 branch in `wallet_keys::derivation_paths` and register a `PaymentRailSpec` entry in `PAYMENT_RAIL_CATALOG`.
 
 ### B. Multi-Rail Preferences & Sync (`src/stores/ui/settings_store.rs`)

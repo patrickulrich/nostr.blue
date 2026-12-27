@@ -12,7 +12,7 @@ base64 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
-nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostrblue-protocol = { path = "../protocol" }
 openmls = { version = "0.10.0-rc.2", features = ["extensions-draft"] }
 openmls_basic_credential = "0.7.0-rc.2"

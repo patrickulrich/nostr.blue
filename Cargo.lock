@@ -4370,12 +4370,12 @@ checksum = "95b1743f3082fb43c15c11c319afc4a2f7e55e3a245999c5342cea5076690b27"
 dependencies = [
  "graphql-introspection-query",
  "graphql-parser",
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "serde",
  "serde_json",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -4386,7 +4386,7 @@ checksum = "4585600a6a554e90d7a2f0b034f531457144ad6d0722ee8b78b2666f818adc3e"
 dependencies = [
  "graphql_client_codegen",
  "proc-macro2",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -6938,9 +6938,9 @@ checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 
 [[package]]
 name = "nostr"
-version = "0.45.11"
+version = "0.45.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24661f1410996fddb841e4f341415336107d66ddb6d221f4f68a6433639c8fcc"
+checksum = "04fa3d29c07d869ab65d64c9765c66491d1c3df56f68adee61abc614d1644dae"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -7078,9 +7078,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-sdk"
-version = "0.45.7"
+version = "0.45.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffe41c8d0f3eb4f29cca139aa7901ac9ca0453bcb994d4f9613f0f774ce867c6"
+checksum = "7ef308a35d6febb8ea0b44d4ebedf4aad1059775e3ac2408b3b09ba323e6f33c"
 dependencies = [
  "async-utility",
  "async-wsocket",
@@ -7102,9 +7102,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-sqlite"
-version = "0.45.2"
+version = "0.45.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f0080c77c916e60bad35aa50126213e29ddcd066e6f28ae1a6e1ac61c3e5238"
+checksum = "280da48b4edfb09df29cbb9f5e97ad3351fc965105c578953a41daf73939468a"
 dependencies = [
  "async-utility",
  "nostr",
@@ -7367,6 +7367,7 @@ dependencies = [
  "geohash",
  "getrandom 0.2.17",
  "hex",
+ "hmac 0.13.0",
  "jotdown",
  "log",
  "nostr",
@@ -8785,8 +8786,8 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
- "heck 0.4.1",
- "itertools 0.12.1",
+ "heck 0.5.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "once_cell",
@@ -8806,7 +8807,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.12.1",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

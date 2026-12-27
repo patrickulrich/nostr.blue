@@ -180,11 +180,11 @@ pub async fn fetch_profile_events_from_relays(
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     let client = get_client().ok_or("Client not initialized")?;
     ensure_relays_ready(&client).await;
-    match client.fetch_events(filter).timeout(timeout).await {
+    match super::super::streaming::collect_stream_events(&client, filter, timeout).await {
         Ok(events) => {
             let count = events.len();
             log::info!("Profile relays: fetched {} events", count);
-            Ok(events.into_iter().collect())
+            Ok(events)
         }
         Err(e) => {
             log::warn!("Profile relay fetch failed: {}", e);

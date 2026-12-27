@@ -263,7 +263,7 @@ dx serve --platform desktop --no-default-features --features desktop
 | [NIP-03](https://github.com/nostr-protocol/nips/blob/master/03.md) | OpenTimestamps Attestations | ✅ |
 | [NIP-04](https://github.com/nostr-protocol/nips/blob/master/04.md) | Encrypted DM (legacy) | ✅ |
 | [NIP-05](https://github.com/nostr-protocol/nips/blob/master/05.md) | DNS Identifiers | ✅ |
-| [NIP-06](https://github.com/nostr-protocol/nips/blob/master/06.md) | Key derivation from mnemonic | ✅ |
+| [NIP-06](https://github.com/nostr-protocol/nips/blob/master/06.md) | BIP-32 wallet HD key derivation *(Cashu P2PK & Mostro P2P; Nostr identities use CSPRNG `nsec` + NIP-49 `ncryptsec`)* | ✅ |
 | [NIP-07](https://github.com/nostr-protocol/nips/blob/master/07.md) | Browser extension signing | ✅ |
 | [NIP-09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event Deletion | ✅ |
 | [NIP-10](https://github.com/nostr-protocol/nips/blob/master/10.md) | Text Notes and Threads | ✅ |

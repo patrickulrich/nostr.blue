@@ -13,8 +13,8 @@
 #
 # SDK checklist — every entry below is ACTIVE. A new raw call belongs in a
 # wrapper module, never behind a new allow:
-#   [x] fetch_events   — nostr_client::fetch / fetch_with_client /
-#                        fetch_event_by_id, or the quorum-EOSE collectors
+#   [x] fetch_events   — retired repo-wide (zero calls remain); use
+#                        nostr_client::fetch / nostr_client::streaming::collect_stream_events
 #   [x] subscribe      — subscription_manager::subscribe_target{,_with_id},
 #                        spawn_subscription*, ReqWatcher::open
 #   [x] stream_events  — nostr_client::streaming::stream_events_*
@@ -35,7 +35,7 @@
 #                        — platform::timer
 #   [x] web_sys::Clipboard::write_text — platform::clipboard (the shared CopyButton)
 disallowed-methods = [
-  { path = "nostr_sdk::client::Client::fetch_events", reason = "use nostr_client::fetch / fetch_with_client / fetch_event_by_id (raw access allowed only in stores/nostr_client, stores/relay, sdk45 tests)" },
+  { path = "nostr_sdk::client::Client::fetch_events", reason = "retired repo-wide: use nostr_client::fetch / nostr_client::streaming::collect_stream_events (stream_events)" },
   # std has no clock on wasm32-unknown-unknown: `SystemTime::now()` panics
   # there ("time not implemented on this platform"). Every non-test use
   # must sit behind a cfg that excludes wasm32 and carry an allow with a

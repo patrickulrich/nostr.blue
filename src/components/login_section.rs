@@ -162,13 +162,28 @@ fn GoogleSignInCard(
 
     let mut import_nsec = use_signal(|| ZeroizeString(String::new()));
     let mut backup_passphrase = use_signal(|| ZeroizeString(String::new()));
-    let mut mnemonic_ack = use_signal(|| false);
+    let mut recovery_ack = use_signal(|| false);
+    let mut nsec_revealed = use_signal(|| false);
+    let mut save_error = use_signal(|| Option::<String>::None);
+    let reveal_guard = crate::hooks::use_stale_guard();
     let state = GOOGLE_BACKUP_STATE.read().clone();
+
+    // Clear unconfirmed recovery keys on unmount so secrets never linger in memory.
+    use_drop(move || {
+        if matches!(
+            *GOOGLE_BACKUP_STATE.peek(),
+            GoogleBackupState::ShowRecoveryKey { .. }
+        ) {
+            auth_store::reset_google_backup_state();
+        }
+    });
 
     let reset = move |_| {
         import_nsec.set(ZeroizeString(String::new()));
         backup_passphrase.set(ZeroizeString(String::new()));
-        mnemonic_ack.set(false);
+        recovery_ack.set(false);
+        nsec_revealed.set(false);
+        save_error.set(None);
         auth_store::reset_google_backup_state();
     };
 
@@ -337,7 +352,7 @@ fn GoogleSignInCard(
                             class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
-                                let passphrase = backup_passphrase.read().to_string();
+                                let passphrase = ZeroizeString(backup_passphrase.peek().to_string());
                                 backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
                                     auth_store::create_key_with_google(&passphrase).await;
@@ -349,7 +364,7 @@ fn GoogleSignInCard(
                             r#type: "button",
                             class: "w-full px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm font-medium transition",
                             onclick: move |_| {
-                                let st = GOOGLE_BACKUP_STATE.read().clone();
+                                let st = GOOGLE_BACKUP_STATE.peek().clone();
                                 if let GoogleBackupState::Choose { auth, .. } = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
@@ -394,7 +409,7 @@ fn GoogleSignInCard(
                             class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
-                                let passphrase = backup_passphrase.read().to_string();
+                                let passphrase = ZeroizeString(backup_passphrase.peek().to_string());
                                 backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
                                     auth_store::create_key_with_google(&passphrase).await;
@@ -406,7 +421,7 @@ fn GoogleSignInCard(
                             r#type: "button",
                             class: "w-full px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm font-medium transition",
                             onclick: move |_| {
-                                let st = GOOGLE_BACKUP_STATE.read().clone();
+                                let st = GOOGLE_BACKUP_STATE.peek().clone();
                                 if let GoogleBackupState::NoBackup(auth) = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
@@ -478,64 +493,135 @@ fn GoogleSignInCard(
                     }
                 },
 
-                GoogleBackupState::ShowMnemonic { words, .. } => rsx! {
-                    div {
-                        span { class: "text-sm font-semibold text-foreground block",
-                            "Your Recovery Phrase"
+                GoogleBackupState::ShowRecoveryKey {
+                    ncryptsec,
+                    nsec_hex,
+                    ..
+                } => {
+                    let ncryptsec_str = ncryptsec.to_string();
+                    let ncryptsec_for_save = ncryptsec_str.clone();
+                    let nsec_bech32 = nostr::key::SecretKey::from_hex(&nsec_hex)
+                        .ok()
+                        .and_then(|sk| sk.to_bech32().ok())
+                        .map(ZeroizeString);
+                    rsx! {
+                        div {
+                            span { class: "text-sm font-semibold text-foreground block",
+                                "Save Your Encrypted Recovery Key (NIP-49)"
+                            }
+                            p { class: "text-xs text-muted-foreground",
+                                "This ncryptsec key is encrypted with your backup passphrase. Save it offline — you can paste it directly into the login form on any Nostr client if you ever lose Google Drive access."
+                            }
                         }
-                        p { class: "text-xs text-muted-foreground",
-                            "Write down these 12 words in order and keep them safe."
+                        div { class: "p-3 bg-background border border-border rounded-lg space-y-2",
+                            p { class: "text-[11px] font-mono text-foreground break-all select-all",
+                                "{ncryptsec_str}"
+                            }
+                            div { class: "flex flex-wrap gap-2",
+                                CopyButton {
+                                    value: ncryptsec_str.clone(),
+                                    label: Some("Copy ncryptsec".to_string()),
+                                    copied_label: Some("Copied!".to_string()),
+                                    class: Some("px-3 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition cursor-pointer".to_string()),
+                                    copied_class: Some("px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition".to_string()),
+                                    icon: true,
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-xs font-medium transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let content = format!(
+                                            "# nostr.blue NIP-49 Encrypted Recovery Key\n# Decrypt with the backup passphrase you chose during signup.\n{}\n",
+                                            ncryptsec_for_save
+                                        );
+                                        match crate::platform::download::save_file(
+                                            "nostr-blue-recovery-key.txt",
+                                            &content,
+                                            "text/plain",
+                                        ) {
+                                            Ok(()) => save_error.set(None),
+                                            Err(e) => save_error.set(Some(e)),
+                                        }
+                                    },
+                                    "Download .txt"
+                                }
+                            }
+                            if let Some(err) = save_error.read().as_ref() {
+                                p { class: "text-[11px] text-destructive", "{err}" }
+                            }
                         }
-                    }
-                    div { class: "p-3 bg-background border border-border rounded-lg",
-                        {
-                            let word_pairs: Vec<(usize, String)> = words
-                                .split(' ')
-                                .enumerate()
-                                .map(|(i, w)| (i + 1, w.to_string()))
-                                .collect();
-                            rsx! {
-                                div { class: "grid grid-cols-3 gap-2",
-                                    for (num, word) in word_pairs {
-                                        div { key: "{num}-{word}",
-                                            class: "flex items-center gap-1.5 text-xs font-mono",
-                                            span { class: "text-muted-foreground w-5 text-right select-none",
-                                                "{num}."
-                                            }
-                                            span { class: "text-foreground font-semibold", "{word}" }
+                        if let Some(nsec) = nsec_bech32 {
+                            div { class: "space-y-1.5",
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs text-muted-foreground hover:text-foreground underline transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let next = !*nsec_revealed.peek();
+                                        nsec_revealed.set(next);
+                                        let stamp = reveal_guard.bump();
+                                        if next {
+                                            spawn(async move {
+                                                crate::platform::timer::sleep_ms(30_000).await;
+                                                if !reveal_guard.is_stale(stamp) {
+                                                    nsec_revealed.set(false);
+                                                }
+                                            });
+                                        }
+                                    },
+                                    if *nsec_revealed.read() {
+                                        "Hide raw nsec"
+                                    } else {
+                                        "Reveal raw nsec (unencrypted)"
+                                    }
+                                }
+                                if *nsec_revealed.read() {
+                                    div { class: "p-2.5 bg-destructive/10 border border-destructive/25 rounded-lg space-y-1.5",
+                                        p { class: "text-[11px] text-destructive",
+                                            "Anyone with this raw nsec has full control of your account. Auto-hides in 30 seconds."
+                                        }
+                                        p { class: "text-[11px] font-mono text-foreground break-all select-all",
+                                            "{nsec}"
+                                        }
+                                        CopyButton {
+                                            value: nsec.to_string(),
+                                            label: Some("Copy nsec".to_string()),
+                                            copied_label: Some("Copied!".to_string()),
+                                            class: Some("px-2.5 py-1 bg-background border border-border hover:bg-accent text-foreground rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer".to_string()),
+                                            copied_class: Some("px-2.5 py-1 bg-background border border-border text-foreground rounded-md text-xs inline-flex items-center gap-1.5 transition".to_string()),
+                                            icon: true,
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    label { class: "flex items-center gap-2 cursor-pointer",
-                        input {
-                            r#type: "checkbox",
-                            checked: *mnemonic_ack.read(),
-                            onchange: move |evt| mnemonic_ack.set(evt.checked()),
+                        label { class: "flex items-center gap-2 cursor-pointer",
+                            input {
+                                r#type: "checkbox",
+                                checked: *recovery_ack.read(),
+                                onchange: move |evt| recovery_ack.set(evt.checked()),
+                            }
+                            span { class: "text-xs text-muted-foreground",
+                                "I have saved my recovery key"
+                            }
                         }
-                        span { class: "text-xs text-muted-foreground",
-                            "I have written down my recovery phrase"
-                        }
-                    }
-                    div { class: "flex gap-2",
-                        button {
-                            r#type: "button",
-                            class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
-                            onclick: move |_| {
-                                spawn(async move {
-                                    auth_store::confirm_mnemonic_and_create().await;
-                                });
-                            },
-                            disabled: !*mnemonic_ack.read(),
-                            "Create Account"
-                        }
-                        button {
-                            r#type: "button",
-                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm transition",
-                            onclick: reset,
-                            "Cancel"
+                        div { class: "flex gap-2",
+                            button {
+                                r#type: "button",
+                                class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
+                                onclick: move |_| {
+                                    spawn(async move {
+                                        auth_store::confirm_key_and_create().await;
+                                    });
+                                },
+                                disabled: !*recovery_ack.read(),
+                                "Create Account"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm transition",
+                                onclick: reset,
+                                "Cancel"
+                            }
                         }
                     }
                 },

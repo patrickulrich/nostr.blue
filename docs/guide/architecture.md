@@ -10,7 +10,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 **nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **13 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm` and `crates/spark-wasm`).
 
-- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, rust-nostr SDK `0.45.4` / `nostr 0.45.5`, `nostr-sqlite` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
 - **Static asset pipeline** (`npm run build:assets`, 8 steps):
   1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
   2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
@@ -171,7 +171,8 @@ Every route belongs to exactly one `Section` in `Route::section()` (`src/routes/
 - **Clock**: Always use `platform::timestamp::{now_secs, now_millis}` or `universal_time::Instant` — never `std::time` / `chrono::Utc::now` / `Timestamp::now` (panics on `wasm32`, enforced by `no_std_clock_outside_the_sanctioned_sites`).
 - **Timers**: Always use `platform::timer::{sleep, sleep_ms}`.
 - **Storage**: Always use `platform::storage::{get, get_string, set, set_string, delete}`.
-- **Detached tasks / `use_drop`**: Never call scope-bound `spawn` inside `use_drop` — use `platform::spawn::spawn_forever_catch_unwind`.
+- **Detached tasks / `use_drop`**: Never call scope-bound `spawn` inside `use_drop` — use `platform::spawn::spawn_forever_catch_unwind` (or pure sync signal resets). Use `use_drop` (not deprecated `use_on_unmount`).
+- **Dioxus 0.7 async & signal rules**: In non-render async store functions and `onclick` closures, use `.peek()` or atomic `std::mem::replace(&mut *sig.write(), ...)` instead of `.read().clone()`, and never hold signal guards across `.await` (`AlreadyBorrowed`). Do not wrap non-idempotent mutations (like Google Drive uploads) in `dioxus-hooks` `use_action` because re-invocation cancels the in-flight task. For heavy synchronous crypto (e.g., NIP-49 scrypt), transition to a `Working` state first, yield a paint frame on WASM (`platform::timer::sleep_ms(0).await`), and use `tokio::task::spawn_blocking` on native.
 - **Target vs feature**: Gate on `target_arch = "wasm32"` when the difference is the compilation target rather than the Cargo feature.
 
 ### Zaps & Invoices

@@ -96,12 +96,16 @@ pub async fn fetch_relay_list(
     let client_10050 = client.clone();
     let client_indexers = client.clone();
     let (result_10002, result_10050, result_indexers) = tokio::join!(
-        client_10002
-            .fetch_events(filter_10002)
-            .timeout(Duration::from_secs(5)),
-        client_10050
-            .fetch_events(filter_10050)
-            .timeout(Duration::from_secs(5)),
+        crate::stores::nostr_client::streaming::collect_stream_events(
+            &client_10002,
+            filter_10002,
+            Duration::from_secs(5),
+        ),
+        crate::stores::nostr_client::streaming::collect_stream_events(
+            &client_10050,
+            filter_10050,
+            Duration::from_secs(5),
+        ),
         super::indexers::fetch_events_from_indexers(
             &client_indexers,
             indexer_filter,

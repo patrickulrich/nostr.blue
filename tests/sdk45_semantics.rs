@@ -44,6 +44,24 @@ fn signed_note(keys: &Keys, content: &str) -> nostr::event::Event {
         .unwrap()
 }
 
+async fn collect_stream(
+    client: &Client,
+    filter: Filter,
+    timeout: Duration,
+) -> Result<Vec<nostr::event::Event>, nostr_sdk::error::Error> {
+    let mut stream = client.stream_events(filter).timeout(timeout).await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some((_url, res)) = stream.next().await {
+        if let Ok(ev) = res
+            && seen.insert(ev.id)
+        {
+            out.push(ev);
+        }
+    }
+    Ok(out)
+}
+
 #[tokio::test]
 async fn notification_stream_ends_on_shutdown() {
     let (client, _urls) = setup(1).await;
@@ -85,9 +103,7 @@ async fn fetch_events_waits_for_all_targeted_relays() {
         .unwrap();
 
     let filter = Filter::new().kind(Kind::TextNote).limit(10);
-    let events = client
-        .fetch_events(filter)
-        .timeout(Duration::from_secs(5))
+    let events = collect_stream(&client, filter, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(events.len(), 1, "event from the one populated relay is found");
@@ -302,9 +318,7 @@ async fn nip42_approved_client_authenticates_and_reads_writes_protected_relay() 
     // Fetch protected event — triggers NIP-42 AUTH handshake, policy approves,
     // client signs kind-22242 and receives the event.
     let filter = Filter::new().kind(Kind::TextNote).limit(10);
-    let events = client
-        .fetch_events(filter)
-        .timeout(Duration::from_secs(5))
+    let events = collect_stream(&client, filter, Duration::from_secs(5))
         .await
         .unwrap();
     assert!(
@@ -364,10 +378,7 @@ async fn nip42_rejected_policy_blocks_auth_without_leaking_identity() {
     // Reading from a NIP-42 read-protected relay when admit_auth rejects must
     // NOT return the protected event.
     let filter = Filter::new().kind(Kind::TextNote).limit(10);
-    let fetched = client
-        .fetch_events(filter)
-        .timeout(Duration::from_secs(3))
-        .await;
+    let fetched = collect_stream(&client, filter, Duration::from_secs(3)).await;
     if let Ok(events) = fetched {
         assert!(
             events.is_empty(),
@@ -437,9 +448,7 @@ async fn nip42_auth_dm_restricts_gift_wraps_to_authenticated_recipient() {
         .kind(Kind::GiftWrap)
         .pubkey(alice.public_key())
         .limit(10);
-    let bob_seen = bob_client
-        .fetch_events(dm_filter.clone())
-        .timeout(Duration::from_secs(3))
+    let bob_seen = collect_stream(&bob_client, dm_filter.clone(), Duration::from_secs(3))
         .await
         .unwrap_or_default();
     assert!(
@@ -458,9 +467,7 @@ async fn nip42_auth_dm_restricts_gift_wraps_to_authenticated_recipient() {
         .build();
     alice_client.add_relay(url.clone()).await.unwrap();
     alice_client.connect().await;
-    let alice_seen = alice_client
-        .fetch_events(dm_filter)
-        .timeout(Duration::from_secs(5))
+    let alice_seen = collect_stream(&alice_client, dm_filter, Duration::from_secs(5))
         .await
         .unwrap();
     assert!(
@@ -540,9 +547,7 @@ async fn scruple_tip_config_and_tip_events_roundtrip_on_mock_relay() {
         .kind(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG))
         .author(recipient.public_key())
         .limit(5);
-    let fetched_cfgs = client
-        .fetch_events(cfg_filter)
-        .timeout(Duration::from_secs(5))
+    let fetched_cfgs = collect_stream(&client, cfg_filter, Duration::from_secs(5))
         .await
         .unwrap();
     let latest_cfg = fetched_cfgs
@@ -577,9 +582,7 @@ async fn scruple_tip_config_and_tip_events_roundtrip_on_mock_relay() {
         .kind(Kind::Custom(KIND_SCRUPLE_TIP))
         .pubkey(recipient.public_key())
         .limit(10);
-    let fetched_tips = client
-        .fetch_events(tip_filter)
-        .timeout(Duration::from_secs(5))
+    let fetched_tips = collect_stream(&client, tip_filter, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(fetched_tips.len(), 1);

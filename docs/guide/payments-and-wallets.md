@@ -6,15 +6,15 @@ Authoritative guide for `nostr.blue`'s unified BIP-39 Funding Key, multi-asset p
 
 ## 1. Unified 24-Word Post-Quantum BIP-39 Funding Key
 
-`nostr.blue` stores **one per-account BIP-39 Funds Recovery Phrase** (`funds_mnemonic`) in platform secure storage (`src/stores/onboarding.rs`), completely separate from the user's Nostr identity (`nsec`) and separate from the 12-word NIP-06 Cloud Backup phrase (`cloud_backup`).
+`nostr.blue` stores **one per-account BIP-39 Funds Recovery Phrase** (`funds_mnemonic`) in platform secure storage (`src/stores/onboarding.rs`), completely separate from the user's Nostr identity (`nsec` / NIP-49 `ncryptsec` Cloud Backup).
 
 - **Default schema (`FUNDS_SCHEMA_V3 = 3`)**: New funding phrases generate **24 words (256-bit entropy)** so post-quantum wallets (SQIsign Round-3 Level 1, BLAKE3 eCash seeds) and classical wallets share a single high-entropy recovery phrase.
 - **Backward compatibility**: Imported legacy 12-word phrases (`FUNDS_SCHEMA_V2 = 2`) remain valid for Cashu, Bitcoin Cash (`m/44'/145'/0'`), and Mostro P2P. Upgrading 12 words → 24 words automatically archives the prior 12-word phrase in `legacy_bch_mnemonics` (per-account secure storage + encrypted `UserPrefsBlob`) so `/bchwallet` offers a 1-click sweep of any funds remaining on the old phrase. Attempting to initialize the Scruple wallet on a 12-word phrase enters `ScrupleWalletStatus::Needs24WordUpgrade` and offers either upgrading the unified phrase to 24 words or provisioning an isolated 24-word standalone Scruple recovery phrase (preserving any active Mostro trade identity by default).
 - **Schema-monotonic sync**: `UserPrefsBlob` (encrypted NIP-78 `kind 30078`) never downgrades a device's `funds_schema_version` (`max(local, remote)`).
 - **Deterministic non-overlapping derivation registry (`crates/protocol/src/wallet_keys.rs`)**:
   - Cashu NUT-13 seed: `BIP-39 seed (NUT-13)` (`mnemonic.to_seed("")`)
-  - Cashu NIP-60/61 P2PK receiving key: `m/44'/1237'/17375'/0/0`
-  - Mostro P2P trade/order keys: `m/44'/1237'/38383'/0/{index}`
+  - Cashu NIP-60/61 P2PK receiving key: `m/44'/1237'/17375'/0/0` (`wallet_keys::derive_nostr_hd_key`, zero `nostr/nip06` dep)
+  - Mostro P2P trade/order keys: `m/44'/1237'/38383'/0/{index}` (`wallet_keys::derive_nostr_hd_key`, zero `nostr/nip06` dep)
   - Bitcoin Cash L1 HD (BIP-44 P2PKH): `m/44'/145'/0'/{0|1}/{index}` (external receive `0`, internal change `1`)
   - Scruple On-Chain L1 HD (SQIsign): `scruple-hd-v1` (even = receive, odd = change)
   - Scruple SIP-0002 eCash HD + P2PK: `scruple-ecash-hd-v1` (account 2 P2PK)

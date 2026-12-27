@@ -73,7 +73,7 @@ mod reactions;
 mod relay_publishing;
 mod reposts;
 mod signals;
-mod streaming;
+pub mod streaming;
 mod types;
 mod workouts;
 pub(crate) use notes::extract_quote_tags;

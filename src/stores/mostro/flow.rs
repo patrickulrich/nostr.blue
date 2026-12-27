@@ -818,11 +818,11 @@ fn bond_resolution_payload(slash: BondSlash) -> Option<Payload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::nips::nip06;
+    use nostrblue_protocol::wallet_keys;
 
     fn test_keys() -> MostroKeys {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = nip06::derive_at(words, None, 38383, 0, 0).unwrap();
+        let id = wallet_keys::derive_nostr_hd_key(words, None, 38383, 0, 0).unwrap();
         MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 0,

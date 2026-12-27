@@ -299,14 +299,14 @@ pub async fn fetch_metadata_targeted(
         }
     }
 
-    // Broadcast fallback (same shape as `Client::fetch_metadata`, but via
-    // `fetch_events` so the source event's `created_at` is available).
+    // Broadcast fallback via `stream_events` so the source event's `created_at`
+    // is available and replaceable kind-0 events resolve newest-wins.
     let filter = Filter::new()
         .author(public_key)
         .kind(Kind::Metadata)
         .limit(1);
-    match client.fetch_events(filter).timeout(timeout).await {
-        Ok(events) => match events.into_iter().min() {
+    match super::super::streaming::collect_stream_events(&client, filter, timeout).await {
+        Ok(events) => match events.into_iter().max_by_key(|e| (e.created_at, e.id)) {
             Some(event) => parse_metadata_content(&event).map(|metadata| Some((metadata, event.created_at.as_secs()))),
             None => Ok(None),
         },
@@ -354,13 +354,13 @@ pub async fn fetch_metadata_from_indexers(
         Err(e) => {
             log::debug!("fetch_metadata_from_indexers: indexer fetch failed ({}); falling back to broadcast", e);
             // Indexers not connected yet or other transient error — fall back to
-            // the broadcast fetch which targets READ-flagged relays.
+            // the broadcast stream which targets READ-flagged relays.
             let filter = Filter::new()
                 .author(public_key)
                 .kind(Kind::Metadata)
                 .limit(1);
-            match client.fetch_events(filter).timeout(timeout).await {
-                Ok(events) => match events.into_iter().next() {
+            match super::super::streaming::collect_stream_events(&client, filter, timeout).await {
+                Ok(events) => match events.into_iter().max_by_key(|e| (e.created_at, e.id)) {
                     Some(event) => parse_metadata_content(&event).map(|metadata| Some((metadata, event.created_at.as_secs()))),
                     None => Ok(None),
                 },

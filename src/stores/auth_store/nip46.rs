@@ -122,6 +122,20 @@ pub async fn retry_bunker_reconnect() -> Result<(), String> {
     }
 }
 
+/// Single NIP-46 transport constructor: guarantees native SOCKS5/Tor proxy
+/// options and [`BlueAuthUrlHandler`] are attached identically across every
+/// remote signer flow (`restore`, `bunker://`, `nostrconnect://` QR, and proxy reapply).
+fn build_nostr_connect(
+    uri: nostr::nips::nip46::NostrConnectUri,
+    app_keys: Keys,
+    timeout: Duration,
+) -> Result<NostrConnect, nostr_connect::error::Error> {
+    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)?;
+    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
+    Ok(nostr_connect)
+}
+
 /// Restore NostrConnect instance from stored credentials with an explicit timeout (`D10`).
 pub(super) async fn restore_nostr_connect_with_timeout(
     bunker_uri: &str,
@@ -132,10 +146,8 @@ pub(super) async fn restore_nostr_connect_with_timeout(
         .map_err(|e| format!("Invalid stored bunker URI: {}", e))?;
     let app_keys =
         Keys::parse(app_keys_str).map_err(|e| format!("Invalid stored app keys: {}", e))?;
-    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)
+    let nostr_connect = build_nostr_connect(uri, app_keys, timeout)
         .map_err(|e| format!("Failed to reconnect: {}", e))?;
-    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     use nostr::key::AsyncGetPublicKey;
     let public_key = nostr_connect
         .get_public_key_async()
@@ -183,10 +195,8 @@ pub fn start_nostr_connect_qr_pairing(
         secret,
     };
     let uri_string = uri.to_string();
-    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, Duration::from_secs(180), relay_opts)
+    let nostr_connect = build_nostr_connect(uri, app_keys, Duration::from_secs(180))
         .map_err(|e| format!("Failed to initialize NIP-46 client pairing: {e}"))?;
-    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     Ok((uri_string, nostr_connect))
 }
 
@@ -281,10 +291,8 @@ pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
     // Fresh transport keypair per pairing (never reuse across accounts/pairings).
     let app_keys = Keys::generate();
     let timeout = Duration::from_secs(120);
-    let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
-    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)
+    let nostr_connect = build_nostr_connect(uri, app_keys, timeout)
         .map_err(|e| format!("Failed to create connection: {}", e))?;
-    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     complete_nostr_connect_pairing(nostr_connect).await
 }
 

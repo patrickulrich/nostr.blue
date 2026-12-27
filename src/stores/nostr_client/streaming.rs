@@ -119,6 +119,30 @@ where
     }
 }
 
+/// Collect all deduplicated events returned by `client.stream_events(filter)`
+/// up to `timeout` (reusing [`stream_events_from`]). Pure async: touches no
+/// Dioxus signals across `.await`, keeping callers borrow-safe.
+pub async fn collect_stream_events(
+    client: &Client,
+    filter: Filter,
+    timeout: Duration,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut events = Vec::new();
+    stream_events_from(
+        client,
+        crate::stores::subscription_manager::SubTarget::Auto(filter),
+        timeout,
+        |_url, event| {
+            if seen.insert(event.id) {
+                events.push(event);
+            }
+        },
+    )
+    .await?;
+    Ok(events)
+}
+
 /// Stream events with gossip routing, calling a callback for each batch
 ///
 /// This function is optimized for progressive UI updates. It:

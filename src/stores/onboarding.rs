@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{secure_storage, storage};
 use crate::stores::{auth_store, nostr_client};
-use crate::utils::nips::nip06;
 use crate::utils::zeroize_string::ZeroizeString;
+use nostrblue_protocol::wallet_keys;
 
 /// Current unified app-wide terms version. Bump to prompt re-acceptance.
 pub const CURRENT_APP_TERMS_VERSION: u32 = 1;
@@ -361,7 +361,7 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
 
 /// Generate a fresh 24-word post-quantum BIP-39 Funds Recovery Phrase (256-bit entropy).
 pub fn generate_funds_mnemonic() -> Result<ZeroizeString, String> {
-    let phrase = nip06::generate_mnemonic_24()?;
+    let phrase = wallet_keys::generate_funding_mnemonic_24()?;
     Ok(ZeroizeString(phrase))
 }
 
@@ -487,7 +487,7 @@ pub fn derive_cashu_nut13_seed(mnemonic: &str) -> Result<[u8; 64], String> {
 #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
 pub fn derive_cashu_p2pk_privkey_hex(mnemonic: &str) -> Result<String, String> {
     let valid = validate_funds_mnemonic(mnemonic)?;
-    let keys = nip06::derive_at(&valid, None, CASHU_P2PK_ACCOUNT, 0, 0)?;
+    let keys = wallet_keys::derive_nostr_hd_key(&valid, None, CASHU_P2PK_ACCOUNT, 0, 0)?;
     Ok(keys.secret_key().to_secret_hex())
 }
 
@@ -1466,7 +1466,7 @@ mod tests {
         let mostro_account = crate::stores::mostro::keys::MOSTRO_ACCOUNT;
         #[cfg(not(feature = "mostro"))]
         let mostro_account: u32 = 38383;
-        let mostro_id = nip06::derive_at(TEST_MNEMONIC, None, mostro_account, 0, 0).unwrap();
+        let mostro_id = wallet_keys::derive_nostr_hd_key(TEST_MNEMONIC, None, mostro_account, 0, 0).unwrap();
         assert_ne!(p2pk_a, mostro_id.secret_key().to_secret_hex());
     }
 

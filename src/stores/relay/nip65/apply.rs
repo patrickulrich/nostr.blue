@@ -523,12 +523,13 @@ pub async fn init_own_relay_lists(client: Arc<Client>) -> Result<(), String> {
         .author(pubkey)
         .kinds(nip51_lists::OWN_RELAY_LIST_KINDS.to_vec())
         .limit(64);
-    let events = client
-        .fetch_events(filter)
-        .timeout(Duration::from_secs(10))
-        .await
-        .map_err(|e| e.to_string())?;
-    apply_own_nip51_lists(events.into_iter().collect()).await;
+    let events = crate::stores::nostr_client::streaming::collect_stream_events(
+        &client,
+        filter,
+        Duration::from_secs(10),
+    )
+    .await?;
+    apply_own_nip51_lists(events).await;
     finalize_own_lists_applied(client).await;
     Ok(())
 }

@@ -25,7 +25,8 @@ use super::types::ZeroizeString;
 use super::types::{
     BackupBundle, BackupBundleV2, BackupEnvelope, KdfParams, BACKUP_FORMAT_VERSION,
 };
-use nostrblue_protocol::nips::nip06;
+use nostr::nips::nip49::KeySecurity;
+use nostrblue_protocol::nips::nip49;
 
 /// Shortest passphrase accepted. Mirrors the NIP-49 password policy
 /// (`nostrblue_protocol::nips::nip49::validate_password`) so one rule covers both.
@@ -305,10 +306,20 @@ pub mod legacy_v1 {
     }
 }
 
-pub fn generate_mnemonic_and_keys() -> Result<(ZeroizeString, Keys), String> {
-    let words = ZeroizeString(nip06::generate_mnemonic()?);
-    let keys = nip06::keys_from_mnemonic(&words, None)?;
-    Ok((words, keys))
+/// Generate a fresh Nostr identity via OS CSPRNG (`Keys::generate`) and return
+/// its NIP-49 encrypted recovery key (`ncryptsec1...`, encrypted with `passphrase`)
+/// alongside its zeroized hex secret key for the encrypted Drive backup bundle.
+pub fn generate_recovery_key(passphrase: &str) -> Result<(ZeroizeString, ZeroizeString), String> {
+    validate_passphrase(passphrase)?;
+    let keys = Keys::generate();
+    let ncryptsec = nip49::encrypt_secret_key_with_security(
+        keys.secret_key(),
+        passphrase,
+        KeySecurity::Medium,
+    )
+    .map_err(|e| e.to_string())?;
+    let nsec_hex = ZeroizeString(keys.secret_key().to_secret_hex());
+    Ok((ZeroizeString(ncryptsec), nsec_hex))
 }
 
 pub fn generate_auto_password() -> String {
@@ -568,11 +579,13 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_mnemonic() {
-        let (words, keys) = generate_mnemonic_and_keys().unwrap();
-        let word_count = words.split_whitespace().count();
-        assert_eq!(word_count, 12);
-        assert!(!keys.secret_key().to_secret_hex().is_empty());
-        assert_eq!(format!("{words:?}"), "[REDACTED]");
+    fn test_generate_recovery_key_roundtrips_nip49() {
+        let (ncryptsec, nsec_hex) = generate_recovery_key(PASS).unwrap();
+        assert!(nip49::is_ncryptsec(&ncryptsec));
+        assert_eq!(nsec_hex.len(), 64);
+        let recovered = nip49::decrypt_ncryptsec(&ncryptsec, PASS).unwrap();
+        assert_eq!(recovered.secret_key().to_secret_hex(), &*nsec_hex);
+        assert_eq!(format!("{ncryptsec:?}"), "[REDACTED]");
+        assert_eq!(format!("{nsec_hex:?}"), "[REDACTED]");
     }
 }

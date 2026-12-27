@@ -27,9 +27,11 @@ chrono = { workspace = true, default-features = true }
 geohash = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
+# HMAC-SHA512 for BIP-32 wallet HD key derivation (MIT OR Apache-2.0, verified in registry LICENSE-MIT).
+hmac = "0.13"
 jotdown = { workspace = true }
 log = { workspace = true }
-nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostr-blossom = { workspace = true }
 pulldown-cmark = "0.13"
 rand = { workspace = true }

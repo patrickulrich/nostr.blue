@@ -164,13 +164,23 @@ impl RelayState {
         if let Some(k) = kind {
             filter = filter.kind(Kind::from(k));
         }
-        let events = client
-            .fetch_events(filter)
+        use futures::StreamExt;
+        let mut stream = client
+            .stream_events(filter)
             .timeout(Duration::from_secs(3))
             .await
-            .map_err(|e| format!("fetch_events failed: {e}"))?;
+            .map_err(|e| format!("stream_events failed: {e}"))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut events = Vec::new();
+        while let Some((_relay_url, res)) = stream.next().await {
+            if let Ok(event) = res
+                && seen.insert(event.id)
+            {
+                events.push(event);
+            }
+        }
         client.shutdown().await;
-        Ok(events.into_iter().collect())
+        Ok(events)
     }
 }
 

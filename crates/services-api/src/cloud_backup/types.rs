@@ -223,11 +223,13 @@ pub enum GoogleBackupState {
         nsec_input: ZeroizeString,
         error: Option<String>,
     },
-    ShowMnemonic {
+    ShowRecoveryKey {
         auth: GoogleAuthResult,
-        words: ZeroizeString,
-        acknowledged: bool,
-        /// Encrypts the backup uploaded once the mnemonic is confirmed.
+        /// NIP-49 encrypted private key (`ncryptsec1...`) protected by `passphrase`.
+        ncryptsec: ZeroizeString,
+        /// Raw hex secret key uploaded into the encrypted Drive `BackupBundle` once confirmed.
+        nsec_hex: ZeroizeString,
+        /// Encrypts the backup uploaded once the user confirms they saved their recovery key.
         passphrase: ZeroizeString,
     },
     Working,
@@ -416,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_state_debug_redacts_nsec_and_mnemonic() {
+    fn backup_state_debug_redacts_secrets() {
         let auth = GoogleAuthResult {
             sub: "sub".to_string(),
             access_token: ZeroizeString::from("TOKEN"),
@@ -427,18 +429,18 @@ mod tests {
                 nsec_input: ZeroizeString::from("nsec1SECRET"),
                 error: None,
             },
-            GoogleBackupState::ShowMnemonic {
+            GoogleBackupState::ShowRecoveryKey {
                 auth,
-                words: ZeroizeString::from("alpha bravo charlie"),
-                acknowledged: false,
-                passphrase: ZeroizeString::default(),
+                ncryptsec: ZeroizeString::from("ncryptsec1SENSITIVE"),
+                nsec_hex: ZeroizeString::from("deadbeefSECRET"),
+                passphrase: ZeroizeString::from("PASSSECRET"),
             },
         ];
         for state in states {
             let rendered = format!("{state:?}");
             assert!(!rendered.contains("SECRET"), "{rendered}");
             assert!(!rendered.contains("TOKEN"), "{rendered}");
-            assert!(!rendered.contains("alpha bravo"), "{rendered}");
+            assert!(!rendered.contains("SENSITIVE"), "{rendered}");
         }
     }
 }

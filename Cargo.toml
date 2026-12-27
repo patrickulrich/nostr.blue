@@ -46,9 +46,9 @@ lightning-invoice = { version = "0.34.0", default-features = false }
 log = { version = "0.4", features = ["std"] }
 lru = "0.18"
 mostro-core = "0.18.0"
-nostr = { version = "0.45.5", default-features = false }
+nostr = { version = "0.45.12", default-features = false }
 nostr-blossom = "0.45.1"
-nostr-sdk = "0.45.4"
+nostr-sdk = "0.45.8"
 rand = { version = "0.8", features = ["getrandom"] }
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -251,7 +251,7 @@ dioxus = { workspace = true, features = ["router", "launch", "lib"] }
 dioxus-stores = { workspace = true }
 
 # Nostr protocol
-nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 # 0.45: no nip* cargo features anymore (all-TLS features only); defaults = ring +
 # rustls-tls-webpki-roots, matching the repo-wide ring-only TLS policy (#381).
 nostr-sdk = { workspace = true }
@@ -268,12 +268,12 @@ nostr-database = { version = "0.45.2", default-features = false }
 # MIT licensed. Feature-unified with nostr's universal-time/std edge.
 universal-time = { workspace = true }
 nostr-blossom = { workspace = true }
-nostr-connect = "0.45.2"
+nostr-connect = "0.45.4"
 nostr-gossip-memory = "0.45.1"
 # Persistent gossip store (survives sessions). Bundled sqlite on native only;
 # wasm build links against sqlite-wasm-rs symbols like nostr-sqlite.
 nostr-gossip-sqlite = { version = "0.45.1", default-features = false, optional = true }
-nwc = "0.45.1"
+nwc = "0.45.3"
 nostr-ndb = { version = "0.45.2", optional = true }
 # License provenance: MIT (relicensed 2024-05-28 in damus-io/nostrdb@c5b81946
 # and damus-io/nostrdb-rs@31ea02a2; Cargo.toml SPDX field is stale, tracked in
@@ -459,7 +459,7 @@ nostr-memory = { version = "0.45.2", optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Web event store + NIP-07 browser signer + sqlite-wasm-rs (WASM-only; cannot
 # compile or be used on native/host targets).
-nostr-sqlite = { version = "0.45.2", default-features = false, optional = true }
+nostr-sqlite = { version = "0.45.3", default-features = false, optional = true }
 nostr-browser-signer = { version = "0.45.1", optional = true }
 sqlite-wasm-rs = { version = "0.5", optional = true }
 sqlite-wasm-vfs = { version = "0.2", optional = true }

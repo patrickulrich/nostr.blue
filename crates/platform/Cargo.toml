@@ -73,7 +73,7 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"],
 hex = { workspace = true }
 universal-time = { workspace = true }
 log = { workspace = true }
-nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

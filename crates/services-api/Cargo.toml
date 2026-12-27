@@ -50,7 +50,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 universal-time = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
-nostr = { workspace = true, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 quick-xml = "0.42"
 rand = { workspace = true }
 reqwest = { workspace = true }
