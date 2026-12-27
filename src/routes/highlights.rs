@@ -7,6 +7,7 @@
 //!   `"With Notes"` commentary toggle, NIP-32 ribbon color filter swatches, and active URL/`#tag` chips
 //! - Dual view mode: chronological **Stream** vs **By Source** grouped reading digests
 //! - Viewport-batched engagement (`use_viewport_engagement_observer` + `spawn_coalesced_count_flush`)
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     BookClosedIcon, BookIcon, ChevronDownIcon, ChevronUpIcon, ExternalLinkIcon, FileTextIcon,
     GlobeIcon, HighlighterIcon, LayersIcon, ListIcon, MessageCircleIcon, RefreshIcon, SearchIcon,
@@ -832,7 +833,7 @@ fn group_highlights_by_source(items: &[Highlight]) -> Vec<SourceDigestGroup> {
         .collect();
 
     // Surface multi-highlight sources first, preserving recency within ties.
-    groups.sort_by(|a, b| {
+    groups.sort_compact_by(|a, b| {
         b.highlights
             .len()
             .cmp(&a.highlights.len())
@@ -1094,7 +1095,7 @@ async fn fetch_highlights_by_hashtag(
         .iter()
         .filter_map(nip84::parse_highlight_trusted)
         .collect();
-    items.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    items.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(items)
 }
 

@@ -14,6 +14,7 @@
 //! - Kind 39307: Addressable timed-text subtitle / caption track
 //! - Kind 30005: NIP-51 Videos Curation Set (curated video playlist)
 
+use crate::sort::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 
 use nostr::event::{Event, EventId, Kind};
@@ -611,7 +612,7 @@ pub fn select_video_tracks(
 
     // Sort playable candidates: highest format score -> highest pixel count -> earliest tag order.
     let mut ranked = playable.clone();
-    ranked.sort_by(|(idx_a, a), (idx_b, b)| {
+    ranked.sort_compact_by(|(idx_a, a), (idx_b, b)| {
         let score_a = score_candidate(a, pref);
         let score_b = score_candidate(b, pref);
         score_b

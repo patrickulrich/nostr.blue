@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::event::parse_dimensions;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
@@ -86,7 +87,7 @@ pub async fn fetch_gifs(
             gifs.push(gif);
         }
     }
-    gifs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    gifs.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     let mut seen_urls = std::collections::HashSet::new();
     let gifs: Vec<GifMetadata> = gifs
         .into_iter()

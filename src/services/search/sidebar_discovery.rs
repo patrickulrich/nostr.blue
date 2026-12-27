@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::storage;
 use crate::services::trending::{get_trending_notes, TrendingNote};
 use crate::stores::{nostr_client, profiles, relay};
@@ -405,7 +406,7 @@ pub async fn get_ditto_trending_tags(limit: usize) -> Result<TrendingTagsResult,
         .limit(1);
 
     let mut events = fetch_ditto_events(label_filter, Duration::from_secs(8)).await?;
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     let Some(event) = events.into_iter().next() else {
         return Ok(TrendingTagsResult {
             tags: Vec::new(),
@@ -414,7 +415,7 @@ pub async fn get_ditto_trending_tags(limit: usize) -> Result<TrendingTagsResult,
     };
 
     let mut tags: Vec<TrendingTagData> = event.tags.iter().filter_map(parse_trending_tag).collect();
-    tags.sort_by(|a, b| b.uses.cmp(&a.uses).then_with(|| a.tag.cmp(&b.tag)));
+    tags.sort_compact_by(|a, b| b.uses.cmp(&a.uses).then_with(|| a.tag.cmp(&b.tag)));
     tags.truncate(limit);
 
     Ok(TrendingTagsResult {
@@ -455,7 +456,7 @@ pub async fn get_ditto_tag_sparklines(
         .until(max_until)
         .limit(250);
     let mut events = fetch_ditto_events(filter, Duration::from_secs(8)).await?;
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
 
     let mut filled: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
     for event in &events {

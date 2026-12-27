@@ -2,6 +2,7 @@
 //! awareness, and Blossom HLS (`.m3u8`) bundle dependency parser per
 //! `/home/patrick/blossom/implementations/hls-video-formatting.md`.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -241,7 +242,7 @@ pub async fn find_blob_references(sha256: &str) -> Vec<BlobReference> {
             }
         }
     }
-    refs.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    refs.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     refs
 }
 

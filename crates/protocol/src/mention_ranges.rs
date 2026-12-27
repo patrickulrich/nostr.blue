@@ -7,6 +7,7 @@
 //! edits overlapping a range demote it — i.e. the mention is dropped from the
 //! range list and becomes plain text).
 
+use crate::sort::CompactSortExt;
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +147,7 @@ pub fn materialize_mentions(content: &str, ranges: &[MentionRange]) -> String {
     }
     let mut result = content.to_string();
     let mut sorted: Vec<&MentionRange> = ranges.iter().collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.start));
+    sorted.sort_compact_by_key(|r| std::cmp::Reverse(r.start));
     for range in sorted {
         if range.start <= result.len()
             && range.end <= result.len()

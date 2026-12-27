@@ -2,6 +2,7 @@
 //! own across all of them: the filtering both share, and the frame each is
 //! drawn in.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::page_header::{CodeIcon, CodePageHeader};
 use crate::components::code::{FilterBar, StatusFilter};
 use crate::components::icons::{CheckCircleIcon, InfoIcon, IssueIcon, PullRequestIcon};
@@ -107,7 +108,7 @@ pub fn labels_of<T: CodeItem>(items: &[T]) -> Vec<String> {
         .iter()
         .flat_map(|item| item.labels().iter().cloned())
         .collect();
-    labels.sort_by_key(|label| label.to_ascii_lowercase());
+    labels.sort_compact_by_key(|label| label.to_ascii_lowercase());
     labels.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     labels
 }

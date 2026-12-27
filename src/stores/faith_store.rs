@@ -13,6 +13,7 @@
 //!    highlight (with optional Home feed quote note).
 #![cfg(feature = "scripture")]
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::{storage, timestamp};
 use crate::services::bible_api::{
     self, AudioTimingsResponse, ChapterEntitiesResponse, Commentary, EntityDetail,
@@ -219,7 +220,7 @@ fn merge_envelopes(
     }
 
     let mut items: Vec<PrivateHighlight> = by_id.into_values().collect();
-    items.sort_by_key(|h| std::cmp::Reverse(h.created_at));
+    items.sort_compact_by_key(|h| std::cmp::Reverse(h.created_at));
     PrivateHighlightsEnvelope {
         version: default_envelope_version(),
         items,
@@ -661,7 +662,7 @@ pub async fn ensure_commentaries_catalog() -> Result<Vec<Commentary>, String> {
         "john-gill",
         "keil-delitzsch",
     ];
-    list.sort_by(|a, b| {
+    list.sort_compact_by(|a, b| {
         let ar = FEATURED.iter().position(|&id| id == a.id);
         let br = FEATURED.iter().position(|&id| id == b.id);
         match (ar, br) {

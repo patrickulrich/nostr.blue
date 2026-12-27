@@ -9,6 +9,7 @@
 //!   under per-account keys `shop_orders_v2:<pk16>`, `shop_receipts_v1:<pk16>`,
 //!   and `shop_presets_local_v1:<pk16>`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::auth_store;
 use crate::utils::nip99::{CartItem, ShopOrder};
 use serde::{Deserialize, Serialize};
@@ -227,7 +228,7 @@ impl ShopDatabase {
         {
             let guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
             let mut list: Vec<ShopOrder> = guard.values().cloned().collect();
-            list.sort_by_key(|o| std::cmp::Reverse(o.updated_at));
+            list.sort_compact_by_key(|o| std::cmp::Reverse(o.updated_at));
             Ok(list)
         }
     }
@@ -262,14 +263,14 @@ impl ShopDatabase {
         {
             let mut list: Vec<PersistedShopReceipt> =
                 self.db.get_all_json(STORE_SHOP_RECEIPTS).await?;
-            list.sort_by_key(|r| std::cmp::Reverse(r.paid_at));
+            list.sort_compact_by_key(|r| std::cmp::Reverse(r.paid_at));
             Ok(list)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
             let mut list: Vec<PersistedShopReceipt> = guard.values().cloned().collect();
-            list.sort_by_key(|r| std::cmp::Reverse(r.paid_at));
+            list.sort_compact_by_key(|r| std::cmp::Reverse(r.paid_at));
             Ok(list)
         }
     }

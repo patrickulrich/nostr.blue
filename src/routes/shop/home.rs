@@ -11,6 +11,7 @@
 //!   NBIP-01 Community Wishlists (`DomainBoardsRail`), and Curated Collections
 //! - Dynamic faceted `FilterSheet` wrapped in `PanelErrorBoundary`
 
+use nostrblue_protocol::CompactSortExt;
 use super::browse_query::{
     ShopAssetParam, ShopBrowseQuery, ShopCatalogSource, ShopFormatParam, ShopSortParam,
 };
@@ -306,7 +307,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
         let ranks = &trusted_snapshot.read().rank_by_pubkey;
         shop_store::sort_products_with_trust(&mut filtered, sort_param_to_store(active_sort), ranks);
         if let Some(country) = preferred_country {
-            filtered.sort_by_key(|p| {
+            filtered.sort_compact_by_key(|p| {
                 if p.format.is_digital() {
                     return 0u8;
                 }
@@ -386,7 +387,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                 ))
             })
             .collect();
-        list.sort_by(|a, b| {
+        list.sort_compact_by(|a, b| {
             b.4.cmp(&a.4)
                 .then_with(|| a.5.cmp(&b.5))
                 .then_with(|| b.2.cmp(&a.2))

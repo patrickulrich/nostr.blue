@@ -8,6 +8,7 @@
 //! - Standard `my-book-collection` bookshelf directory powering `/publications` Bookshelf lens
 //!   and "Add to Bookshelf" actions.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, RelayPageOutcome};
 use crate::stores::publication_store::PublicationIndex;
@@ -249,7 +250,7 @@ pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Dire
             dirs.push(dir);
         }
     }
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.created_at));
+    dirs.sort_compact_by_key(|d| std::cmp::Reverse(d.created_at));
     Ok(dirs)
 }
 

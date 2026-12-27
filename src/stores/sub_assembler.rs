@@ -16,6 +16,7 @@
 //! All state here is pure `LazyLock<Mutex<...>>` (runtime-free) and is cleared
 //! on logout and `CLIENT_GENERATION` bumps.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
@@ -275,7 +276,7 @@ pub fn build_per_relay_cursored_targets(
         .into_iter()
         .filter(|(_, filters)| !filters.is_empty())
         .collect();
-    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out.sort_compact_by(|(a, _), (b, _)| a.cmp(b));
     out
 }
 
@@ -364,7 +365,7 @@ pub fn coalesce_event_tag_filters(
         .into_iter()
         .filter(|(_, filters)| !filters.is_empty())
         .collect();
-    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    out.sort_compact_by(|(a, _), (b, _)| a.cmp(b));
     out
 }
 

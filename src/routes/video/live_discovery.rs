@@ -6,6 +6,7 @@
 //! - Applies effective NIP-53 status filtering (1hr stale-live & 8hr stale-planned),
 //!   proxy-safe HLS liveness ranking, and O(1) `event_cache` + `live_store` ingestion.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::{auth_store, live_store, nostr_client};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp};
@@ -390,7 +391,7 @@ pub fn sort_live_streams(
     }
     let _ = keyed;
 
-    events.sort_by(|a, b| {
+    events.sort_compact_by(|a, b| {
         let (ta, fa, va, tsa) = keys_by_id.get(&a.id).copied().unwrap_or((0, 0, 0, 0));
         let (tb, fb, vb, tsb) = keys_by_id.get(&b.id).copied().unwrap_or((0, 0, 0, 0));
         let ord = match order {
@@ -535,7 +536,7 @@ pub(crate) fn merge_live_events(
 
     let mut seen_ids = HashSet::new();
     events.retain(|event| seen_ids.insert(event.id));
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
 
     let next_until = events
         .last()

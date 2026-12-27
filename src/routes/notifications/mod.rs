@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 mod cards;
 mod grouping;
 mod loader;
@@ -330,7 +331,7 @@ pub fn Notifications() -> Element {
                         .filter(|n| existing.insert(get_event_id(n))),
                 );
                 if current.len() != prev_len {
-                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                    current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                 }
             });
         });
@@ -477,7 +478,7 @@ pub fn Notifications() -> Element {
                                         .filter(|n| existing.insert(get_event_id(n))),
                                 );
                                 if current.len() != prev_len {
-                                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                    current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                                 }
                             });
                         }
@@ -498,7 +499,7 @@ pub fn Notifications() -> Element {
                     let prev_len = current.len();
                     current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
                     if current.len() != prev_len {
-                        current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                        current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                     }
                 });
             }
@@ -615,7 +616,7 @@ pub fn Notifications() -> Element {
                                         .filter(|n| existing.insert(get_event_id(n))),
                                 );
                                 if current.len() != prev_len {
-                                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                    current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                                 }
                             });
                         }
@@ -635,7 +636,7 @@ pub fn Notifications() -> Element {
                     let prev_len = current.len();
                     current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
                     if current.len() != prev_len {
-                        current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                        current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                     }
                 });
             }
@@ -722,7 +723,7 @@ pub fn Notifications() -> Element {
                                     );
                                     if current.len() != prev_len {
                                         current
-                                            .sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                            .sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                                     }
                                 });
                             }
@@ -743,7 +744,7 @@ pub fn Notifications() -> Element {
                         current
                             .extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
                         if current.len() != prev_len {
-                            current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                            current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                         }
                     });
                 }
@@ -1495,7 +1496,7 @@ pub fn Notifications() -> Element {
                                         .into_iter()
                                         .filter(|n| existing.insert(get_event_id(n))),
                                 );
-                                current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                current.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
                             });
                             spawn(async move {
                                 join!(

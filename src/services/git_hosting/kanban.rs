@@ -3,6 +3,7 @@
 //! Fetches and publishes addressable Kanban boards (Kind `30301`) and cards
 //! (Kind `30302`) scoped to NIP-34 repositories, with optional status sync when
 //! moving cards linked to NIP-34 issues (`1621`) or pull requests (`1617`/`1618`).
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     dedup_addressable_events, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate,
@@ -28,7 +29,7 @@ pub async fn fetch_repo_boards(naddr: &str) -> Result<Vec<KanbanBoard>, String> 
         .map_err(|e| format!("Failed to fetch project boards: {e}"))?;
     let deduped = dedup_addressable_events(events);
     let mut boards: Vec<KanbanBoard> = deduped.iter().filter_map(KanbanBoard::from_event).collect();
-    boards.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    boards.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(boards)
 }
 
@@ -46,7 +47,7 @@ pub async fn fetch_board_cards(
         .map_err(|e| format!("Failed to fetch board cards: {e}"))?;
     let deduped = dedup_addressable_events(events);
     let mut cards: Vec<KanbanCard> = deduped.iter().filter_map(KanbanCard::from_event).collect();
-    cards.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.created_at.cmp(&b.created_at)));
+    cards.sort_compact_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.created_at.cmp(&b.created_at)));
     Ok(cards)
 }
 

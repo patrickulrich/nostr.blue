@@ -4,6 +4,7 @@
 //! funnel (zero extra `client.notifications()` broadcast receivers or background
 //! threads). Both native and WASM share the exact same bounded maps.
 
+use nostrblue_protocol::CompactSortExt;
 use nostr_sdk::client::Client;
 use nostr_sdk::prelude::{RelayUrl, SubscriptionId, Timestamp};
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ impl EoseTrackerInner {
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
-            by_ts.sort_by_key(|(_, ts)| *ts);
+            by_ts.sort_compact_by_key(|(_, ts)| *ts);
             for (k, _) in by_ts.into_iter().take(128) {
                 self.eose_map.remove(&k);
             }

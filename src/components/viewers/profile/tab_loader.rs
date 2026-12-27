@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::viewers::profile::loader::{
     build_tab_filter, load_likes_relays, load_mutual_interactions_relays, load_profile_packs_and_lists,
     load_profile_relays, load_tab_events, load_tab_events_db, merge_likes_preserving_order,
@@ -486,7 +487,7 @@ pub(crate) fn spawn_profile_tab_load(
                             }
                             let (mut merged, _) =
                                 merge_page_events(existing.events.to_vec(), outcome.events.clone());
-                            merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                            merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                             let cursor = merged
                                 .last()
                                 .map(|e| e.created_at.as_secs().saturating_sub(1))
@@ -663,7 +664,7 @@ pub(crate) fn spawn_profile_tab_load(
                         if !new_events.is_empty() {
                             let mut merged = existing.events.to_vec();
                             merged.extend(new_events);
-                            merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                            merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                             let zaps_cursor = merged
                                 .iter()
                                 .map(|e| e.created_at.as_secs())
@@ -848,16 +849,16 @@ pub(crate) fn spawn_profile_tab_load(
                                 merged.extend(new);
                                 if matches!(tfr, ProfileTab::Articles) {
                                     merged = dedupe_articles_by_address(merged);
-                                    merged.sort_by_key(|e| {
+                                    merged.sort_compact_by_key(|e| {
                                         std::cmp::Reverse(get_published_at(e))
                                     });
                                 } else if matches!(tfr, ProfileTab::Events) {
                                     merged = dedupe_articles_by_address(merged);
                                     crate::stores::calendar_store::cache_calendar_events(&merged);
-                                    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                                    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                                 } else {
                                     merged
-                                        .sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                                        .sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                                 }
                                 let oldest_ts = merged
                                     .iter()
@@ -914,13 +915,13 @@ pub(crate) fn spawn_profile_tab_load(
                     merged.extend(new);
                     if matches!(tab_for_relay, ProfileTab::Articles) {
                         merged = dedupe_articles_by_address(merged);
-                        merged.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                        merged.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
                     } else if matches!(tab_for_relay, ProfileTab::Events) {
                         merged = dedupe_articles_by_address(merged);
                         crate::stores::calendar_store::cache_calendar_events(&merged);
-                        merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                        merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                     } else {
-                        merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                        merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                     }
                     let oldest_ts = merged
                         .iter()
@@ -976,7 +977,7 @@ pub(crate) fn spawn_profile_tab_load(
                 {
                     let mut shared_replies =
                         process_tab_events(raw_streamed.clone(), &ProfileTab::Replies);
-                    shared_replies.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                    shared_replies.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                     let mut seen_reply_ids = HashSet::new();
                     shared_replies.retain(|e| seen_reply_ids.insert(e.id));
                     if !shared_replies.is_empty() || !stream_has_more {
@@ -1066,11 +1067,11 @@ pub(crate) fn spawn_load_more_events(
                                 merge_page_events(data.events.to_vec(), outcome.events);
                             if matches!(tab, ProfileTab::Articles) {
                                 merged = dedupe_articles_by_address(merged);
-                                merged.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                                merged.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
                             } else if matches!(tab, ProfileTab::Events) {
                                 merged = dedupe_articles_by_address(merged);
                                 crate::stores::calendar_store::cache_calendar_events(&merged);
-                                merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                                merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                             }
                             data.events = Rc::new(merged);
                             added

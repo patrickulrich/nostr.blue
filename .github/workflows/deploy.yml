@@ -92,6 +92,7 @@ jobs:
           fi
           npm run scruple-prover:build
           npm run spark-wasm:build
+          npm run qr-wasm:build
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
@@ -111,9 +112,10 @@ jobs:
         # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
         # silently ships the unoptimized wasm. With strip mode both the
         # bundled binaryen v127 and newer versions succeed.
-        run: dx build --release --debug-symbols=false
+        run: RUSTFLAGS="--remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo" dx build --release --debug-symbols=false
 
-      - name: Report WASM bundle size
+      - name: Enforce WASM gzip bundle size budget
+        # Uses the shared budget in `scripts/wasm-budget.env` (matching ci.yml).
         run: ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
 
       - name: Mirror index.html to 404.html for SPA routing

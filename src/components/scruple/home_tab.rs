@@ -3,6 +3,7 @@
 //! - Compact 3-State Nostr Tips Status Card (with 1-click Scan / Setup)
 //! - Recent Activity Preview (top 5 rows -> "View all Activity →")
 
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostrblue_scruple::ecash::EcashTxKind;
 use nostrblue_scruple::FederationStatus;
@@ -109,7 +110,7 @@ pub fn ScrupleHomeTab(
             timestamp: tx.timestamp.unwrap_or(0),
         });
     }
-    recent.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    recent.sort_compact_by_key(|a| std::cmp::Reverse(a.timestamp));
     recent.truncate(5);
 
     rsx! {

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::types::{
     dedupe_articles_by_address, LoadOutcome, MediaSubTab, ProfilePacksData, ProfileRelaysData,
     ProfileTab, ZapSubTab,
@@ -206,7 +207,7 @@ pub(crate) fn merge_likes_preserving_order(
             appended += 1;
         }
     }
-    merged.sort_by(|a, b| {
+    merged.sort_compact_by(|a, b| {
         let ta = times.get(&a.id).copied().unwrap_or(0);
         let tb = times.get(&b.id).copied().unwrap_or(0);
         tb.cmp(&ta)
@@ -264,9 +265,9 @@ pub async fn load_tab_events_db(
         crate::stores::calendar_store::cache_calendar_events(&processed);
     }
     if matches!(tab, ProfileTab::Articles) {
-        processed.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+        processed.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
     } else {
-        processed.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        processed.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     }
     let mut seen_ids = HashSet::new();
     processed.retain(|e| seen_ids.insert(e.id));
@@ -332,7 +333,7 @@ where
     let liked_ids: Vec<EventId> = reaction_times.keys().copied().collect();
     let mut events = fetch_liked(Filter::new().ids(liked_ids).limit(500)).await?;
     // Newest like first.
-    events.sort_by(|a, b| {
+    events.sort_compact_by(|a, b| {
         let ta = reaction_times.get(&a.id).copied().unwrap_or(0);
         let tb = reaction_times.get(&b.id).copied().unwrap_or(0);
         tb.cmp(&ta)
@@ -449,7 +450,7 @@ pub async fn load_mutual_interactions_db(
             merged.push(ev);
         }
     }
-    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     let oldest_cursor = merged
         .last()
         .map(|e| e.created_at.as_secs().saturating_sub(1));
@@ -497,7 +498,7 @@ pub async fn load_mutual_interactions_relays(
             merged.push(ev);
         }
     }
-    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     let oldest_cursor = merged
         .last()
         .map(|e| e.created_at.as_secs().saturating_sub(1));
@@ -646,7 +647,7 @@ pub async fn load_profile_packs_and_lists(profile_pk: PublicKey) -> ProfilePacks
             .filter(is_public_people_list)
             .collect(),
     );
-    lists.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    lists.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
 
     // Prefetch first 5 member profiles of every pack and public list so avatar
     // stacks hydrate smoothly.
@@ -723,7 +724,7 @@ pub async fn load_tab_events(
                 .min()
                 .map(|ts| ts.saturating_sub(1));
             let mut deduplicated = dedupe_articles_by_address(events);
-            deduplicated.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+            deduplicated.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
             log::info!("Loaded {} articles (after dedup)", deduplicated.len());
             Ok(LoadOutcome {
                 events: deduplicated,
@@ -750,7 +751,7 @@ pub async fn load_tab_events(
                 .map(|ts| ts.saturating_sub(1));
             let mut deduplicated = dedupe_articles_by_address(events);
             crate::stores::calendar_store::cache_calendar_events(&deduplicated);
-            deduplicated.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            deduplicated.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
             Ok(LoadOutcome {
                 events: deduplicated,
                 reaction_times: HashMap::new(),
@@ -771,7 +772,7 @@ pub async fn load_tab_events(
             // Cursor and end verdict from the raw page; stories out of the grid.
             let relay_count = events.len();
             let mut event_vec: Vec<NostrEvent> = events.into_iter().collect();
-            event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             let oldest_cursor = event_vec
                 .last()
                 .map(|e| e.created_at.as_secs().saturating_sub(1));
@@ -825,7 +826,7 @@ pub async fn load_tab_events(
             .map_err(|e| format!("Failed to fetch zaps: {}", e))?;
             let relay_count = events.len();
             let mut event_vec: Vec<NostrEvent> = events.into_iter().collect();
-            event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Loaded {} zaps", event_vec.len());
             let oldest_cursor = event_vec
                 .last()
@@ -854,7 +855,7 @@ pub async fn load_tab_events(
                 .min()
                 .map(|ts| ts.saturating_sub(1));
             let mut deduped = dedupe_articles_by_address(events);
-            deduped.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            deduped.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
             Ok(LoadOutcome {
                 events: deduped,
                 reaction_times: HashMap::new(),
@@ -917,7 +918,7 @@ async fn load_notes_page(
                     events.extend(pool_events);
                     let mut seen = HashSet::new();
                     events.retain(|e| seen.insert(e.id));
-                    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                     events_len = events.len();
                 }
                 Ok(_) => {}
@@ -943,7 +944,7 @@ async fn load_notes_page(
             break;
         }
     }
-    page.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    page.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     let mut seen_ids = HashSet::new();
     page.retain(|e| seen_ids.insert(e.id));
     log::info!(
@@ -1027,7 +1028,7 @@ async fn fetch_media_video_events_merged(
     if !any_ok {
         return Err(first_err.unwrap_or_else(|| "Video relay fetches failed".to_string()));
     }
-    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(merged)
 }
 

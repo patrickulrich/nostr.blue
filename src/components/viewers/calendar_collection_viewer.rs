@@ -4,6 +4,7 @@
 //! summary, hashtags, Subscribe / Subscribed CTA, bulk `.ics` export,
 //! upcoming/past event filter, and owner event-removal controls.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::calendar::CalendarEventEmbedCard;
 use crate::components::icons::CalendarDaysIcon;
 use crate::components::viewers::ViewerShell;
@@ -74,7 +75,7 @@ pub fn CalendarCollectionViewer(naddr: String) -> Element {
                                 UnifiedEvent::Live(_) => None,
                             })
                             .collect();
-                        cals.sort_by_key(|e| e.start_timestamp());
+                        cals.sort_compact_by_key(|e| e.start_timestamp());
                         let rsvp_coords: Vec<String> =
                             cals.iter().map(|e| e.coordinate.clone()).collect();
                         events.set(cals);

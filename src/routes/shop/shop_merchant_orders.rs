@@ -12,6 +12,7 @@
 //!   Event Market handoff (`send_event_handoff_update`), causal `reopen_cancelled_seller_order`
 //! - Chronological `OrderTimelineView` + inline Kind-16 Type-5 `OrderInlineChatPanel`
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ArrowLeftIcon, CheckCircleIcon, MailIcon, RefreshIcon, SendIcon, ShieldIcon, ShoppingBagIcon,
     ZapOutlineIcon,
@@ -87,7 +88,7 @@ pub fn ShopMerchantOrders() -> Element {
         })
         .cloned()
         .collect();
-    shown.sort_by(|a, b| {
+    shown.sort_compact_by(|a, b| {
         a.seller_priority_rank()
             .cmp(&b.seller_priority_rank())
             .then_with(|| b.created_at.cmp(&a.created_at))

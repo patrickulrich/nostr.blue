@@ -1,6 +1,7 @@
 //! Gamestr (`kind 30762`), legacy (`kind 5555`) & NIP-133 (`kind 33334`) high-score
 //! ingestion & leaderboards store.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ pub(crate) fn store_scores(parsed: Vec<GameScore>) {
         if !game_list.iter().any(|x| x.event_id == score.event_id) {
             let direction = score.score_direction;
             game_list.push(score.clone());
-            game_list.sort_by(|a, b| {
+            game_list.sort_compact_by(|a, b| {
                 let ord = match direction {
                     ScoreDirection::Desc => b.score.cmp(&a.score),
                     ScoreDirection::Asc => a.score.cmp(&b.score),
@@ -59,7 +60,7 @@ pub(crate) fn store_scores(parsed: Vec<GameScore>) {
             recent.push(score);
         }
     }
-    recent.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    recent.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     recent.truncate(200);
     *RECENT_HIGH_SCORES.write() = recent;
 }

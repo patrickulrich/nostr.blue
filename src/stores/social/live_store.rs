@@ -4,6 +4,7 @@
 //! - Following live streams snapshot (`FOLLOWING_LIVE_STREAMS`) for the Home live rail
 //! - Persistent floating mini-player state (`LIVE_MINI_PLAYER`) mounted in app layout
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 use dioxus_stores::Store;
@@ -396,7 +397,7 @@ pub async fn load_following_live_nests() {
         })
         .collect();
 
-    active.sort_by(|a, b| {
+    active.sort_compact_by(|a, b| {
         b.participant_count
             .unwrap_or(0)
             .cmp(&a.participant_count.unwrap_or(0))

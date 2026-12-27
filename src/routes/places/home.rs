@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::{ACTION, FIELD};
 use crate::components::icons::{
     AwardIcon, BitcoinIcon, CalendarDaysIcon, ClockIcon, CompassIcon, ExternalLinkIcon, ListIcon,
@@ -388,7 +389,7 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
                 (m, d)
             })
             .collect();
-        out.sort_by_key(|a| a.0.starts_at);
+        out.sort_compact_by_key(|a| a.0.starts_at);
         out
     });
 
@@ -531,9 +532,9 @@ fn Directory(start: Point, #[props(default)] city_hint: Option<String>) -> Eleme
             })
             .collect::<Vec<_>>();
         match sort().as_str() {
-            "Top rated" => rows.sort_by(|a, b| b.stars.total_cmp(&a.stars)),
-            "Most reviewed" => rows.sort_by_key(|r| std::cmp::Reverse(r.count)),
-            "WoT best" => rows.sort_by(|a, b| b.network.total_cmp(&a.network)),
+            "Top rated" => rows.sort_compact_by(|a, b| b.stars.total_cmp(&a.stars)),
+            "Most reviewed" => rows.sort_compact_by_key(|r| std::cmp::Reverse(r.count)),
+            "WoT best" => rows.sort_compact_by(|a, b| b.network.total_cmp(&a.network)),
             _ => {}
         }
         rows

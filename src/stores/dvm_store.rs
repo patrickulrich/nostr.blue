@@ -10,6 +10,7 @@
 //! - Rank-preserving `e` + `a` hydration for `kind 5300` -> `kind 6300` feeds
 //! - Favorite DVMs persisted per account (with NIP-51 `kind 30003` sync when signed in)
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform;
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::stores::{auth_store, nostr_client, relay};
@@ -726,7 +727,7 @@ pub async fn discover_all_dvms() -> Result<Vec<DvmProvider>, String> {
 
     let favorites: HashSet<String> = FAVORITE_DVMS.peek().iter().cloned().collect();
     let mut providers: Vec<DvmProvider> = by_key.into_values().collect();
-    providers.sort_by(|a, b| {
+    providers.sort_compact_by(|a, b| {
         let fav_a = favorites.contains(&a.key);
         let fav_b = favorites.contains(&b.key);
         fav_b

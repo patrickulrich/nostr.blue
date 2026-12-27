@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::event::{tag_value, build_naddr};
 use crate::stores::{auth_store, nostr_client, profiles};
 use dioxus::prelude::*;
@@ -541,7 +542,7 @@ pub async fn fetch_nostr_tracks(
             .filter_map(|e| parse_track_event(e).ok())
             .collect();
         if !tracks.is_empty() && (until.is_none() || tracks.len() >= limit) {
-            tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            tracks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             tracks.truncate(limit);
             for track in &tracks {
                 NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
@@ -566,7 +567,7 @@ pub async fn fetch_nostr_tracks(
         .iter()
         .filter_map(|e| parse_track_event(e).ok())
         .collect();
-    tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    tracks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     let fetched_secs = crate::platform::timestamp::now_secs();
     for track in &tracks {
         NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
@@ -808,7 +809,7 @@ pub async fn search_nostr_tracks(query: &str, limit: usize) -> Result<Vec<NostrT
         .filter_map(|e| parse_track_event(e).ok())
         .collect();
     if query.trim().is_empty() {
-        tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        tracks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         return Ok(tracks);
     }
     let pubkeys: Vec<String> = tracks
@@ -844,7 +845,7 @@ pub async fn search_nostr_tracks(query: &str, limit: usize) -> Result<Vec<NostrT
         }
         false
     });
-    tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    tracks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(tracks)
 }
 /// Search for nostr music artists by name
@@ -907,7 +908,7 @@ pub async fn fetch_artist_tracks(pubkey: &str, limit: usize) -> Result<Vec<Nostr
         .iter()
         .filter_map(|e| parse_track_event(e).ok())
         .collect();
-    tracks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    tracks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     let fetched_secs = crate::platform::timestamp::now_secs();
     for track in &tracks {
         NOSTR_TRACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(
@@ -943,7 +944,7 @@ pub async fn fetch_playlists(
         .iter()
         .filter_map(|e| parse_playlist_event(e).ok())
         .collect();
-    playlists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    playlists.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     for playlist in &playlists {
         NOSTR_PLAYLIST_CACHE
             .lock().unwrap_or_else(|e| e.into_inner())
@@ -1390,7 +1391,7 @@ pub async fn fetch_own_playlists() -> Result<Vec<NostrPlaylist>, String> {
         }
     }
     let mut playlists: Vec<NostrPlaylist> = newest_by_coord.into_values().collect();
-    playlists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    playlists.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     {
         let mut cache = NOSTR_PLAYLIST_CACHE
             .lock()

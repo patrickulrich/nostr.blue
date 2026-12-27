@@ -8,6 +8,7 @@
 //! attempted when a signer is attached; rows degrade gracefully for logged-out
 //! users (the non-RSS sources still populate).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::services::podcast_index::{self, PodcastFeed};
 use crate::services::wavlake::{WavlakeAPI, WavlakeTrack};
 use crate::stores::music_player::MusicTrack;
@@ -309,7 +310,7 @@ fn merge_songs(
     all.extend(nostr.into_iter().map(Into::into));
     all.extend(rss);
     // Newest first.
-    all.sort_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
+    all.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
     all.truncate(limit);
     all
 }
@@ -419,7 +420,7 @@ pub async fn fetch_more_explore_songs(
         Vec::with_capacity(wavlake_tracks.len() + nostr_tracks.len());
     combined.extend(wavlake_tracks.into_iter().map(MusicTrack::from));
     combined.extend(nostr_tracks.into_iter().map(MusicTrack::from));
-    combined.sort_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
+    combined.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
     (combined, next_wavlake_cursor, nostr_count)
 }
 
@@ -506,7 +507,7 @@ pub async fn fetch_listening_entries() -> Vec<ListeningEntry> {
         }
     }
     let mut entries: Vec<_> = seen.into_values().collect();
-    entries.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    entries.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     entries
 }
 

@@ -18,6 +18,7 @@
 //! The hook never mutates the results for the relay track directly — the
 //! cache write-back is the update path (network → cache → UI re-query).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::services::profile_search::{
     get_contact_pubkeys, resolve_nip05_profile, search_cached_profiles, search_profiles,
     stream_profile_search, ProfileSearchResult,
@@ -122,7 +123,7 @@ fn bare_mention_suggestions(
     for pk in contacts.iter().take(limit) {
         push_result(pk, 1000, &mut seen, &mut results);
     }
-    results.sort_by_key(|r| std::cmp::Reverse(r.relevance));
+    results.sort_compact_by_key(|r| std::cmp::Reverse(r.relevance));
     results.truncate(limit);
     results
 }
@@ -329,7 +330,7 @@ impl UseProfileTypeahead {
                 merged.push(hit);
             }
         }
-        merged.sort_by_key(|r| {
+        merged.sort_compact_by_key(|r| {
             (
                 std::cmp::Reverse(r.relevance),
                 r.get_display_name().to_lowercase(),

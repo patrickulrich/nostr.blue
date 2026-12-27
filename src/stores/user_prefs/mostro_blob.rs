@@ -1,6 +1,7 @@
 //! [`MostroPrefsBlob`] — unified Mostro preferences encrypted to self via
 //! the Mostro identity key (sync NIP-44).
 
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -116,8 +117,8 @@ impl MostroPrefsBlob {
                     || crate::stores::mostro::trade_store::is_in_active_range_chain(t, &snapshot)
             });
 
-        priority.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
-        terminal.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        priority.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
+        terminal.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
         priority.extend(terminal);
 
         let spillover = if priority.len() > MAX_RECENT_TRADES {
@@ -229,7 +230,7 @@ impl MostroPrefsBlob {
             }
         }
         let mut merged: Vec<Trade> = by_order.into_values().collect();
-        merged.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        merged.sort_compact_by_key(|b| std::cmp::Reverse(b.updated_at));
         merged
     }
 }
@@ -321,7 +322,7 @@ impl PrefsBlob for MostroPrefsBlob {
                 }
             }
             // Re-sort newest-first + bound (mirror append() invariants).
-            local.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            local.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
             local.truncate(200);
             *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = local;
         }

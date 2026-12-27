@@ -1,5 +1,6 @@
 //! `#gaming` NIP-53 (`kind 30311`) live streams feed for the `/games` Live Feed tab.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
@@ -58,7 +59,7 @@ pub async fn fetch_gaming_live_streams() -> Result<Vec<Event>, String> {
 
     let mut streams: Vec<Event> = by_addr.into_values().collect();
     // Sort live streams first, then newest first.
-    streams.sort_by(|a, b| {
+    streams.sort_compact_by(|a, b| {
         let a_live = is_stream_live(a);
         let b_live = is_stream_live(b);
         b_live

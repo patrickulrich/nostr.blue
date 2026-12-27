@@ -6,6 +6,7 @@
 //! Subscribes to kind 38386 events and renders dispute cards with status
 //! badges. Clicking a dispute navigates to the detail page.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{LockIcon, RefreshIcon, ShieldIcon, UsersIcon};
 use crate::components::mostro::admin::SerberoHandoffBanner;
 use crate::components::ClientInitializing;
@@ -213,7 +214,7 @@ pub fn MostroAdminDisputes() -> Element {
 
     let disputes = dispute_store::filter_for_daemon(&daemon_pk_hex);
     let mut sorted: Vec<_> = disputes;
-    sorted.sort_by_key(|d| std::cmp::Reverse(d.created_at));
+    sorted.sort_compact_by_key(|d| std::cmp::Reverse(d.created_at));
 
     let is_resolved_status = |s: dispute_store::DisputeStatus| {
         matches!(

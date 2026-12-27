@@ -3,6 +3,8 @@
 //! Renders an interactive route map (`#[cfg(feature = "places")]`), numbered itinerary with
 //! sequential hop distances, visited checkoffs, along-the-route corridor suggestions,
 //! GPX / GeoJSON / Markdown Memory Reel exports, and an encrypted Private Packing & Notes drawer.
+#[cfg(feature = "places")]
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CheckCircleIcon, CompassIcon, CopyIcon, DownloadIcon, LockIcon, MapPinIcon, PlusIcon,
     TrashBinIcon,
@@ -673,7 +675,7 @@ fn RouteCorridorSuggestions(route_points: Vec<Point>, pinned_coords: Vec<String>
             (min_dist <= 1.5).then(|| (place.clone(), min_dist))
         })
         .collect();
-    nearby.sort_by(|a, b| a.1.total_cmp(&b.1));
+    nearby.sort_compact_by(|a, b| a.1.total_cmp(&b.1));
     nearby.truncate(6);
 
     if nearby.is_empty() {

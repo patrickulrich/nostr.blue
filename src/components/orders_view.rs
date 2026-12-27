@@ -8,6 +8,7 @@
 //! - `OrderPickupQrCard`: Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable QR modal
 //! - `OrderDigitalDeliveryCard`: Download link, license key, and SHA-256 verification hash
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CheckCircleIcon, ClockIcon, DownloadIcon, MessageCircleIcon, QrCodeIcon, SendIcon, ShieldIcon,
 };
@@ -127,7 +128,7 @@ pub fn use_shop_orders(side: OrderSide) -> ShopOrders {
 
 /// The orders, newest first.
 pub fn newest_first(mut orders: Vec<ShopOrder>) -> Vec<ShopOrder> {
-    orders.sort_by_key(|order| std::cmp::Reverse(order.created_at));
+    orders.sort_compact_by_key(|order| std::cmp::Reverse(order.created_at));
     orders
 }
 
@@ -258,7 +259,7 @@ pub fn OrderListRow(
 pub fn OrderTimelineView(order: ShopOrder) -> Element {
     let entries: Vec<OrderTimelineEntry> = if !order.timeline.is_empty() {
         let mut list = order.timeline.clone();
-        list.sort_by_key(|e| e.timestamp);
+        list.sort_compact_by_key(|e| e.timestamp);
         list
     } else {
         let mut synth = vec![OrderTimelineEntry {

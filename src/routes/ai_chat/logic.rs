@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::types::{
     ChatImage, DisplayMessage, DisplayRole, ExecutedToolCall, PendingMcpApproval,
     PendingMcpToolCall, PendingProviderSaveAction,
@@ -298,7 +299,7 @@ pub fn delete_conversation_state(
         return (next_conversations, None, Vec::new());
     }
 
-    next_conversations.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
+    next_conversations.sort_compact_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
     let next_active = next_conversations[0].id.clone();
     let next_messages = next_conversations[0]
         .messages
@@ -312,7 +313,7 @@ pub fn delete_conversation_state(
 
 pub fn sorted_conversations(conversations: &[PersistedConversation]) -> Vec<PersistedConversation> {
     let mut items = conversations.to_vec();
-    items.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
+    items.sort_compact_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
     items
 }
 

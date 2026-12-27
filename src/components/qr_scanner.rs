@@ -187,19 +187,26 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
 
 /// Decode a QR code from a Dioxus file input event.
 ///
-/// Reads the file bytes, loads them as an image, converts to grayscale,
-/// and runs `rqrr` to find and decode QR codes.
+/// On native targets, loads image bytes via `image` + `rqrr`. On Web WASM,
+/// decodes via browser `BarcodeDetector` when supported and lazily spawns the
+/// `public/qr-worker.js` (`crates/qr-wasm`) fallback on Firefox/Safari.
 async fn decode_qr_from_file_event(
     e: &Event<FormData>,
 ) -> Result<String, String> {
     let file_bytes = read_file_bytes_from_event(e).await?;
-    decode_qr_from_bytes(&file_bytes)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decode_qr_from_bytes(&file_bytes)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        decode_qr_from_bytes_web(&file_bytes).await
+    }
 }
 
-/// Decode a QR code from raw image bytes — the shared still-image AND
-/// live-frame decoder (the Android live path receives PNG data URLs
-/// from the WebView capture loop and funnels them through here too, so
-/// every platform decodes with the same pure-Rust `rqrr` pipeline).
+/// Decode a QR code from raw image bytes — native still-image AND Android
+/// WebView live-frame decoder (`rqrr` + `image`).
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_qr_from_bytes(file_bytes: &[u8]) -> Result<String, String> {
     // Load the image from bytes.
     let img = image::load_from_memory(file_bytes)
@@ -226,6 +233,134 @@ fn decode_qr_from_bytes(file_bytes: &[u8]) -> Result<String, String> {
             }
     }
     Err("Unable to decode any QR code in the image".to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_has_barcode_detector() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("BarcodeDetector"))
+        .ok()
+        .is_some_and(|v| v.is_function())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn decode_qr_luma_via_worker(
+    width: u32,
+    height: u32,
+    luma: &[u8],
+) -> Result<Option<String>, String> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+
+    type QrPendingSender = tokio::sync::oneshot::Sender<Result<Option<String>, String>>;
+    type QrPendingMap = std::rc::Rc<RefCell<HashMap<u32, QrPendingSender>>>;
+
+    struct QrWorkerClient {
+        worker: web_sys::Worker,
+        next_id: u32,
+        pending: QrPendingMap,
+        _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
+        _on_error: Closure<dyn FnMut(web_sys::ErrorEvent)>,
+    }
+
+    thread_local! {
+        static QR_WORKER: RefCell<Option<QrWorkerClient>> = const { RefCell::new(None) };
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let req_id: u32 = QR_WORKER.with(|cell| -> Result<u32, String> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let opts = web_sys::WorkerOptions::new();
+            opts.set_type(web_sys::WorkerType::Module);
+            let worker = web_sys::Worker::new_with_options("/qr-worker.js", &opts)
+                .map_err(|e| format!("Failed to spawn QR decoder worker: {e:?}"))?;
+            let pending: QrPendingMap = std::rc::Rc::new(RefCell::new(HashMap::new()));
+
+            let pending_msg = std::rc::Rc::clone(&pending);
+            let on_message = Closure::wrap(Box::new(move |evt: web_sys::MessageEvent| {
+                let data = evt.data();
+                let id = js_sys::Reflect::get(&data, &JsValue::from_str("id"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as u32);
+                let Some(id) = id else { return };
+                let ok = js_sys::Reflect::get(&data, &JsValue::from_str("ok"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let res = if ok {
+                    let decoded = js_sys::Reflect::get(&data, &JsValue::from_str("decoded"))
+                        .ok()
+                        .and_then(|v| v.as_string());
+                    Ok(decoded)
+                } else {
+                    let err = js_sys::Reflect::get(&data, &JsValue::from_str("error"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_else(|| "QR worker decode error".to_string());
+                    Err(err)
+                };
+                if let Some(sender) = pending_msg.borrow_mut().remove(&id) {
+                    let _ = sender.send(res);
+                }
+            }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+            worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+
+            let pending_err = std::rc::Rc::clone(&pending);
+            let on_error = Closure::wrap(Box::new(move |evt: web_sys::ErrorEvent| {
+                let msg = format!("QR worker error: {}", evt.message());
+                for (_, sender) in pending_err.borrow_mut().drain() {
+                    let _ = sender.send(Err(msg.clone()));
+                }
+            }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
+            worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+            *slot = Some(QrWorkerClient {
+                worker,
+                next_id: 1,
+                pending,
+                _on_message: on_message,
+                _on_error: on_error,
+            });
+        }
+        let client = slot.as_mut().expect("worker initialized");
+        let id = client.next_id;
+        client.next_id = client.next_id.wrapping_add(1).max(1);
+        client.pending.borrow_mut().insert(id, tx);
+
+        let payload = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("id"), &JsValue::from_f64(f64::from(id)));
+        let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("width"), &JsValue::from_f64(f64::from(width)));
+        let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("height"), &JsValue::from_f64(f64::from(height)));
+        let luma_arr = js_sys::Uint8Array::from(luma);
+        let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("luma"), &luma_arr);
+        let transfer = js_sys::Array::of1(&luma_arr.buffer());
+        client
+            .worker
+            .post_message_with_transfer(&payload, &transfer)
+            .map_err(|e| {
+                client.pending.borrow_mut().remove(&id);
+                format!("Failed to post QR frame to worker: {e:?}")
+            })?;
+        Ok(id)
+    })?;
+    let _ = req_id;
+    rx.await
+        .map_err(|_| "QR decoder worker channel closed".to_string())?
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn decode_qr_from_bytes_web(file_bytes: &[u8]) -> Result<String, String> {
+    match crate::platform::web_image::decode_qr_or_luma(file_bytes, 1024).await? {
+        Ok(decoded) => Ok(decoded),
+        Err((w, h, luma)) => decode_qr_luma_via_worker(w, h, &luma)
+            .await?
+            .ok_or_else(|| "No QR code found in the image".to_string()),
+    }
 }
 
 /// Outcome of feeding a decoded payload into the live-scan tracker.
@@ -683,6 +818,7 @@ async fn run_live_scan(
 
     #[cfg(feature = "cashu")]
     let mut payload_tracker = LivePayloadTracker::new();
+    let use_native_detector = browser_has_barcode_detector();
 
     let result: Result<Option<String>, String> = 'scan: loop {
         if *done.read() {
@@ -705,44 +841,47 @@ async fn run_live_scan(
         {
             continue;
         }
-        let Some(image_data) = ctx.get_image_data(0.0, 0.0, cw as f64, ch as f64).ok() else {
-            continue;
-        };
-        let rgba = image_data.data();
-        let mut gray = image::GrayImage::new(cw, ch);
-        for (x, y, pixel) in gray.enumerate_pixels_mut() {
-            let i = ((y * cw + x) * 4) as usize;
-            let luma = (0.299 * rgba[i] as f32
-                + 0.587 * rgba[i + 1] as f32
-                + 0.114 * rgba[i + 2] as f32) as u8;
-            *pixel = image::Luma([luma]);
-        }
 
-        let mut prepared = rqrr::PreparedImage::prepare(gray);
-        for grid in &prepared.detect_grids() {
-            let Ok((_meta, content)) = grid.decode() else {
+        let decoded_text = if use_native_detector {
+            let canvas_val: wasm_bindgen::JsValue = canvas.clone().into();
+            crate::platform::web_image::try_native_barcode_detector(&canvas_val).await
+        } else {
+            let Some(image_data) = ctx.get_image_data(0.0, 0.0, cw as f64, ch as f64).ok() else {
                 continue;
             };
-            let text = content.trim().to_string();
-            if text.is_empty() {
-                continue;
+            let rgba = image_data.data();
+            let mut luma = Vec::with_capacity((cw * ch) as usize);
+            for px in rgba.0.as_chunks::<4>().0 {
+                let y = (0.299 * f32::from(px[0])
+                    + 0.587 * f32::from(px[1])
+                    + 0.114 * f32::from(px[2])) as u8;
+                luma.push(y);
             }
+            decode_qr_luma_via_worker(cw, ch, &luma).await.ok().flatten()
+        };
 
-            #[cfg(feature = "cashu")]
-            {
-                match payload_tracker.feed(&text) {
-                    LiveFeed::Fragment { resolved, total } => {
-                        progress.set(Some((resolved, total)));
-                        continue;
-                    }
-                    LiveFeed::Complete(token) => break 'scan Ok(Some(token)),
+        let Some(text) = decoded_text else {
+            continue;
+        };
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+
+        #[cfg(feature = "cashu")]
+        {
+            match payload_tracker.feed(&text) {
+                LiveFeed::Fragment { resolved, total } => {
+                    progress.set(Some((resolved, total)));
+                    continue;
                 }
+                LiveFeed::Complete(token) => break 'scan Ok(Some(token)),
             }
-            #[cfg(not(feature = "cashu"))]
-            {
-                // Plain payload: emit immediately.
-                break 'scan Ok(Some(text));
-            }
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            // Plain payload: emit immediately.
+            break 'scan Ok(Some(text));
         }
     };
 

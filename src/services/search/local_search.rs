@@ -17,6 +17,7 @@
 //!   `client`/`alt`/`p`/`e`/`a` tag values are never matched, so embedded
 //!   bech32 identifiers and app names cannot produce spurious hits.
 
+use nostrblue_protocol::CompactSortExt;
 use super::content_search::ContentSearchResult;
 use super::query_parser::ParsedSearchQuery;
 use crate::stores::nostr_client::NOSTR_CLIENT;
@@ -181,7 +182,7 @@ pub async fn search_local_content(
             })
         })
         .collect();
-    results.sort_by_key(|r| std::cmp::Reverse(r.relevance));
+    results.sort_compact_by_key(|r| std::cmp::Reverse(r.relevance));
     results.truncate(limit);
     log::debug!(
         "Local search for '{}' returned {} results",

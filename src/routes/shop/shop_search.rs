@@ -4,6 +4,7 @@
 //! progressive NIP-50 relay streaming (`stream_search_products`), shared WoT
 //! filtering, Geohash proximity filtering, and Product Family cards.
 
+use nostrblue_protocol::CompactSortExt;
 use super::header::{ShopHeader, ShopHubTab};
 use crate::components::icons::SearchIcon;
 use crate::components::shop::{ProductCardSkeleton, ProductGridCardRow};
@@ -105,7 +106,7 @@ pub fn ShopSearch(q: String) -> Element {
                     if replace {
                         merged.insert(key, prod);
                         let mut snapshot: Vec<Product> = merged.values().cloned().collect();
-                        snapshot.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+                        snapshot.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
                         results.set(snapshot);
                         loading.set(false);
                     }
@@ -127,7 +128,7 @@ pub fn ShopSearch(q: String) -> Element {
                         }
                     }
                     let mut final_vec: Vec<Product> = merged.into_values().collect();
-                    final_vec.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+                    final_vec.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
                     let pks: Vec<String> =
                         final_vec.iter().map(|p| p.pubkey.clone()).take(32).collect();
                     spawn(async move {

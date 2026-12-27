@@ -9,6 +9,7 @@
 //!    saturate the limit) & `kind 31989` endorsements.
 //! 3. **NIP-5D / NIP-5A playable in-app game napplets** (`kind 15129`/`35129`).
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -79,7 +80,7 @@ fn publish_directory_snapshot(
         for (coord, pks) in endorsements {
             end_store.insert_entry(coord.clone(), pks.iter().cloned().collect());
         }
-        list.sort_by(|a, b| {
+        list.sort_compact_by(|a, b| {
             let ea = endorsements.get(&a.coordinate).map(HashSet::len).unwrap_or(0);
             let eb = endorsements.get(&b.coordinate).map(HashSet::len).unwrap_or(0);
             b.featured

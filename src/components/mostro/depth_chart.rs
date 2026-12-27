@@ -8,6 +8,7 @@
 //! Also derives implied premium for fixed-sats orders (`amount_sats > 0`) against
 //! the live BTC spot rate and auto-scales the X-axis around observed order spreads.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip69::{FiatAmount, OrderType, P2POrder};
 use dioxus::prelude::*;
@@ -99,7 +100,7 @@ fn ranked_currencies(orders: &[P2POrder]) -> Vec<(String, usize)> {
         .into_iter()
         .map(|(code, (cnt, vol))| (code, cnt, vol))
         .collect();
-    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_compact_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
     ranked.into_iter().map(|(c, cnt, _)| (c, cnt)).collect()
 }
 
@@ -130,8 +131,8 @@ fn compute_depth_data(orders: &[P2POrder], currency: &str) -> DepthData {
         return data;
     }
 
-    buy_btc_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    sell_btc_points.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    buy_btc_points.sort_compact_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    sell_btc_points.sort_compact_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut min_p = 0.0_f64;
     let mut max_p = 0.0_f64;

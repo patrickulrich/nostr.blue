@@ -14,6 +14,7 @@
 //! (`["exercise","running"]`), the strength form publishes a kind-33401
 //! coordinate plus per-set data
 //! (`["exercise","33401:pubkey:d-tag",relay,weight,reps,rpe,set_type,set_number]`).
+use crate::sort::CompactSortExt;
 use nostr::prelude::*;
 use std::collections::HashMap;
 
@@ -378,7 +379,7 @@ pub fn group_exercise_sets(sets: Vec<ExerciseSet>) -> Vec<ExerciseGroup> {
         .into_iter()
         .map(|reference| {
             let mut group_sets = map.remove(&reference).unwrap_or_default();
-            group_sets.sort_by_key(|s| s.set_number.unwrap_or(u32::MAX));
+            group_sets.sort_compact_by_key(|s| s.set_number.unwrap_or(u32::MAX));
             ExerciseGroup {
                 reference,
                 sets: group_sets,

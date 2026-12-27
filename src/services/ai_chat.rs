@@ -1,4 +1,5 @@
 //! Provider-aware AI chat service client with cross-platform SSE streaming.
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::http::{http_client, is_proxy_active, read_response_bytes_bounded};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::platform::http::streaming_http_client;
@@ -1729,7 +1730,7 @@ fn sort_and_dedup_models(models: &mut Vec<ChatModel>) {
         }
     }
     models.extend(deduped.into_values());
-    models.sort_by(|a, b| {
+    models.sort_compact_by(|a, b| {
         model_kind_rank(a.kind)
             .cmp(&model_kind_rank(b.kind))
             .then_with(|| match (a.total_cost, b.total_cost) {

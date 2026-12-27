@@ -5,6 +5,7 @@
 //! user's local timezone, honoring `CalendarSettings` (`week_starts_on` Monday
 //! default, `use_24h_time` 12h default).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{ClockOutlineIcon, LockIcon, MapPinOutlineAltIcon, VideoCameraAltIcon};
 use crate::stores::calendar_store::{
     compute_month_grid_bars, EventSource, MonthGridBar, UnifiedEvent,
@@ -698,7 +699,7 @@ fn AgendaView(props: AgendaViewProps) -> Element {
         }
     }
     for list in by_day.values_mut() {
-        list.sort_by_key(|e| (if e.is_all_day() { 0 } else { 1 }, e.start_timestamp()));
+        list.sort_compact_by_key(|e| (if e.is_all_day() { 0 } else { 1 }, e.start_timestamp()));
     }
 
     if by_day.is_empty() {
@@ -842,7 +843,7 @@ fn position_day_events(events: &[UnifiedEvent], date_str: &str) -> Vec<Positione
     if timed.is_empty() {
         return Vec::new();
     }
-    timed.sort_by_key(|e| e.start_timestamp());
+    timed.sort_compact_by_key(|e| e.start_timestamp());
 
     let day_start_ts = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
         .ok()

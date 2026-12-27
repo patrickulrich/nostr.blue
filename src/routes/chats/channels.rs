@@ -7,6 +7,7 @@
 //! - `#category` filter rail derived from `t` tags + debounced local/NIP-50 search
 //! - Batched `kind:41` metadata overlay + `profile_prefetch` + `WotAuthorCue` + `NoteFollowReportBanner`
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CheckIcon, GlobeIcon, HashIcon, InfoIcon, PlusIcon, RefreshIcon, SearchIcon, UsersIcon, XIcon,
 };
@@ -249,7 +250,7 @@ pub fn Chats() -> Element {
             }
         }
         let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sorted.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         sorted.truncate(12);
         sorted
     };

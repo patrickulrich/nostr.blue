@@ -1,6 +1,7 @@
 //! Scruple dual-layer wallet lifecycle, engine holder, and high-level actions
 //! (SIP-0002 eCash + L1 On-Chain HD/Electrum + Bridge).
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
@@ -487,7 +488,7 @@ pub(crate) fn sync_signals_from_engines(pair: &mut ScrupleEnginePair) {
             .saturating_add(f.pending_melt_grains)
     });
     let mut ecash_history = pair.ecash.state().tx_history.clone();
-    ecash_history.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    ecash_history.sort_compact_by_key(|a| std::cmp::Reverse(a.timestamp));
 
     let mut blocked_tracker = BlockedMintQuoteTracker::load(&pair.owner_pubkey);
     let paid_tracker = PaidDepositTracker::load(&pair.owner_pubkey);
@@ -534,7 +535,7 @@ pub(crate) fn sync_signals_from_engines(pair: &mut ScrupleEnginePair) {
             }
         })
         .collect();
-    pending_mint_quotes.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    pending_mint_quotes.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
 
     let mut pending_melts: Vec<PendingMeltSummary> = pair
         .ecash
@@ -553,7 +554,7 @@ pub(crate) fn sync_signals_from_engines(pair: &mut ScrupleEnginePair) {
             created_at: m.created_at,
         })
         .collect();
-    pending_melts.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    pending_melts.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
 
     let pending_sends: Vec<PendingSendSummary> = pair
         .ecash
@@ -590,7 +591,7 @@ pub(crate) fn sync_signals_from_engines(pair: &mut ScrupleEnginePair) {
             status: t.status,
         })
         .collect();
-    outgoing_tokens.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    outgoing_tokens.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
 
     let mut max_quotes: BTreeMap<String, FedMaxQuotes> = BTreeMap::new();
     for fed in &feds {

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::{
     services::deflock::{self, BoundingBox},
@@ -234,7 +235,7 @@ pub(super) fn CameraNotes(node: u64, point: Point) -> Element {
                     comments.push(e.clone());
                 }
             }
-            comments.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            comments.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
             let active = latest_by_author
                 .values()
                 .filter(|(_, c)| c.eq_ignore_ascii_case("Still active"))

@@ -5,6 +5,7 @@
 //! another NIP-29 relay, users opening the old group receive a calm, actionable
 //! banner pointing to the active group on the new relay.
 
+use nostrblue_protocol::CompactSortExt;
 use super::{group_id_from_parts, Group};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -205,7 +206,7 @@ fn enforce_cap(map: &mut HashMap<String, CachedGroupAdminsEntry>, max_entries: u
         .iter()
         .map(|(k, v)| (k.clone(), v.updated_at))
         .collect();
-    by_age.sort_by_key(|(_, ts)| *ts);
+    by_age.sort_compact_by_key(|(_, ts)| *ts);
     let drop_count = map.len().saturating_sub(max_entries);
     for (k, _) in by_age.into_iter().take(drop_count) {
         map.remove(&k);
@@ -289,7 +290,7 @@ pub fn detect_migrations_for_group(
         }
     }
 
-    alerts.sort_by(|a, b| {
+    alerts.sort_compact_by(|a, b| {
         b.target_newer
             .cmp(&a.target_newer)
             .then_with(|| b.shared_admins.len().cmp(&a.shared_admins.len()))

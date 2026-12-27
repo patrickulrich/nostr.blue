@@ -6,6 +6,7 @@
 //! [DEFAULT_MAX_GAP_SECONDS] apart chain-merge. Sessions of a different
 //! type occurring between two same-type sessions do not break the chain
 //! (gaps are tracked per exercise type).
+use crate::sort::CompactSortExt;
 use crate::nips::nip101e::ExerciseType;
 use serde::{Deserialize, Serialize};
 
@@ -151,7 +152,7 @@ pub fn merge_close_workouts(
         return workouts;
     }
     let mut sorted = workouts;
-    sorted.sort_by_key(|w| w.start_time_epoch_seconds);
+    sorted.sort_compact_by_key(|w| w.start_time_epoch_seconds);
     let mut groups: Vec<Vec<DetectedWorkout>> = Vec::new();
     // Most recent still-open group per exercise type.
     let mut open_group_by_type: std::collections::HashMap<ExerciseType, usize> =

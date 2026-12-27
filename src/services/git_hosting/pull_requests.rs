@@ -3,6 +3,7 @@
 //! Handles fetching and publishing NIP-34 Git Patches (Kind 1617), branch-based
 //! Pull Requests (Kind 1618), PR Updates (Kind 1619), status events (1630-1633),
 //! NIP-32 label overlays (1985), and NIP-22/1622 general + inline diff comments.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     fetch_code_events_multi, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate, repo_relays_for_naddr, search_code_events,
@@ -503,7 +504,7 @@ pub async fn fetch_pr_comments(pr_id: EventId) -> Result<Vec<GitComment>, String
         .filter_map(GitComment::from_event)
         .filter(|c| !c.is_inline_diff)
         .collect();
-    comments.sort_by_key(|c| c.created_at);
+    comments.sort_compact_by_key(|c| c.created_at);
     Ok(comments)
 }
 
@@ -701,7 +702,7 @@ pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, Str
             });
         }
     }
-    comments.sort_by_key(|c| c.created_at);
+    comments.sort_compact_by_key(|c| c.created_at);
     Ok(comments)
 }
 

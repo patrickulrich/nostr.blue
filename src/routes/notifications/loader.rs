@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::NotificationType;
 use crate::error::NostrBlueError;
 use crate::stores::{auth_store, nostr_client, notifications as notif_store};
@@ -366,7 +367,7 @@ pub(super) async fn load_cached_notifications() -> Vec<NotificationType> {
             out.push(n);
         }
     }
-    out.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+    out.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
     out
 }
 

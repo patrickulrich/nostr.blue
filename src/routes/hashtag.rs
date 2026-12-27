@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{AlertTriangleIcon, HashIcon, RefreshIcon, ShieldIcon};
 use crate::components::{
     ClientInitializing, LoadMoreNotice, NewItemsNotice, NoteCard, NoteCardSkeleton,
@@ -38,7 +39,7 @@ pub fn Hashtag(tag: String) -> Element {
             if filter_wot && wot_store::is_wot_active() {
                 events.retain(|ev| wot_store::is_known_or_trusted(&ev.pubkey.to_hex()));
             }
-            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             events
         },
         |(tag, filter_wot): (String, bool), until: Option<u64>, _paint: Paint<Event>| async move {
@@ -351,7 +352,7 @@ async fn load_hashtag_feed_raw(tag: &str, until: Option<u64>) -> Result<Vec<Even
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut event_vec: Vec<Event> = events.into_iter().collect();
-            event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             Ok(event_vec)
         }
         Err(e) => {

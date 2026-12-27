@@ -5,6 +5,7 @@
 //! - `All · Clips · Replies` filter pills
 //! - `WotTogglePill` + `WotAuthorCue` + `NoteFollowReportBanner` on `Global`
 //! - Windowed virtualized list (`use_windowed_list_scoped`) & `VoiceMessageCardSkeleton`
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{AlertTriangleIcon, MicrophoneIcon, RefreshIcon};
 use crate::components::{
     ClientInitializing, FeedTypeDropdown, FeedTypeOption, LoadMoreNotice, NewItemsNotice,
@@ -388,6 +389,6 @@ async fn load_voice_messages(
         .await
         .map_err(|e| format!("Failed to fetch voice messages: {}", e))?;
     let mut page: Vec<Event> = events.into_iter().collect();
-    page.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+    page.sort_compact_by_key(|event| std::cmp::Reverse(event.created_at));
     Ok(page)
 }

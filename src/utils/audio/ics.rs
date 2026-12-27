@@ -282,16 +282,17 @@ fn format_local_timestamp(tzid: &str, ts: u64) -> String {
     let ts_i64 = i64::try_from(ts)
         .unwrap_or(MAX_TIMESTAMP)
         .min(MAX_TIMESTAMP);
+    if let Some(parts) = crate::platform::timezone::zoned_parts_from_utc(ts_i64, tzid) {
+        return format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}",
+            parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
+        );
+    }
     let Some(dt) = Utc.timestamp_opt(ts_i64, 0).single() else {
         return "19700101T000000".to_string();
     };
-    match tzid.parse::<chrono_tz::Tz>() {
-        Ok(tz) => dt.with_timezone(&tz).format("%Y%m%dT%H%M%S").to_string(),
-        Err(_) => {
-            log::warn!("Invalid TZID '{}', falling back to UTC ICS timestamp", tzid);
-            dt.format("%Y%m%dT%H%M%S").to_string()
-        }
-    }
+    log::warn!("Invalid TZID '{}', falling back to UTC ICS timestamp", tzid);
+    dt.format("%Y%m%dT%H%M%S").to_string()
 }
 
 /// Escape special characters in ICS text.

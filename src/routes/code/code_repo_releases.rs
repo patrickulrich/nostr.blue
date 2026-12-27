@@ -2,6 +2,7 @@
 //!
 //! View, create, edit, and delete NIP-82 software releases with Markdown notes,
 //! direct Blossom binary asset upload (auto SHA-256 + MIME + size), and `ConfirmModal` delete.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::{CodeAuthorRow, CodeMarkdownBody, CodeRepoShell};
 use crate::components::{icons, ConfirmModal};
 use crate::hooks::use_file_picker::{use_file_picker, FileSpec};
@@ -85,7 +86,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                             .or_insert(release);
                     }
                     let mut deduped: Vec<Release> = by_tag.into_values().collect();
-                    deduped.sort_by(|a, b| {
+                    deduped.sort_compact_by(|a, b| {
                         b.created_at
                             .cmp(&a.created_at)
                             .then_with(|| b.event_id.cmp(&a.event_id))

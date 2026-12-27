@@ -5,6 +5,7 @@
 //! scope, gear link to `/settings/notifications`, confirmed Clear dialog, and
 //! windowed rendering via `use_windowed_list_scoped`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{ArrowsExchangeIcon, BellIcon, CheckCircleIcon, SettingsIcon};
 use crate::components::mostro::notification_row::NotificationRow;
 use crate::components::mostro::use_mostro_back_dismiss;
@@ -86,7 +87,7 @@ pub fn MostroNotifications() -> Element {
             })
             .cloned()
             .collect();
-        list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         Rc::new(list)
     });
 

@@ -1,6 +1,7 @@
 //! Code Store
 //! Handles NIP-34 Git repositories, repo states, issues, PRs, releases,
 //! discussions, bounties, reviews, labels, and NIP-C0 code snippets.
+use nostrblue_protocol::CompactSortExt;
 #[cfg(feature = "web")]
 use crate::services::git_worker::GitWorkerManager;
 use crate::stores::grasp_servers;
@@ -509,7 +510,7 @@ pub fn apply_pr_updates(update_events: &[NostrEvent]) {
     if updates.is_empty() {
         return;
     }
-    updates.sort_by_key(|u| (u.created_at, u.event_id.clone()));
+    updates.sort_compact_by_key(|u| (u.created_at, u.event_id.clone()));
     let mut cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for upd in &updates {
         if let Some(pr) = cache.get_mut(&upd.pr_event_id) {

@@ -9,6 +9,7 @@
 //!
 //! Note: NIP-82 software binaries are intentionally excluded (reserved for 1.0.0).
 
+use crate::sort::CompactSortExt;
 use std::collections::HashMap;
 
 use nostr::event::{Event, Kind, Tag};
@@ -1037,7 +1038,7 @@ pub fn build_games_from_scores(
     }
 
     let mut list: Vec<GameListing> = by_coord.into_values().collect();
-    list.sort_by(|a, b| {
+    list.sort_compact_by(|a, b| {
         b.featured
             .cmp(&a.featured)
             .then_with(|| (b.score_count > 0).cmp(&(a.score_count > 0)))
@@ -1088,7 +1089,7 @@ pub fn aggregate_leaderboard_with_direction(
     }
 
     let mut rows: Vec<(GameScore, usize)> = per_player.into_values().collect();
-    rows.sort_by(|(a, _), (b, _)| {
+    rows.sort_compact_by(|(a, _), (b, _)| {
         let score_ord = match direction {
             ScoreDirection::Desc => b.score.cmp(&a.score),
             ScoreDirection::Asc => a.score.cmp(&b.score),

@@ -6,6 +6,7 @@
 //! for explicit relay sources), powering both Home Custom Feeds and the Custom
 //! Feed Creator live preview.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::feeds::classify::{classify_events_dynamic, DynamicFeedRules};
 use crate::feeds::definition::{FeedDefinition, FeedSortOrder, FeedSource};
 use crate::feeds::types::FeedItem;
@@ -562,7 +563,7 @@ pub fn sort_custom_feed_items(items: &mut [FeedItem], sort_order: FeedSortOrder)
             crate::feeds::ordering::sort_feed_items(items);
         }
         FeedSortOrder::Engagement => {
-            items.sort_by(|a, b| {
+            items.sort_compact_by(|a, b| {
                 let score = |item: &FeedItem| -> u64 {
                     let id_hex = item.event().id.to_hex();
                     let counts =

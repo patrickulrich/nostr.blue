@@ -7,6 +7,7 @@
 //! - Chapters list with images and links
 //! - Zap/reaction buttons (Nostr episodes)
 //! - Share functionality
+use nostrblue_protocol::CompactSortExt;
 use crate::components::viewers::ViewerHeader;
 use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VInfo};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
@@ -666,7 +667,7 @@ fn EpisodeDiscussion(source: nostr_music::TrackSource, episode_title: String) ->
                     return;
                 }
                 let mut list: Vec<NostrEvent> = events.into_iter().collect();
-                list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                list.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
                 let pubkeys: Vec<String> = list.iter().map(|e| e.pubkey.to_hex()).collect();
                 comments.set(list);
                 loading.set(false);

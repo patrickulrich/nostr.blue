@@ -6,6 +6,7 @@
 //! - Featured Spotlight Hero carousel, dynamic `#tag` category rail, live search & sort bar,
 //!   `Live Now` / `Upcoming` / `Replays` / `All` tabs, and a pinned Following Live rail.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CheckCircleSolidIcon, ChevronLeftAltIcon, ChevronRightAltIcon, MiniStreamCardIcon,
     PlaySolidIcon, RefreshIcon, SearchIcon, SpinnerIcon, VideoCameraAlt2Icon, XIcon,
@@ -218,7 +219,7 @@ pub fn VideosLive() -> Element {
             }
         }
         let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(12);
         for &curated in CURATED_CATEGORIES {
             if !ranked.iter().any(|(t, _)| t == curated) {

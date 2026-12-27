@@ -6,6 +6,7 @@
 //! (including on-demand targeted profile lookup), and kind-1984 reports authored
 //! by direct follows.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -292,7 +293,7 @@ impl WotIndex {
         }
         // Sort authors deterministically so avatar-stack samples are stable across reloads.
         let mut sorted: Vec<(String, &Event)> = newest_by_author.into_iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted.sort_compact_by(|a, b| a.0.cmp(&b.0));
 
         for (author, ev) in sorted {
             self.ingested_follow_lists

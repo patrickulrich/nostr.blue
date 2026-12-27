@@ -17,6 +17,7 @@
 //! - the user's relay pool (or the default pool when signed out)
 //! - a targeted fetch against boost-dense relays that most podcast apps
 //!   publish to but that are not part of a general pool
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use nostr::event::{Event, EventId};
 use nostr::filter::{Filter, SingleLetterTag};
@@ -354,7 +355,7 @@ pub fn rollup_shows(records: &[BoostRecord], since: u64) -> Vec<ShowRollup> {
             boosters: acc.boosters.len(),
         })
         .collect();
-    rollups.sort_by(|a, b| b.sats.cmp(&a.sats).then(b.boosters.cmp(&a.boosters)).then(b.boosts.cmp(&a.boosts)));
+    rollups.sort_compact_by(|a, b| b.sats.cmp(&a.sats).then(b.boosters.cmp(&a.boosters)).then(b.boosts.cmp(&a.boosts)));
     rollups
 }
 
@@ -393,7 +394,7 @@ pub fn rollup_episodes(records: &[BoostRecord], since: u64) -> Vec<EpisodeRollup
             boosters: acc.boosters.len(),
         })
         .collect();
-    rollups.sort_by(|a, b| b.sats.cmp(&a.sats).then(b.boosters.cmp(&a.boosters)).then(b.boosts.cmp(&a.boosts)));
+    rollups.sort_compact_by(|a, b| b.sats.cmp(&a.sats).then(b.boosters.cmp(&a.boosters)).then(b.boosts.cmp(&a.boosts)));
     rollups
 }
 
@@ -415,7 +416,7 @@ pub fn rollup_boosters(records: &[BoostRecord], since: u64) -> Vec<BoosterRollup
             boosts,
         })
         .collect();
-    rollups.sort_by(|a, b| b.sats.cmp(&a.sats).then(b.boosts.cmp(&a.boosts)));
+    rollups.sort_compact_by(|a, b| b.sats.cmp(&a.sats).then(b.boosts.cmp(&a.boosts)));
     rollups
 }
 

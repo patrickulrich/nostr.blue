@@ -3,6 +3,7 @@
 //! Community-interoperable star ratings & reviews for recipes, places, products, books,
 //! profiles, events, and relays. Uses a deterministic Star Resolution Truth Table so
 //! both `s` (`1.0..=5.0`) and normalized `rating` (`0.0..=1.0`) tags aggregate cleanly.
+use crate::sort::CompactSortExt;
 use nostr::event::Event;
 use std::collections::HashMap;
 
@@ -238,7 +239,7 @@ pub fn deduplicate_ratings_for_target(
             .or_insert(rec);
     }
     let mut out: Vec<EntityRatingRecord> = by_author.into_values().collect();
-    out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    out.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     out
 }
 
@@ -259,7 +260,7 @@ pub fn deduplicate_ratings(records: Vec<EntityRatingRecord>) -> Vec<EntityRating
             .or_insert(rec);
     }
     let mut out: Vec<EntityRatingRecord> = by_author.into_values().collect();
-    out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    out.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     out
 }
 

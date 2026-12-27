@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 #[cfg(feature = "mobile_platform")]
 use crate::platform::android_media::{self, AndroidPlaybackSnapshot};
 use crate::platform::storage;
@@ -961,7 +962,7 @@ fn sync_queue_to_native(state: &MusicPlayerState) {
 /// Set active chapter / verse markers for a track (reused by Podcasts and Bible `audioTimings`).
 #[cfg_attr(not(any(feature = "podcasts", feature = "scripture")), allow(dead_code))]
 pub fn set_active_markers(track_id: String, mut markers: Vec<PlayerMarker>) {
-    markers.sort_by(|a, b| {
+    markers.sort_compact_by(|a, b| {
         a.start_time
             .partial_cmp(&b.start_time)
             .unwrap_or(std::cmp::Ordering::Equal)

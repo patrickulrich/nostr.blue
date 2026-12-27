@@ -6,6 +6,7 @@
 //! combined multi-filter queries with full legacy URL compatibility.
 #![cfg_attr(not(feature = "scripture"), allow(dead_code))]
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use crate::utils::event::tag_value;
 use nostr::event::Event as NostrEvent;
@@ -862,7 +863,7 @@ pub async fn fetch_highlights_for_article(
         .filter(|e| seen.insert(e.id))
         .filter_map(parse_highlight)
         .collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -957,7 +958,7 @@ pub async fn fetch_user_highlights(pubkey: &PublicKey) -> Result<Vec<Highlight>,
     .await
     .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
     let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -1001,7 +1002,7 @@ pub async fn fetch_highlights_by_external_ids_and_urls(
     .await
     .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
     let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -1085,7 +1086,7 @@ pub async fn fetch_scripture_highlights_feed(
             }
         })
         .collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -1109,7 +1110,7 @@ pub async fn fetch_highlights_by_authors(
         .await
         .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
     let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -1189,7 +1190,7 @@ pub async fn fetch_highlights_for_source(
         .filter(|e| seen.insert(e.id))
         .filter_map(parse_highlight_trusted)
         .collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 
@@ -1246,7 +1247,7 @@ pub async fn fetch_global_highlights(
     .await
     .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
     let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    highlights.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
 

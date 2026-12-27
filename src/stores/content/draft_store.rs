@@ -3,6 +3,7 @@
 //!
 //! This module provides draft management for articles using NIP-37 compliant
 //! encrypted draft storage. Drafts are published to private relays (Kind 10013).
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr::prelude::{EventBuilder, Filter, Kind, SingleLetterTag, Tag, Timestamp};
@@ -393,7 +394,7 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
             }
         }
     }
-    drafts.sort_by_key(|b| std::cmp::Reverse(b.draft.updated_at));
+    drafts.sort_compact_by_key(|b| std::cmp::Reverse(b.draft.updated_at));
     log::info!("Loaded {} drafts", drafts.len());
     Ok(drafts)
 }

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::brainstorm_observer;
 use super::query_parser::format_profile_wot_search_query;
 use super::search_relays::get_connected_search_relays;
@@ -177,7 +178,7 @@ pub fn search_cached_profiles(
         });
     }
     drop(cache);
-    results.sort_by_key(result_sort_key);
+    results.sort_compact_by_key(result_sort_key);
     results.truncate(limit);
     log::debug!(
         "Cached profile search for '{}' returned {} results",
@@ -785,7 +786,7 @@ pub async fn search_profiles(
         }
     }
 
-    results.sort_by_key(result_sort_key);
+    results.sort_compact_by_key(result_sort_key);
     results.truncate(limit);
     log::debug!(
         "Profile search for '{}' returned {} results",

@@ -2,6 +2,7 @@
 //! ZapRaiser (`["zapraiser", <amount_msats>]`) parsers, builders, and
 //! largest-remainder satoshi allocator.
 
+use crate::sort::CompactSortExt;
 use nostr::event::Tag;
 use nostr::key::PublicKey;
 
@@ -132,7 +133,7 @@ pub fn compute_zap_split_allocations(
     if leftover > 0 {
         let mut order: Vec<usize> = (0..items.len()).collect();
         // Largest remainder first; break ties by larger weight, then original index.
-        order.sort_by(|&a, &b| {
+        order.sort_compact_by(|&a, &b| {
             items[b]
                 .2
                 .cmp(&items[a].2)

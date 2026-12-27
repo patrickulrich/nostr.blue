@@ -5,6 +5,7 @@
 //! links never leak IP or metadata to third-party origins before the user
 //! explicitly clicks them.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::routes::Route;
 use crate::stores::profiles;
 use crate::utils::truncate_pubkey;
@@ -152,7 +153,7 @@ pub fn aggregate_reaction_counts(
         .into_iter()
         .map(|(emoji, (count, mine))| (emoji, count, mine))
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 

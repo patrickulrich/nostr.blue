@@ -7,6 +7,7 @@
 //! - Comma-separated float vector (`vector` tag, tolerating optional JSON `[...]` brackets)
 //! - Semantic similarity matching restricted strictly to identical `(model, dimensions)` pairs.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::stores::social::wot_store;
@@ -408,7 +409,7 @@ pub async fn fetch_related_events_for_source(
 
     let my_pubkey = crate::stores::auth_store::get_pubkey();
     let wot_active = wot_store::is_wot_active();
-    source_embeddings.sort_by(|a, b| {
+    source_embeddings.sort_compact_by(|a, b| {
         let ta = embedding_trust_tier(
             a,
             source_author_hex.as_deref(),
@@ -479,7 +480,7 @@ pub async fn fetch_related_events_for_source(
     }
 
     let mut ranked: Vec<(EmbeddingEvent, f32)> = best_by_source.into_values().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_compact_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     ranked.truncate(limit);
 
     if ranked.is_empty() {

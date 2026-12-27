@@ -3,6 +3,7 @@
 //! Tracks user and network activity in the code section across NIP-34 repositories,
 //! issues, patches (`1617`), branch PRs (`1618`), structured NIP-22 & legacy `9807`
 //! reviews, repo-scoped comments, status updates, and NIP-C0 code snippets.
+use nostrblue_protocol::CompactSortExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -287,7 +288,7 @@ pub async fn fetch_trending_repositories(limit: usize) -> Result<Vec<Repository>
         .filter(|r| !r.is_deleted_or_archived() && !r.has_unusable_clones_only())
         .collect();
 
-    repos.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    repos.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     repos.truncate(limit);
     Ok(repos)
 }
@@ -322,7 +323,7 @@ pub async fn fetch_top_developers(limit: usize) -> Result<Vec<TopDeveloper>, Str
         })
         .collect();
 
-    developers.sort_by_key(|b| std::cmp::Reverse(b.contribution_count));
+    developers.sort_compact_by_key(|b| std::cmp::Reverse(b.contribution_count));
     developers.truncate(limit);
     Ok(developers)
 }
@@ -338,7 +339,7 @@ pub async fn fetch_recent_global_activity(limit: usize) -> Result<Vec<Activity>,
         .map_err(|e| format!("Failed to fetch global activity: {e}"))?;
 
     let mut activities: Vec<Activity> = events.iter().filter_map(Activity::from_event).collect();
-    activities.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    activities.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     activities.truncate(limit);
     Ok(activities)
 }

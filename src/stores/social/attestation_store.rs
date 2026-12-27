@@ -13,6 +13,7 @@
 //!   over global provider lists). Unfiltered public recommendations are never
 //!   treated as trust policy.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publish_queue::{self, types::QueueEventType};
@@ -172,7 +173,7 @@ fn store_target_records(target_key: String, records: Vec<AttestationRecord>) {
 fn resolve_records_from_events(events: &[Event]) -> Vec<AttestationRecord> {
     let by_id: HashMap<String, &Event> = events.iter().map(|e| (e.id.to_hex(), e)).collect();
     let mut resolved = attestations::resolve_attestations(events);
-    resolved.sort_by(|a, b| {
+    resolved.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.event_id.cmp(&b.event_id))
@@ -488,7 +489,7 @@ pub async fn fetch_attestation_requests(
             Some(AttestationRequestRecord { parsed, event: ev })
         })
         .collect();
-    records.sort_by(|a, b| {
+    records.sort_compact_by(|a, b| {
         b.parsed
             .created_at
             .cmp(&a.parsed.created_at)
@@ -987,7 +988,7 @@ pub async fn resolve_trusted_attestors(
     }
 
     let mut result: Vec<TrustedAttestorTrustReason> = trust_map.into_values().collect();
-    result.sort_by(|a, b| {
+    result.sort_compact_by(|a, b| {
         b.via_direct_list
             .cmp(&a.via_direct_list)
             .then_with(|| b.provider_pubkeys.len().cmp(&a.provider_pubkeys.len()))

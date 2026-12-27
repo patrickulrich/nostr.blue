@@ -20,6 +20,7 @@
 //! old (so a user dismissing their list doesn't lose read-state for
 //! long-lived entries).
 
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostr::prelude::*;
 use nostr::event::Event as NostrEvent;
@@ -304,7 +305,7 @@ fn enforce_cap_at(list: &mut Vec<MostroNotification>, now: i64) {
     // If we kept extra (fresh unread) past CAP, sort by created_at desc and
     // trim the oldest non-fresh entries.
     if kept.len() > CAP {
-        kept.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+        kept.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         kept.truncate(CAP);
     }
     *list = kept;
@@ -405,7 +406,7 @@ fn merge_lists_pure(
             None => local.push(remote_n),
         }
     }
-    local.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    local.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     enforce_cap_at(&mut local, now);
     local
 }

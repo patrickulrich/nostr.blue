@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use std::time::Duration;
 
@@ -141,7 +142,7 @@ pub async fn search_topic_posts(
     }
 
     let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
-    posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_topic_posts(&posts);
 
     Ok((posts, mode))
@@ -189,7 +190,7 @@ pub async fn fetch_topic_posts(
     }
 
     let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
-    posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_topic_posts(&posts);
     log::info!("Fetched {} posts for topic #{}", posts.len(), topic);
     Ok(posts)
@@ -208,7 +209,7 @@ pub async fn fetch_recent_posts(
     match result {
         Ok(events) => {
             let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
-            posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             cache_topic_posts(&posts);
             log::info!("Fetched {} recent topic posts", posts.len());
             Ok(posts)
@@ -245,7 +246,7 @@ pub async fn fetch_subscribed_feed(
     match result {
         Ok(events) => {
             let mut posts: Vec<TopicPost> = events.iter().filter_map(parse_topic_post).collect();
-            posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             cache_topic_posts(&posts);
             log::info!("Fetched {} posts for subscribed feed", posts.len());
             Ok(posts)
@@ -411,7 +412,7 @@ pub async fn fetch_post_replies(
                 })
         })
         .collect();
-    posts.sort_by_key(|a| a.created_at);
+    posts.sort_compact_by_key(|a| a.created_at);
     cache_topic_posts(&posts);
     Ok(posts)
 }
@@ -445,7 +446,7 @@ pub async fn discover_topics(limit: usize) -> std::result::Result<Vec<TopicInfo>
         .collect();
 
     // Sort by post count descending
-    topics.sort_by_key(|b| std::cmp::Reverse(b.post_count));
+    topics.sort_compact_by_key(|b| std::cmp::Reverse(b.post_count));
     topics.truncate(limit);
 
     // Cache discovered topics in O(1) GlobalEntityStore
@@ -468,7 +469,7 @@ pub async fn query_topic_posts_from_db(filter: Filter) -> Vec<TopicPost> {
         Ok(events) => {
             let event_vec: Vec<NostrEvent> = events.into_iter().collect();
             let mut posts: Vec<TopicPost> = event_vec.iter().filter_map(parse_topic_post).collect();
-            posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Topic DB-only: {} posts instantly", posts.len());
             posts
         }
@@ -560,7 +561,7 @@ pub async fn query_discover_topics_from_db(limit: usize) -> Vec<TopicInfo> {
                     latest_post_at: Some(latest),
                 })
                 .collect();
-            topics.sort_by_key(|b| std::cmp::Reverse(b.post_count));
+            topics.sort_compact_by_key(|b| std::cmp::Reverse(b.post_count));
             topics.truncate(limit);
             log::info!("Topic DB-only: discovered {} topics instantly", topics.len());
             topics
@@ -634,7 +635,7 @@ pub async fn discover_unsubscribed_topics(
         })
         .collect();
 
-    topics.sort_by_key(|b| std::cmp::Reverse(b.info.post_count));
+    topics.sort_compact_by_key(|b| std::cmp::Reverse(b.info.post_count));
     topics.truncate(limit);
     log::info!("Discovered {} unsubscribed topics", topics.len());
     Ok(topics)

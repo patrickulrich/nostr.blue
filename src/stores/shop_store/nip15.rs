@@ -3,6 +3,7 @@
 //! Fetches legacy NIP-15 stalls, products, curated marketplaces, and auctions
 //! strictly on demand (never eagerly on primary NIP-99 marketplace tabs).
 
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use nostrblue_protocol::nip15::{
     parse_auction, parse_bid, parse_bid_status, parse_marketplace, parse_product as parse_nip15_product,
@@ -112,13 +113,13 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
     }
 
     let mut stalls: Vec<Nip15Stall> = stalls_map.into_values().collect();
-    stalls.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    stalls.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     let mut products: Vec<Nip15Product> = products_map.into_values().collect();
-    products.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    products.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     let mut auctions: Vec<Nip15Auction> = auctions_map.into_values().collect();
-    auctions.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    auctions.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     let mut marketplaces: Vec<Nip15Marketplace> = markets_map.into_values().collect();
-    marketplaces.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+    marketplaces.sort_compact_by_key(|m| std::cmp::Reverse(m.created_at));
 
     Ok(Nip15LegacyCatalog {
         stalls,
@@ -205,9 +206,9 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
 
     // Keep items belonging to this stall (matching stall.id or stall.d_tag).
     products.retain(|p| p.stall_id == stall.id || p.stall_id == stall.d_tag || p.stall_id.is_empty());
-    products.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    products.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     auctions.retain(|a| a.stall_id == stall.id || a.stall_id == stall.d_tag || a.stall_id.is_empty());
-    auctions.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    auctions.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
 
     Ok(Some(Nip15StallBundle {
         stall,
@@ -263,7 +264,7 @@ pub async fn fetch_legacy_auction_summary(
             _ => {}
         }
     }
-    bids.sort_by_key(|b| std::cmp::Reverse(b.amount_sats));
+    bids.sort_compact_by_key(|b| std::cmp::Reverse(b.amount_sats));
     let summary = summarize_auction(auction, &bids, &statuses, now_secs());
     Ok((bids, statuses, summary))
 }

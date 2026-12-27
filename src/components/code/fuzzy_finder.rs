@@ -3,6 +3,7 @@
 //! Modal file finder with ranked fuzzy subsequence scoring (basename, word-boundary,
 //! consecutive-match, and prefix bonuses), keyboard scroll-into-view, and Unicode-safe
 //! match highlighting.
+use nostrblue_protocol::CompactSortExt;
 use super::file_tree::split_path;
 use crate::components::modal::{DialogTitle, ModalAnchor, ModalSize};
 use crate::components::Modal;
@@ -79,7 +80,7 @@ pub fn FuzzyFinder(
             .iter()
             .filter_map(|f| fuzzy_score(q_trim, f).map(|s| (s, f)))
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        scored.sort_compact_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         scored.into_iter().take(25).map(|(_, f)| f.clone()).collect()
     }));
 

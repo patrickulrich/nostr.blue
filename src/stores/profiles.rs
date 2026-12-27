@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use crate::utils::format::truncate_pubkey;
 use chrono::{DateTime, Utc};
@@ -398,7 +399,7 @@ fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = St
     if exh.len() > MAX_EXHAUSTED_ENTRIES {
         let mut by_age: Vec<(String, universal_time::Instant)> =
             exh.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
-        by_age.sort_by_key(|(_, ts)| *ts);
+        by_age.sort_compact_by_key(|(_, ts)| *ts);
         let to_drop = exh.len() - MAX_EXHAUSTED_ENTRIES;
         for (k, _) in by_age.into_iter().take(to_drop) {
             exh.remove(&k);

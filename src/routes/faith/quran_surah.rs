@@ -6,6 +6,7 @@
 //! - Multi-color Public (NIP-84) + Private (Encrypted NIP-78) highlight ribbons
 //! - Per-ayah Community Reflections Sheet (`VerseSocialSheet`) & Visual Verse Card generator
 //! - `?ayah=N` deep-link scroll-and-highlight
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ChevronDownIcon, ChevronLeftAlt2Icon, ChevronRightAltIcon, QuranIcon,
 };
@@ -136,7 +137,7 @@ fn reciter_voices() -> Vec<ReadingVoice> {
             label: edition.english_name.clone(),
         })
         .collect();
-    voices.sort_by(|a, b| {
+    voices.sort_compact_by(|a, b| {
         let rank_a = POPULAR_RECITERS
             .iter()
             .position(|&p| p == a.id)

@@ -1,6 +1,7 @@
 //! Long-form (kind 30023)
 //!
 //! Functions for fetching and publishing long-form articles (NIP-23).
+use nostrblue_protocol::CompactSortExt;
 use super::fetching::{fetch_events_db_merge, get_client};
 use super::signals::HAS_SIGNER;
 use super::types::PublishResult;
@@ -37,7 +38,7 @@ pub async fn fetch_articles(
     }
     match fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(mut events) => {
-            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Fetched {} articles", events.len());
             Ok(events)
         }
@@ -86,7 +87,7 @@ pub async fn fetch_articles_by_author(
             .or_insert(ev);
     }
     let mut deduped: Vec<nostr::event::Event> = by_addr.into_values().collect();
-    deduped.sort_by_key(|e| std::cmp::Reverse(crate::utils::article_meta::get_published_at(e)));
+    deduped.sort_compact_by_key(|e| std::cmp::Reverse(crate::utils::article_meta::get_published_at(e)));
     Ok(deduped)
 }
 

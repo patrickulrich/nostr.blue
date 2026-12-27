@@ -14,6 +14,7 @@
 //! 6. Fresh on Nostr — native nostr podcast shows
 //! 7. Top Podcasts by Language — trending per language derived from the
 //!    month chart's language mix
+use nostrblue_protocol::CompactSortExt;
 use crate::components::podcast::{
     DiscoveryRail, LockedRailCard, RailAuthRequired, RailBadge, RailFooter, RailTileData,
 };
@@ -617,7 +618,7 @@ pub fn LanguageRails() -> Element {
                 }
             }
             let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             Ok(ranked
                 .into_iter()
                 .take(2)

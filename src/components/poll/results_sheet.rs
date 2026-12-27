@@ -5,6 +5,7 @@
 //! - WoT-first sorted voter list (`UserAvatar`, display name, `WotAuthorCue`,
 //!   chosen option badge(s), sats amount for zap polls)
 //! - Tally integrity footer (verified / unique voters / pending / rejected / truncated)
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{BarChartIcon, ShieldIcon, XIcon, ZapIcon};
 use crate::components::{
     Sheet, SheetContent, SheetDescription, SheetSide, SheetTitle, UserAvatar, WotAuthorCue,
@@ -89,7 +90,7 @@ pub fn PollResultsSheet(
         .collect();
 
     // Sort WoT-first, then highest sats (for zap polls), then most recent vote.
-    filtered_voters.sort_by(|a, b| {
+    filtered_voters.sort_compact_by(|a, b| {
         voter_trust_rank(&a.pubkey_hex)
             .cmp(&voter_trust_rank(&b.pubkey_hex))
             .then_with(|| b.sats.unwrap_or(0).cmp(&a.sats.unwrap_or(0)))

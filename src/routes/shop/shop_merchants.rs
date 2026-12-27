@@ -4,6 +4,7 @@
 //! verified `Nip05Badge`, product previews, category pills, review stats, and
 //! direct links to each merchant's Storefront (`/marketplace/store/:npub`).
 
+use nostrblue_protocol::CompactSortExt;
 use super::header::{ShopHeader, ShopHubTab};
 use crate::components::icons::{ShoppingBagIcon, StarFilledIcon, UsersIcon};
 use crate::components::{Nip05Badge, ResilientImage, WotAuthorCue};
@@ -86,7 +87,7 @@ pub fn ShopMerchants() -> Element {
             .into_iter()
             .filter(|(pk, _)| !wot_filter || shop_store::is_wot_trusted(pk))
             .filter_map(|(pk, mut items)| {
-                items.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+                items.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
                 let prof = profiles::get_profile_tracked(&pk);
                 let name = prof
                     .as_ref()
@@ -132,7 +133,7 @@ pub fn ShopMerchants() -> Element {
                     }
                 }
                 let mut cats: Vec<(String, usize)> = cat_counts.into_iter().collect();
-                cats.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+                cats.sort_compact_by_key(|(_, c)| std::cmp::Reverse(*c));
                 let top_categories: Vec<String> = cats.into_iter().take(3).map(|(k, _)| k).collect();
                 let npub = nostr::key::PublicKey::from_hex(&pk)
                     .ok()
@@ -152,7 +153,7 @@ pub fn ShopMerchants() -> Element {
             })
             .collect();
 
-        list.sort_by(|a, b| {
+        list.sort_compact_by(|a, b| {
             let ra = a.trust_rank.unwrap_or(usize::MAX);
             let rb = b.trust_rank.unwrap_or(usize::MAX);
             let a_wot = shop_store::is_wot_trusted(&a.pubkey);

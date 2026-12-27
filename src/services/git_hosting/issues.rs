@@ -2,6 +2,7 @@
 //!
 //! Handles fetching and publishing NIP-34 Git issue events (Kind 1621),
 //! status events (Kind 1630-1633), NIP-32 labels (Kind 1985), and NIP-22/1622 comments.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     fetch_code_events_multi, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate, repo_relays_for_naddr, search_code_events,
@@ -371,7 +372,7 @@ pub async fn fetch_issue_comments(issue_id: EventId) -> Result<Vec<GitComment>, 
         .iter()
         .filter_map(GitComment::from_event)
         .collect();
-    comments.sort_by_key(|c| c.created_at);
+    comments.sort_compact_by_key(|c| c.created_at);
     Ok(comments)
 }
 

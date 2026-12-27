@@ -8,6 +8,7 @@
 //! buffers out-of-order future-epoch kind `445` events, and encrypts/decrypts
 //! group events.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::{os_notify, secure_storage, spawn as platform_spawn, timestamp};
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
@@ -675,7 +676,7 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
                     entry.push(msg);
                 }
             }
-            entry.sort_by_key(|m| (m.created_at, m.event_id.clone()));
+            entry.sort_compact_by_key(|m| (m.created_at, m.event_id.clone()));
             if entry.len() > MAX_MESSAGES_PER_GROUP {
                 let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
                 entry.drain(0..excess);
@@ -1008,7 +1009,7 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         seen_ids.insert(e.id)
             && now.saturating_sub(e.created_at.as_secs()) <= KEY_PACKAGE_MAX_AGE_SECS
     });
-    kp_events.sort_by(|a, b| {
+    kp_events.sort_compact_by(|a, b| {
         let a_modern = a.kind.as_u16() == KIND_KEY_PACKAGE;
         let b_modern = b.kind.as_u16() == KIND_KEY_PACKAGE;
         b_modern
@@ -1351,7 +1352,7 @@ pub async fn send_group_media(
     // before client-side encryption.
     let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&bytes, &clean_mime);
     let (dim, _blurhash_omitted, thumbhash) =
-        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime);
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
 
     let (upload_epoch, media_secret) = {
         let guard = engine_lock()
@@ -2129,7 +2130,7 @@ fn process_incoming_group_events_inner(
     if ordered.is_empty() {
         return (0, Vec::new());
     }
-    ordered.sort_by_key(|e| (e.created_at, e.id));
+    ordered.sort_compact_by_key(|e| (e.created_at, e.id));
 
     let mut new_messages = Vec::new();
     let mut state_changed = false;
@@ -2501,7 +2502,7 @@ fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {
         return false;
     }
     entry.push(msg);
-    entry.sort_by_key(|m| (m.created_at, m.event_id.clone()));
+    entry.sort_compact_by_key(|m| (m.created_at, m.event_id.clone()));
     if entry.len() > MAX_MESSAGES_PER_GROUP {
         let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
         entry.drain(0..excess);

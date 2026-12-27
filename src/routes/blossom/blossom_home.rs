@@ -8,6 +8,7 @@
 //! - Mobile-safe floating bulk bar (`calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px))`)
 //! - Floating `BlossomSyncQueue` progress pill
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
 
 use dioxus::html::HasFileData;
@@ -167,16 +168,16 @@ pub fn BlossomPage() -> Element {
         .collect();
 
     match cur_sort {
-        BlossomSort::Newest => filtered_items.sort_by_key(|i| std::cmp::Reverse(i.uploaded)),
-        BlossomSort::Largest => filtered_items.sort_by_key(|i| std::cmp::Reverse(i.size)),
+        BlossomSort::Newest => filtered_items.sort_compact_by_key(|i| std::cmp::Reverse(i.uploaded)),
+        BlossomSort::Largest => filtered_items.sort_compact_by_key(|i| std::cmp::Reverse(i.size)),
         BlossomSort::MostReplicated => {
-            filtered_items.sort_by_key(|i| std::cmp::Reverse(i.present_server_count()));
+            filtered_items.sort_compact_by_key(|i| std::cmp::Reverse(i.present_server_count()));
         }
         BlossomSort::GapsFirst => {
-            filtered_items.sort_by_key(|i| (i.present_server_count(), std::cmp::Reverse(i.uploaded)));
+            filtered_items.sort_compact_by_key(|i| (i.present_server_count(), std::cmp::Reverse(i.uploaded)));
         }
         BlossomSort::ExpiringSoon => {
-            filtered_items.sort_by_key(|i| (!i.has_sunset(), std::cmp::Reverse(i.uploaded)));
+            filtered_items.sort_compact_by_key(|i| (!i.has_sunset(), std::cmp::Reverse(i.uploaded)));
         }
     }
 

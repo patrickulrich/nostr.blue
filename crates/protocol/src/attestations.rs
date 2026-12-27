@@ -12,6 +12,7 @@
 //!   `t=attestor-proficiency`)
 //! - Kind `1040`: NIP-03 OpenTimestamps attestation anchor awareness
 
+use crate::sort::CompactSortExt;
 use nostr::event::{Event, EventBuilder, Kind, Tag};
 use nostr::key::PublicKey;
 use std::collections::{BTreeSet, HashMap};
@@ -709,7 +710,7 @@ pub fn resolve_attestations(events: &[Event]) -> Vec<ParsedAttestation> {
         }
     }
     let mut out: Vec<ParsedAttestation> = by_slot.into_values().collect();
-    out.sort_by(|a, b| {
+    out.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.event_id.cmp(&b.event_id))
@@ -751,7 +752,7 @@ pub fn merge_trusted_attestors(
         }
     }
     let mut out: Vec<ParsedTrustedAttestors> = best.into_values().collect();
-    out.sort_by(|a, b| {
+    out.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.event_id.cmp(&b.event_id))
@@ -785,7 +786,7 @@ pub fn merge_trusted_attestor_edges(
         }
     }
     let mut out: Vec<ParsedTrustedAttestor> = best.into_values().collect();
-    out.sort_by(|a, b| {
+    out.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.event_id.cmp(&b.event_id))

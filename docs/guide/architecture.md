@@ -8,18 +8,20 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ## 1. Project Overview & Stack
 
-**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **13 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm` and `crates/spark-wasm`).
+**nostr.blue** is a multi-platform Nostr social client built with Rust + Dioxus, compiling to WebAssembly (browsers), Android (WebView — FOSS APK and Google Play AAB), and Linux Desktop (AppImage). It contains **230+ routes**, **450+ component files**, and **13 workspace library crates** (plus the standalone lazy Web WASM sidecars `crates/scruple-prover-wasm`, `crates/spark-wasm`, and `crates/qr-wasm`).
 
-- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4.
-- **Static asset pipeline** (`npm run build:assets`, 8 steps):
+- **Stack**: Rust Edition 2024 (`1.95+`), Dioxus `0.7.10`, `dioxus-stores 0.7.10`, Nostr Dev Kit `nostr-sdk 0.45.8` / `nostr 0.45.12` / `nostr-sqlite 0.45.3` (web SQLite WASM) / `nostr-ndb` (native LMDB with `PolicyNdb`), CDK `0.18.8` (`cdk-redb` on native, IndexedDB on web), `mostro-core 0.18.0`, Spark Lightning (`nostrblue-spark`), Bitcoin Cash L1 (`nostrblue-bch`), Scruple SIP-0002 eCash & SQIsign L1 (`nostrblue-scruple`), TailwindCSS 4. On Web (`feature = "web"`), `secp256k1/lowmemory` shrinks the precomputed ecmult table out of the main bundle, `assets/data/emoji-catalog.json` (regenerated via `scripts/gen-emoji-catalog.py`) lazy-loads the Unicode emoji picker catalog, and `[web.wasm_opt]` runs `wasm-opt -Oz` with debug/name stripping.
+- **Static asset pipeline** (`npm run build:assets`, 10 steps):
   1. `tailwind:build`: `tailwindcss -i tailwind.css -o public/tailwind.css --minify`
   2. `git-worker:build`: esbuild bundles `src/js/git-worker.js` → `public/git-worker.js`
   3. `scruple-prover-worker:build`: esbuild bundles `src/js/scruple-prover-worker.js` → `public/scruple-prover-worker.js`
   4. `./scripts/ensure-scruple-prover.sh`: ensures lazy STARK prover `.wasm` sidecar under `public/scruple-prover/`
   5. `spark-worker:build`: esbuild bundles `src/js/spark-worker.js` → `public/spark-worker.js`
   6. `./scripts/ensure-spark-wasm.sh`: ensures lazy Spark WASM sidecar under `public/spark-sdk/`
-  7. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
-  8. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
+  7. `qr-worker:build`: esbuild bundles `src/js/qr-worker.js` → `public/qr-worker.js`
+  8. `./scripts/ensure-qr-wasm.sh`: ensures lazy QR fallback decoder `.wasm` sidecar under `public/qr-sdk/`
+  9. `moq:build`: esbuild bundles `@moq/net` → `public/vendor/moq-net.esm.js`
+  10. `map:build`: `node scripts/map-assets.mjs` (MapLibre / Leaflet vendor assets)
 
 ---
 
@@ -27,7 +29,7 @@ For visual styling, scrollbars, the global `+` create launcher, `Fast Pass`, and
 
 ```text
 crates/                   # 13 workspace library crates + standalone lazy WASM sidecars
-├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
+├── protocol/             # nostrblue-protocol: pure Rust NIPs (13/54/85/101e/attestations, BCH/Scruple tips 10133/9323/10022/9322, wallet_keys), NKBIPs (03/04/06/08), 8-family nips_registry, 3-format parsing (Djot, AsciiDoc, Markdown), CompactSortExt (sort.rs), recipes, stories, anti_spam, media_strip, validation (0 Dioxus)
 ├── marmot/               # nostrblue-marmot: NIP-EE / Marmot RFC 9420 MLS group messaging + encrypted-media-v2 + large-blob vault
 ├── chess/                # nostrblue-chess: NIP-64 PGN chess engine integration
 ├── mostro/               # nostrblue-mostro: Mostro P2P exchange protocol helpers (mostro-core 0.18.0)
@@ -36,7 +38,8 @@ crates/                   # 13 workspace library crates + standalone lazy WASM s
 ├── spark-wasm/           # standalone lazy Web WASM Spark SDK worker sidecar (`public/spark-sdk/`, excluded from main app WASM)
 ├── scruple/              # nostrblue-scruple: cross-platform Scruple SIP-0002 eCash + L1 SQIsign/Electrum HD wallet & bridge (feature `scruple`; excluded from `playstore`)
 ├── scruple-prover-wasm/  # standalone lazy Web WASM Winterfell STARK prover sidecar (`public/scruple-prover/`, excluded from main app WASM)
-├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)
+├── qr-wasm/              # standalone lazy Web WASM QR fallback decoder (`rqrr`, `public/qr-sdk/`, used only on browsers without native `BarcodeDetector`)
+├── platform/             # nostrblue-platform: cross-platform abstraction (clipboard, download, storage, secure_storage, timer, timezone, web_image, spawn, http/SOCKS5 proxy, timestamp, dom, indexeddb, mpris, os_notify, android_*)
 ├── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (Brainstorm ORE WoT, Streamable HTTP MCP, NIP-50 query_parser, scripture, wavlake, podcast RSS, ppq, routstr, geocoding, btcmap, social_graph, mempool, cloud_backup, git_native)
 ├── icons/                # nostrblue-icons: shared SVG icon components (re-exported as crate::components::icons)
 ├── ui/                   # nostrblue-ui: shared overlay & UI primitives (Modal, Sheet, ConfirmModal, ActionMenu, PopoverBackdrop, FullScreenLoading, Toast, overlay stack, use_stale_guard)
@@ -52,7 +55,7 @@ src/
 ├── services/             # Domain services (admission_policy, aggregation, ai_chat, ai_tools, git_hosting, nip05, search, sync, ...)
 ├── hooks/                # Custom Dioxus hooks (use_paginated_feed, use_stale_guard, use_relay_subscription, use_nostr_resource, use_new_feed_items, use_comment_thread, ...)
 ├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol)
-└── js/git-worker.js      # Isomorphic-git web worker source (built by esbuild)
+└── js/                   # Web Worker sources bundled by esbuild (`git-worker.js`, `scruple-prover-worker.js`, `spark-worker.js`, `qr-worker.js`)
 
 android/
 ├── AndroidManifest.xml   # Base Android manifest with flavor merge markers
@@ -168,7 +171,9 @@ Every route belongs to exactly one `Section` in `Route::section()` (`src/routes/
 ### Platform Abstraction & Clocks
 
 `crates/platform/src/` (re-exported as `crate::platform`) owns all platform backends and routes outbound HTTP through native SOCKS5/Tor proxy when active (`platform::http::http_client()`, failing closed when `is_full_proxy_active()`).
-- **Clock**: Always use `platform::timestamp::{now_secs, now_millis}` or `universal_time::Instant` — never `std::time` / `chrono::Utc::now` / `Timestamp::now` (panics on `wasm32`, enforced by `no_std_clock_outside_the_sanctioned_sites`).
+- **Clock & Timezones**: Always use `platform::timestamp::{now_secs, now_millis}` or `universal_time::Instant` — never `std::time` / `chrono::Utc::now` / `Timestamp::now` (panics on `wasm32`, enforced by `no_std_clock_outside_the_sanctioned_sites`). Always use `platform::timezone` (`is_valid_timezone`, `all_timezones`, `offset_secs_at`, `local_to_utc_timestamp`, `timezone_abbrev`) — backed by browser `Intl.DateTimeFormat` on `wasm32` and `chrono-tz` on native — instead of adding `chrono-tz` to Web WASM.
+- **Web Images & QR**: On `wasm32`, image decoding, EXIF orientation, resizing, cropping, RGBA thumbnail extraction, and JPEG/PNG encoding go through `platform::web_image` (`createImageBitmap` + `HTMLCanvasElement`), and QR scanning uses native `BarcodeDetector` with lazy `/qr-worker.js` (`crates/qr-wasm`) fallback on Firefox/Safari. Keep `image` and `rqrr` native-only (`not(target_arch = "wasm32")`).
+- **Compact Sorting**: Prefer `nostrblue_protocol::CompactSortExt` (`sort_compact_by` / `sort_compact_by_key`) in UI/store code instead of raw `slice::sort_by` / `slice::sort_by_key`, collapsing hundreds of per-`(T, Closure)` `core::slice::sort::stable` WASM monomorphizations into one `usize` permutation sort.
 - **Timers**: Always use `platform::timer::{sleep, sleep_ms}`.
 - **Storage**: Always use `platform::storage::{get, get_string, set, set_string, delete}`.
 - **Detached tasks / `use_drop`**: Never call scope-bound `spawn` inside `use_drop` — use `platform::spawn::spawn_forever_catch_unwind` (or pure sync signal resets). Use `use_drop` (not deprecated `use_on_unmount`).

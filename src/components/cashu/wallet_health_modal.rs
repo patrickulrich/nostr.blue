@@ -1,6 +1,7 @@
 //! Wallet Health Modal Component
 //!
 //! Shows detailed wallet health info and recovery options for stuck proofs.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{AlertTriangleIcon, ClockIcon, InfoIcon};
 use crate::components::modal::{Modal, ModalBody, ModalFooter, ModalHeader};
 use crate::stores::cashu::proof_recovery::{
@@ -61,7 +62,7 @@ fn group_by_transaction(proofs: &[StuckProofInfo]) -> Vec<ProofGroup> {
             proofs,
         })
         .collect();
-    result.sort_by(|a, b| {
+    result.sort_compact_by(|a, b| {
         let a_max_urgency = a
             .proofs
             .iter()

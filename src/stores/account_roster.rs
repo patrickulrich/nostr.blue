@@ -1,6 +1,7 @@
 //! Per-account multi-account roster with downgrade protection and per-`npub`
 //! encrypted credential namespacing.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::{secure_storage, storage, timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -214,12 +215,12 @@ pub fn upsert_account_in(accounts: &mut Vec<RosterAccount>, incoming: RosterAcco
     } else {
         accounts.push(incoming);
     }
-    accounts.sort_by_key(|a| std::cmp::Reverse(a.last_used_at));
+    accounts.sort_compact_by_key(|a| std::cmp::Reverse(a.last_used_at));
 }
 
 pub fn load_roster() -> Vec<RosterAccount> {
     let mut accounts = storage::get::<Vec<RosterAccount>>(ROSTER_STORAGE_KEY).unwrap_or_default();
-    accounts.sort_by_key(|a| std::cmp::Reverse(a.last_used_at));
+    accounts.sort_compact_by_key(|a| std::cmp::Reverse(a.last_used_at));
     {
         let mut guard = ROSTER_PREVIEW_INDEX
             .write()

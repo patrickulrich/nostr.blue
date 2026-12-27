@@ -120,7 +120,7 @@ async fn encrypt_and_upload_media(
 
     // 2. Compute dim / blurhash / thumbhash from stripped plaintext before encryption.
     let (dim_str, blurhash, thumbhash) =
-        blossom_store::extract_image_placeholder_meta(&stripped, safe_mime);
+        blossom_store::extract_image_placeholder_meta(&stripped, safe_mime).await;
     let dim = dim_str
         .as_deref()
         .and_then(parse_dimensions)

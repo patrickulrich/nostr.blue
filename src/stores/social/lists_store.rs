@@ -15,6 +15,7 @@
 //! 6. **Subscribable Mute Sets (`30029`/`10026`)** compiled into an O(N) pure-Rust Aho-Corasick index
 //!    with 3-UTF-16-unit floor, 1,000 words/set, and 5,000-word subscribed budget.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::timer::sleep_ms;
 use crate::platform::timestamp::now_secs;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -632,7 +633,7 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
             parsed.push(list);
         }
     }
-    parsed.sort_by_key(|l| std::cmp::Reverse(l.created_at));
+    parsed.sort_compact_by_key(|l| std::cmp::Reverse(l.created_at));
     if dioxus_core::Runtime::try_current().is_some() {
         LISTS_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
@@ -653,7 +654,7 @@ pub fn snapshot_user_lists() -> Vec<ParsedList> {
         .snapshot_entries()
         .into_values()
         .collect();
-    items.sort_by_key(|l| std::cmp::Reverse(l.created_at));
+    items.sort_compact_by_key(|l| std::cmp::Reverse(l.created_at));
     items
 }
 
@@ -1282,7 +1283,7 @@ pub async fn fetch_discoverable_mute_sets(limit: usize) -> Result<Vec<MuteSetRec
         }
     }
     let mut sets: Vec<MuteSetRecord> = by_coord.into_values().collect();
-    sets.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    sets.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     Ok(sets)
 }
 
@@ -1409,7 +1410,7 @@ pub async fn scan_quiet_follows(quiet_days: u64) -> Result<Vec<QuietFollowCandid
         }
     }
     // Sort vanished accounts first, then quietest accounts.
-    candidates.sort_by_key(|c| (!c.is_vanished, c.last_activity_at.unwrap_or(0)));
+    candidates.sort_compact_by_key(|c| (!c.is_vanished, c.last_activity_at.unwrap_or(0)));
     Ok(candidates)
 }
 

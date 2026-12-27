@@ -18,6 +18,7 @@
 //!   remains archived, and `UNSWEPT_LEGACY_SECRETS` tracks remaining legacy-seed
 //!   sats with an optional per-mint **"Sweep now (X sats fee)"** action).
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
@@ -237,7 +238,7 @@ pub async fn estimate_legacy_sweep_fees() -> Vec<MintSweepEstimate> {
             is_zero_fee: estimated_fee_sats == Some(0),
         });
     }
-    estimates.sort_by(|a, b| a.mint_url.cmp(&b.mint_url));
+    estimates.sort_compact_by(|a, b| a.mint_url.cmp(&b.mint_url));
     estimates
 }
 
@@ -318,7 +319,7 @@ pub async fn estimate_unswept_mint_fees() -> Vec<MintSweepEstimate> {
             is_zero_fee: estimated_fee_sats == Some(0),
         });
     }
-    estimates.sort_by(|a, b| a.mint_url.cmp(&b.mint_url));
+    estimates.sort_compact_by(|a, b| a.mint_url.cmp(&b.mint_url));
     estimates
 }
 

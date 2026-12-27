@@ -7,6 +7,7 @@
 //! 2. `SOLVER_DMS`: Serbero / trusted dispute assistant handoff DMs addressed
 //!    to the solver key (`Action::SendDm` kind 14).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::storage;
 use crate::stores::auth_store;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -209,7 +210,7 @@ pub fn upsert_solver_dm(dm: SolverDm, fire_alert: bool) -> bool {
     let created_at = dm.created_at;
     let event_id = dm.event_id.clone();
     list.push(dm);
-    list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     list.truncate(MAX_SOLVER_DMS);
     let snapshot = list.clone();
     drop(list);
@@ -272,7 +273,7 @@ pub fn dms_for_dispute(dispute_id: &str) -> Vec<SolverDm> {
         .filter(|dm| dm.dispute_id.as_deref() == Some(dispute_id))
         .cloned()
         .collect();
-    list.sort_by_key(|dm| dm.created_at);
+    list.sort_compact_by_key(|dm| dm.created_at);
     list
 }
 
@@ -290,7 +291,7 @@ pub fn save_solver_dispute_info(dispute_id: String, info: SolverDisputeInfo) {
             .iter()
             .map(|(k, v)| (k.clone(), v.0.created_at))
             .collect();
-        by_age.sort_by_key(|(_, ts)| *ts);
+        by_age.sort_compact_by_key(|(_, ts)| *ts);
         let to_drop = snapshot.len() - MAX_SOLVER_DISPUTE_INFOS;
         for (k, _) in by_age.into_iter().take(to_drop) {
             store.remove_entry(&k);
@@ -368,7 +369,7 @@ pub async fn backfill_solver_inbox(
     }
 
     let mut ordered: Vec<nostr::event::Event> = events;
-    ordered.sort_by_key(|e| (e.created_at, e.id));
+    ordered.sort_compact_by_key(|e| (e.created_at, e.id));
 
     for event in ordered {
         if !auth_store::session_current(session) {

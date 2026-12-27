@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::viewers::ViewerShell;
 use crate::components::{ThreadedComment, VoiceMessageCard, VoiceReplyComposer};
 use crate::hooks::{use_relay_subscription, use_stale_guard, use_viewer_event, ViewerEventRef};
@@ -59,7 +60,7 @@ pub fn VoiceViewer(voice_id: String) -> Element {
                             )
                     })
                     .collect();
-                unique.sort_by_key(|a| a.created_at);
+                unique.sort_compact_by_key(|a| a.created_at);
                 replies.set(unique);
                 loading_replies.set(false);
             });

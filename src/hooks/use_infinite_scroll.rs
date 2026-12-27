@@ -144,7 +144,7 @@ pub fn use_infinite_scroll_with_generation<F>(
 where
     F: FnMut() + 'static,
 {
-    use_infinite_scroll_inner(callback, has_more, loading, None, list_generation)
+    use_infinite_scroll_inner(Box::new(callback), has_more, loading, None, list_generation)
 }
 
 /// Variant of [`use_infinite_scroll_with_generation`] gated on a `ready`
@@ -161,26 +161,30 @@ pub fn use_infinite_scroll_gated<F>(
 where
     F: FnMut() + 'static,
 {
-    use_infinite_scroll_inner(callback, has_more, loading, Some(ready), list_generation)
+    use_infinite_scroll_inner(
+        Box::new(callback),
+        has_more,
+        loading,
+        Some(ready),
+        list_generation,
+    )
 }
 
-fn use_infinite_scroll_inner<F>(
-    callback: F,
+#[inline(never)]
+fn use_infinite_scroll_inner(
+    callback: Box<dyn FnMut()>,
     has_more: Signal<bool>,
     loading: Signal<bool>,
     ready: Option<Signal<bool>>,
     #[allow(unused_variables)] list_generation: StaleGuard,
-) -> String
-where
-    F: FnMut() + 'static,
-{
+) -> String {
     let sentinel_id = use_hook(|| format!("scroll-sentinel-{}", uuid::Uuid::new_v4()));
     #[allow(unused_variables)]
     let last_check = use_signal(|| 0u64);
     let trigger = use_signal(|| 0u64);
     let cb = use_hook(|| Rc::new(RefCell::new(Box::new(|| {}) as Box<dyn FnMut()>)));
     if let Ok(mut slot) = cb.try_borrow_mut() {
-        *slot = Box::new(callback);
+        *slot = callback;
     }
     #[allow(unused_variables)]
     let id_for_effect = sentinel_id.clone();

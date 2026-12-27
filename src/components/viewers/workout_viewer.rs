@@ -4,6 +4,7 @@
 //! with per-split lap durations and proportional pace bars when the event
 //! carries `split` tags, and the NIP-22 comment thread below.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::ClockIcon;
 use crate::components::viewers::{CommentThreadSection, ViewerShell};
 use crate::components::workout::units::{self, WorkoutUnits};
@@ -29,7 +30,7 @@ fn format_lap_duration(seconds: u64) -> String {
 #[component]
 fn SplitsBreakdownCard(splits: Vec<Split>, unit_label: String) -> Element {
     let mut sorted = splits;
-    sorted.sort_by_key(|s| s.number);
+    sorted.sort_compact_by_key(|s| s.number);
 
     // Compute per-split lap delta from cumulative elapsed times.
     let mut rows: Vec<(u32, u64, u64)> = Vec::with_capacity(sorted.len());

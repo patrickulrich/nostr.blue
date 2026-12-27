@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
@@ -451,7 +452,7 @@ pub async fn fetch_discoverable_emoji_packs(limit: usize) -> std::result::Result
         .filter(|pack| seen.insert(pack.coordinate.clone()))
         .collect();
 
-    packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    packs.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
 
     *DISCOVERABLE_EMOJI_PACKS.resolve().data().write() = packs;
     *DISCOVERABLE_EMOJI_PACKS_FETCH_TIME.write() = Some(Timestamp::now());

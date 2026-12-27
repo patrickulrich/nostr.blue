@@ -3,6 +3,7 @@
 //! Dual-reads structured NIP-22 PR reviews (`Kind::Comment` = 1111 tagged with
 //! `L = "nostr.git.review"` + `l = approved|changes_requested|commented`) and
 //! legacy Kind 9807 reviews. Publishes new reviews as structured NIP-22 Kind 1111.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     fetch_code_events_multi, publish_code_event, repo_relays_for_coordinate,
     repo_relays_for_naddr,
@@ -41,7 +42,7 @@ pub async fn fetch_pr_reviews(pr_event_id_hex: &str) -> Result<Vec<PersistedRevi
         .iter()
         .filter_map(PersistedReview::from_event)
         .collect();
-    reviews.sort_by_key(|r| r.created_at);
+    reviews.sort_compact_by_key(|r| r.created_at);
     Ok(reviews)
 }
 

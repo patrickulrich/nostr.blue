@@ -209,27 +209,11 @@ fn format_ics_datetime_display(dt: &IcsDateTime, use_24h: bool) -> String {
 fn filter_iana_timezones(query: &str) -> Vec<&'static str> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        return vec![
-            "UTC",
-            "America/New_York",
-            "America/Chicago",
-            "America/Denver",
-            "America/Los_Angeles",
-            "America/Sao_Paulo",
-            "Europe/London",
-            "Europe/Berlin",
-            "Europe/Paris",
-            "Europe/Zurich",
-            "Asia/Tokyo",
-            "Asia/Singapore",
-            "Asia/Kolkata",
-            "Australia/Sydney",
-            "Pacific/Auckland",
-        ];
+        return crate::platform::timezone::COMMON_IANA_TIMEZONES.to_vec();
     }
-    chrono_tz::TZ_VARIANTS
+    crate::platform::timezone::list_iana_timezones()
         .iter()
-        .map(|tz| tz.name())
+        .map(String::as_str)
         .filter(|name| name.to_lowercase().contains(&q))
         .take(30)
         .collect()

@@ -10,6 +10,7 @@
 //! watched what leaves the device unless view receipts are enabled
 //! ([`receipts`]), which is off by default.
 
+use nostrblue_protocol::CompactSortExt;
 pub mod loader;
 pub mod receipts;
 pub mod seen;
@@ -403,11 +404,11 @@ pub fn group_stories(posts: Vec<StoryPost>) -> Vec<StoryGroup> {
         .into_iter()
         .map(|author| {
             let mut stories = by_author.remove(&author).unwrap_or_default();
-            stories.sort_by_key(|s| s.created_at);
+            stories.sort_compact_by_key(|s| s.created_at);
             StoryGroup { author, stories }
         })
         .collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.latest_timestamp()));
+    groups.sort_compact_by_key(|g| std::cmp::Reverse(g.latest_timestamp()));
     groups
 }
 
@@ -448,7 +449,7 @@ pub fn rail_model(
             others.push(group);
         }
     }
-    others.sort_by(|a, b| {
+    others.sort_compact_by(|a, b| {
         let unseen = b
             .has_unseen(seen)
             .cmp(&a.has_unseen(seen));

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 
 #[async_trait::async_trait(?Send)]
@@ -1062,7 +1063,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     }
     async fn get_incomplete_sagas(&self) -> Result<Vec<WalletSaga>, database::Error> {
         let mut all: Vec<WalletSaga> = self.get_all_values(STORE_SAGAS).await?;
-        all.sort_by_key(|s| s.created_at);
+        all.sort_compact_by_key(|s| s.created_at);
         Ok(all)
     }
     async fn reserve_proofs(

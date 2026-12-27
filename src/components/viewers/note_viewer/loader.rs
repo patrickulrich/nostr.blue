@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
@@ -447,7 +448,7 @@ pub(super) async fn retry_missing_parents(
                 current.push(event.clone());
             }
         }
-        current.sort_by_key(|a| a.created_at);
+        current.sort_compact_by_key(|a| a.created_at);
         drop(current);
 
         still_missing.retain(|id| !found_ids.contains(id));

@@ -10,6 +10,7 @@
 //! NIP-51 Event Kind:
 //! - 10005: Public Chats (`Kind::PublicChats` — user's joined channels list)
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::{fetch_events_db_merge, get_client, HAS_SIGNER};
 use crate::stores::publish_queue::types::QueueEventType;
@@ -393,7 +394,7 @@ pub async fn fetch_channels_page(
     let filter = channels_discovery_filter_until(limit, until);
     let events = fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let mut channels: Vec<Channel> = events.iter().filter_map(parse_channel_creation).collect();
-    channels.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    channels.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     for ch in &channels {
         cache_channel(ch.clone());
     }
@@ -424,7 +425,7 @@ pub async fn fetch_channels_by_ids(ids: &[String]) -> std::result::Result<Vec<Ch
             }
         }
     }
-    results.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    results.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(results)
 }
 
@@ -487,7 +488,7 @@ pub async fn fetch_channel_messages_page(
     let filter = channel_messages_filter_until(channel_id, limit, until);
     let events = fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
     let mut sorted: Vec<Event> = events.into_iter().collect();
-    sorted.sort_by_key(|e| (e.created_at, e.id));
+    sorted.sort_compact_by_key(|e| (e.created_at, e.id));
     Ok(sorted)
 }
 
@@ -545,7 +546,7 @@ pub async fn search_channels(
     }
 
     let mut channels: Vec<Channel> = by_id.into_values().collect();
-    channels.sort_by(|a, b| {
+    channels.sort_compact_by(|a, b| {
         let (an, _, _) = get_channel_display_info(a);
         let (bn, _, _) = get_channel_display_info(b);
         let a_name = an

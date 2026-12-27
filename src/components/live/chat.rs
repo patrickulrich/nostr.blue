@@ -8,6 +8,7 @@
 //! - Cross-platform auto-scroll via `document::eval` (Web + Desktop + Android) with scroll-pause pill
 //! - Mobile expanded view backed by `Sheet` (zero raw `fixed inset-0` overlays)
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{MaximizeIcon, XIcon, ZapIcon};
 use crate::components::live::{LiveClipCard, LiveRaidCard};
 use crate::components::{
@@ -340,7 +341,7 @@ pub fn LiveChat(
                                     )
                                 })
                                 .collect();
-                            sorted.sort_by_key(|a| a.created_at);
+                            sorted.sort_compact_by_key(|a| a.created_at);
                             if sorted.len() > MAX_CHAT_EVENTS {
                                 sorted.drain(0..(sorted.len() - MAX_CHAT_EVENTS));
                             }

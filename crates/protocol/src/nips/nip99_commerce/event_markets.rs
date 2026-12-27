@@ -2,6 +2,7 @@
 //! organizer-signed `seq = 0` authorization DAG, `kind 30410` per-occurrence
 //! product assignments, and in-person pickup claim code commitments).
 
+use crate::sort::CompactSortExt;
 use crate::event::{build_naddr, tag_lists, tag_value, tag_values};
 use crate::validation::is_valid_http_url;
 use nostr::event::{Event, Tag};
@@ -735,7 +736,7 @@ pub fn reduce_event_market_auth_dag(
         .copied()
         .filter(|t| !children_by_parent.contains_key(t.event_id.as_str()))
         .collect();
-    tips.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+    tips.sort_compact_by(|a, b| a.event_id.cmp(&b.event_id));
 
     let deleted_tips: Vec<String> = tips
         .iter()

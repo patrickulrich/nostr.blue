@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::nostr_client;
 use dioxus::prelude::ReadableExt;
@@ -429,7 +430,7 @@ pub async fn backfill_active_trades() {
 
         let now_secs = crate::platform::timestamp::now_secs() as i64;
         let mut ordered_events: Vec<Event> = events;
-        ordered_events.sort_by_key(|e| (e.created_at, e.id));
+        ordered_events.sort_compact_by_key(|e| (e.created_at, e.id));
 
         for event in ordered_events {
             if !crate::stores::auth_store::session_current(session) {
@@ -605,7 +606,7 @@ pub async fn fetch_and_apply_daemon_info(
         .iter()
         .filter(|e| e.pubkey == node_pubkey)
         .collect();
-    candidates.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    candidates.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
     for event in candidates {
         if let Some(info) = super::super::node_config::MostroNodeInfo::from_event(event) {
             super::super::node_config::update_pow_from_event(event);

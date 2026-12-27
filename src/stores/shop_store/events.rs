@@ -5,6 +5,7 @@
 //! resolving NIP-52 schedules (`31922`, `31923`, `31924`) in batched queries via
 //! existing `nip52` parsers (zero N+1 relay round-trips).
 
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use nostrblue_protocol::nip52::{
     parse_calendar, parse_calendar_event, Calendar, CalendarEvent, KIND_CALENDAR,
@@ -110,7 +111,7 @@ impl EventMarketBundle {
             .copied()
             .filter(|t| !referenced_parents.contains(t.event_id.as_str()))
             .collect();
-        tips.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+        tips.sort_compact_by(|a, b| a.event_id.cmp(&b.event_id));
         let max_seq = tips.iter().filter_map(|t| t.seq).max().unwrap_or(0);
         let parent_ids: Vec<String> = tips.into_iter().map(|t| t.event_id.clone()).collect();
         (max_seq.saturating_add(1), parent_ids)
@@ -388,7 +389,7 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
                 });
             }
         }
-        occurrences.sort_by_key(|o| o.start_secs);
+        occurrences.sort_compact_by_key(|o| o.start_secs);
         apply_calendar_metadata_fallbacks(&mut roster, &calendar_series, &occurrences);
 
         let transitions = transitions_by_market
@@ -417,7 +418,7 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
         bundles.push(bundle);
     }
 
-    bundles.sort_by_key(|b| {
+    bundles.sort_compact_by_key(|b| {
         let live_rank = if b.is_live(now) {
             0u8
         } else if b.is_upcoming(now) {
@@ -596,7 +597,7 @@ async fn hydrate_event_market_bundle(
 
     let calendar_series = cal_ser;
     let mut occurrences = occs;
-    occurrences.sort_by_key(|o| o.start_secs);
+    occurrences.sort_compact_by_key(|o| o.start_secs);
     apply_calendar_metadata_fallbacks(&mut roster, &calendar_series, &occurrences);
 
     let mut authorizations = Vec::new();

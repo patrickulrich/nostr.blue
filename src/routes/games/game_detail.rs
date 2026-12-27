@@ -5,6 +5,7 @@
 //! Zap Developer (`ZapModal`), contextual Ask AI, per-game verified `LeaderboardTable`,
 //! `kind 34259` star ratings (`RatingMark::Games`), and NIP-22 `kind 1111` comments.
 
+use nostrblue_protocol::CompactSortExt;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -158,7 +159,7 @@ pub fn GameDetail(naddr: String) -> Element {
                         .await
                         && !guard.is_stale(stamp)
                     {
-                        evs.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                        evs.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                         evs.dedup_by_key(|e| e.id);
                         comments.set(evs);
                     }

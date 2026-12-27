@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{RefreshIcon, SearchIcon, XIcon, ZapIcon};
 use crate::components::{
     ClientInitializing, LoadMoreNotice, NewItemsNotice, PublishQueueIndicator, WotTogglePill,
@@ -28,7 +29,7 @@ const PAGE_SIZE: usize = 20;
 const PROJECT_PIN_LIMIT: usize = 6;
 
 fn sort_progress(items: &mut [ZapGoalProgress]) {
-    items.sort_by(|left, right| {
+    items.sort_compact_by(|left, right| {
         right
             .goal
             .is_project_goal

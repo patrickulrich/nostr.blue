@@ -3,6 +3,7 @@
 //! Functions for creating, publishing, and fetching Nostr events for the Cashu wallet.
 //! Handles token events (kind 7375), history events (kind 7376), quote events (kind 7374),
 //! and deletion events (kind 5).
+use nostrblue_protocol::CompactSortExt;
 use super::proofs::rebuild_proof_event_map;
 use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_TOKENS};
 use super::types::{
@@ -348,7 +349,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
             let mut events_sorted: Vec<_> = events.iter().collect();
             // Process newest events first so proof-secret deduplication keeps
             // the latest NIP-60 token event owning any duplicate proof secret.
-            events_sorted.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+            events_sorted.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
             let mut seen_proof_secrets: HashSet<String> = HashSet::new();
             let mut tokens = Vec::new();
             let mut total_balance = 0u64;

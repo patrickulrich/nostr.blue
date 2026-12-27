@@ -8,6 +8,7 @@
 //! - MPP quote creation with `MeltOptions::new_mpp(amount_msat)` per mint
 //! - MPP melt execution (concurrent per-mint confirmation with per-mint locks and partial-failure NIP-60 reconciliation)
 //! - Mint MPP support detection with caching
+use nostrblue_protocol::CompactSortExt;
 use super::internal::{
     build_preserved_non_unspent_tokens, get_non_spent_proofs_for_mint, remove_melt_quote_from_db,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets, MintNonSpentProofs,
@@ -133,7 +134,7 @@ fn allocate_mpp_balances(
         ));
     }
     let mut sorted = available;
-    sorted.sort_by_key(|b| std::cmp::Reverse(b.balance));
+    sorted.sort_compact_by_key(|b| std::cmp::Reverse(b.balance));
 
     let headroom_cap = |bal: u64| bal.saturating_sub((bal / 100).max(1));
     let total_with_headroom: u64 = sorted

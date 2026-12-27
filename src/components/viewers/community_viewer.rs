@@ -13,6 +13,7 @@
 //! - Community-scoped durable relays (`ensure_room_relays` / `cleanup_room_relays`)
 //! - Inline `Mod Center (N)` view for Owner & Moderators
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::community::CommunityModCenter;
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, CloseIcon, CrownIcon, EditIcon, FlameIcon, InfoIcon, PinIcon,
@@ -487,7 +488,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
         .collect();
 
     // Sort according to Hot / New / Top / Zapped
-    top_level_posts.sort_by(|a, b| match cur_sort {
+    top_level_posts.sort_compact_by(|a, b| match cur_sort {
         CommunitySort::New => b.created_at.cmp(&a.created_at),
         CommunitySort::Top => {
             let ca = get_global_interaction(&a.id);

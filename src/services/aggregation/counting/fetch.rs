@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::super::*;
 use super::MAX_RELAY_LIMIT;
 use crate::stores::nostr_client::get_client;
@@ -301,7 +302,7 @@ where
 /// live stream).
 pub(super) fn enforce_max_total(all_events: &mut HashMap<EventId, Event>, max_total: usize) {
     let mut by_recency: Vec<Event> = std::mem::take(all_events).into_values().collect();
-    by_recency.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    by_recency.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     by_recency.truncate(max_total);
     *all_events = by_recency.into_iter().map(|e| (e.id, e)).collect();
 }

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
@@ -234,7 +235,7 @@ pub fn NoteViewer(
             let db_parents = fetch_parents_db(&parent_ids).await;
             if !db_parents.is_empty() {
                 let mut sorted = db_parents;
-                sorted.sort_by_key(|a| a.created_at);
+                sorted.sort_compact_by_key(|a| a.created_at);
                 parent_events.set(sorted);
             }
 
@@ -257,7 +258,7 @@ pub fn NoteViewer(
                         merged.push(p.clone());
                     }
                 }
-                merged.sort_by_key(|a| a.created_at);
+                merged.sort_compact_by_key(|a| a.created_at);
                 back_navigation::set_active_note_back_context(
                     note_id_str.clone(),
                     merged.iter().map(|event| event.id.to_hex()).collect(),

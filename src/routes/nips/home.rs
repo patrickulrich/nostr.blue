@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::composer::{
     ComposerCard, ComposerDraftBadge, ComposerField, ComposerShell, ComposerTagChips,
     ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
@@ -142,7 +143,7 @@ async fn fetch_custom_nips_page(
         }
     }
 
-    collected.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    collected.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     Ok(FeedPage {
         items: collected,
         next: cursor,
@@ -291,7 +292,7 @@ pub fn NipsHome() -> Element {
             }
         }
         let mut list: Vec<Event> = by_coord.into_values().collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        list.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
         list
     });
 

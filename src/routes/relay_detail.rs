@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, ExternalLinkIcon, GlobeIcon, InfoIcon, MapPinIcon, RefreshIcon, ShieldIcon,
 };
@@ -202,7 +203,7 @@ pub fn RelayDetail(relay_id: String) -> Element {
                     .any(|d| d.monitor_pubkey == parsed.monitor_pubkey && d.created_at == parsed.created_at)
                 {
                     current.push(parsed);
-                    current.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                    current.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                     current.truncate(5);
                 }
             }

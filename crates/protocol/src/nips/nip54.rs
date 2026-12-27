@@ -7,6 +7,7 @@
 //! - Kind 30819: Wiki Redirect (addressable)
 //! - Kind 10101: Good Wiki Authors (replaceable)
 //! - Kind 10102: Good Wiki Relays (replaceable)
+use crate::sort::CompactSortExt;
 use crate::event::{build_naddr, tag_value};
 use crate::format::html_escape;
 use crate::nkbips::nkbip06::{extract_mime_from_event, NostrMimeType};
@@ -668,7 +669,7 @@ impl WikiVersionRank {
 
 /// Sort candidate wiki versions from best to lowest priority using NIP-54 signals.
 pub fn rank_wiki_versions(candidates: &mut [WikiVersionRank]) {
-    candidates.sort_by(WikiVersionRank::cmp_best);
+    candidates.sort_compact_by(WikiVersionRank::cmp_best);
 }
 
 /// Build a NIP-19 naddr for a wiki article

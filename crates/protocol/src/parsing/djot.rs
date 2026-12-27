@@ -13,6 +13,7 @@
 //! `nostr:` mentions inside running prose outside code blocks/spans, extracts Table of
 //! Contents headings (`Vec<ArticleHeading>`) and images (`Vec<ArticleImage>`), applies
 //! optional NIP-84 highlights, and sanitizes strictly once via `ammonia`.
+use crate::sort::CompactSortExt;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -161,7 +162,7 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
         .iter()
         .filter(|h| h.quote.trim().len() >= 4 && is_safe_highlight_id(&h.id))
         .collect();
-    sorted_highlights.sort_by_key(|h| std::cmp::Reverse(h.quote.len()));
+    sorted_highlights.sort_compact_by_key(|h| std::cmp::Reverse(h.quote.len()));
 
     let mut headings: Vec<ArticleHeading> = Vec::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();

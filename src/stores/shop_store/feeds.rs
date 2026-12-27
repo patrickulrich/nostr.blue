@@ -2,6 +2,7 @@
 //! NIP-40 Expiration & NIP-09 Tombstone Filtering, Progressive Streaming Search,
 //! Viewport Review Micro-Batching, and Seller Studio NIP-77 Negentropy Sync.
 
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::event_cache::{self, CoordinateKey};
 use crate::stores::nostr_client::fetching::PerRelayFetchReport;
@@ -183,7 +184,7 @@ pub async fn query_local_fts_products(query: &str, limit: usize) -> Result<Vec<P
         .into_values()
         .filter(|p| p.is_visible())
         .collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    out.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(out)
 }
 
@@ -265,7 +266,7 @@ pub async fn fetch_browse_products_page(
     }
 
     let mut products: Vec<Product> = by_coord.into_values().collect();
-    products.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    products.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     let has_more = !events.is_empty() && oldest_ts.is_some();
 
     Ok(ShopBrowsePageResult {
@@ -357,7 +358,7 @@ where
     }
 
     let mut all: Vec<Product> = seen.into_values().collect();
-    all.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    all.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(all)
 }
 

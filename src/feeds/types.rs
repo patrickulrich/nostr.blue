@@ -27,6 +27,7 @@
 //! construct only `OriginalPost` and `Repost`; `Composite` is built by the
 //! feed orchestration layer when merging interaction events.
 
+use nostrblue_protocol::CompactSortExt;
 use nostr_sdk::prelude::{Event, PublicKey, Timestamp};
 use std::sync::Arc;
 #[cfg(test)]
@@ -185,7 +186,7 @@ impl FeedItem {
                         at: repost_timestamp,
                     },
                 ];
-                reposts.sort_by_key(|r| std::cmp::Reverse(r.at));
+                reposts.sort_compact_by_key(|r| std::cmp::Reverse(r.at));
                 let latest = reposts[0].at;
                 let underlying = original.clone();
                 *self = FeedItem::Composite {
@@ -207,7 +208,7 @@ impl FeedItem {
                     by: reposted_by,
                     at: repost_timestamp,
                 });
-                reposts.sort_by_key(|r| std::cmp::Reverse(r.at));
+                reposts.sort_compact_by_key(|r| std::cmp::Reverse(r.at));
                 if repost_timestamp > *latest_interaction {
                     *latest_interaction = repost_timestamp;
                 }

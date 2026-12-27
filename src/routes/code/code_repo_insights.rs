@@ -4,6 +4,7 @@
 //! clickable activity timeline, maintainers with `UserAvatar`/`WotAuthorCue`,
 //! and automatic manifest dependency viewer (`Cargo.toml`/`package.json`/`go.mod`/`requirements.txt`)
 //! with opt-in OSV.dev vulnerability auditing.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::dependency_viewer::{parse_dependencies, Dependency};
 use crate::components::code::{CodeAuthorRow, CodeRepoShell, DependencyViewer};
 use crate::components::{icons, UserAvatar, WotAuthorCue};
@@ -399,7 +400,7 @@ fn ActivityTimeline(issues: Vec<Issue>, prs: Vec<PullRequest>) -> Element {
             status: pr.status,
         });
     }
-    entries.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    entries.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     entries.truncate(12);
 
     if entries.is_empty() {

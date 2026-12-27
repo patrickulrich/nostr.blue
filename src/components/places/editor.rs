@@ -92,7 +92,7 @@ pub fn PlaceEditorModal(
         if data
             .fields
             .get("timezone")
-            .is_some_and(|v| v.parse::<chrono_tz::Tz>().is_err())
+            .is_some_and(|v| !crate::platform::timezone::is_valid_iana_tz(v))
         {
             error.set("Use a time zone such as America/New_York".into());
             return;

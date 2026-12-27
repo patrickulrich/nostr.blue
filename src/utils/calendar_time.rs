@@ -1,11 +1,10 @@
 //! Pure-Rust calendar timezone, formatting, and schedule math utilities.
 //!
-//! All wall-clock ↔ Unix timestamp conversions use `chrono` + `chrono-tz`,
-//! avoiding `#[cfg(feature = "web")]` `js_sys::Date` hacks and giving identical
-//! behavior across Web (WASM), Linux Desktop, Android, and `cargo test`.
-//! All "now"-relative functions accept `now_secs: u64` from
-//! [`crate::platform::timestamp::now_secs`].
+//! All wall-clock ↔ Unix timestamp conversions delegate IANA timezone lookups
+//! to [`crate::platform::timezone`] (`chrono-tz` on native, browser `Intl` on
+//! Web WASM) and accept `now_secs: u64` from [`crate::platform::timestamp::now_secs`].
 
+use nostrblue_protocol::CompactSortExt;
 use chrono::{
     DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
     TimeZone, Timelike, Utc, Weekday,
@@ -14,7 +13,6 @@ use nostrblue_protocol::nip52::{
     date_event_inclusive_end, expand_date_range_capped, CalendarEvent, EventTime,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
 
 /// Maximum Unix timestamp clamped to year 9999 for chrono safety.
 const MAX_TIMESTAMP: i64 = 253_402_300_799;
@@ -75,56 +73,7 @@ impl WeekStart {
 
 /// Detect the viewer's IANA timezone identifier once per session, when available.
 pub fn local_iana_timezone() -> Option<&'static str> {
-    static TZ: OnceLock<Option<String>> = OnceLock::new();
-    TZ.get_or_init(detect_local_iana_timezone).as_deref()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn detect_local_iana_timezone() -> Option<String> {
-    use wasm_bindgen::{JsCast, JsValue};
-    let intl = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
-    let dtf_ctor = js_sys::Reflect::get(&intl, &JsValue::from_str("DateTimeFormat")).ok()?;
-    let dtf_fn: js_sys::Function = dtf_ctor.dyn_into().ok()?;
-    let dtf = dtf_fn.call0(&intl).ok()?;
-    let resolved_fn: js_sys::Function =
-        js_sys::Reflect::get(&dtf, &JsValue::from_str("resolvedOptions"))
-            .ok()?
-            .dyn_into()
-            .ok()?;
-    let opts = resolved_fn.call0(&dtf).ok()?;
-    let tz = js_sys::Reflect::get(&opts, &JsValue::from_str("timeZone"))
-        .ok()?
-        .as_string()?;
-    if tz.parse::<chrono_tz::Tz>().is_ok() {
-        Some(tz)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn detect_local_iana_timezone() -> Option<String> {
-    if let Ok(tz) = std::env::var("TZ") {
-        let cleaned = tz.trim().trim_start_matches(':');
-        if cleaned.parse::<chrono_tz::Tz>().is_ok() {
-            return Some(cleaned.to_string());
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string("/etc/timezone") {
-        let trimmed = raw.trim();
-        if trimmed.parse::<chrono_tz::Tz>().is_ok() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Ok(link) = std::fs::read_link("/etc/localtime") {
-        let path = link.to_string_lossy();
-        if let Some((_, zone)) = path.split_once("zoneinfo/")
-            && zone.parse::<chrono_tz::Tz>().is_ok()
-        {
-            return Some(zone.to_string());
-        }
-    }
-    None
+    crate::platform::timezone::local_iana_timezone()
 }
 
 fn clamp_ts(ts: u64) -> i64 {
@@ -258,9 +207,16 @@ pub fn wall_clock_to_timestamp(date: &str, time: &str, tzid: Option<&str>) -> Op
     let naive = d.and_time(t);
     let tz_clean = tzid.map(str::trim).filter(|s| !s.is_empty());
     if let Some(tz_str) = tz_clean {
-        let tz: chrono_tz::Tz = tz_str.parse().ok()?;
-        let dt = resolve_in_tz(tz, naive)?;
-        u64::try_from(dt.timestamp()).ok()
+        let ts = crate::platform::timezone::wall_clock_to_utc_secs(
+            naive.year(),
+            naive.month(),
+            naive.day(),
+            naive.hour(),
+            naive.minute(),
+            naive.second(),
+            tz_str,
+        )?;
+        u64::try_from(ts).ok()
     } else {
         let dt = resolve_in_tz(Local, naive)?;
         u64::try_from(dt.timestamp()).ok()
@@ -283,18 +239,18 @@ fn resolve_in_tz<T: TimeZone>(tz: T, naive: NaiveDateTime) -> Option<DateTime<T>
 /// Convert a UTC Unix timestamp into `(YYYY-MM-DD, HH:MM)` wall-clock strings
 /// in `tzid` (or viewer local timezone when `tzid` is `None` / invalid).
 pub fn timestamp_to_wall_clock(ts: u64, tzid: Option<&str>) -> Option<(String, String)> {
-    let utc_dt = Utc.timestamp_opt(clamp_ts(ts), 0).single()?;
-    if let Some(tz) = tzid
+    let clamped = clamp_ts(ts);
+    if let Some(parts) = tzid
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<chrono_tz::Tz>().ok())
+        .and_then(|s| crate::platform::timezone::zoned_parts_from_utc(clamped, s))
     {
-        let zoned = utc_dt.with_timezone(&tz);
         return Some((
-            zoned.format("%Y-%m-%d").to_string(),
-            zoned.format("%H:%M").to_string(),
+            format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day),
+            format!("{:02}:{:02}", parts.hour, parts.minute),
         ));
     }
+    let utc_dt = Utc.timestamp_opt(clamped, 0).single()?;
     let local = utc_dt.with_timezone(&Local);
     Some((
         local.format("%Y-%m-%d").to_string(),
@@ -494,38 +450,37 @@ pub fn format_venue_tz_line(
     use_24h: bool,
 ) -> Option<String> {
     let tz_str = start_tzid.map(str::trim).filter(|s| !s.is_empty())?;
-    let venue_tz: chrono_tz::Tz = tz_str.parse().ok()?;
-    let utc_start = Utc.timestamp_opt(clamp_ts(start_ts), 0).single()?;
+    let clamped_start = clamp_ts(start_ts);
+    let venue_start = crate::platform::timezone::zoned_parts_from_utc(clamped_start, tz_str)?;
+    let utc_start = Utc.timestamp_opt(clamped_start, 0).single()?;
     let local_start = utc_start.with_timezone(&Local);
-    let venue_start = utc_start.with_timezone(&venue_tz);
 
-    if venue_start.offset().fix().local_minus_utc() == local_start.offset().fix().local_minus_utc()
-    {
+    if venue_start.utc_offset_secs == local_start.offset().fix().local_minus_utc() {
         return None;
     }
 
-    let tz_abbr = venue_start.format("%Z").to_string();
-    let s_time = format_dt_time(&venue_start, use_24h);
-    if let Some(e_ts) = end_ts.filter(|&e| e > start_ts)
-        && let Some(utc_end) = Utc.timestamp_opt(clamp_ts(e_ts), 0).single()
-    {
-        let end_tz = end_tzid
+    let tz_abbr = &venue_start.tz_abbr;
+    let s_time = format_time_of_day(venue_start.hour, venue_start.minute, use_24h);
+    let s_date = venue_start.naive_date()?;
+    if let Some(e_ts) = end_ts.filter(|&e| e > start_ts) {
+        let end_tz_str = end_tzid
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<chrono_tz::Tz>().ok())
-            .unwrap_or(venue_tz);
-        let venue_end = utc_end.with_timezone(&end_tz);
-        let e_time = format_dt_time(&venue_end, use_24h);
-        if venue_end.date_naive() == venue_start.date_naive() {
+            .filter(|s| !s.is_empty() && crate::platform::timezone::is_valid_iana_tz(s))
+            .unwrap_or(tz_str);
+        if let Some(venue_end) =
+            crate::platform::timezone::zoned_parts_from_utc(clamp_ts(e_ts), end_tz_str)
+            && let Some(e_date) = venue_end.naive_date()
+        {
+            let e_time = format_time_of_day(venue_end.hour, venue_end.minute, use_24h);
+            if e_date == s_date {
+                return Some(format!("{s_time} – {e_time} {tz_abbr} ({tz_str})"));
+            }
             return Some(format!(
-                "{s_time} – {e_time} {tz_abbr} ({tz_str})"
+                "{} {s_time} – {} {e_time} {tz_abbr}",
+                s_date.format("%b %-d"),
+                e_date.format("%b %-d")
             ));
         }
-        return Some(format!(
-            "{} {s_time} – {} {e_time} {tz_abbr}",
-            venue_start.format("%b %-d"),
-            venue_end.format("%b %-d")
-        ));
     }
     Some(format!("{s_time} {tz_abbr} ({tz_str})"))
 }
@@ -658,7 +613,7 @@ pub fn compute_available_slots(
         }
     }
 
-    candidates.sort_by_key(|s| s.start);
+    candidates.sort_compact_by_key(|s| s.start);
     candidates.dedup();
 
     let min_start = now_secs

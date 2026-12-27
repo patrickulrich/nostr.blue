@@ -12,6 +12,7 @@
 //! - `publish`: Event creation, lossless updates, RSVP submission, 2-mode
 //!   cancel/delete, calendar collection management, and Marmot E2EE events
 
+use nostrblue_protocol::CompactSortExt;
 mod fetch;
 mod filters;
 mod publish;
@@ -558,7 +559,7 @@ pub fn cache_rsvps(event_coordinate: &str, rsvps: Vec<CalendarRsvp>) {
     let mut combined = reg.peek_entry(event_coordinate).unwrap_or_default();
     combined.extend(rsvps);
     let mut deduped = dedupe_rsvps_by_pubkey(combined);
-    deduped.sort_by(|a, b| {
+    deduped.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.pubkey.cmp(&b.pubkey))
@@ -807,7 +808,7 @@ pub fn compute_follows_going(
         }
     }
 
-    out.sort_by(|a, b| {
+    out.sort_compact_by(|a, b| {
         let a_start = known_starts.get(&a.event_coordinate).copied().unwrap_or(u64::MAX);
         let b_start = known_starts.get(&b.event_coordinate).copied().unwrap_or(u64::MAX);
         b.going_pubkeys
@@ -851,7 +852,7 @@ pub fn find_schedule_conflicts(
         })
         .cloned()
         .collect();
-    conflicts.sort_by_key(|e| e.start_timestamp());
+    conflicts.sort_compact_by_key(|e| e.start_timestamp());
     conflicts
 }
 
@@ -915,7 +916,7 @@ pub fn compute_month_grid_bars(
     }
 
     // Sort longer spans first (Google/Apple Calendar aesthetic), then start column, then start time.
-    raw.sort_by(|a, b| {
+    raw.sort_compact_by(|a, b| {
         a.1.cmp(&b.1)
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.0.start_timestamp().cmp(&b.0.start_timestamp()))

@@ -20,6 +20,7 @@ exclude = [
     "vendor/*",
     "crates/scruple-prover-wasm",
     "crates/spark-wasm",
+    "crates/qr-wasm",
 ]
 
 [workspace.dependencies]
@@ -164,6 +165,9 @@ web = [
     "dep:nostr-memory",
     "dep:serde-wasm-bindgen", "dep:console_error_panic_hook",
     "chrono/wasmbind", "uuid/js", "getrandom/js",
+    # Shrink libsecp256k1's static precomputed ecmult table from ~1.07 MiB
+    # incompressible (ECMULT_WINDOW_SIZE=15) to ~32 KiB (window=4) on Web WASM.
+    "secp256k1/lowmemory",
     "external_payment_uris",
     "cashu",
     "scruple",
@@ -297,8 +301,7 @@ cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], op
 cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
 cdk-redb = { version = "=0.18.8", optional = true }
 
-# Image processing for Blossom uploads
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Hashing & crypto primitives
 sha2 = { workspace = true }
 bitcoin = "0.32"
 # SHA-256 hash type for Blossom blob addressing (BUD-01/10). 1.x matches
@@ -418,7 +421,6 @@ env_logger = { version = "0.11", optional = true }
 
 # Utilities
 chrono = { workspace = true, default-features = true }
-chrono-tz = "0.10"
 regex = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true }
@@ -430,14 +432,12 @@ bytes = "1"
 reqwest = { workspace = true }
 bech32 = { workspace = true }
 qrcode = { version = "0.15", default-features = false }
-rqrr = "0.11"
 base64 = { workspace = true }
 hex = { workspace = true }
 lru = { workspace = true }
 rand = { workspace = true }
 getrandom = { workspace = true }
 thiserror = "2.0"
-emojis = "0.9"
 
 # Native-only utilities
 rusqlite = { workspace = true, optional = true }
@@ -453,6 +453,11 @@ geohash = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 git2 = { workspace = true, optional = true }
+# Native image decode/re-encode (Blossom uploads, PhotoCropModal) and pure-Rust
+# QR decoding (Desktop / Android WebView). Web WASM uses browser `createImageBitmap`
+# + Canvas and native `BarcodeDetector` + lazy `crates/qr-wasm` fallback.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rqrr = "0.11"
 # In-memory NostrDatabase (SDK fallback for host non-native builds & tests)
 nostr-memory = { version = "0.45.2", optional = true }
 

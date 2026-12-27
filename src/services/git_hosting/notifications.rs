@@ -3,6 +3,7 @@
 //! Tracks code-related events for user notifications across NIP-34 issues,
 //! patches (`1617`), branch PRs (`1618`), structured NIP-22 & legacy `9807`
 //! reviews, code-scoped comments (`1111`/`1622`), and status updates (`1630-1633`).
+use nostrblue_protocol::CompactSortExt;
 use nostr_sdk::prelude::*;
 use std::fmt;
 
@@ -217,7 +218,7 @@ pub async fn fetch_code_notifications(limit: usize) -> Result<Vec<CodeNotificati
         .filter_map(|e| CodeNotification::from_event(e, &pubkey_hex))
         .collect();
 
-    notifications.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    notifications.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     notifications.truncate(limit);
     Ok(notifications)
 }

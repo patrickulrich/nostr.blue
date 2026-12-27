@@ -6,6 +6,7 @@
 //! cached keyed by sha256 so the cache survives server flips, with a short
 //! negative cache so dead URIs stay cheap (the resolver pattern).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::event::{imeta_fields, imeta_tags};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -115,7 +116,7 @@ pub fn record_miss(sha256_hex: &str) {
         let excess = cache.len() + 1 - MAX_BLOSSOM_URI_CACHE_ENTRIES;
         let mut by_age: Vec<(String, u64)> =
             cache.iter().map(|(k, &ts)| (k.clone(), ts)).collect();
-        by_age.sort_by_key(|(_, ts)| *ts);
+        by_age.sort_compact_by_key(|(_, ts)| *ts);
         for (k, _) in by_age.into_iter().take(excess) {
             cache.remove(&k);
         }
@@ -134,7 +135,7 @@ fn evict_oldest_url_entries(cache: &mut HashMap<String, (String, u64)>, target_l
     let excess = cache.len() - target_len;
     let mut by_age: Vec<(String, u64)> =
         cache.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
-    by_age.sort_by_key(|(_, ts)| *ts);
+    by_age.sort_compact_by_key(|(_, ts)| *ts);
     for (k, _) in by_age.into_iter().take(excess) {
         cache.remove(&k);
     }

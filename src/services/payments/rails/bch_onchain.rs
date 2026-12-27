@@ -1,5 +1,7 @@
 //! Bitcoin Cash On-Chain payment rail (`bch_onchain`).
 
+#[cfg(feature = "bch")]
+use nostrblue_protocol::CompactSortExt;
 use crate::services::payments::coordinator::{
     AvailableRailOption, CoordinatorPayOutcome, PaymentTarget,
 };
@@ -98,7 +100,7 @@ pub fn evaluate(
                 })
                 .map(|u| (u.is_confirmed(), u.value_sats))
                 .collect();
-            eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            eligible.sort_compact_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             let mut acc = 0u64;
             let mut cnt = 0usize;
             for (_, val) in eligible {

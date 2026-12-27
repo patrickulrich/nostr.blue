@@ -248,7 +248,8 @@ fn evict_native_git_cache_if_needed(cache_root: &std::path::Path, keep_dir: &std
     if dirs.len() < MAX_CACHED_REPOS {
         return;
     }
-    dirs.sort_by_key(|(_, mtime)| *mtime);
+    use nostrblue_protocol::CompactSortExt;
+    dirs.sort_compact_by_key(|(_, mtime)| *mtime);
     let to_remove = dirs.len().saturating_sub(MAX_CACHED_REPOS - 1);
     for (old_dir, _) in dirs.into_iter().take(to_remove) {
         let _ = std::fs::remove_dir_all(&old_dir);

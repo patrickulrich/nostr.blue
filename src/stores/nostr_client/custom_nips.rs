@@ -1,6 +1,7 @@
 //! Custom NIPs (kind 30817)
 //!
 //! Functions for community NIP proposals - addressable events for custom NIPs.
+use nostrblue_protocol::CompactSortExt;
 use super::facade::{fetch, fetch_event_by_id, FetchProfile, FetchTarget};
 use super::fetching::{fetch_custom_nip_events, fetch_events_aggregated, get_client};
 use super::signals::HAS_SIGNER;
@@ -97,7 +98,7 @@ pub async fn fetch_custom_nips(
         }
     }
     let mut deduped: Vec<nostr::event::Event> = by_coord.into_values().collect();
-    deduped.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    deduped.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     Ok(deduped)
 }
 
@@ -295,7 +296,7 @@ pub async fn search_custom_nips(
         }
     }
     let mut deduped: Vec<nostr::event::Event> = by_coord.into_values().collect();
-    deduped.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    deduped.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     deduped.truncate(limit);
     Ok(deduped)
 }

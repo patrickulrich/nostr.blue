@@ -2,6 +2,7 @@
 //!
 //! Multi-source REST file/tree/branch/commit fetching with fast-path fallback:
 //! GitHub API → GitLab API (with subgroup support) → Codeberg API → GitService clone.
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::http::http_client;
 use crate::services::git_types::CommitEntry;
 use crate::utils::nip34::Repository;
@@ -684,7 +685,7 @@ async fn fetch_github_tree(
             })
         })
         .collect();
-    entries.sort_by(|a, b| {
+    entries.sort_compact_by(|a, b| {
         let a_dir = a.entry_type == EntryType::Directory;
         let b_dir = b.entry_type == EntryType::Directory;
         b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
@@ -756,7 +757,7 @@ async fn fetch_gitlab_tree(
             },
         })
         .collect();
-    mapped.sort_by(|a, b| {
+    mapped.sort_compact_by(|a, b| {
         let a_dir = a.entry_type == EntryType::Directory;
         let b_dir = b.entry_type == EntryType::Directory;
         b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
@@ -832,7 +833,7 @@ async fn fetch_codeberg_tree(
             },
         })
         .collect();
-    mapped.sort_by(|a, b| {
+    mapped.sort_compact_by(|a, b| {
         let a_dir = a.entry_type == EntryType::Directory;
         let b_dir = b.entry_type == EntryType::Directory;
         b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))

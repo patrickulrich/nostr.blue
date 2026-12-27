@@ -46,6 +46,7 @@ pub mod path_validation;
 pub mod pinboards;
 pub mod ratings;
 pub mod recipes;
+pub mod sort;
 pub mod stories;
 pub mod text;
 pub mod topics;
@@ -75,6 +76,7 @@ pub use format::{
 };
 pub use list_kinds::{get_item_count, get_list_type_name};
 pub use path_validation::is_safe_path;
+pub use sort::CompactSortExt;
 pub use validation::{css_safe_url, is_valid_http_url};
 
 /// Generate a random alphanumeric ID (9 characters).

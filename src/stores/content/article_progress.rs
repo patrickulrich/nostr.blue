@@ -4,6 +4,7 @@
 //! `platform::storage` so readers can pick up long essays right where they
 //! left off and see a "Continue Reading" shelf inside `/articles`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::{storage, timestamp};
 use crate::stores::auth_store;
 use serde::{Deserialize, Serialize};
@@ -94,7 +95,7 @@ pub fn list_continue_reading() -> Vec<ArticleReadingProgress> {
         .into_iter()
         .filter(ArticleReadingProgress::is_in_progress)
         .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    entries.sort_compact_by_key(|e| std::cmp::Reverse(e.updated_at));
     entries
 }
 

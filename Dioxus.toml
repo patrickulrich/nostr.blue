@@ -36,6 +36,11 @@ lib_name = "dioxusmain"
 title = "nostr.blue - Decentralized Social Network"
 base_path = ""
 
+[web.wasm_opt]
+level = "z"
+debug = false
+keep_names = false
+
 [web.watcher]
 watch_path = ["src", "crates", "public", "assets"]
 reload_html = true

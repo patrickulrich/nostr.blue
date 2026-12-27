@@ -3,6 +3,7 @@
 //! Reusable store for Nostr starter packs — curated lists of profiles for discovery.
 //! Designed for use by /packs and other features (e.g., /news).
 
+use nostrblue_protocol::CompactSortExt;
 use lru::LruCache;
 use nostr_sdk::prelude::*;
 use std::num::NonZeroUsize;
@@ -185,7 +186,7 @@ fn dedupe_and_filter_packs(
         }
     }
     let mut packs: Vec<StarterPack> = best_by_coord.into_values().collect();
-    packs.sort_by(|a, b| {
+    packs.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.event_id.cmp(&b.event_id))
@@ -752,7 +753,7 @@ pub async fn fetch_pack_member_posts(
     )
     .await?;
 
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(events)
 }
 

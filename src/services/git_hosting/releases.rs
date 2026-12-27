@@ -3,6 +3,7 @@
 //! Handles NIP-82 addressable software releases (`Kind::ReleaseArtifactSet` = 30063)
 //! with structured Kind 3063 release assets (SHA-256 / size / MIME), plus read-only
 //! backwards compatibility for legacy Kind 1626 releases.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     dedup_addressable_events, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate,
@@ -109,7 +110,7 @@ pub async fn fetch_repo_releases(naddr: &str) -> Result<Vec<Release>, String> {
     for rel in &releases {
         cache_release(rel.clone());
     }
-    releases.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    releases.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     Ok(releases)
 }
 

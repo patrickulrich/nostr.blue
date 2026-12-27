@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::{auth_store, nostr_client, relay};
@@ -274,7 +275,7 @@ pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: Stri
         return;
     }
     list.push((msg, content));
-    list.sort_by_key(|(m, _)| m.created_at());
+    list.sort_compact_by_key(|(m, _)| m.created_at());
     store.insert_entry(partner, list);
 }
 
@@ -562,7 +563,7 @@ async fn hydrate_dms_from_local_db(
 
     let is_local_signer = crate::stores::signer::is_active_signer_local();
     let mut wraps: Vec<Event> = r17.unwrap_or_default();
-    wraps.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    wraps.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     if !is_local_signer && wraps.len() > DM_REMOTE_SIGNER_DB_UNWRAP_CAP {
         let owner = active_cache_owner();
         let cache = get_gift_wrap_cache()
@@ -1206,7 +1207,7 @@ async fn ingest_dm_events_batch(
     let any_touched = !touched.is_empty();
     for (key, mut conversation) in touched {
         conversation.messages.retain(|m| !m.is_expired());
-        conversation.messages.sort_by_key(|a| a.created_at());
+        conversation.messages.sort_compact_by_key(|a| a.created_at());
         if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
             conversation.unread_count = 0;
         } else {

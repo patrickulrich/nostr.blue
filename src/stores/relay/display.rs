@@ -6,6 +6,7 @@
 //! **IMPORTANT**: All functions take `client: &Client` as a parameter
 //! rather than calling `nostr_client::get_client()` internally. This avoids
 //! circular dependencies and follows the relay module design principle.
+use nostrblue_protocol::CompactSortExt;
 use nostr_sdk::relay::RelayStatus;
 use nostr_sdk::client::Client;
 /// Display-friendly relay information for UI components
@@ -88,7 +89,7 @@ pub async fn get_relay_display_info(client: &Client) -> Vec<RelayDisplayInfo> {
             },
         });
     }
-    result.sort_by(|a, b| {
+    result.sort_compact_by(|a, b| {
         a.status_order()
             .cmp(&b.status_order())
             .then_with(|| a.url.cmp(&b.url))

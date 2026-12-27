@@ -30,6 +30,9 @@ pub mod spawn;
 pub mod storage;
 pub mod timer;
 pub mod timestamp;
+pub mod timezone;
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+pub mod web_image;
 
 pub use lightning::{open_lightning_invoice, pay_webln, webln_available};
 

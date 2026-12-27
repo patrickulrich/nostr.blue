@@ -9,6 +9,7 @@
 //! Regular kinds `30–33` are immutable events addressed canonically by `nevent1…`
 //! (never fake `d`-tag/`naddr` coordinates).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::utils::nkbip03::{
@@ -153,7 +154,7 @@ impl CitationGroup {
         all.extend(self.external.clone());
         all.extend(self.hardcopy.clone());
         all.extend(self.prompt.clone());
-        all.sort_by_key(|c| std::cmp::Reverse(c.event.created_at));
+        all.sort_compact_by_key(|c| std::cmp::Reverse(c.event.created_at));
         all
     }
 }
@@ -230,7 +231,7 @@ pub fn parse_citation_event(event: &NostrEvent) -> Option<CachedCitation> {
 }
 
 pub fn group_citations(mut citations: Vec<CachedCitation>) -> CitationGroup {
-    citations.sort_by_key(|c| std::cmp::Reverse(c.event.created_at));
+    citations.sort_compact_by_key(|c| std::cmp::Reverse(c.event.created_at));
     let mut seen = HashSet::new();
     let mut group = CitationGroup::default();
     for citation in citations {

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::brainstorm_observer;
 use super::engagement_fetch::{self, EngagementData};
 use super::local_search;
@@ -629,7 +630,7 @@ pub async fn search_content_streaming_with_options(
             .await;
 
             let mut final_results = found.finish();
-            final_results.sort_by_key(|b| std::cmp::Reverse(b.relevance));
+            final_results.sort_compact_by_key(|b| std::cmp::Reverse(b.relevance));
             enrich_with_engagement(&mut final_results).await;
             Ok((final_results, search_type))
         }
@@ -711,7 +712,7 @@ async fn search_kind_ranked(
     .await;
 
     let mut results = found.finish();
-    results.sort_by(|a, b| match (a.server_rank, b.server_rank) {
+    results.sort_compact_by(|a, b| match (a.server_rank, b.server_rank) {
         (Some(ra), Some(rb)) => ra.cmp(&rb),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,

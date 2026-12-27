@@ -570,7 +570,7 @@ pub async fn send_dm_media(
     // Strip EXIF/container metadata and compute placeholders before encrypting.
     let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&bytes, &clean_mime);
     let (dim, blurhash, thumbhash) =
-        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime);
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
 
     let encrypted = nostrblue_protocol::nip17_media::encrypt_nip17_file(&cleaned)?;
     let uploaded_url =

@@ -2,6 +2,7 @@
 //!
 //! Functions for fetching and creating transaction history events (NIP-60 kind 7376).
 //! Supports incremental sync to avoid re-fetching all events.
+use nostrblue_protocol::CompactSortExt;
 use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_HISTORY};
 use super::types::{HistoryItem, SyncState, WalletHistoryStoreStoreExt};
 use crate::stores::{auth_store, nostr_client};
@@ -200,7 +201,7 @@ pub async fn fetch_history() -> Result<(), String> {
                         merged_history.push(item);
                     }
                 }
-                merged_history.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                merged_history.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                 log::info!(
                     "Incremental history sync: {} total items (fetched {} new events)",
                     merged_history.len(),
@@ -208,7 +209,7 @@ pub async fn fetch_history() -> Result<(), String> {
                 );
                 *WALLET_HISTORY.resolve().data().write() = merged_history;
             } else {
-                history.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                history.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                 log::info!("Full history sync: {} items", history.len());
                 *WALLET_HISTORY.resolve().data().write() = history;
             }

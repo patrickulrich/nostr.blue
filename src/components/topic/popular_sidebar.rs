@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::profiles::get_profile;
 use crate::stores::social::topic_store::ScoredPost;
 use dioxus::prelude::*;
@@ -108,7 +109,7 @@ fn compute_top_users(posts: &[ScoredPost]) -> Vec<UserStats> {
             total_score,
         })
         .collect();
-    users.sort_by(|a, b| {
+    users.sort_compact_by(|a, b| {
         b.total_score
             .partial_cmp(&a.total_score)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -125,6 +126,6 @@ fn compute_popular_topics(posts: &[ScoredPost]) -> Vec<TopicStats> {
         .into_iter()
         .map(|(name, post_count)| TopicStats { name, post_count })
         .collect();
-    topics.sort_by_key(|b| std::cmp::Reverse(b.post_count));
+    topics.sort_compact_by_key(|b| std::cmp::Reverse(b.post_count));
     topics
 }

@@ -8,6 +8,7 @@
 //! - `.scrollbar-hide` `PublicationType` catalog pills + trending `#topic` pills
 //! - `use_paginated_feed` + `use_new_feed_items_typed` + `HAS_SIGNER`/`USER_RELAYS_APPLIED`
 //!   gating + `is_likely_future` + broadcast-spam filtering + `LoadMoreNotice`.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     BookOpenIcon, BookmarkIcon, FolderIcon, GridIcon, ListIcon, PenSquareIcon, SearchIcon, XIcon,
 };
@@ -240,7 +241,7 @@ async fn fetch_publications_feed_page(
         }
     }
 
-    collected.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    collected.sort_compact_by_key(|p| std::cmp::Reverse(p.event.created_at));
     Ok(FeedPage {
         items: collected,
         next: cursor,
@@ -373,7 +374,7 @@ pub fn PublicationsHome() -> Element {
             }
         }
         let mut list: Vec<(String, usize)> = counts.into_iter().collect();
-        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         list.truncate(12);
         list
     });

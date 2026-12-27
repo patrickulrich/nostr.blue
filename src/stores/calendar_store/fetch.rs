@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay::specialty;
@@ -821,7 +822,7 @@ pub async fn fetch_public_calendars(
         }
     }
     let mut out: Vec<Calendar> = by_coord.into_values().collect();
-    out.sort_by(|a, b| {
+    out.sort_compact_by(|a, b| {
         b.event_refs
             .len()
             .cmp(&a.event_refs.len())
@@ -936,7 +937,7 @@ pub async fn fetch_event_comments(
             }
         })
         .collect();
-    comments.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    comments.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(comments)
 }
 
@@ -975,7 +976,7 @@ pub async fn fetch_event_recap_notes(
             }
         }
     }
-    all.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    all.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     all.truncate(limit);
     Ok(all)
 }
@@ -1022,7 +1023,7 @@ pub async fn fetch_events_for_place(
     let now = crate::platform::timestamp::now_secs();
     let mut parsed = parse_and_cache_unified_events(&raw);
     parsed.retain(|e| !e.is_cancelled() && e.effective_end_timestamp() >= now);
-    parsed.sort_by_key(|e| e.start_timestamp());
+    parsed.sort_compact_by_key(|e| e.start_timestamp());
     Ok(parsed)
 }
 
@@ -1192,7 +1193,7 @@ pub async fn fetch_availability_templates(
         }
     }
     let mut templates: Vec<AvailabilityTemplate> = by_coord.into_values().collect();
-    templates.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    templates.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     for template in &templates {
         cache_availability_template(template.clone());
     }
@@ -1255,7 +1256,7 @@ pub async fn fetch_availability_blocks(pubkey: &str) -> StdResult<Vec<Availabili
         }
     }
     let mut blocks: Vec<AvailabilityBlock> = by_coord.into_values().collect();
-    blocks.sort_by_key(|b| b.start);
+    blocks.sort_compact_by_key(|b| b.start);
     for block in &blocks {
         cache_availability_block(block.clone());
     }
@@ -1301,7 +1302,7 @@ pub async fn fetch_host_busy_intervals(pubkey: &str) -> Vec<(u64, u64)> {
             }
         }
     }
-    intervals.sort_by_key(|&(s, _)| s);
+    intervals.sort_compact_by_key(|&(s, _)| s);
     intervals.dedup();
     intervals
 }

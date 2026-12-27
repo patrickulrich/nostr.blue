@@ -7,6 +7,7 @@
 //! and preserving zap-exempt kinds). When WoT is inactive, all comments render
 //! unaltered.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{ShieldIcon, SpinnerIcon};
 use crate::components::wot::wot_author_tier;
 use crate::components::ThreadedComment;
@@ -43,7 +44,7 @@ fn sort_thread_roots_by_trust(
     if !wot_active || roots.len() <= 1 {
         return roots;
     }
-    roots.sort_by_key(|node| {
+    roots.sort_compact_by_key(|node| {
         let pk = node.event.pubkey.to_hex();
         wot_author_tier(&pk, Some(op_pubkey), my_pubkey)
     });

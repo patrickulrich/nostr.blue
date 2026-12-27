@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::services::aggregation::{
     prime_zap_recipient_pubkeys, resolve_coordinate_zap_recipients,
@@ -119,7 +120,7 @@ fn dedup_pinboards(boards: impl IntoIterator<Item = Pinboard>) -> Vec<Pinboard> 
             .or_insert(board);
     }
     let mut out: Vec<Pinboard> = by_addr.into_values().collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    out.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     out
 }
 
@@ -147,7 +148,7 @@ fn dedup_pins(pins: impl IntoIterator<Item = Pin>) -> Vec<Pin> {
         }
     }
     let mut out: Vec<Pin> = by_key.into_values().chain(legacy.into_values()).collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    out.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     out
 }
 
@@ -468,7 +469,7 @@ pub async fn search_pinboards_remote(
             }
         }
     }
-    results.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    results.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(results)
 }
 

@@ -3,6 +3,7 @@
 //! are ready, joined live by ONE coalesced `AutoMulti` subscription, filtered for
 //! NIP-09 deletions / NIP-62 vanishes, and ready for thread-tree rendering.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::hooks::use_stale_guard;
 use crate::services::aggregation::get_counts_with_count_fallback;
 use crate::stores::{event_cache, nostr_client, subscription_manager};
@@ -68,7 +69,7 @@ pub fn merge_comments(existing: Vec<NostrEvent>, fetched: Vec<NostrEvent>) -> Ve
         }
     }
     let mut merged: Vec<NostrEvent> = by_id.into_values().collect();
-    merged.sort_by(|a, b| {
+    merged.sort_compact_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))

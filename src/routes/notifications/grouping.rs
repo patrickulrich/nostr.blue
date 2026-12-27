@@ -9,6 +9,7 @@
 //! [`slice_display_items_by_filter`] cleanly slices each [`UnifiedMultiSet`] to
 //! only its matching sub-bucket and re-sorts by the newest matching timestamp.
 
+use nostrblue_protocol::CompactSortExt;
 use super::loader::{extract_zap_amount, get_event_id, get_timestamp};
 use super::{NotificationFilter, NotificationType};
 use crate::utils::nips::dip03;
@@ -223,7 +224,7 @@ pub fn group_notifications(
             .cloned()
             .map(NotificationDisplayItem::Single)
             .collect();
-        singles.sort_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
+        singles.sort_compact_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
         return singles;
     }
 
@@ -329,7 +330,7 @@ pub fn group_notifications(
 
     // Emit unified target buckets (chunked at MAX_GROUP_ACTORS total items per card).
     for ((target_event_id, local_day), mut bucket) in target_buckets {
-        bucket.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+        bucket.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
         for (chunk_idx, chunk) in bucket.chunks(MAX_GROUP_ACTORS).enumerate() {
             if chunk.len() == 1 {
                 output.push(NotificationDisplayItem::Single(chunk[0].clone()));
@@ -433,7 +434,7 @@ pub fn group_notifications(
 
     // Emit calendar RSVP bundles.
     for ((coord, local_day), mut bucket) in rsvp_buckets {
-        bucket.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+        bucket.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
         for (chunk_idx, chunk) in bucket.chunks(MAX_GROUP_ACTORS).enumerate() {
             if chunk.len() == 1 {
                 output.push(NotificationDisplayItem::Single(chunk[0].clone()));
@@ -491,7 +492,7 @@ pub fn group_notifications(
 
     // Emit profile-level zap bundles.
     for (local_day, mut bucket) in profile_zap_buckets {
-        bucket.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+        bucket.sort_compact_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
         for (chunk_idx, chunk) in bucket.chunks(MAX_GROUP_ACTORS).enumerate() {
             if chunk.len() == 1 {
                 output.push(NotificationDisplayItem::Single(chunk[0].clone()));
@@ -543,7 +544,7 @@ pub fn group_notifications(
         }
     }
 
-    output.sort_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
+    output.sort_compact_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
     output
 }
 
@@ -614,7 +615,7 @@ pub fn slice_display_items_by_filter(
             },
         })
         .collect();
-    out.sort_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
+    out.sort_compact_by_key(|item| std::cmp::Reverse(item.latest_timestamp()));
     out
 }
 

@@ -1,6 +1,7 @@
 //! Addressable-aware engagement bar, verified NIP-57 zaps summary, ZapRaiser goal,
 //! and Top Zappers strip for `ArticleViewer`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     BookmarkIcon, LockIcon, MessageCircleIcon, QuoteIcon, ShareIcon, ZapIcon,
 };
@@ -103,7 +104,7 @@ pub async fn fetch_verified_article_zaps(event: &NostrEvent) -> ArticleZapSummar
             comment,
         })
         .collect();
-    top_zappers.sort_by_key(|z| std::cmp::Reverse(z.total_sats));
+    top_zappers.sort_compact_by_key(|z| std::cmp::Reverse(z.total_sats));
     top_zappers.truncate(8);
 
     ArticleZapSummary {

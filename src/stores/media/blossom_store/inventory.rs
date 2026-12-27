@@ -6,6 +6,7 @@
 //!   populate advisory BUD-01 `Sunset` expiration headers), updating each blob's
 //!   per-server presence matrix in place.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
@@ -611,7 +612,7 @@ fn merge_list_results(
             item
         })
         .collect();
-    items.sort_by_key(|b| std::cmp::Reverse(b.uploaded));
+    items.sort_compact_by_key(|b| std::cmp::Reverse(b.uploaded));
 
     (items, servers_without_list, success_count, last_error)
 }

@@ -1,5 +1,6 @@
 //! Marmot / MLS (RFC 9420) encrypted group chat UI components.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::calendar::CalendarEventEmbedCard;
 use crate::components::chat::{format_chat_day_label, ChatDateDivider, ChatTimeline};
 use crate::components::chat_message_text::{
@@ -185,7 +186,7 @@ fn build_mls_timeline_for_group(
         }
     }
 
-    timeline.sort_by_key(|m| (m.original.created_at, m.original.event_id.clone()));
+    timeline.sort_compact_by_key(|m| (m.original.created_at, m.original.event_id.clone()));
     timeline
 }
 

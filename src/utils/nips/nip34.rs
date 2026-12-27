@@ -6,6 +6,7 @@
 //! on Nostr. Uses `nostr` 0.45's built-in NIP-34 / NIP-C0 / NIP-22 types with
 //! tolerant multi-tag parsing and clean-room interop safeguards.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::format::format_npub_short;
 use nostr_sdk::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -1510,7 +1511,7 @@ pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
 
     let mut folded = Vec::with_capacity(groups.len());
     for (root_id, mut chain) in groups {
-        chain.sort_by(|a, b| {
+        chain.sort_compact_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
                 .then_with(|| a.status.rank().cmp(&b.status.rank()))
@@ -1582,7 +1583,7 @@ pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
         folded.push(state);
     }
 
-    folded.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.root_event_id.cmp(&b.root_event_id)));
+    folded.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.root_event_id.cmp(&b.root_event_id)));
     folded
 }
 

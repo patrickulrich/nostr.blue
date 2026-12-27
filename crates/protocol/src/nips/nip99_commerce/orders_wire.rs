@@ -2,6 +2,7 @@
 //! Type-5 inline encrypted order chat, causal `reopens` status resolution,
 //! and seller triage queues.
 
+use crate::sort::CompactSortExt;
 use crate::event::first_tag_value;
 use nostr::event::{Tag, UnsignedEvent};
 use nostr::key::PublicKey;
@@ -323,7 +324,7 @@ pub fn resolve_causal_order_status(transitions: &[StatusTransitionRecord]) -> Op
         return None;
     }
     let mut ordered: Vec<&StatusTransitionRecord> = transitions.iter().collect();
-    ordered.sort_by(|a, b| (a.timestamp, &a.event_id).cmp(&(b.timestamp, &b.event_id)));
+    ordered.sort_compact_by(|a, b| (a.timestamp, &a.event_id).cmp(&(b.timestamp, &b.event_id)));
 
     let mut current: Option<String> = None;
     let mut pre_cancel_by_event: std::collections::HashMap<&str, String> =

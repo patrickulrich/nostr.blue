@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::ViewerHeader;
 use crate::components::icons::{self, MoreHorizontalIcon};
 use crate::components::{ConfirmModal, ShareKind, ShareModal, ShareTarget, UserAvatar};
@@ -47,7 +48,7 @@ async fn fetch_station_comments(
         }
     }
     let mut sorted: Vec<NostrEvent> = by_id.into_values().collect();
-    sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    sorted.sort_compact_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
     Ok(sorted)
 }
 

@@ -11,6 +11,7 @@
 //!   `use_comment_thread_for_coordinate`, `ZapModal`, `ProfileTrustBadge` + `ProfileTrustSheet`)
 //! - NIP-25 `+`/`-` wiki voting, `Propose Merge` (kind `818`), `Defer` (NIP-54 `defer` tag),
 //!   live `#w` backlinks across `30818` & `30041`, and NIP-25-backed Merge Requests panel.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::content_menu::{ContentMenu, ContentMenuType};
 use crate::components::icons::{
     ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, GitMergeIcon, InfoIcon,
@@ -101,7 +102,7 @@ fn WikiVoteBar(
                 if guard.is_stale(token) {
                     return;
                 }
-                reactions.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                reactions.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
                 let mut seen: HashSet<PublicKey> = HashSet::new();
                 let mut pos = 0usize;
                 let mut neg = 0usize;

@@ -1,4 +1,5 @@
 //! Wiki Home Route — Dedicated Encyclopedia & Knowledge Graph Hub (`/wiki`).
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     BookOpenIcon, CompassIcon, PenSquareIcon, SearchIcon, XIcon,
 };
@@ -146,7 +147,7 @@ async fn fetch_wiki_feed_page(
         }
     }
 
-    collected.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    collected.sort_compact_by_key(|p| std::cmp::Reverse(p.event.created_at));
     Ok(FeedPage {
         items: collected,
         next: cursor,
@@ -269,7 +270,7 @@ pub fn WikiHome() -> Element {
             }
         }
         let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.into_iter().take(14).map(|(t, _)| t).collect::<Vec<_>>()
     });
 

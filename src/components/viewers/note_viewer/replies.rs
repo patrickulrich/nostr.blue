@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
@@ -137,7 +138,7 @@ pub(super) fn merge_new_replies(
         }
     }
     if added {
-        replies.write().sort_by_key(|a| a.created_at);
+        replies.write().sort_compact_by_key(|a| a.created_at);
         crate::utils::thread_tree::invalidate_thread_tree_cache(&root_event_id);
     }
 }

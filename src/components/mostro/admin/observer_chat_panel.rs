@@ -6,6 +6,7 @@
 //! Explicitly zeroizes imported key strings when cleared, on dispute change,
 //! and on unmount.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::{ChatFlavor, EncryptedChat};
 use crate::stores::mostro::chat_log::{decode_chat_content, ChatMsg};
 use dioxus::prelude::*;
@@ -162,7 +163,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                                 current.push(m);
                             }
                         }
-                        current.sort_by_key(|m| m.timestamp);
+                        current.sort_compact_by_key(|m| m.timestamp);
                     }
                 }
                 loading.set(false);
@@ -210,7 +211,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                                 && e.content == m.content
                         }) {
                             current.push(m);
-                            current.sort_by_key(|item| item.timestamp);
+                            current.sort_compact_by_key(|item| item.timestamp);
                         }
                     }
                 });

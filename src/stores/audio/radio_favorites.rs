@@ -27,6 +27,7 @@
 //!   `Idle` instead of stranding the latch.
 //! - Client-rebuild aware via `nostr_client::fetch_radio_events`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use crate::stores::replaceable_publish::{
     publish_verified_replaceable_with_options, wait_for_delivery, ListMutation,
@@ -349,7 +350,7 @@ pub(crate) fn resolve_active_lists(
             stations: favorites_from_tags(ev.tags.iter()),
         })
         .collect();
-    lists.sort_by(|a, b| {
+    lists.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.d_tag.cmp(&b.d_tag))

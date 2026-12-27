@@ -12,6 +12,7 @@
 //! `kind 38389` health telemetry, and `kind 30078` `d="mostro-rates"`) so live
 //! exchange rates and health work across Hub, Create, Trade Detail, and Node Info.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::hooks::use_mostro_chat_channel::ChannelGuard;
 use crate::stores::mostro::client::{
     apply_mostro_action_from, build_trade_route_map_all_daemons, select_matching_trade,
@@ -646,7 +647,7 @@ pub fn use_mostro_session() {
                         .into_iter()
                         .map(|r| (r, filters.clone()))
                         .collect();
-                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    out.sort_compact_by(|a, b| a.0.cmp(&b.0));
                     out.dedup_by(|a, b| a.0 == b.0);
                     out
                 }

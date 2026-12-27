@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::topic::{PopularSidebar, TopicTrustFilter, TopicsHeader};
 use crate::components::TopicPostCard;
 use crate::hooks::use_stale_guard;
@@ -68,7 +69,7 @@ pub fn TopicsPopular() -> Element {
                         ScoredPost { post, score }
                     })
                     .collect();
-                scored.sort_by(|a, b| {
+                scored.sort_compact_by(|a, b| {
                     b.score
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
@@ -110,7 +111,7 @@ pub fn TopicsPopular() -> Element {
                         ScoredPost { post, score }
                     })
                     .collect();
-                scored.sort_by(|a, b| {
+                scored.sort_compact_by(|a, b| {
                     b.score
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)

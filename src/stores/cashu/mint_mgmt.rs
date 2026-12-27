@@ -2,6 +2,7 @@
 //!
 //! Functions for adding, removing, and managing mints.
 //! Includes counter backup/restore for mint re-addition.
+use nostrblue_protocol::CompactSortExt;
 use super::errors::CashuResult;
 use super::internal::{
     build_preserved_non_unspent_tokens, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
@@ -1425,7 +1426,7 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
         }
     }
     let mut mints: Vec<DiscoveredMint> = mints_by_url.into_values().collect();
-    mints.sort_by_key(|b| std::cmp::Reverse(b.recommendation_count));
+    mints.sort_compact_by_key(|b| std::cmp::Reverse(b.recommendation_count));
     log::info!("Discovered {} unique mints", mints.len());
     Ok(mints)
 }

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::{
     DiscoveryTab, DiscoveryTabs, LoginModal, PublishQueueIndicator, TrackCard, TrackCardSkeleton,
     WotTogglePill,
@@ -148,7 +149,7 @@ pub fn MusicHome() -> Element {
                             }
                             if matches!(tab_for_zaps, DiscoveryTab::Trending) {
                                 updated
-                                    .sort_by_key(|b| std::cmp::Reverse(b.msat_total.unwrap_or(0)));
+                                    .sort_compact_by_key(|b| std::cmp::Reverse(b.msat_total.unwrap_or(0)));
                             }
                             unified_tracks.set(updated);
                         });
@@ -175,11 +176,11 @@ pub fn MusicHome() -> Element {
             match tab {
                 DiscoveryTab::Trending => {
                     all_tracks
-                        .sort_by_key(|b| std::cmp::Reverse(b.msat_total.unwrap_or(0)));
+                        .sort_compact_by_key(|b| std::cmp::Reverse(b.msat_total.unwrap_or(0)));
                 }
                 DiscoveryTab::Following => {
                     all_tracks
-                        .sort_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
+                        .sort_compact_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
                 }
                 DiscoveryTab::V4v | DiscoveryTab::Explore | DiscoveryTab::Library => {}
             }

@@ -10,6 +10,7 @@
 //! - `analytics`: pure `7d|30d|90d|1y` chart buckets, 5-check readiness, buyer trust evidence
 //! - `cart`, `events`, `filters`, `nip15`, `orders/`
 
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
@@ -78,7 +79,7 @@ pub struct ReviewSummaryBucket {
 
 impl ReviewSummaryBucket {
     pub fn from_reviews(mut reviews: Vec<ProductReview>) -> Self {
-        reviews.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        reviews.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
         let average_score = if reviews.is_empty() {
             None
         } else {
@@ -586,7 +587,7 @@ pub fn cache_review(review: ProductReview) {
         let reviews = cache.entry(key.clone()).or_default();
         if !reviews.iter().any(|r| r.event_id == review.event_id) {
             reviews.push(review);
-            reviews.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            reviews.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         }
         reviews.clone()
     };
@@ -660,7 +661,7 @@ pub async fn fetch_all_products() -> Result<Vec<Product>> {
     }
 
     let mut all: Vec<Product> = merged.into_values().collect();
-    all.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    all.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(all)
 }
 
@@ -684,7 +685,7 @@ pub async fn query_products_db_cache() -> Result<Vec<Product>> {
         }
     };
     let mut all: Vec<Product> = cached.into_values().collect();
-    all.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    all.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(all)
 }
 
@@ -717,7 +718,7 @@ pub async fn fetch_products_by_merchant(pubkey: &str, limit: usize) -> Result<Ve
         }
     }
     let mut products: Vec<Product> = by_coord.into_values().collect();
-    products.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    products.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(products)
 }
 
@@ -1358,7 +1359,7 @@ pub async fn fetch_merchant_shipping_options(merchant_pubkey: &str) -> Result<Ve
         }
     }
     let mut list: Vec<ShippingOption> = by_d.into_values().collect();
-    list.sort_by_key(|o| std::cmp::Reverse(o.created_at));
+    list.sort_compact_by_key(|o| std::cmp::Reverse(o.created_at));
     Ok(list)
 }
 
@@ -1438,7 +1439,7 @@ pub async fn fetch_all_collections(limit: usize) -> Result<Vec<ProductCollection
         }
     }
     let mut cols: Vec<ProductCollection> = by_coord.into_values().collect();
-    cols.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    cols.sort_compact_by_key(|c| std::cmp::Reverse(c.created_at));
     *ALL_COLLECTIONS.write() = cols.clone();
     Ok(cols)
 }
@@ -1476,7 +1477,7 @@ pub async fn fetch_merchant_collections(merchant_pubkey: &str) -> Result<Vec<Pro
         }
     }
     let mut list: Vec<ProductCollection> = by_d.into_values().collect();
-    list.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    list.sort_compact_by_key(|c| std::cmp::Reverse(c.created_at));
     Ok(list)
 }
 
@@ -1491,7 +1492,7 @@ pub async fn fetch_merchant_reviews(products: &[Product]) -> Vec<ProductReview> 
     for p in products {
         all.extend(get_product_reviews(&p.coordinate));
     }
-    all.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    all.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     all
 }
 

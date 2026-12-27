@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 
 async fn ensure_group_relay(relay_url: &str) -> std::result::Result<std::sync::Arc<Client>, String> {
@@ -86,7 +87,7 @@ pub async fn fetch_groups_from_relay(
             Some(g)
         })
         .collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.created_at));
+    groups.sort_compact_by_key(|g| std::cmp::Reverse(g.created_at));
     cache_groups(&groups);
     log::info!("Fetched {} groups from {}", groups.len(), relay_url);
     Ok(groups)
@@ -216,7 +217,7 @@ pub async fn fetch_group_messages(
         .filter_map(|e| parse_group_message(&e))
         .collect();
     // Chronological ascending (oldest at top, newest at bottom)
-    messages.sort_by_key(|m| (m.created_at, m.id.clone()));
+    messages.sort_compact_by_key(|m| (m.created_at, m.id.clone()));
     cache_messages(&messages);
     for msg in &messages {
         track_previous_event(relay_url, group_id, &msg.id, &msg.author);
@@ -379,7 +380,7 @@ async fn relay_activity(client: &Client) -> Vec<RelayActivity> {
         .await
         .into_iter()
         .collect();
-    relays.sort_by(|a, b| a.0.cmp(&b.0));
+    relays.sort_compact_by(|a, b| a.0.cmp(&b.0));
     relays
         .into_iter()
         .filter(|(_, relay)| relay.status().is_connected())
@@ -468,7 +469,7 @@ pub async fn fetch_user_groups() -> std::result::Result<Vec<Group>, String> {
         .filter_map(|result| async move { result.ok() })
         .collect()
         .await;
-    groups.sort_by_key(|g| std::cmp::Reverse(g.created_at));
+    groups.sort_compact_by_key(|g| std::cmp::Reverse(g.created_at));
     cache_groups(&groups);
     *GROUPS_LOADING.write() = false;
     *GROUP_INITIALIZED.write() = true;
@@ -580,7 +581,7 @@ pub async fn fetch_group_notes(
         .into_iter()
         .filter_map(|e| parse_group_note(&e))
         .collect();
-    notes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+    notes.sort_compact_by_key(|n| std::cmp::Reverse(n.created_at));
     {
         let mut cache = GROUP_NOTES_CACHE
             .lock()

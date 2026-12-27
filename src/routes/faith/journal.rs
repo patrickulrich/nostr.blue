@@ -5,6 +5,7 @@
 //! Nostr highlights (NIP-84 kind 9802) — filterable by privacy, highlight ribbon
 //! color, tradition, and keyword, with inline Edit, Delete, Verse Card, and
 //! 1-click "Share to Nostr" promotion.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     BookOpenIcon, EditIcon, GlobeIcon, ImageAltIcon, LockIcon, SearchIcon, TrashIcon,
 };
@@ -197,7 +198,7 @@ pub fn FaithJournalPanel(faith: FaithSettings) -> Element {
             && e.matches_color(cur_color)
             && e.matches_query(&q_lower)
     });
-    entries.sort_by_key(|e| std::cmp::Reverse(e.created_at()));
+    entries.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at()));
 
     rsx! {
         div { class: "space-y-4",

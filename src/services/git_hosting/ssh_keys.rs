@@ -2,6 +2,7 @@
 //!
 //! Manages SSH public keys stored as Kind 52 events on Nostr.
 //! Used for git authentication operations.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     fetch_code_events_with_db_merge, publish_code_event,
 };
@@ -68,7 +69,7 @@ pub async fn fetch_ssh_keys(pubkey: &PublicKey) -> Result<Vec<SshKey>, String> {
         .await
         .map_err(|e| format!("Failed to fetch SSH keys: {e}"))?;
     let mut keys: Vec<SshKey> = events.iter().filter_map(SshKey::from_event).collect();
-    keys.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    keys.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(keys)
 }
 

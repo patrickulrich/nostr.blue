@@ -1,23 +1,42 @@
 #!/usr/bin/env bash
-# Report release WASM bundle size (raw, gzip, brotli) and optionally enforce a
-# gzip budget via WASM_MAX_GZIP_BYTES.
+# Report release WASM bundle size (raw, gzip, brotli), lazy sidecars, and twiggy
+# symbol tables, and enforce the shared gzip budget from `scripts/wasm-budget.env`
+# (or an explicit `WASM_MAX_GZIP_BYTES` override).
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [ -z "${WASM_MAX_GZIP_BYTES:-}" ] && [ -f "$SCRIPT_DIR/wasm-budget.env" ]; then
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/wasm-budget.env"
+fi
+
 ROOT_DIR="${1:-target/dx/nostrblue/release/web/public}"
-# Pick the newest main app .wasm artifact by mtime (excluding lazy worker sidecars)
-# so dirty local build directories with stale hashed artifacts never report old sizes.
+PRE_STRIP_WASM="${WASM_NAMED_ARTIFACT:-$REPO_ROOT/target/wasm32-unknown-unknown/wasm-release/nostrblue.wasm}"
+
+# Pick the newest main app .wasm artifact by mtime (excluding lazy worker sidecars
+# and wasm-split deferred vertical chunks) so dirty local build directories with
+# stale hashed artifacts never report old sizes.
 if [ -f "$ROOT_DIR" ]; then
     WASM_FILE="$ROOT_DIR"
-    PROVER_WASM=""
-    SPARK_WASM=""
+    SEARCH_DIR=""
 else
-    WASM_FILE="$(find "$ROOT_DIR" -type f -name '*.wasm' ! -path '*/scruple-prover/*' ! -path '*/spark-sdk/*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
-    PROVER_WASM="$(find "$ROOT_DIR" -type f -path '*/scruple-prover/*.wasm' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
-    SPARK_WASM="$(find "$ROOT_DIR" -type f -path '*/spark-sdk/*.wasm' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+    SEARCH_DIR="$ROOT_DIR"
+    WASM_FILE="$(find "$ROOT_DIR" -type f -name '*.wasm' \
+        ! -path '*/scruple-prover/*' \
+        ! -path '*/scruple-sdk/*' \
+        ! -path '*/spark-sdk/*' \
+        ! -path '*/cashu-sdk/*' \
+        ! -path '*/marmot-sdk/*' \
+        ! -path '*/qr-sdk/*' \
+        ! -name 'module_*.wasm' \
+        ! -name 'chunk_*.wasm' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
 fi
 
 if [ -z "$WASM_FILE" ] || [ ! -f "$WASM_FILE" ]; then
-    echo "ERROR: No .wasm artifact found under '$ROOT_DIR'" >&2
+    echo "ERROR: No main .wasm artifact found under '$ROOT_DIR'" >&2
     exit 1
 fi
 
@@ -39,21 +58,44 @@ echo "  Gzip:   $(fmt_mib "$GZIP_BYTES")"
 if [ -n "$BROTLI_BYTES" ]; then
     echo "  Brotli: $(fmt_mib "$BROTLI_BYTES")"
 fi
-
-if [ -n "$PROVER_WASM" ] && [ -f "$PROVER_WASM" ]; then
-    PROVER_RAW="$(wc -c < "$PROVER_WASM")"
-    PROVER_GZIP="$(gzip -9 -c "$PROVER_WASM" | wc -c)"
-    echo "Lazy sidecar (Scruple STARK prover): $PROVER_WASM"
-    echo "  Raw:    $(fmt_mib "$PROVER_RAW")"
-    echo "  Gzip:   $(fmt_mib "$PROVER_GZIP")"
+if [ -n "${WASM_MAX_GZIP_BYTES:-}" ]; then
+    echo "  Budget: $(fmt_mib "$WASM_MAX_GZIP_BYTES")"
 fi
 
-if [ -n "$SPARK_WASM" ] && [ -f "$SPARK_WASM" ]; then
-    SPARK_RAW="$(wc -c < "$SPARK_WASM")"
-    SPARK_GZIP="$(gzip -9 -c "$SPARK_WASM" | wc -c)"
-    echo "Lazy sidecar (Spark Bitcoin Lightning SDK): $SPARK_WASM"
-    echo "  Raw:    $(fmt_mib "$SPARK_RAW")"
-    echo "  Gzip:   $(fmt_mib "$SPARK_GZIP")"
+SIDECAR_ROWS=""
+report_sidecar() {
+    local label="$1"
+    local pattern="$2"
+    [ -n "$SEARCH_DIR" ] || return 0
+    local f
+    f="$(find "$SEARCH_DIR" -type f -path "$pattern" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+    if [ -n "$f" ] && [ -f "$f" ]; then
+        local raw gz
+        raw="$(wc -c < "$f")"
+        gz="$(gzip -9 -c "$f" | wc -c)"
+        echo "Lazy sidecar ($label): $f"
+        echo "  Raw:    $(fmt_mib "$raw")"
+        echo "  Gzip:   $(fmt_mib "$gz")"
+        SIDECAR_ROWS="${SIDECAR_ROWS}| Lazy sidecar: ${label} (gzip) | $(fmt_mib "$gz") |\n"
+    fi
+}
+
+report_sidecar "Scruple STARK prover" "*/scruple-prover/*.wasm"
+report_sidecar "Scruple SDK" "*/scruple-sdk/*.wasm"
+report_sidecar "Spark Bitcoin Lightning SDK" "*/spark-sdk/*.wasm"
+report_sidecar "Cashu CDK" "*/cashu-sdk/*.wasm"
+report_sidecar "Marmot OpenMLS" "*/marmot-sdk/*.wasm"
+report_sidecar "QR fallback decoder" "*/qr-sdk/*.wasm"
+
+# Pick the best target for twiggy symbol inspection: prefer pre-strip WASM if
+# it retains function names, otherwise fall back to the optimized artifact.
+TWIGGY_TARGET="$WASM_FILE"
+if [ -f "$PRE_STRIP_WASM" ]; then
+    TWIGGY_TARGET="$PRE_STRIP_WASM"
+fi
+
+if [ "${WASM_VERBOSE_AUDIT:-0}" = "1" ] && command -v python3 >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/audit-wasm-symbols.py" ]; then
+    python3 "$SCRIPT_DIR/audit-wasm-symbols.py" "$WASM_FILE" --named "$PRE_STRIP_WASM" || true
 fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -65,18 +107,35 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo "| Artifact | \`$(basename "$WASM_FILE")\` |"
         echo "| Raw | $(fmt_mib "$RAW_BYTES") |"
         echo "| Gzip (-9) | $(fmt_mib "$GZIP_BYTES") |"
+        if [ -n "${WASM_MAX_GZIP_BYTES:-}" ]; then
+            echo "| Gzip Budget | $(fmt_mib "$WASM_MAX_GZIP_BYTES") |"
+        fi
         if [ -n "$BROTLI_BYTES" ]; then
             echo "| Brotli (-9) | $(fmt_mib "$BROTLI_BYTES") |"
         fi
-        if [ -n "$SPARK_WASM" ] && [ -f "$SPARK_WASM" ]; then
-            echo "| Lazy Spark SDK Sidecar (gzip) | $(fmt_mib "$SPARK_GZIP") |"
+        if [ -n "$SIDECAR_ROWS" ]; then
+            printf '%b' "$SIDECAR_ROWS"
         fi
         if command -v twiggy >/dev/null 2>&1; then
             echo ""
-            echo "<details><summary>Top 15 WASM symbols (twiggy)</summary>"
+            echo "<details><summary>Top 25 WASM symbols (twiggy top)</summary>"
             echo ""
             echo '```'
-            twiggy top -n 15 "$WASM_FILE" || true
+            twiggy top -n 25 "$TWIGGY_TARGET" || true
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "<details><summary>Top monomorphizations (twiggy monos)</summary>"
+            echo ""
+            echo '```'
+            twiggy monos -m 20 "$TWIGGY_TARGET" || true
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "<details><summary>Dominators (twiggy dominators -d 4)</summary>"
+            echo ""
+            echo '```'
+            twiggy dominators -d 4 -r 25 "$TWIGGY_TARGET" || true
             echo '```'
             echo "</details>"
         fi

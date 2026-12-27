@@ -9,6 +9,7 @@
 //! - Kind 31927: Availability block (addressable)
 //!
 //! NIP-52 defines a standard for calendar events on Nostr.
+use crate::sort::CompactSortExt;
 use crate::event::{tag_value, tag_values, build_naddr};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1235,11 +1236,11 @@ pub fn fold_mls_calendar_events(
                 .remove(&coord)
                 .map(|m| m.into_values().collect())
                 .unwrap_or_default();
-            rsvps.sort_by_key(|r| Reverse(r.created_at));
+            rsvps.sort_compact_by_key(|r| Reverse(r.created_at));
             FoldedMlsCalendarEvent { event, rsvps }
         })
         .collect();
-    folded.sort_by(|a, b| {
+    folded.sort_compact_by(|a, b| {
         a.event
             .start_timestamp()
             .cmp(&b.event.start_timestamp())

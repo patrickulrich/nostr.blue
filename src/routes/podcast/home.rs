@@ -5,6 +5,7 @@
 //! - Search for Nostr and RSS podcasts
 //! - Trending/recent podcasts from both sources
 //! - NIP-51 subscription management
+use nostrblue_protocol::CompactSortExt;
 use crate::components::{
     icons, DisplayEpisode, OpmlModal, PodcastAddFeedModal, PodcastEpisodeCard,
     PodcastEpisodeCardSkeleton, PodcastShow, PublishQueueIndicator, WotTogglePill,
@@ -937,7 +938,7 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
             && let Some(ref eps) = *nostr_episodes.read() {
                 all.extend(eps.clone());
             }
-        all.sort_by(|a, b| match (a.is_live, b.is_live) {
+        all.sort_compact_by(|a, b| match (a.is_live, b.is_live) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => b.created_at.cmp(&a.created_at),
@@ -1655,7 +1656,7 @@ pub(crate) async fn fetch_nostr_podcast_shows() -> std::result::Result<Vec<Podca
         log::info!("No metadata found, trying to infer shows from episodes...");
         shows = infer_shows_from_episodes().await?;
     }
-    shows.sort_by(|a, b| b.id.cmp(&a.id));
+    shows.sort_compact_by(|a, b| b.id.cmp(&a.id));
     if !shows.is_empty() {
         let mut cache = NOSTR_SHOWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         *cache = Some((Instant::now(), shows.clone()));
@@ -1771,7 +1772,7 @@ async fn fetch_recent_nostr_episodes() -> std::result::Result<Vec<DisplayEpisode
     } else {
         log::info!("Parsed {} episodes", episodes.len());
     }
-    episodes.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    episodes.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(episodes)
 }
 /// Search Nostr podcasts by query using NIP-50 relay-side search

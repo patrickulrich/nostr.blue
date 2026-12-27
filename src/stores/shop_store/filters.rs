@@ -1,6 +1,7 @@
 //! Product filtering, dynamic facets, product-family grouping, and sorting
 //! for the shop store.
 
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use nostrblue_protocol::nip99_commerce::{
     compute_variation_axes, extract_variation_attributes, geohash_matches_with_neighbors,
@@ -143,11 +144,11 @@ pub fn compute_catalog_facets(products: &[Product]) -> CatalogFacets {
     }
 
     let mut categories: Vec<(String, usize)> = cat_counts.into_iter().collect();
-    categories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    categories.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     categories.truncate(24);
 
     let mut conditions: Vec<(String, usize)> = cond_counts.into_iter().collect();
-    conditions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    conditions.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     CatalogFacets {
         categories,
@@ -374,7 +375,7 @@ pub fn group_products_into_families(products: Vec<Product>) -> Vec<ProductFamily
         .filter_map(|key| {
             let mut variants = groups.remove(&key)?;
             // Prefer the parent Variable listing (or the first in-stock listing with an image) as primary.
-            variants.sort_by_key(|p| {
+            variants.sort_compact_by_key(|p| {
                 (
                     p.product_type != ProductType::Variable,
                     !p.is_in_stock() || p.is_sold(),
@@ -476,19 +477,19 @@ pub enum ProductSortBy {
 pub fn sort_products(products: &mut Vec<Product>, sort_by: ProductSortBy) {
     match sort_by {
         ProductSortBy::FreshDiverse => {
-            products.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            products.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             let taken = std::mem::take(products);
             *products = interleave_by_merchant(taken, 2, |p| p.pubkey.clone());
         }
         ProductSortBy::Newest | ProductSortBy::TrustedSellers => {
-            products.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            products.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
         }
-        ProductSortBy::PriceLow => products.sort_by(|a, b| {
+        ProductSortBy::PriceLow => products.sort_compact_by(|a, b| {
             let a_sats = a.price.to_sats().unwrap_or(u64::MAX);
             let b_sats = b.price.to_sats().unwrap_or(u64::MAX);
             a_sats.cmp(&b_sats)
         }),
-        ProductSortBy::PriceHigh => products.sort_by(|a, b| {
+        ProductSortBy::PriceHigh => products.sort_compact_by(|a, b| {
             let a_sats = a.price.to_sats().unwrap_or(0);
             let b_sats = b.price.to_sats().unwrap_or(0);
             b_sats.cmp(&a_sats)
@@ -510,7 +511,7 @@ pub fn sort_products_with_trust(
 ) {
     match sort_by {
         ProductSortBy::TrustedSellers => {
-            products.sort_by(|a, b| {
+            products.sort_compact_by(|a, b| {
                 let ra = trusted_ranks
                     .get(&a.pubkey.to_ascii_lowercase())
                     .copied()
@@ -524,7 +525,7 @@ pub fn sort_products_with_trust(
         }
         ProductSortBy::FreshDiverse => {
             // Prioritize trusted merchants subtly while keeping merchant diversity fair.
-            products.sort_by(|a, b| {
+            products.sort_compact_by(|a, b| {
                 let a_trusted = trusted_ranks.contains_key(&a.pubkey.to_ascii_lowercase());
                 let b_trusted = trusted_ranks.contains_key(&b.pubkey.to_ascii_lowercase());
                 b_trusted

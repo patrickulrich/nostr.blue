@@ -5,6 +5,7 @@
 //! peer. Both read the live kind-14 envelope and the legacy gift wrap; see
 //! `stores::mostro::chat` for why both.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::hooks::use_relay_subscription_to;
 use crate::stores::mostro::chat_log::{
     decode_chat_content, encode_chat_content, ChatHistory, ChatMsg,
@@ -231,7 +232,7 @@ pub fn use_mostro_chat_channel_with_mode(
                     }
                 }
                 if changed {
-                    merged.sort_by_key(|m| m.timestamp);
+                    merged.sort_compact_by_key(|m| m.timestamp);
                     let newest_merged = merged.iter().map(|m| m.timestamp).max();
                     messages.set(merged);
                     mark_history_read(&history, newest_merged);

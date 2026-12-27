@@ -1,6 +1,7 @@
 //! NIP-5A / NIP-5D manifest discovery, DB-first SWR fetch, and thread-safe
 //! active-site registry for the native WRY asynchronous custom protocol handler.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
@@ -246,7 +247,7 @@ pub async fn discover_sites(limit: usize) -> Result<Vec<NsiteManifest>, String> 
     }
 
     let mut list: Vec<NsiteManifest> = merged.into_values().collect();
-    list.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+    list.sort_compact_by_key(|m| std::cmp::Reverse(m.created_at));
     for m in &list {
         NSITE_MANIFESTS
             .resolve()
@@ -304,7 +305,7 @@ pub async fn fetch_author_sites(pubkey_str: &str) -> Result<Vec<NsiteManifest>, 
     }
 
     let mut list: Vec<NsiteManifest> = merged.into_values().collect();
-    list.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+    list.sort_compact_by_key(|m| std::cmp::Reverse(m.created_at));
     for m in &list {
         NSITE_MANIFESTS
             .resolve()

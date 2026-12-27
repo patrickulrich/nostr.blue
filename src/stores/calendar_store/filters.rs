@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::utils::calendar_time;
 
@@ -319,7 +320,7 @@ pub fn sort_events_by(
 ) {
     match order {
         EventSortOrder::Soonest => {
-            events.sort_by(|a, b| {
+            events.sort_compact_by(|a, b| {
                 b.is_live()
                     .cmp(&a.is_live())
                     .then_with(|| a.start_timestamp().cmp(&b.start_timestamp()))
@@ -327,7 +328,7 @@ pub fn sort_events_by(
             });
         }
         EventSortOrder::Popular => {
-            events.sort_by(|a, b| {
+            events.sort_compact_by(|a, b| {
                 let a_cnt = super::get_rsvp_count(a.coordinate());
                 let b_cnt = super::get_rsvp_count(b.coordinate());
                 b_cnt
@@ -337,7 +338,7 @@ pub fn sort_events_by(
             });
         }
         EventSortOrder::FriendsGoing => {
-            events.sort_by(|a, b| {
+            events.sort_compact_by(|a, b| {
                 let a_cnt = follows_going_counts
                     .and_then(|m| m.get(a.coordinate()).copied())
                     .unwrap_or(0);
@@ -351,7 +352,7 @@ pub fn sort_events_by(
             });
         }
         EventSortOrder::Newest => {
-            events.sort_by(|a, b| {
+            events.sort_compact_by(|a, b| {
                 b.created_at()
                     .cmp(&a.created_at())
                     .then_with(|| a.coordinate().cmp(b.coordinate()))

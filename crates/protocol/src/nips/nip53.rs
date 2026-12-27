@@ -9,6 +9,7 @@
 //! in the live stream components at /videos/live.
 //!
 //! NIP-53 defines a standard for live activities on Nostr.
+use crate::sort::CompactSortExt;
 use crate::event::{build_naddr, tag_list, tag_value, tag_values};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -975,7 +976,7 @@ pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
         }
     }
 
-    streaming_urls.sort_by_key(|u| streaming_url_priority(u));
+    streaming_urls.sort_compact_by_key(|u| streaming_url_priority(u));
     let streaming_url = streaming_urls.first().cloned();
     let recording_url = recording_urls.first().cloned();
     let pubkey_hex = event.pubkey.to_hex();

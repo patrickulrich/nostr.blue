@@ -3,6 +3,7 @@
 //! Browse all folded NIP-34 bounties (Kind 9806) across repositories inside
 //! `CodeHubShell` with `WotTogglePill`, `CodeAuthorRow` + `WotAuthorCue`,
 //! `NoteFollowReportBanner`, and mute/block filtering.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::{CodeAuthorRow, CodeHubShell, CodeHubTab};
 use crate::components::{icons, NoteFollowReportBanner};
 use crate::hooks::{use_mute_block_cache, use_stale_guard};
@@ -89,7 +90,7 @@ async fn fetch_all_bounties() -> Result<Vec<BountyListing>, String> {
             repo_name,
         });
     }
-    listings.sort_by_key(|b| std::cmp::Reverse(b.bounty.created_at));
+    listings.sort_compact_by_key(|b| std::cmp::Reverse(b.bounty.created_at));
     Ok(listings)
 }
 
@@ -185,12 +186,12 @@ pub fn CodeBounties() -> Element {
 
     match current_sort {
         BountySort::Newest => {
-            sorted_bounties.sort_by_key(|b| std::cmp::Reverse(b.bounty.created_at))
+            sorted_bounties.sort_compact_by_key(|b| std::cmp::Reverse(b.bounty.created_at))
         }
         BountySort::HighestReward => {
-            sorted_bounties.sort_by_key(|b| std::cmp::Reverse(b.bounty.amount_sats))
+            sorted_bounties.sort_compact_by_key(|b| std::cmp::Reverse(b.bounty.amount_sats))
         }
-        BountySort::LowestReward => sorted_bounties.sort_by_key(|a| a.bounty.amount_sats),
+        BountySort::LowestReward => sorted_bounties.sort_compact_by_key(|a| a.bounty.amount_sats),
     }
 
     let bounties_snapshot = bounties.read();

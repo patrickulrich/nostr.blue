@@ -4,6 +4,7 @@
 //! meeting spaces/rooms (`30312`/`30313`), built on `ViewerShell`, `ActionMenuPanel`,
 //! `AuthorHeader`, `MiniMap`, `ExternalNavMenu`, and pure `calendar_time`.
 
+use nostrblue_protocol::CompactSortExt;
 mod details;
 mod discussion;
 mod modals;
@@ -395,7 +396,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                 };
                 let mut cur = comments.peek().clone();
                 cur.insert(0, comment);
-                cur.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                cur.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                 comments.set(cur);
             },
         );
@@ -876,7 +877,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
             }
         }
         let sort_attendees = |list: &mut Vec<CalendarRsvp>| {
-            list.sort_by(|a, b| {
+            list.sort_compact_by(|a, b| {
                 let fa = is_following_cached(&a.pubkey);
                 let fb = is_following_cached(&b.pubkey);
                 fb.cmp(&fa).then_with(|| b.created_at.cmp(&a.created_at))

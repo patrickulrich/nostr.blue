@@ -4,6 +4,7 @@
 //! A background loop in `LayoutBackgroundWatchers` wakes every 30 seconds
 //! and publishes any scheduled post whose `publish_at_secs <= now_secs()`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::{storage, timestamp};
 use crate::stores::content::draft_store;
 use crate::stores::nostr_client::publish_note_tracked;
@@ -50,8 +51,8 @@ pub fn partition_due_posts(
             remaining.push(post);
         }
     }
-    due.sort_by_key(|p| p.publish_at_secs);
-    remaining.sort_by_key(|p| p.publish_at_secs);
+    due.sort_compact_by_key(|p| p.publish_at_secs);
+    remaining.sort_compact_by_key(|p| p.publish_at_secs);
     (due, remaining)
 }
 
@@ -60,7 +61,7 @@ pub fn list_scheduled_posts() -> Vec<ScheduledPost> {
         return Vec::new();
     };
     let mut posts = storage::get::<Vec<ScheduledPost>>(&storage_key_for(&pk)).unwrap_or_default();
-    posts.sort_by_key(|p| p.publish_at_secs);
+    posts.sort_compact_by_key(|p| p.publish_at_secs);
     posts
 }
 

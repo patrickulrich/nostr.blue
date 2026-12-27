@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use std::time::Duration;
 use universal_time::Instant;
 use lru::LruCache;
@@ -413,7 +414,7 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
                 children.push(node);
             }
         }
-        children.sort_by_key(|a| a.event.created_at);
+        children.sort_compact_by_key(|a| a.event.created_at);
         children
     }
 
@@ -454,7 +455,7 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
         );
         root_replies.extend(true_orphans);
     }
-    root_replies.sort_by_key(|a| a.event.created_at);
+    root_replies.sort_compact_by_key(|a| a.event.created_at);
     {
         let mut cache = get_thread_tree_cache().lock().unwrap_or_else(|poisoned| {
             log::warn!("Thread tree cache mutex was poisoned, recovering");

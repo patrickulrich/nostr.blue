@@ -6,6 +6,7 @@
 //! fetch). The global list persists for the session; re-seeding merges and
 //! keeps the best traffic/RTT info per relay.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::relay::RelayDisplayInfo;
 use crate::utils::relay::{display_relay_url, normalize_known_relay_url};
 use dioxus::prelude::*;
@@ -35,7 +36,7 @@ pub const MAX_DROPDOWN_SUGGESTIONS: usize = 8;
 
 /// Sort by observed traffic desc, then NIP-66 RTT asc, then URL.
 pub fn sort_suggestions(list: &mut [RelaySuggestion]) {
-    list.sort_by(|a, b| {
+    list.sort_compact_by(|a, b| {
         b.bytes_received
             .cmp(&a.bytes_received)
             .then_with(|| match (a.rtt_open, b.rtt_open) {

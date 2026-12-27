@@ -3,6 +3,7 @@
 //! `kind 10102` wiki relays) + NKBIP-06 MIME tags + `#w` backlinks across
 //! `30818` and `30041`.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::stores::social::wot_store;
@@ -484,7 +485,7 @@ pub fn dedup_wiki_events(events: Vec<NostrEvent>) -> Vec<CachedWikiPage> {
         }
     }
     let mut list: Vec<CachedWikiPage> = by_coord.into_values().collect();
-    list.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    list.sort_compact_by_key(|p| std::cmp::Reverse(p.event.created_at));
     list
 }
 
@@ -988,7 +989,7 @@ pub async fn fetch_wiki_backlink_items(
     }
 
     let mut items: Vec<WikiBacklinkItem> = by_coord.into_values().collect();
-    items.sort_by_key(|i| std::cmp::Reverse(i.event.created_at));
+    items.sort_compact_by_key(|i| std::cmp::Reverse(i.event.created_at));
     let backlink_ids: Vec<String> = items.iter().map(|i| i.identifier.clone()).collect();
     cache_backlinks(identifier, backlink_ids);
     Ok(items)
@@ -1015,7 +1016,7 @@ pub async fn fetch_wiki_redirects_for_slug(slug: &str) -> StdResult<Vec<WikiRedi
         .iter()
         .filter_map(|e| parse_wiki_redirect(e).ok())
         .collect();
-    redirects.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    redirects.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     for r in &redirects {
         cache_redirect_event(r);
     }
@@ -1032,7 +1033,7 @@ pub async fn fetch_wiki_merge_requests(
         .iter()
         .filter_map(|e| parse_merge_request(e).ok())
         .collect();
-    merge_requests.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    merge_requests.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
     Ok(merge_requests)
 }
 
@@ -1195,7 +1196,7 @@ pub async fn search_wiki_pages(
     let mut results: Vec<CachedWikiPage> = by_coord.into_values().collect();
     cache_wiki_pages(&results);
     // Prioritize exact slug matches, then title matches, then newest.
-    results.sort_by(|a, b| {
+    results.sort_compact_by(|a, b| {
         let a_exact = !query_normalized.is_empty() && a.article.identifier == query_normalized;
         let b_exact = !query_normalized.is_empty() && b.article.identifier == query_normalized;
         let a_title = a.article.title.to_lowercase().contains(&query_lower);

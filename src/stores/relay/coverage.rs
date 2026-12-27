@@ -13,6 +13,7 @@
 //!
 //! When no NIP-65 data exists, uses event provenance (which relay delivered a user's
 //! events) and p-tag relay hints as fallback relay sources.
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use crate::stores::relay::nip65::{
     fetch_events_from_indexers, parse_relay_list_event, wait_for_indexer_connected,
@@ -303,7 +304,7 @@ impl RelayCoverageMap {
             }
         }
         let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked
             .into_iter()
             .take(limit)

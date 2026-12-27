@@ -3,6 +3,7 @@
 //! internal bridge transfers by `l1_txid`, renders Nostr counterparty avatars, and opens
 //! a structured Detail `Modal` with explorer links.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
@@ -188,7 +189,7 @@ pub fn ScrupleActivityTab() -> Element {
         });
     }
 
-    items.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    items.sort_compact_by_key(|a| std::cmp::Reverse(a.timestamp));
 
     // Prefetch Nostr profiles for counterparty pubkeys visible in Activity.
     let counterparties: Vec<String> = items

@@ -7,6 +7,7 @@
 //! - `ChatComposerBar` with Blossom media uploads and NIP-30 custom emoji tags
 //! - Zero raw `fixed inset-0` overlays and zero duplicate header/fetches when hosted in `ChatDetail`
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::chat::{
     format_chat_day_label, ChatComposerBar, ChatDateDivider, ChatMessageRow, ChatReactionChip,
     ChatReplyContext, ChatTimeline,
@@ -241,7 +242,7 @@ pub fn ChannelChat(
                             let mut current = messages.write();
                             let mut merged = fresh;
                             merged.append(&mut *current);
-                            merged.sort_by_key(|e| (e.created_at, e.id));
+                            merged.sort_compact_by_key(|e| (e.created_at, e.id));
                             *current = merged;
                             drop(current);
                             profile_prefetch::prefetch_pubkeys(pubkeys).await;

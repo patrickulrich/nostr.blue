@@ -5,6 +5,7 @@
 //! displays quiet `WotAuthorCue` badges, and surfaces follow-authored NIP-56
 //! report warnings.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{HighlighterIcon, ShieldIcon};
 use crate::components::wot::wot_author_tier;
 use crate::components::{NoteFollowReportBanner, UserAvatar, WotAuthorCue};
@@ -79,7 +80,7 @@ where
     };
 
     if wot_active && out.len() > 1 && matches!(filter, HighlightsFilter::All | HighlightsFilter::Network) {
-        out.sort_by(|a, b| {
+        out.sort_compact_by(|a, b| {
             let ta = author_tier(&a.pubkey, my_pubkey);
             let tb = author_tier(&b.pubkey, my_pubkey);
             ta.cmp(&tb).then_with(|| b.created_at.cmp(&a.created_at))

@@ -1,9 +1,11 @@
 //! Pre-upload photo crop, rotate (90° CW), and horizontal flip modal built on
-//! the already-linked `image` crate and `crates/ui::Modal`.
+//! `image` (native) or browser Canvas (`wasm32`) and `crates/ui::Modal`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Cursor;
 
 use dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use image::GenericImageView;
 use nostrblue_ui::{Modal, ModalBody, ModalFooter, ModalSize};
 
@@ -55,6 +57,7 @@ pub struct CroppedImage {
 
 /// Apply rotation, optional horizontal flip, and aspect-ratio crop at normalized
 /// anchor `(offset_x, offset_y)` in `0.0..=1.0`, returning a [`CroppedImage`].
+#[cfg(not(target_arch = "wasm32"))]
 pub fn apply_image_transform(
     raw_bytes: &[u8],
     mime_type: &str,
@@ -115,6 +118,33 @@ pub fn apply_image_transform(
             dim: Some(dims),
         })
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn apply_image_transform_web(
+    raw_bytes: &[u8],
+    mime_type: &str,
+    quarter_turns: u8,
+    flip_h: bool,
+    preset: CropPreset,
+    offset_x: f32,
+    offset_y: f32,
+) -> Result<CroppedImage, String> {
+    let (bytes, out_mime, dims) = crate::platform::web_image::transform_and_crop_image(
+        raw_bytes,
+        mime_type,
+        quarter_turns,
+        flip_h,
+        preset.ratio(),
+        offset_x,
+        offset_y,
+    )
+    .await?;
+    Ok(CroppedImage {
+        bytes,
+        mime_type: out_mime,
+        dim: Some(dims),
+    })
 }
 
 fn preview_uri_for(bytes: &[u8], mime: &str) -> (String, bool) {
@@ -200,7 +230,7 @@ pub fn PhotoCropModal(
             .and_then(|r| r);
 
             #[cfg(target_arch = "wasm32")]
-            let result = apply_image_transform(&raw, &mime, qt, fh, pr, x, y);
+            let result = apply_image_transform_web(&raw, &mime, qt, fh, pr, x, y).await;
 
             match result {
                 Ok(cropped) => {

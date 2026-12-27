@@ -8,6 +8,7 @@
 //! - Per-verse Community Reflections Sheet (`VerseSocialSheet`)
 //! - 26 Dynamic Commentaries, Cross-References, Berean Interlinear + STEPBible Lexicon,
 //!   Theographic + History Globe Context, Parallel Comparison, and Visual Verse Share Cards
+use nostrblue_protocol::CompactSortExt;
 use crate::components::bible_commentary_panel::BibleCommentaryPanel;
 use crate::components::bible_cross_ref_panel::BibleCrossRefPanel;
 use crate::components::icons::{
@@ -102,7 +103,7 @@ fn audio_voices(links: &HashMap<String, String>) -> Vec<ReadingVoice> {
             label: reader.clone(),
         })
         .collect();
-    voices.sort_by(|a, b| a.label.cmp(&b.label));
+    voices.sort_compact_by(|a, b| a.label.cmp(&b.label));
     voices
 }
 

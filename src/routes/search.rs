@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, CheckIcon, ChevronDownIcon, FilterIcon, RefreshIcon, SearchIcon, ShieldIcon,
     XIcon,
@@ -402,7 +403,7 @@ pub fn Search(q: String) -> Element {
         let order = *sort_order.read();
         match order {
             SortOrder::WebOfTrust => {
-                sorted.sort_by(|a, b| match (a.server_rank, b.server_rank) {
+                sorted.sort_compact_by(|a, b| match (a.server_rank, b.server_rank) {
                     (Some(ra), Some(rb)) => ra.cmp(&rb),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -413,13 +414,13 @@ pub fn Search(q: String) -> Element {
                 });
             }
             SortOrder::Newest => {
-                sorted.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+                sorted.sort_compact_by_key(|b| std::cmp::Reverse(b.event.created_at));
             }
             SortOrder::Oldest => {
-                sorted.sort_by_key(|a| a.event.created_at);
+                sorted.sort_compact_by_key(|a| a.event.created_at);
             }
             SortOrder::FollowingFirst => {
-                sorted.sort_by(|a, b| match (a.is_from_contact, b.is_from_contact) {
+                sorted.sort_compact_by(|a, b| match (a.is_from_contact, b.is_from_contact) {
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
                     _ => match (a.server_rank, b.server_rank) {
@@ -444,7 +445,7 @@ pub fn Search(q: String) -> Element {
             .cloned()
             .collect();
         if wot_active {
-            people.sort_by(|a, b| {
+            people.sort_compact_by(|a, b| {
                 let ta = wot_author_tier(&a.pubkey.to_hex(), None, my_pk.as_deref());
                 let tb = wot_author_tier(&b.pubkey.to_hex(), None, my_pk.as_deref());
                 ta.cmp(&tb)

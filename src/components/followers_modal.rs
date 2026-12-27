@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{ShieldIcon, XMarkAlt3Icon};
 use crate::components::modal::ModalSize;
 use crate::components::Modal;
@@ -226,7 +227,7 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
             });
         }
         // Surface direct follows and 2nd-hop trusted accounts first.
-        current_entries.sort_by_key(|entry| trust_rank_priority(&entry.pubkey));
+        current_entries.sort_compact_by_key(|entry| trust_rank_priority(&entry.pubkey));
     }
 
     let (current_total, current_loaded) = match current_tab {
@@ -778,7 +779,7 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
     for (i, pk) in pubkeys.iter().enumerate() {
         pubkey_order.insert(pk.clone(), i);
     }
-    entries.sort_by_key(|e| pubkey_order.get(&e.pubkey).copied().unwrap_or(usize::MAX));
+    entries.sort_compact_by_key(|e| pubkey_order.get(&e.pubkey).copied().unwrap_or(usize::MAX));
 
     entries
 }

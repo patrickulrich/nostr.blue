@@ -429,8 +429,8 @@ pub fn open_at_offset(p: &Place, offset_secs: i64) -> Option<bool> {
     let local = p
         .timezone
         .as_deref()
-        .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
-        .map(|tz| target_utc.with_timezone(&tz).naive_local())
+        .and_then(|zone| crate::platform::timezone::zoned_parts_from_utc(target_ts, zone))
+        .and_then(|parts| parts.naive_datetime())
         .unwrap_or_else(|| target_utc.with_timezone(&chrono::Local).naive_local());
     nostrblue_protocol::places::is_place_open(hours, Some(local))
 }

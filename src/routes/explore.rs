@@ -8,6 +8,7 @@
 //! - Live `kind 7000` feedback progress & Play-Store-safe `LightningInvoicePanel`
 //! - Rank-preserving windowed feed rendering both `NoteCard` and `ArticleCard`
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, ChevronDownIcon, CompassIcon, CpuIcon, ExternalLinkIcon, RefreshIcon,
     SparklesIcon, ZapIcon,
@@ -164,7 +165,7 @@ pub fn Explore(dvm: Option<String>) -> Element {
 
     // Prioritize favorites and online providers in the quick horizontal feed strip.
     let mut quick_strip_providers = feed_providers.clone();
-    quick_strip_providers.sort_by(|a, b| {
+    quick_strip_providers.sort_compact_by(|a, b| {
         let fa = favorites.iter().any(|k| k == &a.key);
         let fb = favorites.iter().any(|k| k == &b.key);
         fb.cmp(&fa).then_with(|| a.liveness.cmp(&b.liveness))

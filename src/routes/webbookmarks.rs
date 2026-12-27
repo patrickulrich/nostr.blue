@@ -5,6 +5,7 @@
 //! - Smart Quick-Save bar with bounded OG metadata enrichment (`3.5s` fallback)
 //! - Library toolbar (`All · Favorites · Archived`, search, clickable tag chips, Sort, Grid / Compact List)
 //! - Strict owner gating on `WebBookmarkCard`, WoT filtering + `NoteFollowReportBanner` on `Global`
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, BookmarkIcon, GridIcon, LinkIcon, ListIcon, RefreshIcon, SearchIcon,
     StarIcon, XIcon,
@@ -322,7 +323,7 @@ pub fn WebBookmarks() -> Element {
             }
         }
         let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         pairs.truncate(18);
         pairs
     };
@@ -390,14 +391,14 @@ pub fn WebBookmarks() -> Element {
         .collect();
 
     match cur_sort {
-        SortOrder::Newest => filtered.sort_by_key(|e| std::cmp::Reverse(e.created_at)),
-        SortOrder::TitleAsc => filtered.sort_by_key(|e| {
+        SortOrder::Newest => filtered.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at)),
+        SortOrder::TitleAsc => filtered.sort_compact_by_key(|e| {
             webbookmarks::get_title(e)
                 .or_else(|| webbookmarks::get_url(e))
                 .unwrap_or_default()
                 .to_lowercase()
         }),
-        SortOrder::DomainAsc => filtered.sort_by_key(|e| {
+        SortOrder::DomainAsc => filtered.sort_compact_by_key(|e| {
             webbookmarks::get_url(e)
                 .map(|u| webbookmarks::get_domain(&u).to_lowercase())
                 .unwrap_or_default()

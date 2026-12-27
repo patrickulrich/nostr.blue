@@ -1,5 +1,6 @@
 //! The directory joins public records by canonical OSM identity. A nearby name
 //! is only a fallback for records that do not already identify another POI.
+use nostrblue_protocol::CompactSortExt;
 use super::places::{self, BtcMapPlace, Place, PlaceAddress};
 use crate::{
     platform::http,
@@ -145,7 +146,7 @@ pub fn merge_within(
         }
     }
     places.retain(|p| !p.name.is_empty());
-    places.sort_by(|a, b| a.distance(center).total_cmp(&b.distance(center)));
+    places.sort_compact_by(|a, b| a.distance(center).total_cmp(&b.distance(center)));
     places
 }
 pub async fn nearby(center: Point, radius_km: f64) -> Result<(), String> {

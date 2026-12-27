@@ -1,5 +1,6 @@
 //! P2P Store
 //! Handles NIP-69 P2P order events - caching, filtering, and state management
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::nip69::{parse_p2p_order, Layer, Network, OrderStatus, OrderType, P2POrder};
 use dioxus::prelude::*;
@@ -64,7 +65,7 @@ fn record_tombstone(naddr: &str, created_at: u64) {
         .or_insert(created_at);
     if map.len() > 2_000 {
         let mut by_ts: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        by_ts.sort_by_key(|(_, ts)| *ts);
+        by_ts.sort_compact_by_key(|(_, ts)| *ts);
         for (k, _) in by_ts.into_iter().take(500) {
             map.remove(&k);
         }
@@ -305,20 +306,20 @@ pub enum OrderSortBy {
 pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
     match sort_by {
         OrderSortBy::Newest => {
-            orders.sort_by_key(|b| std::cmp::Reverse(b.published_at.unwrap_or(b.created_at)))
+            orders.sort_compact_by_key(|b| std::cmp::Reverse(b.published_at.unwrap_or(b.created_at)))
         }
-        OrderSortBy::Oldest => orders.sort_by_key(|a| a.published_at.unwrap_or(a.created_at)),
-        OrderSortBy::PremiumLow => orders.sort_by(|a, b| {
+        OrderSortBy::Oldest => orders.sort_compact_by_key(|a| a.published_at.unwrap_or(a.created_at)),
+        OrderSortBy::PremiumLow => orders.sort_compact_by(|a, b| {
             let pa = a.premium.unwrap_or(0.0);
             let pb = b.premium.unwrap_or(0.0);
             pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
         }),
-        OrderSortBy::PremiumHigh => orders.sort_by(|a, b| {
+        OrderSortBy::PremiumHigh => orders.sort_compact_by(|a, b| {
             let pa = a.premium.unwrap_or(0.0);
             let pb = b.premium.unwrap_or(0.0);
             pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
         }),
-        OrderSortBy::AmountLow => orders.sort_by(|a, b| {
+        OrderSortBy::AmountLow => orders.sort_compact_by(|a, b| {
             let aa = match &a.fiat_amount {
                 crate::utils::nip69::FiatAmount::Fixed(v) => *v,
                 crate::utils::nip69::FiatAmount::Range { min, .. } => *min,
@@ -329,7 +330,7 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
             };
             aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
         }),
-        OrderSortBy::AmountHigh => orders.sort_by(|a, b| {
+        OrderSortBy::AmountHigh => orders.sort_compact_by(|a, b| {
             let aa = match &a.fiat_amount {
                 crate::utils::nip69::FiatAmount::Fixed(v) => *v,
                 crate::utils::nip69::FiatAmount::Range { max, .. } => *max,
@@ -340,12 +341,12 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
             };
             ab.partial_cmp(&aa).unwrap_or(std::cmp::Ordering::Equal)
         }),
-        OrderSortBy::RatingHigh => orders.sort_by(|a, b| {
+        OrderSortBy::RatingHigh => orders.sort_compact_by(|a, b| {
             let ra = a.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
             let rb = b.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
             rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
         }),
-        OrderSortBy::RatingLow => orders.sort_by(|a, b| {
+        OrderSortBy::RatingLow => orders.sort_compact_by(|a, b| {
             let ra = a.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
             let rb = b.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
             ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)

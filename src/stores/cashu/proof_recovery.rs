@@ -5,6 +5,7 @@
 //!
 //! SAFETY: This module checks with mints before recovering proofs to prevent
 //! fund loss from recovering proofs that are actually in-flight.
+use nostrblue_protocol::CompactSortExt;
 use super::internal::{
     build_preserved_non_unspent_tokens, get_non_spent_proofs_for_mint, get_or_create_wallet,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
@@ -242,7 +243,7 @@ pub async fn load_wallet_health_snapshot() -> WalletHealthSnapshot {
             });
         }
     }
-    pending_sends.sort_by_key(|a| std::cmp::Reverse(a.age_secs));
+    pending_sends.sort_compact_by_key(|a| std::cmp::Reverse(a.age_secs));
 
     // Fall back to in-flight request timestamps for non-saga proofs.
     let mut in_flight_ts_by_secret: HashMap<String, u64> = HashMap::new();
@@ -327,7 +328,7 @@ pub async fn load_wallet_health_snapshot() -> WalletHealthSnapshot {
         .map(|p| p.amount)
         .fold(0u64, u64::saturating_add);
     let stuck_count = stuck_proofs.len();
-    stuck_proofs.sort_by(|a, b| {
+    stuck_proofs.sort_compact_by(|a, b| {
         b.urgency
             .cmp(&a.urgency)
             .then_with(|| b.amount.cmp(&a.amount))
@@ -906,7 +907,7 @@ pub fn get_wallet_health_stats() -> WalletHealthStats {
     }
     let stuck_balance: u64 = stuck_proofs.iter().map(|p| p.amount).sum();
     let stuck_count = stuck_proofs.len();
-    stuck_proofs.sort_by(|a, b| {
+    stuck_proofs.sort_compact_by(|a, b| {
         b.urgency
             .cmp(&a.urgency)
             .then_with(|| b.amount.cmp(&a.amount))

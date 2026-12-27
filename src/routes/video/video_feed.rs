@@ -7,6 +7,7 @@
 //! - `BROKEN_VIDEO_REGISTRY` + muted/blocked filtering
 //! - Dual-arm outbox + GOSSIP-only `urls::VIDEO` specialty relay fan-out
 
+use nostrblue_protocol::CompactSortExt;
 use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
 use crate::hooks::{FeedPage, Paint};
 use crate::stores::social::wot_store;
@@ -168,7 +169,7 @@ fn filter_video_events(
         let pk_hex = ev.pubkey.to_hex();
         !apply_wot || wot_store::is_known_or_trusted(&pk_hex)
     });
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     dedupe_video_events(events)
 }
 
@@ -402,7 +403,7 @@ pub async fn page(
                     params.wot_only && wot_store::is_wot_active(),
                     |batch| {
                         stream_buf.extend(batch);
-                        stream_buf.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                        stream_buf.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                         stream_buf = dedupe_video_events(std::mem::take(&mut stream_buf));
                         paint.call(stream_buf.clone());
                     },
@@ -417,7 +418,7 @@ pub async fn page(
             if first {
                 load_discover_horizontal_videos(None, apply_wot, |batch| {
                     stream_buf.extend(batch);
-                    stream_buf.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                    stream_buf.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                     stream_buf = dedupe_video_events(std::mem::take(&mut stream_buf));
                     paint.call(stream_buf.clone());
                 })
@@ -629,7 +630,7 @@ pub fn extract_top_hashtags(events: &[Event], max_tags: usize) -> Vec<String> {
         }
     }
     let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.into_iter().take(max_tags).map(|(t, _)| t).collect()
 }
 

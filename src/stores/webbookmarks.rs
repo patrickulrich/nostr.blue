@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
 use crate::stores::{auth_store, nostr_client};
@@ -309,7 +310,7 @@ pub async fn load_my_webbookmarks(
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut bookmarks: Vec<Event> = events.into_iter().collect();
-            bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            bookmarks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             Ok(bookmarks)
         }
         Err(e) => {
@@ -362,7 +363,7 @@ pub async fn load_following_webbookmarks(
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut bookmarks: Vec<Event> = events.into_iter().collect();
-            bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            bookmarks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Loaded {} web bookmarks from following", bookmarks.len());
             Ok(bookmarks)
         }
@@ -385,7 +386,7 @@ pub async fn load_global_webbookmarks(
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut bookmarks: Vec<Event> = events.into_iter().collect();
-            bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            bookmarks.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Loaded {} global web bookmarks", bookmarks.len());
             Ok(bookmarks)
         }

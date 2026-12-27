@@ -47,7 +47,7 @@ Zero third-party client names anywhere in code, comments, identifiers, commit me
 1. **Nostr SDK wrappers (`clippy.toml` denials)**: Never call raw `client.fetch_events`, `subscribe`, `stream_events`, `notifications`, or `send_event` outside wrapper modules (`client.fetch_events` is retired even inside wrappers in favor of `nostr_client::streaming` / quorum facade). Use `nostr_client::fetch`, `use_relay_subscription_to` / `subscription_manager`, `nostr_client::streaming`, and `publish_queue::enqueue_builder`.
 2. **DISCOVERY-only indexers**: Plain `stream_events()` / `fetch()` cannot reach indexers. Always fetch kind `0`/`10002`/`10050` via `relay::nip65::fetch_events_from_indexers` (or `stores::profiles`) and advertise user discovery events via `relay::nip65::publish_event_to_indexers`.
 3. **Signer & relay readiness**: Gate authenticated fetches/subscriptions on `HAS_SIGNER` + `USER_RELAYS_APPLIED` (`relay::wait_for_user_relays`); `auth_store::get_pubkey()` is NOT a readiness signal.
-4. **Platform wrappers & clocks**: Always use `platform::storage`, `platform::timer::{sleep, sleep_ms}`, `platform::timestamp::{now_secs, now_millis}` / `universal_time::Instant`, `platform::download::{create_object_url, revoke_object_url}`, and `platform::http::http_client()`. Never call `std::time`, `chrono::Utc::now`, `Timestamp::now`, `local_storage`, or `gloo_timers` directly.
+4. **Platform wrappers, clocks & WASM hygiene**: Always use `platform::storage`, `platform::timer::{sleep, sleep_ms}`, `platform::timestamp::{now_secs, now_millis}` / `universal_time::Instant`, `platform::timezone` (browser `Intl` on Web, `chrono-tz` on native), `platform::web_image` (browser Canvas + native `BarcodeDetector` / lazy `/qr-worker.js` on Web instead of `image`/`rqrr`), `platform::download::{create_object_url, revoke_object_url}`, and `platform::http::http_client()`. Never call `std::time`, `chrono::Utc::now`, `Timestamp::now`, `local_storage`, or `gloo_timers` directly; never re-add `chrono-tz`, `emojis`, `image`, or `rqrr` to `wasm32` targets; prefer `nostrblue_protocol::CompactSortExt` (`sort_compact_by` / `sort_compact_by_key`) over raw slice `sort_by`/`sort_by_key` in UI/store code to avoid WASM monomorphization bloat.
 5. **UI primitives, `+` launcher & semantic tokens**: Use `Modal`, `Sheet`, `PopoverBackdrop`, `FullScreenLoading` from `crates/ui` (no raw `fixed inset-0`). Use semantic tokens (no hardcoded `dark:bg-gray-800` / `bg-gray-50` / `bg-gray-100` / `text-gray-900` / `border-gray-200` / `border-gray-700`). Never add redundant `+ New` buttons to hub headers when the global `+` Create Launcher already maps that route (preserve empty-state CTAs, scoped sub-resource actions, and `/dms`'s compact inline compose icon). Every route rendering `ComposerShell` must be listed in `Route::is_composer()`. Use `use_stale_guard()` (no hand-rolled counter signals). Never call scope-bound `spawn` in `use_drop` (use `spawn_forever_catch_unwind`).
 6. **Reactive state & logout resets**: Never store a `HashMap`/`BTreeMap`/`LruCache` in a `GlobalSignal` — use `GlobalEntityStore<K, V>`. Never mutate and read/peek the same signal in one statement (`AlreadyBorrowed`), and never hold signal guards across `.await`. In non-render async stores and `onclick` handlers, use `.peek()` or atomic `std::mem::replace(&mut *sig.write(), ...)` instead of `.read().clone()`, and never wrap non-idempotent mutations (like cloud uploads) in `use_action` (its re-invocation cancels the in-flight task). Register every new `GlobalSignal`/`Global` in `src/stores/account_reset.rs` (`CLEARED_AT_LOGOUT` or `NOT_CLEARED_AT_LOGOUT`).
 7. **Android variant isolation**:
@@ -62,10 +62,10 @@ Zero third-party client names anywhere in code, comments, identifiers, commit me
 ## Build, Pre-Commit & Test Commands
 
 ```bash
-# Local dev & production web build (8-step asset pipeline: tailwind, git-worker, scruple-prover, spark-worker/wasm, moq, map)
+# Local dev & production web build (10-step asset pipeline: tailwind, git-worker, scruple-prover, spark-worker/wasm, qr-worker/wasm, moq, map)
 npm ci
 npm run dev                         # build:assets + dx serve
-npm run build                       # build:assets + dx build --release --debug-symbols=false
+npm run build                       # build:assets + remapped dx build --release --debug-symbols=false
 
 # Tier 0: Fast iteration loop (assets, dx check, naming rule, variant audit, source_hygiene)
 ./scripts/precommit.sh --fast
@@ -96,7 +96,7 @@ cargo test --no-default-features --features playstore
 
 **Conditional gates** (run when touching matching areas — details in [`docs/guide/testing-and-ci.md`](docs/guide/testing-and-ci.md)):
 - **UI / routes / onboarding / maps**: `npm run e2e:relay && npm run e2e:build && npm run e2e`
-- **New crates / large assets**: `dx build --release --debug-symbols=false && ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public`
+- **New crates / large assets**: `npm run build && WASM_VERBOSE_AUDIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public` (enforces shared `scripts/wasm-budget.env` ceiling used by both CI and deploy)
 - **Android / Kotlin / Gradle**: `./scripts/build-android.sh` + `ANDROID_BUILD_MODE=debug ./scripts/google-play.sh` + `./scripts/verify-android-variants.sh`
 
 > **Note on `dx` banner**: `dioxus-cli 0.7.12` prints a benign `dx and dioxus versions are incompatible` notice against `dioxus 0.7.10` and exits `0`. Always keep `--debug-symbols=false` on release WASM builds.

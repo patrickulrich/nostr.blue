@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, CheckIcon, ChevronDownIcon, FilterIcon, GlobeIcon, RefreshIcon, SearchIcon,
     XIcon,
@@ -103,17 +104,17 @@ pub fn RelayExplorer() -> Element {
 
         match sort.as_str() {
             "rtt" => {
-                items.sort_by(|a, b| {
+                items.sort_compact_by(|a, b| {
                     let a_rtt = a.rtt_open.unwrap_or(u64::MAX);
                     let b_rtt = b.rtt_open.unwrap_or(u64::MAX);
                     a_rtt.cmp(&b_rtt)
                 });
             }
             "nips" => {
-                items.sort_by_key(|b| std::cmp::Reverse(b.supported_nips.len()));
+                items.sort_compact_by_key(|b| std::cmp::Reverse(b.supported_nips.len()));
             }
             "name" => {
-                items.sort_by(|a, b| a.relay_url.cmp(&b.relay_url));
+                items.sort_compact_by(|a, b| a.relay_url.cmp(&b.relay_url));
             }
             _ => {}
         }

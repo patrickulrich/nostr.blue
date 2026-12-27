@@ -13,6 +13,7 @@
 //!   `#[cfg(not(feature = "direct_digital_payments"))]`
 //! - WoT-sorted Kind-31555 reviews + Public Product Q&A (NIP-22 kind 1111)
 
+use nostrblue_protocol::CompactSortExt;
 #[cfg(feature = "ai_chat")]
 use crate::components::icons::SparklesIcon;
 use crate::components::icons::{
@@ -323,7 +324,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                         let sorted_reviews: Vec<ProductReview> = {
                             let mut list = reviews.read().clone();
                             let me = my_pubkey.as_deref();
-                            list.sort_by(|a, b| {
+                            list.sort_compact_by(|a, b| {
                                 let ta = wot_author_tier(&a.reviewer_pubkey, Some(&prod.pubkey), me);
                                 let tb = wot_author_tier(&b.reviewer_pubkey, Some(&prod.pubkey), me);
                                 ta.cmp(&tb).then_with(|| b.created_at.cmp(&a.created_at))
@@ -1024,7 +1025,7 @@ async fn fetch_product_qa_comments(product_coordinate: String) -> Result<Vec<Nos
     .await
     .map_err(|e| format!("Failed to fetch Q&A comments: {e}"))?;
     let mut list: Vec<NostrEvent> = events.into_iter().collect();
-    list.sort_by_key(|e| e.created_at);
+    list.sort_compact_by_key(|e| e.created_at);
     Ok(list)
 }
 

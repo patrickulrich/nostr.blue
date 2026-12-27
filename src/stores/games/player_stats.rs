@@ -1,6 +1,7 @@
 //! Player gaming profile statistics aggregated across Gamestr (`30762`) /
 //! NIP-133 (`33334`) scores and built-in Jester Chess.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
 
 use nostrblue_protocol::games::{aggregate_leaderboard, GameScore};
@@ -20,7 +21,7 @@ pub fn compute_player_stats(player_pubkey: &str, all_scores: &[GameScore]) -> Pl
         .filter(|s| s.pubkey.eq_ignore_ascii_case(player_pubkey))
         .cloned()
         .collect();
-    mine.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    mine.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
 
     let unique_games: HashSet<String> = mine.iter().map(|s| s.game_id.clone()).collect();
     let verified_scores = mine.iter().filter(|s| s.verified_developer).count();

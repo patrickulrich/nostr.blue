@@ -19,6 +19,7 @@
 //!   timeout expires, the coordinator reconnects the relay so it re-challenges
 //!   and authenticates cleanly.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
@@ -140,7 +141,7 @@ fn build_snapshot(state: &CoordinatorState) -> Vec<PendingAuthRequest> {
             )
         })
         .collect();
-    entries.sort_by_key(|(seq, _)| *seq);
+    entries.sort_compact_by_key(|(seq, _)| *seq);
     entries.into_iter().map(|(_, req)| req).collect()
 }
 
@@ -234,7 +235,7 @@ pub fn list_persisted_decisions() -> Vec<(String, PersistedAuthDecision)> {
         .iter()
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_compact_by(|a, b| a.0.cmp(&b.0));
     entries
 }
 

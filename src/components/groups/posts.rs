@@ -4,6 +4,7 @@
 //! Includes a clean inline "New Thread" composer and per-thread expandable
 //! reply stream with inline reply box.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{MessageCircleIcon, PlusIcon, SendIcon, XIcon};
 use crate::components::{RichContent, UserAvatar, WotAuthorCue};
 use crate::hooks::use_author_metadata;
@@ -51,7 +52,7 @@ pub fn GroupPostsView(
         }
     }
     for list in replies_by_root.values_mut() {
-        list.sort_by_key(|n| n.created_at);
+        list.sort_compact_by_key(|n| n.created_at);
     }
 
     let relay_for_post = relay_url.clone();

@@ -5,6 +5,7 @@
 //!
 //! Radio stations contain stream URLs, metadata, and genre tags
 //! for live internet radio playback.
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::{
     fetch_radio_events, fetch_radio_events_split, fetch_radio_events_targeted_only,
     fetch_radio_search_events, FetchProfile,
@@ -476,7 +477,7 @@ async fn fetch_genre_via_fallback(
     }
     // Untrusted relays may return out-of-range events, making window
     // overlap possible — dedupe defensively.
-    matched.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    matched.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     matched.dedup_by(|a, b| a.coordinate == b.coordinate);
     Ok(matched)
 }
@@ -533,7 +534,7 @@ pub(crate) fn dedupe_and_sort_stations(
             .or_insert(station);
     }
     let mut merged: Vec<RadioStation> = by_coord.into_values().collect();
-    merged.sort_by(|a, b| {
+    merged.sort_compact_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| a.coordinate.cmp(&b.coordinate))
@@ -923,7 +924,7 @@ pub async fn fetch_radio_stations_from_db(
             }
         }
         let mut stations: Vec<RadioStation> = by_coord.into_values().collect();
-        stations.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        stations.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
         stations.truncate(limit);
         return (!stations.is_empty()).then_some(stations);
     }
@@ -971,7 +972,7 @@ pub async fn fetch_radio_stations_from_db(
         }
     }
     let mut stations: Vec<RadioStation> = by_coord.into_values().collect();
-    stations.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    stations.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     stations.truncate(limit);
     (!stations.is_empty()).then_some(stations)
 }
@@ -1128,7 +1129,7 @@ pub fn matches_station_search(station: &RadioStation, query: &str) -> bool {
 /// substring matches, then newest `created_at`.
 fn sort_search_results(stations: &mut [RadioStation], query: &str) {
     let query_lower = query.trim().to_lowercase();
-    stations.sort_by(|a, b| {
+    stations.sort_compact_by(|a, b| {
         let a_name = a.name.to_lowercase();
         let b_name = b.name.to_lowercase();
         let rank = |name: &str| -> u8 {
@@ -1413,7 +1414,7 @@ pub fn rank_streams(streams: &[RadioStream]) -> Vec<usize> {
         .enumerate()
         .map(|(i, s)| (i, stream_score(s)))
         .collect();
-    indexed.sort_by_key(|b| std::cmp::Reverse(b.1));
+    indexed.sort_compact_by_key(|b| std::cmp::Reverse(b.1));
     indexed.into_iter().map(|(i, _)| i).collect()
 }
 

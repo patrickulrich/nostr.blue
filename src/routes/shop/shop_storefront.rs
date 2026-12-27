@@ -7,6 +7,7 @@
 //! - Storefront Tabs: `Products` (with inline hover variant cards), `Collections`, `Events`,
 //!   `Shipping` (flat + weight-banded `ShippingPolicyTable` viewer), and WoT-sorted `Reviews`.
 
+use nostrblue_protocol::CompactSortExt;
 use super::header::{ShopHeader, ShopHubTab};
 use crate::components::icons::{
     CalendarDaysIcon, GlobeIcon, MailIcon, MapPinIcon, ShareIcon, ShoppingBagIcon, StarFilledIcon,
@@ -207,7 +208,7 @@ pub fn ShopStorefront(npub: String) -> Element {
     let sorted_reviews: Vec<ProductReview> = {
         let mut list = data.reviews.clone();
         let me = my_pubkey.as_deref();
-        list.sort_by(|a, b| {
+        list.sort_compact_by(|a, b| {
             let ta = wot_author_tier(&a.reviewer_pubkey, None, me);
             let tb = wot_author_tier(&b.reviewer_pubkey, None, me);
             ta.cmp(&tb).then_with(|| b.created_at.cmp(&a.created_at))

@@ -8,6 +8,7 @@
 //! name is carried over, so relay hints, `a` bookmarks and another device's
 //! changes survive an edit. The local signal is updated optimistically and
 //! reverted exactly for the change whose publish failed.
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
@@ -829,7 +830,7 @@ pub async fn fetch_user_bookmark_sets() -> Result<Vec<BookmarkSetSummary>, Strin
             sets.push(summary);
         }
     }
-    sets.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    sets.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     Ok(sets)
 }
 

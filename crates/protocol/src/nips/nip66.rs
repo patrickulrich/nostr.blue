@@ -1,3 +1,4 @@
+use crate::sort::CompactSortExt;
 use nostr::prelude::*;
 
 pub const KIND_RELAY_DISCOVERY: u16 = 30166;
@@ -159,6 +160,6 @@ pub fn aggregate_discoveries(discoveries: &[RelayDiscoveryData]) -> Vec<RelayDis
         }
     }
     let mut result: Vec<RelayDiscoveryData> = best.into_values().collect();
-    result.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    result.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     result
 }

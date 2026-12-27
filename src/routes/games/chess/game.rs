@@ -4,6 +4,7 @@
 //! `use_relay_subscription_to` on `chess_relay_urls()`, `use_stale_guard()`,
 //! semantic status styling, and 3-day Abandonment Victory claim.
 
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use dioxus_core::Task;
 use nostr_sdk::prelude::{EventId, PublicKey};
@@ -59,7 +60,7 @@ fn merge_and_reconstruct(
         if stored.len() > MAX_ACCUMULATED_GAME_EVENTS {
             let start_ev = expected_game_id
                 .and_then(|eid| stored.iter().find(|e| e.id == eid).cloned());
-            stored.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            stored.sort_compact_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             let excess = stored.len() - MAX_ACCUMULATED_GAME_EVENTS;
             stored.drain(..excess);
             if let Some(se) = start_ev

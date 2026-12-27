@@ -1,3 +1,4 @@
+use crate::sort::CompactSortExt;
 use std::collections::HashMap;
 
 use nostr::types::time::Timestamp;
@@ -22,7 +23,7 @@ pub fn safe_cursor_from_timestamps(timestamps: &[u64]) -> Option<u64> {
         return Some(timestamps[0].saturating_sub(1));
     }
     let mut sorted: Vec<u64> = timestamps.to_vec();
-    sorted.sort_by(|a, b| b.cmp(a));
+    sorted.sort_compact_by(|a, b| b.cmp(a));
     for i in 0..sorted.len() - 1 {
         if sorted[i].saturating_sub(sorted[i + 1]) >= GAP_THRESHOLD_SECS {
             return Some(sorted[i].saturating_sub(1));
@@ -55,7 +56,7 @@ pub fn merge_page_events(
             appended += 1;
         }
     }
-    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     (merged, appended)
 }
 

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::services::places::{BtcMapPlace, Place};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -59,7 +60,7 @@ fn trim_places_vec(places: &mut Vec<Place>, max_places: usize, viewport: Option<
         return;
     }
     if let Some((vlat, vlng, _)) = viewport {
-        places.sort_by(|a, b| {
+        places.sort_compact_by(|a, b| {
             let da = crate::services::places::haversine_km(
                 vlat,
                 vlng,

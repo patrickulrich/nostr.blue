@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     RadioIcon, RefreshIcon, SearchIcon, SettingsIcon, WavesIcon, XIcon,
 };
@@ -286,7 +287,7 @@ pub fn NestsHome() -> Element {
                             }
                             None => Vec::new(),
                         };
-                    updates.sort_by_key(|(_, _, ts)| *ts);
+                    updates.sort_compact_by_key(|(_, _, ts)| *ts);
                     if !updates.is_empty() {
                         let active_counts: HashMap<String, usize> = {
                             let mut details = presence_details.write();
@@ -411,7 +412,7 @@ pub fn NestsHome() -> Element {
 
     {
         let follows_set = follows.read();
-        live_rooms.sort_by(|a, b| {
+        live_rooms.sort_compact_by(|a, b| {
             let a_follows = follows_participating(&a.0, &follows_set);
             let b_follows = follows_participating(&b.0, &follows_set);
             b_follows
@@ -420,15 +421,15 @@ pub fn NestsHome() -> Element {
                 .then_with(|| b.0.created_at.cmp(&a.0.created_at))
         });
     }
-    scheduled_rooms.sort_by(|a, b| {
+    scheduled_rooms.sort_compact_by(|a, b| {
         let a_starts = a.0.starts.unwrap_or(u64::MAX);
         let b_starts = b.0.starts.unwrap_or(u64::MAX);
         a_starts.cmp(&b_starts)
     });
-    ended_rooms.sort_by_key(|b| std::cmp::Reverse(b.0.created_at));
+    ended_rooms.sort_compact_by_key(|b| std::cmp::Reverse(b.0.created_at));
 
     let mut top_tags: Vec<(String, usize)> = tag_counts.into_iter().collect();
-    top_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_tags.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_tags.truncate(14);
 
     let tab = *active_tab.read();
@@ -784,6 +785,6 @@ fn dedup_by_coordinate(spaces: Vec<MeetingSpace>) -> Vec<MeetingSpace> {
             .or_insert(space);
     }
     let mut result: Vec<MeetingSpace> = by_coord.into_values().collect();
-    result.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    result.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     result
 }

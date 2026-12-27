@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::{self, PublishResult};
 use crate::stores::profiles;
 use crate::services::aggregation::{prime_zap_recipient_pubkeys, verified_zap_to};
@@ -356,7 +357,7 @@ pub fn parse_goal_event(event: &Event) -> Option<ZapGoal> {
 }
 
 fn sort_goals(goals: &mut [ZapGoal]) {
-    goals.sort_by(|left, right| {
+    goals.sort_compact_by(|left, right| {
         right
             .is_project_goal
             .cmp(&left.is_project_goal)
@@ -549,7 +550,7 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
 
     let contributor_count = contributors.len();
     let mut recent_contributors: Vec<ZapGoalContributor> = contributors.into_values().collect();
-    recent_contributors.sort_by(|left, right| {
+    recent_contributors.sort_compact_by(|left, right| {
         right
             .latest_zap_at
             .cmp(&left.latest_zap_at)

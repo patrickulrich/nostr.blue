@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::services::deflock::{AlprCamera, BoundingBox};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -151,7 +152,7 @@ fn trim_cameras_map(
                 (id, dlat * dlat + dlon * dlon)
             })
             .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_compact_by(|a, b| b.1.total_cmp(&a.1));
         ranked.into_iter().take(excess).map(|(id, _)| id).collect()
     } else {
         cameras.keys().copied().take(excess).collect()

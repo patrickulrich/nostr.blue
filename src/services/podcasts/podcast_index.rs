@@ -4,6 +4,7 @@
 //! Provides podcast search, trending, categories, and episode discovery.
 //! Uses NIP-98 HTTP Authentication for API access.
 #![cfg_attr(not(feature = "podcasts"), allow(dead_code))]
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::http::http_client;
 use crate::utils::nip98 as nip98_utils;
 // `universal_time::Instant` is `performance.now()` on wasm — `std::time::Instant`
@@ -51,7 +52,7 @@ fn prune_map_cache<K: Eq + std::hash::Hash + Clone, V>(
     map.retain(|_, (at, _)| at.elapsed() < ttl);
     if map.len() > PI_MAX_MAP_CACHE_ENTRIES {
         let mut by_age: Vec<(K, Instant)> = map.iter().map(|(k, (at, _))| (k.clone(), *at)).collect();
-        by_age.sort_by_key(|(_, at)| *at);
+        by_age.sort_compact_by_key(|(_, at)| *at);
         let remove_count = map.len() - PI_MAX_MAP_CACHE_ENTRIES;
         for (k, _) in by_age.into_iter().take(remove_count) {
             map.remove(&k);
@@ -831,7 +832,7 @@ pub async fn get_episodes_by_feed_ids(
         let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
         all.extend(data.data.items);
     }
-    all.sort_by_key(|a| std::cmp::Reverse(a.date_published));
+    all.sort_compact_by_key(|a| std::cmp::Reverse(a.date_published));
     Ok(all)
 }
 /// Get podcast by Podcast Index ID
@@ -961,7 +962,7 @@ pub async fn get_episode_by_guid(
         if map.len() > PI_MAX_MAP_CACHE_ENTRIES {
             let mut by_age: Vec<(String, Instant)> =
                 map.iter().map(|(k, (at, _, _))| (k.clone(), *at)).collect();
-            by_age.sort_by_key(|(_, at)| *at);
+            by_age.sort_compact_by_key(|(_, at)| *at);
             for (k, _) in by_age.into_iter().take(map.len() - PI_MAX_MAP_CACHE_ENTRIES) {
                 map.remove(&k);
             }

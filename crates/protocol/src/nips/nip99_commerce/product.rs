@@ -3,6 +3,7 @@
 //! media merging, `shipping_option` extra-cost parsing, per-item shipping
 //! adjustments, and weight/dimension normalization.
 
+use crate::sort::CompactSortExt;
 use crate::validation::is_valid_http_url;
 use nostr::event::Event;
 use serde::{Deserialize, Serialize};
@@ -223,7 +224,7 @@ pub fn parse_product_media_tags(event: &Event) -> Vec<ParsedProductImage> {
         }
     }
 
-    entries.sort_by_key(|(idx, img)| (img.sort_order.unwrap_or(i32::MAX), *idx));
+    entries.sort_compact_by_key(|(idx, img)| (img.sort_order.unwrap_or(i32::MAX), *idx));
     entries
         .into_iter()
         .take(MAX_PREVIEW_IMAGES)

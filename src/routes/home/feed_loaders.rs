@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::error::NostrBlueError;
 #[cfg(test)]
 use crate::feeds::classify::classify_events;
@@ -1146,7 +1147,7 @@ where
         log::info!("No posts from followed users via streaming");
         return Ok((FeedPage::default(), false));
     }
-    all_items.sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
+    all_items.sort_compact_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
     log::info!("Streaming complete: {} feed items", all_items.len());
     // Initial-load path: `raw_floor` is a pagination concern (the cursor
     // session starts from the first pagination page's floor), so it stays

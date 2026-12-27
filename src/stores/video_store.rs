@@ -2,6 +2,7 @@
 //! dual-pointer (`#e` + `#a`) interaction hydration, and NIP-51 Kind 30005
 //! video curation sets.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::storage;
 use crate::platform::timestamp::now_secs;
 use crate::routes::Route;
@@ -597,7 +598,7 @@ pub async fn fetch_user_video_lists() -> Vec<VideoCurationSet> {
             .unwrap_or_default();
         sets.push(parse_video_curation_set(&ev, &private_tags));
     }
-    sets.sort_by_key(|a| a.title.to_lowercase());
+    sets.sort_compact_by_key(|a| a.title.to_lowercase());
     sets
 }
 

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CrownIcon, MicrophoneIcon, MicrophoneOffIcon, ShieldIcon, VolumeXIcon,
 };
@@ -57,7 +58,7 @@ pub fn StageGrid(props: StageGridProps) -> Element {
     }
 
     // Sort host first, then admins, then actively speaking, then alphabetical.
-    speakers.sort_by(|a, b| {
+    speakers.sort_compact_by(|a, b| {
         let rank = |pk: &str| -> u8 {
             if props.space.is_host(pk) {
                 0

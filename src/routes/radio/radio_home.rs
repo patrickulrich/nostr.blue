@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons;
 use crate::components::{PublishQueueIndicator, RadioCard, RadioCardSkeleton, WotTogglePill};
 use crate::hooks::use_infinite_scroll_gated;
@@ -142,7 +143,7 @@ async fn resolve_favorites(favorites: &std::collections::HashSet<String>) -> Vec
         }
     }
     let mut resolved: Vec<RadioStationData> = by_coord.into_values().collect();
-    resolved.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    resolved.sort_compact_by_key(|s| std::cmp::Reverse(s.created_at));
     resolved
 }
 /// Apply a completed browse/search/favorites page to the list signals.

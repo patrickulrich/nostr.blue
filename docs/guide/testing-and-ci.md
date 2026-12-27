@@ -15,7 +15,7 @@ Standard maintainer workflow:
   3. `native-checks`: `dx check --platform linux`, per-crate + root `desktop --all-targets` clippy, `wasm32` clippy, `mobile` clippy, `playstore` clippy, workspace/desktop/host-web/`playstore` test suites (including `tests/sdk45_semantics.rs` and `tests/source_hygiene.rs`).
   4. `android-build`: Builds **both** the FOSS `mobile` debug APK (`com.nostr.blue.foss`) and Play Store dry-run debug AAB (`com.nostr.blue`), auditing both via `./scripts/verify-android-variants.sh`.
   5. `web-e2e`: Builds `examples/e2e_relay.rs` (`MockRelay`) + `web,e2e` bundle and runs the Playwright E2E suite (`e2e/`).
-  6. `wasm-size`: Builds release WASM (`dx build --release --debug-symbols=false`) and enforces the gzip bundle size budget via `./scripts/check-wasm-size.sh`.
+  6. `wasm-size`: Builds release WASM (`RUSTFLAGS="--remap-path-prefix=..." dx build --release --debug-symbols=false`) and enforces the shared gzip bundle size budget from `scripts/wasm-budget.env` via `./scripts/check-wasm-size.sh` (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget).
 
 ---
 
@@ -63,10 +63,12 @@ cargo test --no-default-features --features playstore
   # Or a single spec:
   npx playwright test e2e/13-create-launcher-and-navigation.spec.ts
   ```
-- **Adding crates or large UI assets** (WASM bundle budget):
+- **Adding crates or large UI assets** (WASM bundle budget — shared ceiling in `scripts/wasm-budget.env`):
   ```bash
-  dx build --release --debug-symbols=false
-  ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
+  npm run build
+  WASM_VERBOSE_AUDIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
+  # Standalone WASM section/crate/vertical/monomorphization audit:
+  python3 ./scripts/audit-wasm-symbols.py <optimized.wasm> --named target/wasm32-unknown-unknown/wasm-release/nostrblue.wasm
   ```
 - **Android / Gradle / Kotlin / capability flags**:
   ```bash
@@ -84,7 +86,7 @@ cargo test --no-default-features --features playstore
   - Refresh local upstream snapshots with `./scripts/sync-specs.sh` (supports `--local-root <dir>` for offline/local-clone sync).
   - `cargo test -p nostrblue-protocol -- nips_registry` verifies `canonical_upstream_url()` non-404 / uppercase hex URLs, `NKBIP_CATALOG` 8-entry big-endian `naddr` decoding, NBIP/Community routing, and `spec_links` rewriting (`#fragment` preservation, `[[NIP-XX]]`/`[[NBIP-XX]]`/`[[NKBIP-XX]]`).
   - `test_all_notes_files_exist_and_are_synced_on_disk` enforces a strict 1:1 match between `SUPPORTED_SPECS` and `.md` files under `assets/docs/nips/`.
-- **`tests/source_hygiene.rs`** (17 tests covering 12 source-level invariants + fixture verification):
+- **`tests/source_hygiene.rs`** (26 tests covering source-level invariants + fixture verification):
   1. `no_use_drop_call_spawns_a_scope_bound_task`
   2. `the_platform_layer_does_not_import_upward`
   3. `zap_receipts_are_matched_only_by_the_verifier`

@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::super::*;
 use super::attribution::{
     apply_count_for_reference, attribute_referenced_events, BchTipAccumulator,
@@ -347,7 +348,7 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         }
     }
     let mut events: Vec<Event> = event_map.into_values().collect();
-    events.sort_by_key(|right| std::cmp::Reverse(right.created_at));
+    events.sort_compact_by_key(|right| std::cmp::Reverse(right.created_at));
     // Batch-level cap (R2 review): the per-chunk budget above applies PER
     // `fetch_paginated_interaction_events` call, but uncached ids are
     // chunked (INTERACTION_EVENT_BATCH_SIZE) and the chunks joined — N

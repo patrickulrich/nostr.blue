@@ -13,6 +13,7 @@
 //! stories, Close Friends leaks, non-images, and broken URLs never reach the UI,
 //! while pagination cursors always advance from the pre-filtered raw page tail.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -226,7 +227,7 @@ where
 {
     let mut seen = HashSet::new();
     raw.retain(|e| seen.insert(e.id));
-    raw.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    raw.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
     raw.truncate(PHOTO_PAGE_LIMIT);
 
     // Cursor & end verdict come from the RAW pre-exclusion page tail so
@@ -321,7 +322,7 @@ fn merge_private_photos(
             public.push(Arc::new(p));
         }
     }
-    public.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    public.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
     public
 }
 

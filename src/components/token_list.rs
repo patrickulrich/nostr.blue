@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ChevronDownIcon, ChevronRightAltIcon, InfoIcon, RefreshIcon, TrashIcon, WalletIcon, XIcon,
 };
@@ -443,7 +444,7 @@ pub fn TokenList() -> Element {
             .into_iter()
             .map(|(mint_url, tokens_vec)| (mint_url, Rc::new(tokens_vec)))
             .collect();
-        sorted_mints.sort_by(|a, b| {
+        sorted_mints.sort_compact_by(|a, b| {
             let balance_a: u64 = a
                 .1
                 .iter()

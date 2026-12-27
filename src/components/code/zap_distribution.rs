@@ -5,6 +5,7 @@
 //! redistributes shares across recipients with Lightning addresses, includes
 //! the repository `a` coordinate + relay hints on Kind `9734` zap requests,
 //! and supports both NWC payment and copyable BOLT11 invoice fallback.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::NostrUserPicker;
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{Modal, UserAvatar};
@@ -148,7 +149,7 @@ fn compute_allocations(
             remainders.push((i, num % (eligible_weight as u128)));
         }
         let remainder = amount.saturating_sub(allocated) as usize;
-        remainders.sort_by_key(|b| std::cmp::Reverse(b.1));
+        remainders.sort_compact_by_key(|b| std::cmp::Reverse(b.1));
         for &(i, _) in remainders.iter().take(remainder) {
             amounts[i] += 1;
         }

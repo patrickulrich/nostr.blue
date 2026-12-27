@@ -2,6 +2,7 @@
 //! photos (live NIP-22 `kind 1111` threads) and private Close Friends photos
 //! (E2E-encrypted `kind 1111` rumors).
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
@@ -142,7 +143,7 @@ fn PublicCommentsBody(
         .cloned()
         .collect();
     if wot_active && comments.len() > 1 {
-        comments.sort_by_key(|c| wot_author_tier(&c.pubkey.to_hex(), Some(&op_pubkey), my_pubkey.as_deref()));
+        comments.sort_compact_by_key(|c| wot_author_tier(&c.pubkey.to_hex(), Some(&op_pubkey), my_pubkey.as_deref()));
     }
     let outside_count = if wot_active {
         comments

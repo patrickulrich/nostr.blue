@@ -5,6 +5,7 @@
 //! - **Bible only**: Christian Bible study feel (warm amber/gold accents, zero Quran UI)
 //! - **Quran only**: Serene Quranic study feel (emerald/gold accents, zero Bible UI)
 //! - **Both**: Calm `[ Today | Bible | Quran | Community | Journal | Topics ]` switcher
+use nostrblue_protocol::CompactSortExt;
 mod bible_chapter;
 mod bible_search;
 mod community;
@@ -914,7 +915,7 @@ fn FaithTodayPanel(
                         trails.push((pos.updated_at, ReadingItem::Quran(pos.clone())));
                     }
                 }
-                trails.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+                trails.sort_compact_by_key(|(ts, _)| std::cmp::Reverse(*ts));
                 trails.truncate(4);
 
                 let has_bible_trail = show_bible && !bible_recent.is_empty();

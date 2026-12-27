@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::auth_store;
@@ -64,7 +65,7 @@ impl DmPrefsData {
             return map.clone();
         }
         let mut pairs: Vec<(&String, &u64)> = map.iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        pairs.sort_compact_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         pairs
             .into_iter()
             .take(MAX_SYNCED_DM_READ_ROOMS)

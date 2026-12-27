@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::topic::{
     BoardViewMode, TopicCatalogCard, TopicInfoCard, TopicTrustFilter, TopicsHeader,
 };
@@ -245,7 +246,7 @@ pub fn TopicFeed(topic: String) -> Element {
         match mode.as_str() {
             "bump" => {
                 let mut bumped = current_posts;
-                bumped.sort_by_key(|p| {
+                bumped.sort_compact_by_key(|p| {
                     let bump = summaries
                         .get(&p.id)
                         .map(|s| s.last_bump_at)
@@ -266,7 +267,7 @@ pub fn TopicFeed(topic: String) -> Element {
                         (p, score)
                     })
                     .collect();
-                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                scored.sort_compact_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 scored.into_iter().map(|(p, _)| p).collect()
             }
             "top" => {
@@ -278,7 +279,7 @@ pub fn TopicFeed(topic: String) -> Element {
                         (p, score)
                     })
                     .collect();
-                top.sort_by_key(|b| std::cmp::Reverse(b.1));
+                top.sort_compact_by_key(|b| std::cmp::Reverse(b.1));
                 top.into_iter().map(|(p, _)| p).collect()
             }
             _ => current_posts,

@@ -4,6 +4,7 @@
 //! `a = 30617:...`) and legacy Kind 9805 discussions. Publishes new discussions
 //! as standard NIP-23 Kind 30023 events with `d`, `title`, `published_at`, `a`,
 //! `p`, `category`, `status`, and `#t` tags.
+use nostrblue_protocol::CompactSortExt;
 use crate::services::git_hosting::relay_routing::{
     dedup_addressable_events, fetch_code_events_multi, fetch_code_events_with_db_merge,
     publish_code_event, repo_relays_for_coordinate, repo_relays_for_naddr,
@@ -121,7 +122,7 @@ pub async fn fetch_repo_discussions(naddr: &str) -> Result<Vec<Discussion>, Stri
         }
     }
 
-    discussions.sort_by_key(|d| std::cmp::Reverse(d.created_at));
+    discussions.sort_compact_by_key(|d| std::cmp::Reverse(d.created_at));
     Ok(discussions)
 }
 
@@ -248,7 +249,7 @@ pub async fn fetch_discussion_comments(discussion_id: EventId) -> Result<Vec<Git
         .iter()
         .filter_map(GitComment::from_event)
         .collect();
-    comments.sort_by_key(|c| c.created_at);
+    comments.sort_compact_by_key(|c| c.created_at);
     Ok(comments)
 }
 

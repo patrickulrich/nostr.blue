@@ -2,7 +2,9 @@
 //! mirroring, per-server delete, BUD-07 paid download, BUD-09 dual reporting,
 //! BUD-10 URI creation/import, and external server migration.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Cursor;
 
 use bitcoin_hashes::sha256::Hash as Sha256Hash;
@@ -160,6 +162,7 @@ pub struct ExternalImportSummary {
     pub failed: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sniff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(Cursor::new(data))
         .with_guessed_format()
@@ -168,6 +171,7 @@ fn sniff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn compute_placeholders_from_image(
     img: &image::DynamicImage,
 ) -> ((u32, u32), Option<String>, Option<String>) {
@@ -187,33 +191,136 @@ fn compute_placeholders_from_image(
     (dim, blurhash, thumbhash)
 }
 
-/// Extract `(dim, blurhash, thumbhash)` metadata from plaintext bytes.
-pub fn extract_image_placeholder_meta(
+#[cfg(target_arch = "wasm32")]
+fn encode_placeholders_from_rgba(
+    thumb64: &(u32, u32, Vec<u8>),
+    thumb32: &(u32, u32, Vec<u8>),
+) -> (Option<String>, Option<String>) {
+    let thumbhash = nostrblue_protocol::media_placeholder::encode_thumbhash_base64(
+        thumb64.0 as usize,
+        thumb64.1 as usize,
+        &thumb64.2,
+    );
+    let blurhash = nostrblue_protocol::media_placeholder::encode_blurhash(
+        &thumb32.2,
+        thumb32.0,
+        thumb32.1,
+        4,
+        3,
+    );
+    (blurhash, thumbhash)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn jpeg_has_non_identity_exif_orientation(data: &[u8]) -> bool {
+    if data.len() < 12 || data[0] != 0xFF || data[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() && data[pos] == 0xFF {
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+            break;
+        }
+        if marker == 0xE1 && seg_len >= 16 {
+            let payload = &data[pos + 4..pos + 2 + seg_len];
+            if payload.starts_with(b"Exif\0\0") && payload.len() >= 14 {
+                let tiff = &payload[6..];
+                let little = match &tiff[0..2] {
+                    b"II" => true,
+                    b"MM" => false,
+                    _ => return false,
+                };
+                let read_u16 = |b: &[u8]| {
+                    if little {
+                        u16::from_le_bytes([b[0], b[1]])
+                    } else {
+                        u16::from_be_bytes([b[0], b[1]])
+                    }
+                };
+                let read_u32 = |b: &[u8]| {
+                    if little {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    } else {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                    }
+                };
+                if tiff.len() >= 8 {
+                    let ifd_off = read_u32(&tiff[4..8]) as usize;
+                    if ifd_off + 2 <= tiff.len() {
+                        let entries = read_u16(&tiff[ifd_off..ifd_off + 2]) as usize;
+                        for i in 0..entries {
+                            let e = ifd_off + 2 + i * 12;
+                            if e + 12 > tiff.len() {
+                                break;
+                            }
+                            if read_u16(&tiff[e..e + 2]) == 0x0112 {
+                                let orient = read_u16(&tiff[e + 8..e + 10]);
+                                return (2..=8).contains(&orient);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 2 + seg_len;
+    }
+    false
+}
+
+async fn extract_image_dim_and_hashes(
     data: &[u8],
     mime_type: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> (Option<(u32, u32)>, Option<String>, Option<String>) {
     if !mime_type.to_ascii_lowercase().starts_with("image/") {
         return (None, None, None);
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    let decoded = image::ImageReader::new(Cursor::new(data))
-        .with_guessed_format()
-        .ok()
-        .and_then(|mut reader| {
-            reader.limits(limits);
-            reader.decode().ok()
-        });
-    if let Some(img) = decoded {
-        let ((w, h), blurhash, thumbhash) = compute_placeholders_from_image(&img);
-        return (Some(format!("{w}x{h}")), blurhash, thumbhash);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        let decoded = image::ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .ok()
+            .and_then(|mut reader| {
+                reader.limits(limits);
+                reader.decode().ok()
+            });
+        if let Some(img) = decoded {
+            let (dim, blurhash, thumbhash) = compute_placeholders_from_image(&img);
+            return (Some(dim), blurhash, thumbhash);
+        }
+        (sniff_dimensions(data), None, None)
     }
-    let dim = sniff_dimensions(data).map(|(w, h)| format!("{w}x{h}"));
-    (dim, None, None)
+    #[cfg(target_arch = "wasm32")]
+    {
+        match crate::platform::web_image::extract_placeholder_rgba(data, mime_type).await {
+            Ok(rgba) => {
+                let (blurhash, thumbhash) =
+                    encode_placeholders_from_rgba(&rgba.thumb64, &rgba.thumb32);
+                (Some(rgba.natural_dim), blurhash, thumbhash)
+            }
+            Err(_) => (None, None, None),
+        }
+    }
 }
 
+/// Extract `(dim, blurhash, thumbhash)` metadata from plaintext bytes.
+pub async fn extract_image_placeholder_meta(
+    data: &[u8],
+    mime_type: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let (dim, blurhash, thumbhash) = extract_image_dim_and_hashes(data, mime_type).await;
+    (dim.map(|(w, h)| format!("{w}x{h}")), blurhash, thumbhash)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_exif_orientation(data: &[u8]) -> image::metadata::Orientation {
     use image::ImageDecoder;
     image::ImageReader::new(Cursor::new(data))
@@ -384,17 +491,7 @@ pub async fn upload_file_with_options(
     let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
     let (final_data, final_ct, dim, blurhash, thumbhash) = match mode {
         BlossomOptimizationMode::RawOriginal => {
-            let (d, bh, th) = if content_type.to_ascii_lowercase().starts_with("image/") {
-                match image::load_from_memory(&data) {
-                    Ok(img) => {
-                        let (dim, b, t) = compute_placeholders_from_image(&img);
-                        (Some(dim), b, t)
-                    }
-                    Err(_) => (sniff_dimensions(&data), None, None),
-                }
-            } else {
-                (None, None, None)
-            };
+            let (d, bh, th) = extract_image_dim_and_hashes(&data, &content_type).await;
             (data, content_type, d, bh, th)
         }
         BlossomOptimizationMode::ServerBud05 | BlossomOptimizationMode::ClientLocal => {
@@ -447,6 +544,7 @@ struct PreparedImageUpload {
     thumbhash: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_image_for_upload_sync(
     data: Vec<u8>,
     content_type: String,
@@ -546,9 +644,55 @@ async fn prepare_image_for_upload(
         .await
         .map_err(|e| format!("Image preparation task failed: {e}"))?
     }
-    #[cfg(not(feature = "native"))]
+    #[cfg(all(not(feature = "native"), not(target_arch = "wasm32")))]
     {
         prepare_image_for_upload_sync(data, content_type, quality)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if is_image_compressible(&content_type) {
+            let needs_reencode =
+                quality < 100 || jpeg_has_non_identity_exif_orientation(&data);
+            if needs_reencode {
+                let reencoded = crate::platform::web_image::reencode_image_for_upload(
+                    &data,
+                    &content_type,
+                    MAX_COMPRESSED_EDGE_PX,
+                    quality,
+                )
+                .await?;
+                let (blurhash, thumbhash) =
+                    encode_placeholders_from_rgba(&reencoded.thumb64, &reencoded.thumb32);
+                return Ok(PreparedImageUpload {
+                    final_data: reencoded.bytes,
+                    content_type: reencoded.content_type,
+                    dim: Some(reencoded.dim),
+                    blurhash,
+                    thumbhash,
+                });
+            }
+            let final_data =
+                nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
+            let (dim, blurhash, thumbhash) =
+                extract_image_dim_and_hashes(&final_data, &content_type).await;
+            return Ok(PreparedImageUpload {
+                final_data,
+                content_type,
+                dim,
+                blurhash,
+                thumbhash,
+            });
+        }
+        let final_data =
+            nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
+        let (dim, _, _) = extract_image_dim_and_hashes(&final_data, &content_type).await;
+        Ok(PreparedImageUpload {
+            final_data,
+            content_type,
+            dim,
+            blurhash: None,
+            thumbhash: None,
+        })
     }
 }
 
@@ -718,7 +862,7 @@ async fn upload_blob_with_auth(
                 }
             }
             // De-prioritize servers known to be offline from recent probes.
-            list.sort_by_key(|s| is_server_known_offline(s));
+            list.sort_compact_by_key(|s| is_server_known_offline(s));
             list
         }
     };

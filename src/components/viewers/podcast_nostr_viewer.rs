@@ -5,6 +5,7 @@
 //! - Episode list with infinite scroll
 //! - V4V payment support
 //! - Follow/subscribe functionality
+use nostrblue_protocol::CompactSortExt;
 use crate::components::viewers::ViewerHeader;
 use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
 use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
@@ -600,7 +601,7 @@ async fn fetch_nostr_episodes(
             episodes.push(display);
         }
     }
-    episodes.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    episodes.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(episodes)
 }
 

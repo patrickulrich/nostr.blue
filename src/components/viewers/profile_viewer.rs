@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{Repeat2Icon, ZapIcon};
 use crate::components::stories::StoryViewer;
 use crate::components::viewers::profile::cards::{
@@ -753,13 +754,13 @@ pub fn ProfileViewer(
                 merged.extend(new);
                 if matches!(tab_live, ProfileTab::Articles) {
                     merged = dedupe_articles_by_address(merged);
-                    merged.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                    merged.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
                 } else if matches!(tab_live, ProfileTab::Events) {
                     merged = dedupe_articles_by_address(merged);
                     crate::stores::calendar_store::cache_calendar_events(&merged);
-                    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                 } else {
-                    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
                 }
                 let merged_len = merged.len();
                 data_map.insert(

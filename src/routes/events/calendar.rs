@@ -12,6 +12,7 @@
 //! - Quick Event Popover modal on event click & cross-platform `.ics` import/export
 //! - Mobile sidebar `Sheet` and keyboard shortcuts (`t`, `d`/`w`/`m`/`a`, `←`/`→`, `c`)
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::calendar::embed_cards::CalendarEventEmbedCard;
 use crate::components::calendar::event_map::event_query;
 use crate::components::icons::{
@@ -283,7 +284,7 @@ pub fn Calendar() -> Element {
                 pending_invites.push(ev.clone());
             }
         }
-        pending_invites.sort_by_key(|e| e.start_timestamp());
+        pending_invites.sort_compact_by_key(|e| e.start_timestamp());
         (hosting, going, maybe, saved, pending_invites)
     });
 

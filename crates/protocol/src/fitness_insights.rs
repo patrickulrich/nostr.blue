@@ -5,6 +5,7 @@
 //! heatmaps, weekday/daypart profiles, 4-week activity mix deltas, and personal
 //! records — with zero external dependencies and zero `std::time` calls.
 
+use crate::sort::CompactSortExt;
 use crate::nips::nip101e::{ExerciseType, WorkoutRecord};
 use crate::workout_merger::DetectedWorkout;
 use serde::{Deserialize, Serialize};
@@ -181,7 +182,7 @@ pub fn dedup_training_entries(
             merged.push(hc);
         }
     }
-    merged.sort_by_key(|e| std::cmp::Reverse(e.timestamp_secs));
+    merged.sort_compact_by_key(|e| std::cmp::Reverse(e.timestamp_secs));
     merged
 }
 
@@ -412,7 +413,7 @@ impl FitnessInsights {
         let window_26w_start = this_week_start - 25 * 7;
 
         let mut sorted_all: Vec<TrainingEntry> = entries.to_vec();
-        sorted_all.sort_by_key(|e| std::cmp::Reverse(e.timestamp_secs));
+        sorted_all.sort_compact_by_key(|e| std::cmp::Reverse(e.timestamp_secs));
 
         // Filter to movement entries within the 26-week horizon
         let movement_26w: Vec<&TrainingEntry> = sorted_all
@@ -432,7 +433,7 @@ impl FitnessInsights {
             }
         }
         let mut ranked_types: Vec<(ExerciseType, u64)> = mins_by_type.into_iter().collect();
-        ranked_types.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.code().cmp(b.0.code())));
+        ranked_types.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.code().cmp(b.0.code())));
         let top_activities: Vec<ExerciseType> = ranked_types
             .into_iter()
             .take(3)
@@ -725,7 +726,7 @@ impl FitnessInsights {
                 }
             })
             .collect();
-        activity_mix_4w.sort_by(|a, b| {
+        activity_mix_4w.sort_compact_by(|a, b| {
             b.recent_4w_minutes
                 .cmp(&a.recent_4w_minutes)
                 .then_with(|| b.recent_4w_workouts.cmp(&a.recent_4w_workouts))

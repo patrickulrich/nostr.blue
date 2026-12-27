@@ -16,6 +16,7 @@
 //! - `1984`: Community-scoped NIP-56 report
 //! - `1111`, `1`, `11`, `6`, `16`, `20`, `21`, `22`, `30023`, `1068`: Community posts & replies
 
+use nostrblue_protocol::CompactSortExt;
 mod fetch;
 mod publish;
 
@@ -853,7 +854,7 @@ pub fn sort_communities_by_membership(
             }
         })
         .collect();
-    result.sort_by(|a, b| {
+    result.sort_compact_by(|a, b| {
         match (a.is_pinned, b.is_pinned) {
             (true, false) => return std::cmp::Ordering::Less,
             (false, true) => return std::cmp::Ordering::Greater,
@@ -987,7 +988,7 @@ pub fn build_reply_tree_for_post(
         children_map.entry(parent_key).or_default().push(reply);
     }
     for list in children_map.values_mut() {
-        list.sort_by_key(|p| p.created_at);
+        list.sort_compact_by_key(|p| p.created_at);
     }
     fn build_children(
         parent_id: &str,

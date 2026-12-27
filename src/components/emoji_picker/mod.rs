@@ -1,8 +1,10 @@
+use nostrblue_protocol::CompactSortExt;
 mod data;
 
 use self::data::{
-    all_native_emojis, canonical_subdivisions, ensure_subdivisions_loaded,
-    is_subdivisions_loaded, native_emoji_categories, subdivision_index, NativeEmojiEntry,
+    all_native_emojis, canonical_subdivisions, emoji_display_name, ensure_subdivisions_loaded,
+    is_subdivisions_loaded, native_emoji_categories, skin_tone_variants, subdivision_index,
+    NativeEmojiEntry,
 };
 
 use crate::components::icons::{ClockIcon, GlobeIcon, LayersIcon, StarIcon, XIcon};
@@ -290,7 +292,7 @@ fn ranked_native_matches(query: &str, support: Option<&[bool]>) -> Vec<NativeEmo
             native_search_tier(entry, query).map(|tier| (tier, entry))
         })
         .collect();
-    matches.sort_by(|a, b| {
+    matches.sort_compact_by(|a, b| {
         a.0.cmp(&b.0)
             // Same demotion as the grids: within a relevance tier, flags the
             // probe verified as unrenderable sink below the renderable ones
@@ -329,10 +331,7 @@ fn emoji_tooltip(entry: &NativeEmojiEntry, tone_hint: &str) -> String {
 /// when the emoji has none. Handles the 6-variant single-person case and the
 /// up-to-26 two-person combinations.
 fn native_tone_variants(glyph: &str) -> Vec<String> {
-    emojis::get(glyph)
-        .and_then(|emoji| emoji.skin_tones())
-        .map(|tones| tones.map(|t| t.as_str().to_string()).collect())
-        .unwrap_or_default()
+    skin_tone_variants(glyph)
 }
 
 /// Long-press completion: open the tone menu for the pressed glyph (if it has
@@ -464,7 +463,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                 .into_iter()
                 .map(SearchResult::Native),
         );
-        results.sort_by(|a, b| match (a, b) {
+        results.sort_compact_by(|a, b| match (a, b) {
             (
                 SearchResult::Custom { shortcode: a, .. },
                 SearchResult::Custom { shortcode: b, .. },
@@ -1241,8 +1240,8 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                         for (tone_idx, tone) in tones.iter().enumerate() {
                                             {
                                                 let tone_glyph = tone.clone();
-                                                let tone_title = emojis::get(tone)
-                                                    .map(|e| e.name().to_string())
+                                                let tone_title = emoji_display_name(tone)
+                                                    .map(str::to_string)
                                                     .unwrap_or_else(|| format!("Option {}", tone_idx + 1));
                                                 rsx! {
                                                     button {

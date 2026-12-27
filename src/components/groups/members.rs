@@ -1,6 +1,7 @@
 //! NIP-29 Group Members Directory with searchable list, clickable `UserAvatar`
 //! profiles, `WotAuthorCue`, role badges, and admin removal with toast feedback.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{SearchIcon, XIcon};
 use crate::components::{UserAvatar, WotAuthorCue};
 use crate::hooks::use_author_metadata;
@@ -44,7 +45,7 @@ pub fn GroupMembersList(
         }
     }
 
-    all_pks.sort_by(|a, b| {
+    all_pks.sort_compact_by(|a, b| {
         let a_adm = admin_pubkeys.contains(&a.to_ascii_lowercase());
         let b_adm = admin_pubkeys.contains(&b.to_ascii_lowercase());
         b_adm.cmp(&a_adm).then_with(|| a.cmp(b))

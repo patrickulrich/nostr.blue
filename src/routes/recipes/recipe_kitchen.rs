@@ -2,6 +2,7 @@
 //!
 //! Encrypted private NIP-78 Grocery List, Pantry Inventory + offline "Cook From My Pantry"
 //! recipe matcher, Weekly Meal Plan, and optional BYOK AI Sous Chef / Importer / Nourish tab.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ArrowLeftIcon, CalendarDaysIcon, CheckIcon, ChefHatIcon, LockIcon, PlusIcon, ShoppingCartIcon,
     SparklesIcon, TrashBinIcon, UtensilsIcon,
@@ -63,7 +64,7 @@ pub fn RecipeKitchen() -> Element {
                 (cov.matched_count > 0).then(|| (rec, cov.coverage_percent(), cov.matched_count, cov.total_count))
             })
             .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        rows.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         rows.truncate(12);
         rows
     };

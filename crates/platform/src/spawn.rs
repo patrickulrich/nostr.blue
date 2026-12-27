@@ -53,17 +53,40 @@ fn log_caught_panic(name: &str, panic: Box<dyn std::any::Any>) {
     }
 }
 
-pub fn spawn_catch_unwind<F>(name: &'static str, future: F) -> dioxus::core::Task
-where
-    F: std::future::Future<Output = ()> + 'static,
-{
+#[inline(never)]
+fn spawn_catch_unwind_boxed(
+    name: &'static str,
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) -> dioxus::core::Task {
     dioxus::prelude::spawn(async move {
-        use std::panic::AssertUnwindSafe;
         use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
         if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
             log_caught_panic(name, p);
         }
     })
+}
+
+pub fn spawn_catch_unwind<F>(name: &'static str, future: F) -> dioxus::core::Task
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    spawn_catch_unwind_boxed(name, Box::pin(future))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn spawn_local_catch_unwind_boxed(
+    name: &'static str,
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
+            log_caught_panic(name, p);
+        }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -71,9 +94,18 @@ pub fn spawn_local_catch_unwind<F>(name: &'static str, future: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    wasm_bindgen_futures::spawn_local(async move {
-        use std::panic::AssertUnwindSafe;
+    spawn_local_catch_unwind_boxed(name, Box::pin(future));
+}
+
+#[inline(never)]
+fn spawn_forever_catch_unwind_boxed(
+    name: &'static str,
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) {
+    use dioxus::core as dioxus_core;
+    dioxus_core::spawn_forever(async move {
         use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
         if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
             log_caught_panic(name, p);
         }
@@ -84,14 +116,7 @@ pub fn spawn_forever_catch_unwind<F>(name: &'static str, future: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    use dioxus::core as dioxus_core;
-    dioxus_core::spawn_forever(async move {
-        use std::panic::AssertUnwindSafe;
-        use futures::FutureExt;
-        if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
-            log_caught_panic(name, p);
-        }
-    });
+    spawn_forever_catch_unwind_boxed(name, Box::pin(future));
 }
 
 /// Spawn a runtime-free async cleanup task from `Drop` guards without panicking

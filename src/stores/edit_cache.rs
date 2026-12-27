@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
@@ -161,7 +162,7 @@ fn append_to_history(key: &str, event: &NostrEvent) -> usize {
         return entries.len();
     }
     entries.push(entry);
-    entries.sort_by_key(|e| e.timestamp);
+    entries.sort_compact_by_key(|e| e.timestamp);
     if entries.len() > MAX_HISTORY_PER_NOTE {
         // Sorted ascending: drop the oldest so the newest are the ones kept.
         let excess = entries.len() - MAX_HISTORY_PER_NOTE;

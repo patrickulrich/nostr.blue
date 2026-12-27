@@ -17,6 +17,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 
 /// One page of a feed.
@@ -217,6 +218,38 @@ where
 /// [`PagingMode::Manual`], scroll observers and polling stay inactive and pages
 /// call `feed.load_more`. Failed later pages land in `load_more_error` (pausing
 /// sentinel auto-loads) and retry at the same cursor via `retry_load_more`.
+type BoxedPageFuture<T> = Pin<Box<dyn Future<Output = Result<FeedPage<T>, String>>>>;
+type BoxedCacheFuture<T> = Pin<Box<dyn Future<Output = Vec<T>>>>;
+type BoxedFetchFn<T, P> = Rc<dyn Fn(P, Option<u64>, Paint<T>) -> BoxedPageFuture<T>>;
+type BoxedCacheFn<T, P> = Rc<dyn Fn(P) -> BoxedCacheFuture<T>>;
+type BoxedDedupFn<T> = Rc<dyn Fn(&[T], Vec<T>) -> Vec<T>>;
+
+#[inline(never)]
+fn use_canonical_readiness_memos(ready: Rc<dyn Fn() -> bool>) -> (Memo<bool>, Memo<bool>) {
+    let ready_local = Rc::clone(&ready);
+    let local_ready_memo =
+        use_memo(move || ready_local() && *nostr_client::CLIENT_INITIALIZED.read());
+    let ready_memo = use_memo(move || {
+        let extra_ready = ready();
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+        let (is_authenticated, login_method) = {
+            let auth = auth_store::AUTH_STATE.read();
+            (auth.is_authenticated, auth.login_method.clone())
+        };
+        extra_ready
+            && client_initialized
+            && !(is_authenticated
+                && login_method
+                    .as_ref()
+                    .is_some_and(auth_store::LoginMethod::requires_signer)
+                && !has_signer)
+            && !(has_signer && !relays_applied)
+    });
+    (local_ready_memo, ready_memo)
+}
+
 pub fn use_paginated_feed_with_mode<T, Q, P, RF, F, Fut, K>(
     params: P,
     ready: RF,
@@ -233,12 +266,17 @@ where
     Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
     K: Fn(&T) -> Q + Copy + 'static,
 {
+    let fetch_boxed: BoxedFetchFn<T, P> = Rc::new(move |p, cursor, paint| {
+        Box::pin(fetch(p, cursor, paint))
+    });
+    let dedup_boxed: BoxedDedupFn<T> =
+        Rc::new(move |shown, incoming| without_repeats(shown, incoming, &key));
     use_paginated_feed_inner(
         params,
-        ready,
-        None::<fn(P) -> std::future::Ready<Vec<T>>>,
-        fetch,
-        key,
+        Rc::new(ready),
+        None,
+        fetch_boxed,
+        dedup_boxed,
         mode,
     )
 }
@@ -268,27 +306,35 @@ where
     Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
     K: Fn(&T) -> Q + Copy + 'static,
 {
-    use_paginated_feed_inner(params, ready, Some(read_local_cache), fetch, key, mode)
+    let cache_boxed: BoxedCacheFn<T, P> =
+        Rc::new(move |p| Box::pin(read_local_cache(p)));
+    let fetch_boxed: BoxedFetchFn<T, P> = Rc::new(move |p, cursor, paint| {
+        Box::pin(fetch(p, cursor, paint))
+    });
+    let dedup_boxed: BoxedDedupFn<T> =
+        Rc::new(move |shown, incoming| without_repeats(shown, incoming, &key));
+    use_paginated_feed_inner(
+        params,
+        Rc::new(ready),
+        Some(cache_boxed),
+        fetch_boxed,
+        dedup_boxed,
+        mode,
+    )
 }
 
-fn use_paginated_feed_inner<T, Q, P, RF, C, CFut, F, Fut, K>(
+#[inline(never)]
+fn use_paginated_feed_inner<T, P>(
     params: P,
-    ready: RF,
-    read_local_cache: Option<C>,
-    fetch: F,
-    key: K,
+    ready: Rc<dyn Fn() -> bool>,
+    read_local_cache: Option<BoxedCacheFn<T, P>>,
+    fetch: BoxedFetchFn<T, P>,
+    dedup: BoxedDedupFn<T>,
     mode: PagingMode,
 ) -> PaginatedFeed<T>
 where
     T: Clone + PartialEq + 'static,
-    Q: std::hash::Hash + Eq + 'static,
     P: PartialEq + Clone + 'static,
-    RF: Fn() -> bool + Copy + 'static,
-    C: Fn(P) -> CFut + Clone + 'static,
-    CFut: Future<Output = Vec<T>> + 'static,
-    F: Fn(P, Option<u64>, Paint<T>) -> Fut + Clone + 'static,
-    Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
-    K: Fn(&T) -> Q + Copy + 'static,
 {
     let items = use_signal(Vec::<T>::new);
     let loading = use_signal(|| false);
@@ -308,27 +354,7 @@ where
 
     // Tracked reads for the local-cache gate (`CLIENT_INITIALIZED && ready()`)
     // and the canonical network readiness triple-gate (`USER_RELAYS_APPLIED`).
-    let local_ready_memo = use_memo(move || {
-        ready() && *nostr_client::CLIENT_INITIALIZED.read()
-    });
-    let ready_memo = use_memo(move || {
-        let extra_ready = ready();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *nostr_client::HAS_SIGNER.read();
-        let relays_applied = *relay::USER_RELAYS_APPLIED.read();
-        let (is_authenticated, login_method) = {
-            let auth = auth_store::AUTH_STATE.read();
-            (auth.is_authenticated, auth.login_method.clone())
-        };
-        extra_ready
-            && client_initialized
-            && !(is_authenticated
-                && login_method
-                    .as_ref()
-                    .is_some_and(auth_store::LoginMethod::requires_signer)
-                && !has_signer)
-            && !(has_signer && !relays_applied)
-    });
+    let (local_ready_memo, ready_memo) = use_canonical_readiness_memos(ready);
     let local_ready = *local_ready_memo.read();
     let canonical_ready = *ready_memo.read();
     let account = auth_store::AUTH_STATE
@@ -338,8 +364,9 @@ where
         .unwrap_or_default();
     let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
-    let refreshed = refresh_request.track();
     let fetch_first = fetch.clone();
+    let dedup_first = dedup.clone();
+    let refreshed = refresh_request.track();
     use_effect(use_reactive(
         (&params, &local_ready, &canonical_ready, &refreshed, &account, &client_gen),
         move |(params, local_ready, canonical_ready, refreshed, account, client_gen)| {
@@ -420,7 +447,7 @@ where
             let (mut items, mut has_more, mut next, mut loading, mut error, mut settled) =
                 (items, has_more, next, loading, error, settled);
             let fetch_first = fetch_first.clone();
-            let key = key;
+            let dedup_first = dedup_first.clone();
             let paint = Paint {
                 sink: Rc::new(move |shown: Vec<T>| {
                     let mut items = items;
@@ -440,7 +467,7 @@ where
                         has_more.set(more_follows);
                         next.set(page_next);
                         if !keep_painted {
-                            let fresh = without_repeats(&[], page.items, &key);
+                            let fresh = dedup_first(&[], page.items);
                             items.set(fresh);
                         }
                         settled.set(true);
@@ -474,11 +501,12 @@ where
         loading_more.set(true);
         let current = request.bump();
         let fetch = fetch.clone();
-        let key = key;
+        let dedup_paint = dedup.clone();
+        let dedup_final = dedup.clone();
         let paint = Paint {
             sink: Rc::new(move |shown: Vec<T>| {
                 let mut items = items;
-                let fresh = without_repeats(&items.peek(), shown, &key);
+                let fresh = dedup_paint(&items.peek(), shown);
                 items.write().extend(fresh);
             }),
             stale: Rc::new(move || request.is_stale(current)),
@@ -491,7 +519,7 @@ where
             match page {
                 Ok(page) => {
                     let (more_follows, page_next) = (page.more_follows(), page.next);
-                    let fresh = without_repeats(&items.peek(), page.items, &key);
+                    let fresh = dedup_final(&items.peek(), page.items);
                     // A page that added nothing and did not move the cursor
                     // is going in circles: the feed ends here.
                     let going_in_circles = fresh.is_empty() && page_next == Some(cursor);

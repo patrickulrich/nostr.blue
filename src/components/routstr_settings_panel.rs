@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{GlobeIcon, RefreshIcon, ShieldIcon};
 #[cfg(feature = "direct_digital_payments")]
 use crate::components::icons::KeyIcon;
@@ -431,7 +432,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 }
                                             }
                                             let mut list: Vec<RoutstrNodeListing> = by_key.into_values().collect();
-                                            list.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+                                            list.sort_compact_by_key(|n| std::cmp::Reverse(n.created_at));
                                             discovered_nodes.set(list);
                                         }
                                         Err(e) => nodes_error.set(Some(e.to_string())),

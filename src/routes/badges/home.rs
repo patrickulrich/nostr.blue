@@ -8,6 +8,7 @@
 //! - `My Showcase`: DB-first batched load, Move Up/Down priority reorder, non-jumping Showcase toggle
 //! - `Discover`: `Following · Global` segmented toggle + `WotTogglePill` + working `Load More`
 //! - `Created`: Creator's badges with direct `Award` (`BadgeAwardSheet`) and `Edit` CTAs
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     AlertTriangleIcon, AwardIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, EditIcon, EyeOffIcon,
     RefreshIcon, SearchIcon, XIcon,
@@ -145,7 +146,7 @@ pub fn BadgesHome() -> Element {
                             && seen_coords.insert(a.definition_coordinate.clone())
                     })
                     .collect();
-                filtered_awards.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                filtered_awards.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
 
                 let coords: Vec<String> = filtered_awards
                     .iter()

@@ -34,6 +34,7 @@
 //! - `poll_relay_health()` queries the SDK pool and updates the signal
 //! - `quarantine_dead_relays()` acts on relays whose streak crossed a tier
 //! - `start_health_poll()` spawns the periodic background task
+use nostrblue_protocol::CompactSortExt;
 use super::signals::RelayPoolStoreStoreExt;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -473,7 +474,7 @@ pub async fn sync_ui_signals(client: &Client) {
 
     // Sort deterministically by URL before comparing so HashMap iteration order
     // does not churn RELAY_POOL and trigger 30s re-renders across subscribers.
-    relay_infos.sort_by(|a, b| a.url.cmp(&b.url));
+    relay_infos.sort_compact_by(|a, b| a.url.cmp(&b.url));
 
     // Only write RELAY_POOL if the data actually changed, to avoid
     // re-rendering every UI component subscribed to it every 30s.

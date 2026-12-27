@@ -14,6 +14,7 @@
 //! - Batch RSVP hydration, frequency-sorted hashtags + NIP-51 `10015` "My Interests",
 //!   local time filters (`Today`/`Tomorrow`/`This Weekend`/custom dates), and sort modes.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::calendar::{
     CalendarCollectionCard, CalendarEventEmbedCard, EventCard, EventCardCompact, EventCardSkeleton,
     EventMap,
@@ -527,7 +528,7 @@ pub fn Events() -> Element {
             })
             .cloned()
             .collect();
-        items.sort_by_key(|e| (if e.is_live() { 0 } else { 1 }, e.start_timestamp()));
+        items.sort_compact_by_key(|e| (if e.is_live() { 0 } else { 1 }, e.start_timestamp()));
         items.truncate(6);
         items
     });
@@ -544,7 +545,7 @@ pub fn Events() -> Element {
             }
         }
         let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(18);
         ranked
     });

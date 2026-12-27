@@ -7,6 +7,7 @@
 //! paginated community **Feed** (`Following | Global`, `WotTogglePill`,
 //! activity-type filter pills, and viewport-batched engagement hydration).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{DumbbellIcon, FlameIcon, HeartPulseIcon, RefreshIcon};
 use crate::components::workout::{
     ActivityMixCard, ConsistencyHeatmap, ExerciseTypeIcon, FitnessGoalsModal, GoalRingsCard,
@@ -637,7 +638,7 @@ async fn load_following_workouts(until: Option<u64>) -> Result<Vec<Event>, Strin
         .await
         .map_err(|e| format!("Failed to fetch workouts: {e}"))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(event_vec)
 }
 
@@ -656,6 +657,6 @@ async fn load_global_workouts(until: Option<u64>) -> Result<Vec<Event>, String> 
         .await
         .map_err(|e| format!("Failed to fetch workouts: {e}"))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(event_vec)
 }

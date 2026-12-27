@@ -1,3 +1,4 @@
+use crate::sort::CompactSortExt;
 use nostr::prelude::*;
 use std::sync::LazyLock;
 use regex::Regex;
@@ -348,7 +349,7 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
             matches.push((mat.start(), mat.start() + candidate.len(), ContentToken::BlossomUri(uri)));
         }
     }
-    matches.sort_by_key(|m| m.0);
+    matches.sort_compact_by_key(|m| m.0);
     for (start, end, token) in matches {
         if start < last_end {
             continue;

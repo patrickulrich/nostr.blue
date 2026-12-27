@@ -6,6 +6,7 @@
 //! - Live cross-category word-prefix search (`filter_settings_catalog`)
 //! - Grounded context summary for the `QuickAiDrawer` zero-result fallback.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::SettingsTone;
 use crate::routes::Route;
 
@@ -526,7 +527,7 @@ pub fn filter_settings_catalog(
         }
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_compact_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, item)| item).collect()
 }
 

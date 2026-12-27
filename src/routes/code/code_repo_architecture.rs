@@ -2,6 +2,7 @@
 //!
 //! Pure-Rust offline SVG architecture diagram (zero external CDN scripts) with
 //! Light/Dark theme support, clickable file navigation, and optional Quick AI explanation.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::{encode_git_ref_param, CodeRepoShell};
 use crate::components::icons;
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -195,7 +196,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
             .iter()
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
-        sorted_cats.sort_by_key(|b| std::cmp::Reverse(b.1));
+        sorted_cats.sort_compact_by_key(|b| std::cmp::Reverse(b.1));
         (paths.len(), sorted_cats, cat_groups)
     });
 

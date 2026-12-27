@@ -1,6 +1,7 @@
 //! Weight-banded Shipping Policy Tables (`kind 30406` v1/v2) with deterministic
 //! `u128` exact rational quoting and advisory dimension warnings.
 
+use crate::sort::CompactSortExt;
 use nostr::event::{Event, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,7 +105,7 @@ impl ShippingPolicyTable {
                     return Err(format!("Rule for {country} has no weight bands"));
                 }
                 let mut bands = rule.bands.clone();
-                bands.sort_by_key(|b| b.max_weight_grams);
+                bands.sort_compact_by_key(|b| b.max_weight_grams);
                 if bands.iter().any(|b| b.max_weight_grams == 0) {
                     return Err("Band max_weight_grams must be > 0".to_string());
                 }
@@ -563,7 +564,7 @@ pub fn quote_shipping_policy(
                 })
         })
         .collect();
-    matching_rules.sort_by(|a, b| {
+    matching_rules.sort_compact_by(|a, b| {
         let pa = a.postal_prefix.as_ref().map_or(0, String::len);
         let pb = b.postal_prefix.as_ref().map_or(0, String::len);
         pb.cmp(&pa)

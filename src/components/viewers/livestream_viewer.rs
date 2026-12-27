@@ -8,6 +8,7 @@
 //!   Clips tab, optional NIP-99 Live Shop tab, and inline Host Studio controls (live edit,
 //!   status/recording transition, pin message, raid another stream, announce to feed).
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ArrowLeftIcon, CalendarIcon, CheckCircleSolidIcon, FilmIcon, FlameIcon, MiniStreamCardIcon,
     RadioIcon, RefreshIcon, SendIcon, ShareIcon, SparklesIcon, WarningTriangleAltIcon, ZapIcon,
@@ -98,7 +99,7 @@ fn aggregate_top_zappers(
             total_sats,
         })
         .collect();
-    entries.sort_by(|a, b| {
+    entries.sort_compact_by(|a, b| {
         b.total_sats
             .cmp(&a.total_sats)
             .then_with(|| a.bucket_key.cmp(&b.bucket_key))

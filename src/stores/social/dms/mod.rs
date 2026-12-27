@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::auth_store;
 use dioxus::prelude::*;
@@ -226,7 +227,7 @@ pub fn merge_decrypted_for_partner(
             merged.push((msg, content));
         }
     }
-    merged.sort_by_key(|(m, _)| m.created_at());
+    merged.sort_compact_by_key(|(m, _)| m.created_at());
     store.insert_entry(partner, merged);
 }
 
@@ -434,7 +435,7 @@ pub(super) fn upsert_message_with_meta(
     convo.messages.retain(|m| !m.is_expired());
     if !convo.messages.iter().any(|m| m.id() == msg.id()) {
         convo.messages.push(msg);
-        convo.messages.sort_by_key(|m| m.created_at());
+        convo.messages.sort_compact_by_key(|m| m.created_at());
     }
     convo.unread_count = if is_active {
         0
@@ -567,7 +568,7 @@ pub fn get_conversations_sorted() -> Vec<Conversation> {
             .position(|k| k.eq_ignore_ascii_case(key))
             .unwrap_or(usize::MAX)
     };
-    convos.sort_by(|a, b| {
+    convos.sort_compact_by(|a, b| {
         let rank_a = pin_rank(&a.pubkey);
         let rank_b = pin_rank(&b.pubkey);
         rank_a.cmp(&rank_b).then_with(|| {

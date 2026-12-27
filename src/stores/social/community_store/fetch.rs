@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::*;
 use crate::stores::nostr_client::{FetchProfile, FetchTarget};
 
@@ -91,7 +92,7 @@ fn dedup_newest_communities(events: Vec<NostrEvent>) -> Vec<Community> {
         }
     }
     let mut out: Vec<Community> = by_coord.into_values().collect();
-    out.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    out.sort_compact_by_key(|c| std::cmp::Reverse(c.created_at));
     out
 }
 
@@ -435,7 +436,7 @@ pub async fn fetch_community_posts_page(
         });
     }
 
-    posts.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    posts.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_posts(&posts);
 
     let has_more = raw_count >= limit.max(1) / 2 && oldest_raw_ts.is_some();
@@ -678,7 +679,7 @@ pub async fn fetch_post_replies(
             replies.push(post);
         }
     }
-    replies.sort_by_key(|p| p.created_at);
+    replies.sort_compact_by_key(|p| p.created_at);
     cache_posts(&replies);
     Ok(replies)
 }
@@ -894,7 +895,7 @@ pub async fn fetch_user_communities(
     }
 
     let mut communities: Vec<Community> = by_coord.into_values().collect();
-    communities.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    communities.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_communities(&communities);
     Ok(communities)
 }
@@ -951,7 +952,7 @@ pub async fn search_communities(
         })
         .take(limit)
         .collect();
-    communities.sort_by(|a, b| {
+    communities.sort_compact_by(|a, b| {
         let a_hit = a
             .name
             .as_ref()
@@ -1279,7 +1280,7 @@ pub async fn fetch_community_join_requests(
             !is_approved && !is_declined && !is_banned
         })
         .collect();
-    pending_requests.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    pending_requests.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
 
     if has_rt {
         PENDING_JOIN_REQUESTS_CACHE
@@ -1351,7 +1352,7 @@ pub async fn fetch_community_reports(
             report.closed_at = Some(close.closed_at);
         }
     }
-    reports.sort_by(|a, b| {
+    reports.sort_compact_by(|a, b| {
         a.is_closed()
             .cmp(&b.is_closed())
             .then_with(|| b.created_at.cmp(&a.created_at))

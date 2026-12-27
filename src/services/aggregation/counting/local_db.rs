@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use super::super::*;
 use super::attribution::{
     apply_count_for_reference, attribute_referenced_events, BchTipAccumulator,
@@ -160,7 +161,7 @@ pub(super) fn fold_interaction_events<I: IntoIterator<Item = Event>>(
         .collect();
     // Process newest-first so NIP-25 reaction deduplication keeps each
     // author's latest reaction per target anchor (matching `batch.rs`).
-    ordered.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    ordered.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
     for event in &ordered {
         fold_interaction_event(
             event,

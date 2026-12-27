@@ -1,3 +1,4 @@
+use crate::sort::CompactSortExt;
 /// Markdown rendering utilities for NIP-23 long-form content.
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -298,7 +299,7 @@ pub(crate) fn apply_highlights_to_plain_text(
     if matches.is_empty() {
         return None;
     }
-    matches.sort_by_key(|(s, _, _)| *s);
+    matches.sort_compact_by_key(|(s, _, _)| *s);
     let mut out = String::with_capacity(text.len() + matches.len() * 64);
     let mut cursor = 0usize;
     for (start, end, hl) in matches {
@@ -485,7 +486,7 @@ pub fn render_article_document(
         .iter()
         .filter(|h| h.quote.trim().len() >= 4 && is_safe_highlight_id(&h.id))
         .collect();
-    sorted_highlights.sort_by_key(|h| std::cmp::Reverse(h.quote.len()));
+    sorted_highlights.sort_compact_by_key(|h| std::cmp::Reverse(h.quote.len()));
 
     let mut headings = Vec::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();

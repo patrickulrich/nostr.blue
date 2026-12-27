@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::list_encryption::get_all_list_members_with_status;
 use crate::utils::list_kinds::{get_p_tag_count, ALL_LIST_KINDS, INTEREST_LIST, NAMED_PEOPLE};
@@ -225,7 +226,7 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
             }
         }
     }
-    lists.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    lists.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     log::info!("Fetched {} lists", lists.len());
     Ok(lists)
 }

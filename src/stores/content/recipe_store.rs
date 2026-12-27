@@ -2,6 +2,7 @@
 //! Handles Kind 30023 recipes with `nostrcooking` tag - caching, filtering, and publishing
 //!
 //! Recipe store for Kind 30023 recipe events
+use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
 use lru::LruCache;
 use crate::stores::publish_queue::types::QueueEventType;
@@ -98,7 +99,7 @@ fn dedup_recipe_events(events: &[NostrEvent]) -> Vec<CachedRecipe> {
         }
     }
     let mut recipes: Vec<CachedRecipe> = by_coord.into_values().collect();
-    recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+    recipes.sort_compact_by_key(|b| std::cmp::Reverse(b.event.created_at));
     recipes
 }
 /// Get all cached recipes
@@ -256,7 +257,7 @@ async fn fetch_with_multiple_filters(
             errors.join("; ")
         );
     }
-    all_events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    all_events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(all_events)
 }
 /// Fetch all recipes with pagination
@@ -490,7 +491,7 @@ pub async fn compute_popular_tags(limit: usize) -> StdResult<Vec<TagWithCount>, 
         .into_iter()
         .map(|(tag, count)| TagWithCount { tag, count })
         .collect();
-    tags.sort_by_key(|b| std::cmp::Reverse(b.count));
+    tags.sort_compact_by_key(|b| std::cmp::Reverse(b.count));
     tags.truncate(limit);
     log::info!("Computed {} popular tags", tags.len());
     Ok(tags)
@@ -757,7 +758,7 @@ pub async fn fetch_plated_notes(recipe_a_tag: &str, limit: usize) -> StdResult<V
         .limit(limit);
     let mut events =
         crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await?;
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(events)
 }
 
@@ -807,7 +808,7 @@ pub async fn fetch_recipe_bites(limit: usize) -> StdResult<Vec<NostrEvent>, Stri
         .limit(limit.saturating_mul(2).max(limit));
     let mut events = fetch_with_multiple_filters(vec![filter], Duration::from_secs(6)).await?;
     events.retain(is_recipe_bite_event);
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     events.truncate(limit);
     Ok(events)
 }
@@ -834,7 +835,7 @@ pub async fn fetch_voice_kitchen_tips(recipe: &CachedRecipe) -> StdResult<Vec<No
         filters.push(Filter::new().ids(explicit_ids));
     }
     let mut events = fetch_with_multiple_filters(filters, Duration::from_secs(6)).await?;
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(events)
 }
 

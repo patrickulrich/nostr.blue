@@ -5,6 +5,7 @@
 //! in `stores::social::dms::sync` — zero extra relay subscriptions and zero DM
 //! conversation pollution.
 
+use nostrblue_protocol::CompactSortExt;
 pub mod delivery;
 pub mod list;
 pub mod media;
@@ -308,7 +309,7 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
                     content,
                     created_at: unwrapped.rumor.created_at.as_secs(),
                 });
-                bucket.comments.sort_by_key(|c| c.created_at);
+                bucket.comments.sort_compact_by_key(|c| c.created_at);
                 changed = true;
             }
         }
@@ -329,7 +330,7 @@ pub fn snapshot_private_photos() -> Vec<PhotoPost> {
         .into_values()
         .filter(|p| !content_policy::is_author_blocked_cached(&p.author))
         .collect();
-    posts.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    posts.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
     posts
 }
 

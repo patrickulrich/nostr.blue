@@ -2,6 +2,7 @@
 //!
 //! Works across both Native (SQLite WAL v2) and Web WASM (OPFS manual downloads).
 
+use nostrblue_protocol::CompactSortExt;
 use super::identity;
 use super::model::{DownloadItem, DownloadSettings, DownloadStatus, MediaKind};
 use crate::stores::audio::music_player::MusicTrack;
@@ -269,7 +270,7 @@ pub fn downloaded_collections(kind: MediaKind) -> Vec<DownloadedCollection> {
         entry.latest_at = entry.latest_at.max(ts);
         entry.tracks.push(item.track);
     }
-    collections.sort_by_key(|c| std::cmp::Reverse(c.latest_at));
+    collections.sort_compact_by_key(|c| std::cmp::Reverse(c.latest_at));
     collections
 }
 
@@ -284,7 +285,7 @@ pub fn downloaded_music_tracks() -> Vec<MusicTrack> {
             .cloned()
             .collect()
     };
-    items.sort_by_key(|item| std::cmp::Reverse(item.completed_at));
+    items.sort_compact_by_key(|item| std::cmp::Reverse(item.completed_at));
     items.into_iter().map(|i| i.track).collect()
 }
 

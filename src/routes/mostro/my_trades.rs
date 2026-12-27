@@ -6,6 +6,7 @@
 //! search, Quick Relist, RFC-4180 formula-safe CSV export, and safe local
 //! terminal-history cleanup.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ArrowsExchangeIcon, CheckCircleIcon, DownloadArrowIcon, RefreshIcon, SearchIcon, TrashIcon,
 };
@@ -172,7 +173,7 @@ pub fn MostroMyTrades() -> Element {
         (**daemon_trades.read()).clone()
     };
     let mut sorted = base_list;
-    sorted.sort_by(|a, b| {
+    sorted.sort_compact_by(|a, b| {
         let a_act = a.next_step(now_secs, requires_payer).is_user_action();
         let b_act = b.next_step(now_secs, requires_payer).is_user_action();
         b_act.cmp(&a_act).then_with(|| b.updated_at.cmp(&a.updated_at))

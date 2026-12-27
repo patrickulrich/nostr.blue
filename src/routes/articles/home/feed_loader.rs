@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
 use crate::hooks::{FeedPage, Paint};
 use crate::services::aggregation::{
@@ -145,7 +146,7 @@ where
         .collect();
     let mut seen = HashSet::new();
     valid_raw.retain(|e| seen.insert(e.id));
-    valid_raw.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    valid_raw.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
 
     // Cursor & end verdict derive from the RAW pre-filter batch so recipes,
     // spam, or sparse WoT pages never stall pagination.
@@ -258,7 +259,7 @@ pub fn merge_and_sort_articles(loaded: &[Event], optimistic: &[Event]) -> Vec<Ev
             .or_insert_with(|| article.clone());
     }
     let mut merged: Vec<Event> = address_map.into_values().collect();
-    merged.sort_by_key(|b| std::cmp::Reverse(get_published_at(b)));
+    merged.sort_compact_by_key(|b| std::cmp::Reverse(get_published_at(b)));
     merged
 }
 
@@ -296,10 +297,10 @@ pub fn filter_and_sort_display_articles(
 
     match sort {
         ArticleSort::Newest => {
-            filtered.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+            filtered.sort_compact_by_key(|e| std::cmp::Reverse(get_published_at(e)));
         }
         ArticleSort::MostZapped => {
-            filtered.sort_by(|a, b| {
+            filtered.sort_compact_by(|a, b| {
                 let a_sats = counts
                     .get(&a.id.to_hex())
                     .map(|c| c.zap_amount_sats)
@@ -314,7 +315,7 @@ pub fn filter_and_sort_display_articles(
             });
         }
         ArticleSort::MostDiscussed => {
-            filtered.sort_by(|a, b| {
+            filtered.sort_compact_by(|a, b| {
                 let a_score = counts
                     .get(&a.id.to_hex())
                     .map(|c| c.replies * 3 + c.likes)
@@ -374,7 +375,7 @@ pub fn extract_trending_topics(
     }
 
     let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     for (tag, _count) in ranked {
         if out.len() >= max_topics {
@@ -635,7 +636,7 @@ async fn load_following_articles(
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(mut events) => {
             events.retain(|e| !is_likely_future(e.created_at));
-            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            events.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             let next = oldest_before(&events);
             let reached_end = events.is_empty() || next.is_none();
             Ok((events, next, reached_end, false))

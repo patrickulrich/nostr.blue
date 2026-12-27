@@ -1,6 +1,7 @@
 //! Code Notifications Page
 //!
 //! View code-related notifications (issues, PRs, reviews, mentions, comments).
+use nostrblue_protocol::CompactSortExt;
 use crate::components::code::{CodeAuthorRow, CodeHubShell, CodeHubTab};
 use crate::components::wot::wot_author_tier;
 use crate::components::{icons, ApiAuthRequiredState};
@@ -123,7 +124,7 @@ pub fn CodeNotifications() -> Element {
         .cloned()
         .collect();
     if wot_store::is_wot_active() {
-        filtered.sort_by(|a, b| {
+        filtered.sort_compact_by(|a, b| {
             let a_tier = wot_author_tier(&a.author_pubkey, None, my_pk.as_deref());
             let b_tier = wot_author_tier(&b.author_pubkey, None, my_pk.as_deref());
             a_tier

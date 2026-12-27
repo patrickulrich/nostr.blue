@@ -13,6 +13,7 @@
 //!   tracked in `PartialEq` so reactive views update deterministically.
 //! - Reverse `#a` lookup (`fetch_containing_publications`) for standalone `30041` views.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client::publish_options::PublishOptions;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
@@ -1239,7 +1240,7 @@ pub fn dedup_publication_events(events: Vec<NostrEvent>) -> Vec<PublicationIndex
         }
     }
     let mut out: Vec<PublicationIndex> = latest.into_values().collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    out.sort_compact_by_key(|p| std::cmp::Reverse(p.event.created_at));
     out
 }
 
@@ -1734,11 +1735,11 @@ pub async fn search_publications_and_sections(
     }
 
     let mut pub_list: Vec<PublicationIndex> = pubs_by_key.into_values().collect();
-    pub_list.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    pub_list.sort_compact_by_key(|p| std::cmp::Reverse(p.event.created_at));
     cache_publications(&pub_list);
 
     let mut sec_list: Vec<PublicationSection> = secs_by_key.into_values().collect();
-    sec_list.sort_by_key(|s| std::cmp::Reverse(s.event.created_at));
+    sec_list.sort_compact_by_key(|s| std::cmp::Reverse(s.event.created_at));
     cache_sections(&sec_list);
 
     let mut hits: Vec<PublicationSearchHit> = pub_list

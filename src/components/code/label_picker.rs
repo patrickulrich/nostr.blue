@@ -2,6 +2,7 @@
 //!
 //! Reusable label selection component with color-coded chips.
 //! Pre-populates from existing labels and allows adding new labels inline.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::PopoverBackdrop;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use dioxus::prelude::*;
@@ -53,7 +54,7 @@ pub fn LabelPicker(
             }
         }
         all.retain(|l| !selected_labels.iter().any(|s| s.eq_ignore_ascii_case(l)));
-        all.sort_by_key(|a| a.to_ascii_lowercase());
+        all.sort_compact_by_key(|a| a.to_ascii_lowercase());
         all.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         all
     };

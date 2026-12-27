@@ -4,6 +4,7 @@
 //! relay writes with `ALLOW_WRITE_FALLBACK`, NIP-09 / NIP-62 filtering, and
 //! addressable `(pubkey, d-tag)` deduplication for the `/code` vertical.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::event_cache::{is_author_vanished_peek, is_event_deleted_peek};
 use crate::stores::nostr_client::{
     self, fetch, fetch_with_client, get_client, FetchProfile, FetchTarget, HAS_SIGNER,
@@ -140,7 +141,7 @@ pub fn dedup_addressable_events(events: Vec<Event>) -> Vec<Event> {
     }
 
     let mut out: Vec<Event> = best_addr.into_values().chain(regular.into_values()).collect();
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    out.sort_compact_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
     out
 }
 

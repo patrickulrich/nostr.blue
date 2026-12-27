@@ -6,6 +6,7 @@
 //! - Live incoming `kind:9322` subscriptions use `subscription_manager::spawn_subscription_forever`
 //! - Authenticated operations gate on `HAS_SIGNER` + `USER_RELAYS_APPLIED`
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -1635,7 +1636,7 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
                 updated_pending.push(cand.tip);
             }
         }
-        updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        updated_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
         updated_pending.truncate(100);
         save_pending_tips(&my_pk_hex, &updated_pending);
         let safe_cursor = compute_safe_tip_cursor(
@@ -1698,7 +1699,7 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
             updated_pending.retain(|p| p.event_id != claiming_tip.event_id);
             updated_pending.push(claiming_tip);
         }
-        updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        updated_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
         SCRUPLE_WALLET
             .resolve()
             .pending_tips()
@@ -1794,7 +1795,7 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         }
     }
 
-    updated_pending.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    updated_pending.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
     updated_pending.truncate(100);
     save_pending_tips(&my_pk_hex, &updated_pending);
     let safe_cursor = compute_safe_tip_cursor(

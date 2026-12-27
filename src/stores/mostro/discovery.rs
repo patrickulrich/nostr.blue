@@ -4,6 +4,7 @@
 //! 38385 events tagged `#y=mostro` + `#z=info` and counts **active Pending**
 //! kind-38383 orders per daemon.
 
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 
 use nostr::prelude::*;
@@ -205,7 +206,7 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         }
     }
 
-    daemons.sort_by(|a, b| match (a.is_trusted, b.is_trusted) {
+    daemons.sort_compact_by(|a, b| match (a.is_trusted, b.is_trusted) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
         _ => b.order_count.cmp(&a.order_count),

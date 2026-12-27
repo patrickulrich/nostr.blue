@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::hooks::{FeedPage, Paint};
 use crate::stores::nostr_client::{self, stream_events_immediate, FollowedAuthors};
 use crate::utils::debounced_collector::DebouncedCollector;
@@ -166,7 +167,7 @@ where
             }
             Err(e) => {
                 if !kept.is_empty() {
-                    kept.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+                    kept.sort_compact_by_key(|ev| std::cmp::Reverse(ev.created_at));
                     return Ok(FeedPage::ending_at(kept, |ev| ev.created_at.as_secs(), Some(true))
                         .with_next(oldest_cursor));
                 }
@@ -175,7 +176,7 @@ where
         }
     }
 
-    kept.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+    kept.sort_compact_by_key(|ev| std::cmp::Reverse(ev.created_at));
     Ok(
         FeedPage::ending_at(kept, |ev| ev.created_at.as_secs(), Some(last_raw_full))
             .with_next(oldest_cursor),
@@ -204,7 +205,7 @@ async fn load_following_polls(
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
     let full = event_vec.len() >= PAGE_SIZE;
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(RawPage {
         events: event_vec,
         full,
@@ -221,7 +222,7 @@ async fn load_global_polls(until: Option<u64>) -> Result<RawPage, String> {
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
     let full = event_vec.len() >= PAGE_SIZE;
-    event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    event_vec.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(RawPage {
         events: event_vec,
         full,
@@ -289,7 +290,7 @@ pub async fn page(
                     collector.extend([event], move |batch| {
                         let mut list = acc.borrow_mut();
                         list.extend(batch);
-                        list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                        list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                         paint_cb.call(list.clone());
                     });
                 }
@@ -302,7 +303,7 @@ pub async fn page(
         if !tail.is_empty() {
             let mut list = accumulated.borrow_mut();
             list.extend(tail);
-            list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
             paint.call(list.clone());
         }
 
@@ -320,7 +321,7 @@ pub async fn page(
             move |round_kept| {
                 let mut list = acc_for_sparse.borrow_mut();
                 list.extend(round_kept);
-                list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+                list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
                 paint_for_sparse.call(list.clone());
             },
             move |next_until| fetch_raw_page(authors.clone(), next_until),

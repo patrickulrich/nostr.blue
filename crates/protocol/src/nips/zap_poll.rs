@@ -1,5 +1,6 @@
 //! Experimental zap polls (kind 6969): wire-format parsing and bounds/status checks.
 
+use crate::sort::CompactSortExt;
 use crate::event::{tag_lists, tag_value};
 use nostr::event::{Event, EventBuilder, EventId, Kind, Tag};
 use std::collections::{HashMap, HashSet};
@@ -90,7 +91,7 @@ impl ZapPoll {
                 label: label.clone(),
             });
         }
-        options.sort_by_key(|o| o.index);
+        options.sort_compact_by_key(|o| o.index);
 
         let value_minimum = tag_value(event, "value_minimum").and_then(|v| v.parse::<u64>().ok());
         let value_maximum = tag_value(event, "value_maximum").and_then(|v| v.parse::<u64>().ok());

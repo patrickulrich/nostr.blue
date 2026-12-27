@@ -14,6 +14,7 @@
 //! Parsing is permissive: unknown types are kept and rendered generically
 //! (the NIP's own example renders an unrecognized type), and every declared
 //! target is kept — deduplication only removes exact duplicates.
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::nostr_client;
 use nostr_sdk::prelude::*;
 use std::str::FromStr;
@@ -216,7 +217,7 @@ pub fn parse_payto_targets(event: &Event) -> Vec<PayToTarget> {
             bucket.push(target);
         }
     }
-    canonical.sort_by_key(|t| {
+    canonical.sort_compact_by_key(|t| {
         PAYMENT_METHODS
             .iter()
             .position(|m| m.type_key == t.payto_type)

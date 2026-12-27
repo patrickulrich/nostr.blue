@@ -247,7 +247,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
                 && let Ok(jpeg_bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
             {
                 let (_dim_s, bh, th) =
-                    blossom_store::extract_image_placeholder_meta(&jpeg_bytes, "image/jpeg");
+                    blossom_store::extract_image_placeholder_meta(&jpeg_bytes, "image/jpeg").await;
                 if bh.is_some() {
                     extracted_blurhash.set(bh.clone());
                 }

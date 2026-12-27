@@ -1,5 +1,6 @@
 //! Pin to Board Selector Component
 //! Unified §15 modal for saving content (`kind 39067`) to Pinboards (`kind 30067`) or Pin Inbox.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     CheckIcon, PinIcon, PlusIcon, SparklesIcon, UsersIcon, XIcon,
 };
@@ -81,7 +82,7 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
             match boards_res {
                 Ok(mut user_boards) => {
                     // Float boards matching the target's domain preset to the top.
-                    user_boards.sort_by_key(|b| {
+                    user_boards.sort_compact_by_key(|b| {
                         let domain_match = if effective_domain != BoardDomainId::General
                             && b.domain_id() == effective_domain
                         {
@@ -202,7 +203,7 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
                         }
                     }
                     if let Ok(mut refreshed) = fetch_my_pinboards().await {
-                        refreshed.sort_by_key(|b| {
+                        refreshed.sort_compact_by_key(|b| {
                             let domain_match = if effective_domain != BoardDomainId::General
                                 && b.domain_id() == effective_domain
                             {

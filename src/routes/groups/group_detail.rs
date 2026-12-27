@@ -11,6 +11,7 @@
 //! - Subgroup parent/child quick-jump strip + Create Subgroup shortcut
 //! - Chat (`9`/`10`/`1068`), Threads (`11`/`1111`/`12`), Members (`39002`), and Settings tabs
 
+use nostrblue_protocol::CompactSortExt;
 use crate::components::groups::chat::{GroupChatComposer, GroupChatView};
 use crate::components::groups::members::GroupMembersList;
 use crate::components::groups::posts::GroupPostsView;
@@ -247,7 +248,7 @@ pub fn GroupWorkspace(
                     return;
                 }
                 if let Ok(mut fetched_msgs) = msgs_res {
-                    fetched_msgs.sort_by_key(|m| (m.created_at, m.id.clone()));
+                    fetched_msgs.sort_compact_by_key(|m| (m.created_at, m.id.clone()));
                     has_more.set(fetched_msgs.len() >= MESSAGES_PAGE_SIZE / 2);
                     oldest_ts.set(fetched_msgs.first().map(|m| m.created_at));
                     let pks: Vec<PublicKey> = fetched_msgs
@@ -706,7 +707,7 @@ pub fn GroupWorkspace(
                             let mut cur = messages.write();
                             let mut merged = fresh;
                             merged.append(&mut *cur);
-                            merged.sort_by_key(|m| (m.created_at, m.id.clone()));
+                            merged.sort_compact_by_key(|m| (m.created_at, m.id.clone()));
                             *cur = merged;
                         }
                     }

@@ -6,6 +6,7 @@
 //! therefore only consumed on native builds.
 #![cfg_attr(feature = "web", allow(dead_code))]
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::audio::music_player::MusicTrack;
 use crate::stores::audio::nostr_music::TrackSource;
 use serde::{Deserialize, Serialize};
@@ -266,7 +267,7 @@ pub fn plan_auto_downloads<'a>(
         .iter()
         .filter(|t| !t.is_live_stream && t.media_url.starts_with("http"))
         .collect();
-    candidates.sort_by_key(|t| std::cmp::Reverse(t.created_at.unwrap_or(0)));
+    candidates.sort_compact_by_key(|t| std::cmp::Reverse(t.created_at.unwrap_or(0)));
     let mut chosen = Vec::new();
     for track in candidates {
         if chosen.len() >= target {
@@ -334,7 +335,7 @@ pub fn select_cleanup_victims(
         if keep == 0 || group.len() <= keep {
             continue;
         }
-        group.sort_by_key(|i| {
+        group.sort_compact_by_key(|i| {
             std::cmp::Reverse(
                 i.track
                     .created_at
@@ -362,7 +363,7 @@ pub fn select_cleanup_victims(
                 .filter(|i| i.auto && !victims.contains(&i.id))
                 .collect();
             // Evict completed-play items first, then oldest completed/created.
-            auto_pool.sort_by_key(|i| {
+            auto_pool.sort_compact_by_key(|i| {
                 (
                     !i.play_completed,
                     i.last_played_at

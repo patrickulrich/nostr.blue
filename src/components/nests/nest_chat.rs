@@ -1,3 +1,4 @@
+use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{FlagIcon, ZapIcon};
 use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::wot::WotAuthorCue;
@@ -94,7 +95,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
                     match fetched {
                         Ok(events) => {
                             let mut sorted = events;
-                            sorted.sort_by_key(|a| a.created_at);
+                            sorted.sort_compact_by_key(|a| a.created_at);
                             messages.set(sorted);
                         }
                         Err(e) => {

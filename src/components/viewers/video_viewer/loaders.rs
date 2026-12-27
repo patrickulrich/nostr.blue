@@ -1,6 +1,7 @@
 //! Feed loaders, Up-Next resolvers, and URL helpers for [`super::VideoViewer`],
 //! [`super::VertsPlayer`], and [`super::LandscapePlayer`].
 
+use nostrblue_protocol::CompactSortExt;
 use crate::stores::social::wot_store;
 use crate::stores::video_store::{
     fetch_video_refs_events, is_event_muted_or_blocked_peek, is_video_broken_peek,
@@ -74,7 +75,7 @@ fn filter_verts_events(mut events: Vec<Event>, apply_wot: bool) -> Vec<Event> {
         let pk_hex = ev.pubkey.to_hex();
         !apply_wot || wot_store::is_known_or_trusted(&pk_hex)
     });
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     dedupe_video_events(events)
 }
 
@@ -484,7 +485,7 @@ pub(super) async fn load_landscape_related_videos(anchor: &Event) -> Vec<Event> 
     let mut raw = pool_res.unwrap_or_default();
     raw.extend(spec_evs);
     raw.retain(|e| is_horizontal_video(e.kind.as_u16()) && !is_video_broken_peek(e));
-    raw.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    raw.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
     for ev in dedupe_video_events(raw) {
         if seen.insert(ev.id) {
             out.push(ev);
@@ -511,7 +512,7 @@ pub(super) async fn load_landscape_related_videos(anchor: &Event) -> Vec<Event> 
         let mut tag_raw = pool_res.unwrap_or_default();
         tag_raw.extend(spec_evs);
         tag_raw.retain(|e| is_horizontal_video(e.kind.as_u16()) && !is_video_broken_peek(e));
-        tag_raw.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        tag_raw.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
         for ev in dedupe_video_events(tag_raw) {
             if seen.insert(ev.id) {
                 out.push(ev);
@@ -530,7 +531,7 @@ pub(super) async fn load_landscape_related_videos(anchor: &Event) -> Vec<Event> 
         )
         .await;
         g_raw.retain(|e| is_horizontal_video(e.kind.as_u16()) && !is_video_broken_peek(e));
-        g_raw.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        g_raw.sort_compact_by_key(|e| std::cmp::Reverse(e.created_at));
         for ev in dedupe_video_events(g_raw) {
             if seen.insert(ev.id) {
                 out.push(ev);

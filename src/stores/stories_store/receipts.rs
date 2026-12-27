@@ -10,6 +10,7 @@
 //!   stored per-story (bounded to 400 stories / 72h TTL) so creators can view
 //!   who opted in to send receipts on their own stories.
 
+use nostrblue_protocol::CompactSortExt;
 use crate::platform::future::{with_timeout_ms, BoxedFuture};
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -402,7 +403,7 @@ pub fn ingest_unwrapped_receipt(unwrapped: &nostr::nips::nip59::UnwrappedGift) {
             }
         } else if viewers.len() < MAX_VIEWERS_PER_STORY {
             viewers.push(entry.clone());
-            viewers.sort_by_key(|a| std::cmp::Reverse(a.viewed_at));
+            viewers.sort_compact_by_key(|a| std::cmp::Reverse(a.viewed_at));
             story_changed = true;
         }
         if story_changed {

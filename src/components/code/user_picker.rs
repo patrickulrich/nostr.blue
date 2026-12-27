@@ -2,6 +2,7 @@
 //!
 //! Reusable autocomplete for selecting Nostr users by name, npub, or hex pubkey.
 //! Used by repo settings, zap distribution, and issue assignees.
+use nostrblue_protocol::CompactSortExt;
 use crate::components::{PopoverBackdrop, UserAvatar, WotAuthorCue};
 use crate::components::wot::wot_author_tier;
 use crate::hooks::use_profile_typeahead::{
@@ -28,7 +29,7 @@ fn filter_picker_results(
         .filter(|r| !selected.contains(&r.pubkey.to_hex()))
         .cloned()
         .collect();
-    filtered.sort_by(|a, b| {
+    filtered.sort_compact_by(|a, b| {
         let a_hex = a.pubkey.to_hex();
         let b_hex = b.pubkey.to_hex();
         let a_pri = priority_set.contains(a_hex.as_str());

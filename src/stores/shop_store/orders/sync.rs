@@ -2,6 +2,7 @@
 //! updates buyer/seller order state, appends chronological timeline entries and
 //! inline Type-5 chat messages, and handles causal `reopens` & Event Market handoffs.
 
+use nostrblue_protocol::CompactSortExt;
 use super::codec::{
     compute_authoritative_seller_total, parse_order_message_from_rumor,
     verify_incoming_seller_payment, OrderMessageContent, SellerPriceError,
@@ -17,7 +18,7 @@ pub(super) fn push_timeline_entry(order: &mut ShopOrder, entry: OrderTimelineEnt
         return;
     }
     order.timeline.push(entry);
-    order.timeline.sort_by_key(|e| e.timestamp);
+    order.timeline.sort_compact_by_key(|e| e.timestamp);
 }
 
 pub(super) fn push_chat_entry(order: &mut ShopOrder, entry: OrderChatEntry) {
@@ -27,7 +28,7 @@ pub(super) fn push_chat_entry(order: &mut ShopOrder, entry: OrderChatEntry) {
         return;
     }
     order.chat_messages.push(entry);
-    order.chat_messages.sort_by_key(|m| m.timestamp);
+    order.chat_messages.sort_compact_by_key(|m| m.timestamp);
 }
 
 /// Process an incoming order message with its real 64-hex rumor event ID when available

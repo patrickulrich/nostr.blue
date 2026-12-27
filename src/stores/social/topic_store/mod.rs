@@ -13,6 +13,7 @@
 //! - `fetch` - Fetching topic posts, subscriptions, votes, discovery
 //! - `publish` - Creating posts, replies, votes, subscriptions
 
+use nostrblue_protocol::CompactSortExt;
 mod fetch;
 mod publish;
 
@@ -135,7 +136,7 @@ pub fn merge_pending_posts(
             current.push(p);
         }
     }
-    current.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    current.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     posts.set(current);
 }
 
@@ -282,7 +283,7 @@ pub fn snapshot_discovered_topics(limit: usize) -> Vec<TopicInfo> {
         .snapshot_entries()
         .into_values()
         .collect();
-    list.sort_by(|a, b| {
+    list.sort_compact_by(|a, b| {
         b.post_count
             .cmp(&a.post_count)
             .then_with(|| a.name.cmp(&b.name))
@@ -775,7 +776,7 @@ fn build_topic_thread_tree_impl(
     }
     // Sort children by created_at ascending (oldest first)
     for posts_vec in children_map.values_mut() {
-        posts_vec.sort_by_key(|a| a.created_at);
+        posts_vec.sort_compact_by_key(|a| a.created_at);
     }
 
     fn build_tree(
@@ -812,7 +813,7 @@ fn build_topic_thread_tree_impl(
 
     let mut visiting = std::collections::HashSet::new();
     let mut tree = build_tree(None, &children_map, 0, 10, &mut visiting);
-    tree.sort_by_key(|b| std::cmp::Reverse(b.post.created_at));
+    tree.sort_compact_by_key(|b| std::cmp::Reverse(b.post.created_at));
     tree
 }
 

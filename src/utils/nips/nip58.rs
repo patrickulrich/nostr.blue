@@ -14,6 +14,7 @@
 //! named in its `a` tag ([`badge_award_is_authentic`]) and lists the profile
 //! among its `p` tags ([`badge_award_recipient`]). A badge is shown only
 //! when the award it references passes both checks ([`badge_award_proves`]).
+use nostrblue_protocol::CompactSortExt;
 use crate::utils::event::{first_tag, tag_value, tag_values, build_naddr};
 use crate::stores::nostr_client::{self, FetchProfile};
 use crate::stores::publish_queue::types::QueueEventType;
@@ -468,7 +469,7 @@ pub(crate) fn extract_authentic_awardees(
         }
     }
     let mut out: Vec<(String, u64)> = by_pk.into_iter().collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort_compact_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -610,7 +611,7 @@ async fn fetch_profile_badges_events(pubkey: &PublicKey) -> Vec<Event> {
             Err(e) => log::debug!("Profile badges: database query failed: {}", e),
         }
     }
-    events.sort_by_key(|event| event.created_at);
+    events.sort_compact_by_key(|event| event.created_at);
     events
 }
 /// Keep only the profile-badge entries whose award proves them for
@@ -756,7 +757,7 @@ pub async fn fetch_recent_badges_paginated(
         }
     }
     let mut list: Vec<BadgeDefinition> = by_coord.into_values().collect();
-    list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(list)
 }
 
@@ -783,7 +784,7 @@ pub async fn fetch_badges_by_issuer(pubkey: &str) -> Result<Vec<BadgeDefinition>
         }
     }
     let mut list: Vec<BadgeDefinition> = by_coord.into_values().collect();
-    list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    list.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(list)
 }
 /// Create and publish a badge definition (kind 30009)
