@@ -591,6 +591,7 @@ pub async fn receive_proofs_with_extra_keys(
 
 /// Returns the seller's trusted Cashu mint URLs (NIP-61 nutzap mints if configured,
 /// otherwise all active wallet mints).
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub fn seller_accepted_cashu_mints() -> Vec<String> {
     if let Some(info) = super::MY_NUTZAP_INFO.peek().as_ref()
         && !info.mints.is_empty()
@@ -605,6 +606,7 @@ pub fn seller_accepted_cashu_mints() -> Vec<String> {
 /// Rejects unparseable tokens, non-`sat` units (such as `msat` or `usd`), any mint
 /// not explicitly trusted by the seller, and underpaid tokens (`value < expected_sats`)
 /// BEFORE calling `receive_tokens()` so underpaid tokens are never swapped/claimed.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub fn validate_seller_cashu_token_meta(
     token_str: &str,
     expected_sats: u64,

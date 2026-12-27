@@ -3766,6 +3766,7 @@ mod pr0c_tests {
         });
     }
 
+    #[cfg(feature = "marketplace")]
     fn encode_test_scash_token(fed_id: [u8; 32], notes: &[(u32, u32, u64, [u8; 32])]) -> String {
         nostrblue_scruple::TokenV1 {
             version: 1,
@@ -3788,6 +3789,7 @@ mod pr0c_tests {
         .unwrap()
     }
 
+    #[cfg(feature = "marketplace")]
     #[test]
     fn scruple_shop_order_rejects_underpay_without_swapping() {
         let fed = [0x33u8; 32];
@@ -3809,6 +3811,7 @@ mod pr0c_tests {
         assert!(dup_err.contains("duplicate"), "unexpected error: {dup_err}");
     }
 
+    #[cfg(feature = "marketplace")]
     #[test]
     fn scruple_shop_order_accepts_exact_amount_absorbing_swap_fee() {
         let fed = [0x44u8; 32];
@@ -3823,6 +3826,7 @@ mod pr0c_tests {
         assert!(!settlement_net_amount_sufficient(99_998, 100_000, 1));
     }
 
+    #[cfg(feature = "marketplace")]
     #[test]
     fn scruple_shop_order_rejects_replayed_already_claimed_token_across_orders() {
         let fed = [0x55u8; 32];

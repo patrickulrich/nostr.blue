@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// # Examples
 /// ```
+/// use nostrblue_core::utils::nips::nip99::extract_product_name_from_coordinate;
 /// let coord = "30402:abc123:vintage-camera";
 /// assert_eq!(extract_product_name_from_coordinate(coord), "vintage-camera");
 /// ```

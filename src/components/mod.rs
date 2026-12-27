@@ -234,10 +234,8 @@ pub use nostrblue_faith::components::quran_edition_picker_modal;
 pub use nostrblue_faith::components::translation_picker_modal;
 pub mod video;
 pub mod video_card;
-#[cfg(any(feature = "marketplace", feature = "mostro"))]
 #[allow(unused_imports)]
 pub use nostrblue_shared_ui::components::wallet_selector;
-#[cfg(any(feature = "marketplace", feature = "mostro"))]
 #[allow(unused_imports)]
 pub use wallet_selector::WalletRailPicker;
 #[cfg(feature = "cashu")]

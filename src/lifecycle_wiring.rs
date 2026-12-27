@@ -423,6 +423,7 @@ pub fn register_all() {
         lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
+        #[cfg(feature = "marketplace")]
         lifecycle::register_shop_wallet_settlement_port(Arc::new(RootShopWalletSettlementPort));
         lifecycle::register_engagement_port(Arc::new(RootEngagementPort));
 
@@ -1198,8 +1199,10 @@ impl lifecycle::DmsActionPort for RootDmsActionPort {
     }
 }
 
+#[cfg(feature = "marketplace")]
 struct RootShopWalletSettlementPort;
 
+#[cfg(feature = "marketplace")]
 impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
     fn fetch_recipient_nutzap_target(
         &self,
