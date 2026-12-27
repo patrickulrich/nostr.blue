@@ -1063,9 +1063,9 @@ pub fn SettingsPayments() -> Element {
                                                 onclick: move |_| {
                                                     let addr_opt = recv_for_publish.clone().or_else(|| {
                                                         onboarding::load_funds_mnemonic().and_then(|phrase| {
-                                                            nostrblue_bch::derive_first_receive_address(
+                                                            nostrblue_protocol::bch_types::derive_first_receive_address(
                                                                 &phrase,
-                                                                nostrblue_bch::BchNetwork::Mainnet,
+                                                                nostrblue_protocol::bch_types::BchNetwork::Mainnet,
                                                             )
                                                             .ok()
                                                         })

@@ -1651,9 +1651,9 @@ pub fn Welcome() -> Element {
                                                             if *welcome_publish_bch_address.peek()
                                                                 && quick_profile_bch_address.peek().trim().is_empty()
                                                                 && let Some(active_phrase) = onboarding::load_funds_mnemonic()
-                                                                && let Ok(first_addr) = nostrblue_bch::derive_first_receive_address(
+                                                                && let Ok(first_addr) = nostrblue_protocol::bch_types::derive_first_receive_address(
                                                                     &active_phrase,
-                                                                    nostrblue_bch::BchNetwork::Mainnet,
+                                                                    nostrblue_protocol::bch_types::BchNetwork::Mainnet,
                                                                 )
                                                             {
                                                                 quick_profile_bch_address.set(first_addr);

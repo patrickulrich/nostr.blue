@@ -24,15 +24,7 @@ pub const BCH_CHECKPOINT_HEIGHT: u64 = 792_772;
 pub const BCH_CHECKPOINT_HASH: &str =
     "000000000000000002b678c471841c3e404ec7ae9ca9c32026fe27eb6e3a1ed1";
 
-/// Curated public Bitcoin Cash mainnet Fulcrum WSS server pool (port 50004).
-pub const CURATED_FULCRUM_MAINNET_SERVERS: &[&str] = &[
-    "wss://bch.imaginary.cash:50004",
-    "wss://blackie.c3-soft.com:50004",
-    "wss://bch.cyberbits.eu:50004",
-    "wss://cashnode.bch.ninja:50004",
-    "wss://fulcrum.greyh.at:50004",
-    "wss://bch.loping.net:50004",
-];
+pub use nostrblue_protocol::bch_types::{BchDsProof, CURATED_FULCRUM_MAINNET_SERVERS};
 
 const BATCH_CHUNK_SIZE: usize = 50;
 
@@ -76,17 +68,6 @@ pub struct FulcrumHistoryRow {
     /// `> 0` confirmed height, `0` unconfirmed mempool, `-1` unconfirmed with unconfirmed parents.
     pub height: i64,
     pub fee_sats: Option<u64>,
-}
-
-/// Double-Spend Proof returned by `blockchain.transaction.dsproof.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchDsProof {
-    pub dspid: String,
-    pub txid: String,
-    pub outpoint_txid: Option<String>,
-    pub outpoint_vout: Option<u32>,
-    #[serde(default)]
-    pub descendants: Vec<String>,
 }
 
 /// SPV Merkle inclusion proof returned by `blockchain.transaction.get_merkle`.

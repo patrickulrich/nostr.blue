@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "npm run build:assets && dx serve -r --debug-symbols=false",
     "build": "npm run build:assets && RUSTFLAGS=\"--remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo\" dx build --release --debug-symbols=false",
-    "build:assets": "npm run tailwind:build && npm run git-worker:build && npm run scruple-prover-worker:build && ./scripts/ensure-scruple-prover.sh && npm run spark-worker:build && ./scripts/ensure-spark-wasm.sh && npm run qr-worker:build && ./scripts/ensure-qr-wasm.sh && npm run marmot-worker:build && ./scripts/ensure-marmot-wasm.sh && npm run moq:build && npm run map:build",
+    "build:assets": "npm run tailwind:build && npm run git-worker:build && npm run scruple-prover-worker:build && ./scripts/ensure-scruple-prover.sh && npm run spark-worker:build && ./scripts/ensure-spark-wasm.sh && npm run qr-worker:build && ./scripts/ensure-qr-wasm.sh && npm run marmot-worker:build && ./scripts/ensure-marmot-wasm.sh && npm run bch-worker:build && ./scripts/ensure-bch-wasm.sh && npm run moq:build && npm run map:build",
     "tailwind:build": "tailwindcss -i tailwind.css -o public/tailwind.css --minify",
     "tailwind:watch": "tailwindcss -i tailwind.css -o public/tailwind.css --watch",
     "git-worker:build": "esbuild src/js/git-worker.js --bundle --outfile=public/git-worker.js --format=esm --platform=browser --target=es2020 --minify",
@@ -18,6 +18,8 @@
     "qr-wasm:build": "./scripts/build-qr-wasm.sh",
     "marmot-worker:build": "esbuild src/js/marmot-worker.js --bundle --external:/marmot-sdk/* --outfile=public/marmot-worker.js --format=esm --platform=browser --target=es2020 --minify",
     "marmot-wasm:build": "./scripts/build-marmot-wasm.sh",
+    "bch-worker:build": "esbuild src/js/bch-worker.js --bundle --external:/bch-sdk/* --outfile=public/bch-worker.js --format=esm --platform=browser --target=es2020 --minify",
+    "bch-wasm:build": "./scripts/build-bch-wasm.sh",
     "moq:build": "esbuild node_modules/@moq/net/index.js --bundle --outfile=public/vendor/moq-net.esm.js --format=esm --platform=browser --target=es2020 --minify",
     "build:all": "npm run build:assets",
     "e2e:relay": "cargo build --example e2e_relay --no-default-features --features desktop",

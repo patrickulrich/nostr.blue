@@ -16,7 +16,7 @@ use crate::stores::bch::{self, BchWalletStatus, BchWalletStoreStoreExt, BCH_WALL
 #[cfg(feature = "bch")]
 use dioxus::prelude::ReadableExt;
 #[cfg(feature = "bch")]
-use nostrblue_bch::{estimate_tx_bytes, BchError, DEFAULT_MIN_FEE_PER_BYTE};
+use nostrblue_protocol::bch_types::{estimate_tx_bytes, BchError, DEFAULT_MIN_FEE_PER_BYTE};
 #[cfg(feature = "bch")]
 use nostrblue_protocol::bch_tips::{
     format_bch_auto, is_valid_cashaddr, parse_cashaddr_mainnet, BCH_DUST_FLOOR_SATS,

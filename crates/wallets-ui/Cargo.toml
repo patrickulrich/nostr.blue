@@ -30,12 +30,12 @@ scruple_native = [
     "dep:tokio-socks",
 ]
 bch = [
-    "dep:nostrblue-bch",
     "nostrblue-core/bch",
     "nostrblue-shared-ui/bch",
 ]
 bch_native = [
     "bch",
+    "dep:nostrblue-bch",
     "dep:tokio-tungstenite",
     "dep:tokio-socks",
 ]

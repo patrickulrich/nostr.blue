@@ -29,6 +29,7 @@ else
         ! -path '*/spark-sdk/*' \
         ! -path '*/cashu-sdk/*' \
         ! -path '*/marmot-sdk/*' \
+        ! -path '*/bch-sdk/*' \
         ! -path '*/qr-sdk/*' \
         ! -name 'module_*.wasm' \
         ! -name 'chunk_*.wasm' \
@@ -85,6 +86,7 @@ report_sidecar "Scruple SDK" "*/scruple-sdk/*.wasm"
 report_sidecar "Spark Bitcoin Lightning SDK" "*/spark-sdk/*.wasm"
 report_sidecar "Cashu CDK" "*/cashu-sdk/*.wasm"
 report_sidecar "Marmot OpenMLS" "*/marmot-sdk/*.wasm"
+report_sidecar "Bitcoin Cash (BCH)" "*/bch-sdk/*.wasm"
 report_sidecar "QR fallback decoder" "*/qr-sdk/*.wasm"
 
 # Pick the best target for twiggy symbol inspection: prefer pre-strip WASM if

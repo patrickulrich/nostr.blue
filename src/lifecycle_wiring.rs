@@ -808,7 +808,7 @@ fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
         if let Err(e) = crate::stores::spark::reapply_proxy().await {
             log::warn!("Failed to apply updated proxy to Spark wallet transport: {e}");
         }
-        #[cfg(all(feature = "bch", not(target_arch = "wasm32")))]
+        #[cfg(feature = "bch_native")]
         {
             crate::stores::bch::fulcrum_ws::disconnect_fulcrum_ws();
         }

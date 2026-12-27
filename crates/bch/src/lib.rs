@@ -44,8 +44,8 @@ pub use nostrblue_protocol::bch_tips::{
 };
 pub use state::{
     verify_payment_to_address, BchBalanceSummary, BchFeeEstimate, BchHistoryEntry,
-    BchOutputRecipient, BchPaymentVerification, BchSendResult, BchWalletEngine, BchWalletState,
-    PendingBroadcastBchTx, PendingTxStatus, StrandedTipReceipt,
+    BchOutputRecipient, BchPaymentVerification, BchProjectedSnapshot, BchSendResult,
+    BchWalletEngine, BchWalletState, PendingBroadcastBchTx, PendingTxStatus, StrandedTipReceipt,
 };
 pub use traits::{BchClock, BchFulcrumTransport, BchRpcRequest, BchStorage};
 pub use tx::{

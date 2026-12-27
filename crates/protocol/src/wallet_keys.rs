@@ -64,6 +64,34 @@ fn derive_child_priv(
     Ok((child_key, child_chain))
 }
 
+pub(crate) fn derive_bip32_secp_privkey(
+    mnemonic: &str,
+    passphrase: Option<&str>,
+    path: &[u32],
+) -> Result<SecpSecretKey, String> {
+    let parsed = Mnemonic::parse_in_normalized(bip39::Language::English, mnemonic.trim())
+        .map_err(|e| format!("Invalid BIP-39 mnemonic: {e}"))?;
+    let seed = Zeroizing::new(parsed.to_seed_normalized(passphrase.unwrap_or("")));
+
+    let mut master_mac =
+        HmacSha512::new_from_slice(b"Bitcoin seed").map_err(|e| format!("HMAC init failed: {e}"))?;
+    master_mac.update(&*seed);
+    let master: Zeroizing<[u8; 64]> = Zeroizing::new(master_mac.finalize().into_bytes().into());
+
+    let mut key = SecpSecretKey::from_slice(&master[..32])
+        .map_err(|e| format!("Invalid BIP-32 master key: {e}"))?;
+    let mut chain = Zeroizing::new([0u8; 32]);
+    chain.copy_from_slice(&master[32..]);
+
+    let secp = Secp256k1::signing_only();
+    for &child_num in path {
+        let (next_key, next_chain) = derive_child_priv(&secp, &key, &chain, child_num)?;
+        key = next_key;
+        chain = next_chain;
+    }
+    Ok(key)
+}
+
 /// Derive a deterministic Nostr [`Keys`] from a BIP-39 wallet Funding Key at
 /// BIP-32 path `m/44'/1237'/{account}'/{type_index}/{index}`.
 ///
@@ -80,21 +108,6 @@ pub fn derive_nostr_hd_key(
     if account & HARDENED_BIT != 0 || type_index & HARDENED_BIT != 0 || index & HARDENED_BIT != 0 {
         return Err("BIP-32 path component out of range (must be < 2^31)".to_string());
     }
-    let parsed = Mnemonic::parse_in_normalized(bip39::Language::English, mnemonic)
-        .map_err(|e| format!("Invalid BIP-39 mnemonic: {e}"))?;
-    let seed = Zeroizing::new(parsed.to_seed(passphrase.unwrap_or("")));
-
-    let mut master_mac =
-        HmacSha512::new_from_slice(b"Bitcoin seed").map_err(|e| format!("HMAC init failed: {e}"))?;
-    master_mac.update(&*seed);
-    let master: Zeroizing<[u8; 64]> = Zeroizing::new(master_mac.finalize().into_bytes().into());
-
-    let mut key = SecpSecretKey::from_slice(&master[..32])
-        .map_err(|e| format!("Invalid BIP-32 master key: {e}"))?;
-    let mut chain = Zeroizing::new([0u8; 32]);
-    chain.copy_from_slice(&master[32..]);
-
-    let secp = Secp256k1::signing_only();
     let path = [
         BIP32_PURPOSE | HARDENED_BIT,
         BIP32_NOSTR_COIN | HARDENED_BIT,
@@ -102,12 +115,7 @@ pub fn derive_nostr_hd_key(
         type_index,
         index,
     ];
-    for child_num in path {
-        let (next_key, next_chain) = derive_child_priv(&secp, &key, &chain, child_num)?;
-        key = next_key;
-        chain = next_chain;
-    }
-
+    let key = derive_bip32_secp_privkey(mnemonic, passphrase, &path)?;
     let raw = Zeroizing::new(key.secret_bytes());
     let nostr_sk =
         SecretKey::from_slice(&*raw).map_err(|e| format!("Invalid Nostr secret key: {e}"))?;

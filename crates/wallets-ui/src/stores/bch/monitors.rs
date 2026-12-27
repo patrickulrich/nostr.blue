@@ -6,12 +6,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dioxus::prelude::*;
+use nostrblue_protocol::bch_types::{BchWorkerPushEvent, BchWorkerRequest, BchWorkerResponse};
 use tokio::sync::mpsc;
 
-use super::fulcrum_ws::{
-    get_or_connect_transport, register_push_channel, FulcrumPushEvent,
-};
-use super::init::{sync_signals_from_holder, BCH_ENGINE};
+use super::engine_client::{call_bch_engine, register_push_channel};
+use super::init::apply_projected_snapshot;
 use super::operation_gate::try_acquire_operation;
 use super::signals::{BchWalletStatus, BchWalletStoreStoreExt, BCH_WALLET};
 use super::tips;
@@ -70,16 +69,14 @@ async fn run_incremental_sync() {
         .peek()
         .custom_server_url
         .clone();
-    let Ok(transport) = get_or_connect_transport(custom_srv.as_deref()).await else {
-        return;
-    };
-    RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
-    let mut guard = BCH_ENGINE.lock().await;
-    if let Some(ref mut holder) = *guard
-        && holder.engine.sync(&transport).await.is_ok()
+    if let Ok(BchWorkerResponse::Snapshot { snapshot }) =
+        call_bch_engine(BchWorkerRequest::Sync {
+            custom_server: custom_srv,
+        })
+        .await
     {
-        transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
-        sync_signals_from_holder(holder);
+        RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
+        apply_projected_snapshot(&snapshot);
     }
 }
 
@@ -111,7 +108,7 @@ pub fn ensure_background_monitors_started() {
     let session_gen = auth_store::session_generation();
     let monitor_gen = MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
-    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<FulcrumPushEvent>();
+    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<BchWorkerPushEvent>();
     register_push_channel(push_tx);
 
     // 1. Live Fulcrum push event listener (headers, scripthashes, DSProofs).
@@ -123,7 +120,7 @@ pub fn ensure_background_monitors_started() {
                 break;
             }
             match evt {
-                FulcrumPushEvent::NewTipHeight(height) => {
+                BchWorkerPushEvent::NewTipHeight { height } => {
                     if dioxus_core::Runtime::try_current().is_some() {
                         let prev = *BCH_WALLET.resolve().chain_tip().peek();
                         if height > prev {
@@ -132,12 +129,14 @@ pub fn ensure_background_monitors_started() {
                         }
                     }
                 }
-                FulcrumPushEvent::ScripthashChanged(_) | FulcrumPushEvent::DsProofAlert => {
+                BchWorkerPushEvent::ScripthashChanged { .. }
+                | BchWorkerPushEvent::DsProofAlert => {
                     trigger_debounced_sync();
                 }
-                FulcrumPushEvent::Disconnected => {
+                BchWorkerPushEvent::Disconnected => {
                     schedule_reconnect_with_backoff();
                 }
+                BchWorkerPushEvent::TransportState { .. } => {}
             }
         }
     });

@@ -2,7 +2,7 @@
 //! Backup/Rescan/`xpub`, and Opt-In Legacy Nostr Tip Wallet Recovery.
 
 use dioxus::prelude::*;
-use nostrblue_bch::CURATED_FULCRUM_MAINNET_SERVERS;
+use nostrblue_protocol::bch_types::CURATED_FULCRUM_MAINNET_SERVERS;
 
 use super::{format_bch_unit, truncate_mid};
 use crate::components::copy_button::CopyButton;

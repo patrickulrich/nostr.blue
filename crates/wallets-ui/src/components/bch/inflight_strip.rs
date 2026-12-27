@@ -1,7 +1,7 @@
 //! In-Flight Operations, DSProof Danger Alerts, Stranded Tip Receipts, and Legacy Sweep Banners for `/bchwallet`.
 
 use dioxus::prelude::*;
-use nostrblue_bch::PendingTxStatus;
+use nostrblue_protocol::bch_types::PendingTxStatus;
 use nostrblue_protocol::bch_uri::explorer_tx_url;
 
 use super::{format_bch_unit, truncate_mid};

@@ -8,92 +8,19 @@ use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
 use bitcoin::hashes::{hash160, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use bitcoin::{Network, PrivateKey};
-use nostrblue_protocol::bch_tips::{
-    electrum_scripthash_from_script, encode_cashaddr_p2pkh, CashAddrNetwork,
+use nostrblue_protocol::bch_tips::{electrum_scripthash_from_script, encode_cashaddr_p2pkh};
+pub use nostrblue_protocol::bch_types::{
+    BchChain, BchDerivationScheme, BchNetwork, DerivedBchAddress, HD_GAP_LIMIT,
 };
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{BchError, BchResult};
 
-/// Standard BIP-44 lookahead gap limit for HD address discovery and full rescan.
-pub const HD_GAP_LIMIT: u32 = 20;
-
-/// Bitcoin Cash network selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BchNetwork {
-    #[default]
-    Mainnet,
-    Chipnet,
-}
-
-impl BchNetwork {
-    pub const fn cashaddr_network(self) -> CashAddrNetwork {
-        match self {
-            Self::Mainnet => CashAddrNetwork::Mainnet,
-            Self::Chipnet => CashAddrNetwork::Testnet,
-        }
+pub(crate) const fn bitcoin_network(network: BchNetwork) -> Network {
+    match network {
+        BchNetwork::Mainnet => Network::Bitcoin,
+        BchNetwork::Chipnet => Network::Testnet,
     }
-
-    pub(crate) const fn bitcoin_network(self) -> Network {
-        match self {
-            Self::Mainnet => Network::Bitcoin,
-            Self::Chipnet => Network::Testnet,
-        }
-    }
-}
-
-/// Derivation scheme selector.
-///
-/// The built-in `/bchwallet` ALWAYS derives on [`Self::StandardBip44Coin145`] (`m/44'/145'/0'`).
-/// [`Self::LegacyBtcCoin0`] (`m/44'/0'/0'`) is offered strictly inside the external seed sweeper
-/// for importing older wallets that derived BCH under coin type `0'`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BchDerivationScheme {
-    /// Standard SLIP-44 Bitcoin Cash path: `m/44'/145'/0'/{0|1}/{index}`.
-    #[default]
-    StandardBip44Coin145,
-    /// Legacy pre-SLIP-44 coin-0 path (external seed sweep only): `m/44'/0'/0'/{0|1}/{index}`.
-    LegacyBtcCoin0,
-}
-
-impl BchDerivationScheme {
-    pub const fn coin_type(self) -> u32 {
-        match self {
-            Self::StandardBip44Coin145 => 145,
-            Self::LegacyBtcCoin0 => 0,
-        }
-    }
-}
-
-/// BIP-44 chain branch: external receive (`0`) or internal change (`1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BchChain {
-    External = 0,
-    Change = 1,
-}
-
-impl BchChain {
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::External => 0,
-            Self::Change => 1,
-        }
-    }
-}
-
-/// Public derived BCH address metadata (zero secret key material).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DerivedBchAddress {
-    pub chain: BchChain,
-    pub index: u32,
-    pub cashaddr: String,
-    pub script_pubkey_hex: String,
-    pub scripthash: String,
-    pub pubkey_hash_hex: String,
 }
 
 /// Decoded mainnet/chipnet WIF private key preserving compression flag for exact P2PKH derivation.
@@ -156,7 +83,7 @@ pub fn derive_account_xpub(
     scheme: BchDerivationScheme,
 ) -> BchResult<String> {
     let secp = Secp256k1::new();
-    let root = Xpriv::new_master(network.bitcoin_network(), master_seed)
+    let root = Xpriv::new_master(bitcoin_network(network), master_seed)
         .map_err(|e| BchError::Crypto(format!("BIP-32 master key derivation failed: {e}")))?;
     let account_xpriv = root
         .derive_priv(&secp, &account_derivation_path(scheme))
@@ -174,7 +101,7 @@ pub fn derive_bch_address(
     index: u32,
 ) -> BchResult<DerivedBchAddress> {
     let secp = Secp256k1::new();
-    let root = Xpriv::new_master(network.bitcoin_network(), master_seed)
+    let root = Xpriv::new_master(bitcoin_network(network), master_seed)
         .map_err(|e| BchError::Crypto(format!("BIP-32 master key derivation failed: {e}")))?;
     let path = address_derivation_path(scheme, chain, index)?;
     let child = root
@@ -206,7 +133,7 @@ pub fn derive_bch_signing_key(
     index: u32,
 ) -> BchResult<(Zeroizing<[u8; 32]>, Vec<u8>)> {
     let secp = Secp256k1::new();
-    let root = Xpriv::new_master(network.bitcoin_network(), master_seed)
+    let root = Xpriv::new_master(bitcoin_network(network), master_seed)
         .map_err(|e| BchError::Crypto(format!("BIP-32 master key derivation failed: {e}")))?;
     let path = address_derivation_path(scheme, chain, index)?;
     let child = root
@@ -241,7 +168,7 @@ pub fn derive_first_receive_address(
 pub fn decode_wif(wif: &str, network: BchNetwork) -> BchResult<DecodedWif> {
     let privkey = PrivateKey::from_wif(wif.trim())
         .map_err(|e| BchError::Crypto(format!("invalid WIF private key: {e}")))?;
-    let expected_net = network.bitcoin_network();
+    let expected_net = bitcoin_network(network);
     if privkey.network != expected_net.into() {
         return Err(BchError::InvalidAddress(format!(
             "WIF network mismatch for {:?}",
@@ -311,6 +238,14 @@ mod tests {
         assert_ne!(addr0.cashaddr, chg0.cashaddr);
         assert_eq!(
             derive_first_receive_address(TEST_MNEMONIC_12, BchNetwork::Mainnet).unwrap(),
+            addr0.cashaddr
+        );
+        assert_eq!(
+            nostrblue_protocol::bch_types::derive_first_receive_address(
+                TEST_MNEMONIC_12,
+                BchNetwork::Mainnet
+            )
+            .unwrap(),
             addr0.cashaddr
         );
 

@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use dioxus::prelude::*;
 use dioxus_stores::{GlobalStore, Store};
-use nostrblue_bch::{
-    BchDsProof, BchHistoryEntry, BchWalletState, PendingBroadcastBchTx, SpendableUtxo,
+use nostrblue_protocol::bch_types::{
+    BchDsProof, BchHistoryEntry, BchProjectedSnapshot, PendingBroadcastBchTx, SpendableUtxo,
     StrandedTipReceipt, CURATED_FULCRUM_MAINNET_SERVERS,
 };
 use serde::{Deserialize, Serialize};
@@ -197,18 +197,11 @@ pub static BCH_ADDRESS_CACHE: GlobalEntityStore<String, BchRecipientInfo> =
 
 /// Project an encrypted engine snapshot into `BCH_WALLET` strictly field-by-field so
 /// unchanged fields never trigger downstream component re-renders.
-pub fn project_engine_state_granular(
-    state: &BchWalletState,
-    current_receive_addr: Option<String>,
-    published_tip_addr: Option<String>,
-    all_external_addrs: Vec<String>,
-    xpub: Option<String>,
-    legacy_mnemonics_count: usize,
-) {
+pub fn project_snapshot_granular(snapshot: &BchProjectedSnapshot, legacy_mnemonics_count: usize) {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
     }
-    let bal = state.balance_summary();
+    let bal = &snapshot.balance;
     let store = BCH_WALLET.resolve();
 
     macro_rules! set_if_changed {
@@ -221,7 +214,7 @@ pub fn project_engine_state_granular(
         }};
     }
 
-    set_if_changed!(active_server, state.server_url.clone());
+    set_if_changed!(active_server, snapshot.server_url.clone());
     set_if_changed!(confirmed_spendable_sats, bal.confirmed_spendable_sats);
     set_if_changed!(unconfirmed_spendable_sats, bal.unconfirmed_spendable_sats);
     set_if_changed!(spendable_sats, bal.spendable_sats);
@@ -232,34 +225,30 @@ pub fn project_engine_state_granular(
     set_if_changed!(total_sats, bal.total_sats);
     set_if_changed!(utxo_count, bal.utxo_count);
     set_if_changed!(needs_consolidation_hint, bal.needs_consolidation_hint);
-    set_if_changed!(chain_tip, state.chain_tip);
-    set_if_changed!(fee_rate_sat_per_byte, state.fee_rate_sat_per_byte);
-    set_if_changed!(last_sync_secs, state.last_sync_secs);
-    set_if_changed!(current_receive_address, current_receive_addr);
-    set_if_changed!(published_tip_address, published_tip_addr);
-    set_if_changed!(all_external_addresses, all_external_addrs);
-    set_if_changed!(xpub, xpub);
-    set_if_changed!(utxos, state.utxos.clone());
+    set_if_changed!(chain_tip, snapshot.chain_tip);
+    set_if_changed!(fee_rate_sat_per_byte, snapshot.fee_rate_sat_per_byte);
+    set_if_changed!(last_sync_secs, snapshot.last_sync_secs);
     set_if_changed!(
-        frozen_outpoints,
-        state.frozen_outpoints.iter().cloned().collect::<Vec<_>>()
+        current_receive_address,
+        snapshot.current_receive_address.clone()
     );
+    set_if_changed!(published_tip_address, snapshot.published_tip_address.clone());
+    set_if_changed!(
+        all_external_addresses,
+        snapshot.all_external_addresses.clone()
+    );
+    set_if_changed!(xpub, snapshot.xpub.clone());
+    set_if_changed!(utxos, snapshot.utxos.clone());
+    set_if_changed!(frozen_outpoints, snapshot.frozen_outpoints.clone());
     set_if_changed!(
         pending_spent_outpoints,
-        state
-            .pending_spent_outpoints
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
+        snapshot.pending_spent_outpoints.clone()
     );
-    set_if_changed!(utxo_labels, state.utxo_labels.clone());
-    set_if_changed!(history, state.history.clone());
-    set_if_changed!(
-        pending_outgoing,
-        state.pending_outgoing.values().cloned().collect::<Vec<_>>()
-    );
-    set_if_changed!(dsproofs, state.dsproofs.clone());
-    set_if_changed!(stranded_receipts, state.stranded_receipts.clone());
+    set_if_changed!(utxo_labels, snapshot.utxo_labels.clone());
+    set_if_changed!(history, snapshot.history.clone());
+    set_if_changed!(pending_outgoing, snapshot.pending_outgoing.clone());
+    set_if_changed!(dsproofs, snapshot.dsproofs.clone());
+    set_if_changed!(stranded_receipts, snapshot.stranded_receipts.clone());
     set_if_changed!(legacy_bch_mnemonics_count, legacy_mnemonics_count);
 }
 

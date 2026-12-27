@@ -7150,7 +7150,6 @@ dependencies = [
  "nostr-sqlite",
  "nostrblue-ai-chat",
  "nostrblue-audio",
- "nostrblue-bch",
  "nostrblue-chess",
  "nostrblue-code",
  "nostrblue-core",

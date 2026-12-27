@@ -2,6 +2,8 @@
 //! Fulcrum Electrum Cash WSS multiplexer, 3-layer CashAddr discovery & interop
 //! publishing, and trust-minimized on-chain BCH tip verifier.
 
+pub mod engine_client;
+#[cfg(feature = "bch_native")]
 pub mod fulcrum_ws;
 pub mod init;
 pub mod monitors;

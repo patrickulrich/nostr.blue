@@ -274,7 +274,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     #[cfg(feature = "bch")]
     let mut bch_error = use_signal(|| None::<String>);
     #[cfg(feature = "bch")]
-    let mut bch_fee_estimate = use_signal(|| None::<nostrblue_bch::BchFeeEstimate>);
+    let mut bch_fee_estimate = use_signal(|| None::<nostrblue_protocol::bch_types::BchFeeEstimate>);
     #[cfg(feature = "bch")]
     let mut bch_fee_insufficient = use_signal(|| false);
     #[cfg(feature = "bch")]

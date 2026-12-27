@@ -35,6 +35,7 @@ exclude = [
     "crates/spark-wasm",
     "crates/qr-wasm",
     "crates/marmot-wasm",
+    "crates/bch-wasm",
 ]
 
 [workspace.dependencies]
@@ -147,7 +148,7 @@ cashu = ["dep:cdk", "dep:cdk-common", "dep:nostrblue-wallets-ui", "nostrblue-wal
 cashu_native = ["cashu", "dep:cdk-redb", "nostrblue-wallets-ui/cashu_native"]
 scruple = ["dep:nostrblue-scruple", "dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/scruple", "nostrblue-core/scruple", "nostrblue-shared-ui/scruple", "nostrblue-shop?/scruple", "nostrblue-mostro-ui?/scruple"]
 scruple_native = ["scruple", "nostrblue-scruple/native-prover", "nostrblue-wallets-ui/scruple_native", "dep:tokio-tungstenite", "dep:tokio-socks"]
-bch = ["dep:nostrblue-bch", "dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/bch", "nostrblue-core/bch", "nostrblue-shared-ui/bch", "nostrblue-shop?/bch", "nostrblue-mostro-ui?/bch"]
+bch = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/bch", "nostrblue-core/bch", "nostrblue-shared-ui/bch", "nostrblue-shop?/bch", "nostrblue-mostro-ui?/bch"]
 bch_native = ["bch", "nostrblue-wallets-ui/bch_native", "dep:tokio-tungstenite", "dep:tokio-socks"]
 spark = ["dep:nostrblue-spark", "dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/spark", "nostrblue-core/spark", "nostrblue-shared-ui/spark", "nostrblue-shop?/spark", "nostrblue-audio/spark", "nostrblue-code?/spark", "nostrblue-mostro-ui?/spark"]
 spark_native = ["spark", "nostrblue-spark/native", "nostrblue-wallets-ui/spark_native"]
@@ -278,7 +279,6 @@ nostrblue-ui = { path = "crates/ui" }
 nostrblue-nests-audio = { path = "crates/nests-audio", optional = true }
 nostrblue-weather = { path = "crates/weather", default-features = false, optional = true }
 nostrblue-scruple = { path = "crates/scruple", default-features = false, optional = true }
-nostrblue-bch = { path = "crates/bch", optional = true }
 nostrblue-spark = { path = "crates/spark", optional = true }
 nostrblue-core = { path = "crates/core", default-features = false }
 nostrblue-shared-ui = { path = "crates/shared-ui", default-features = false }

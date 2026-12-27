@@ -13,7 +13,7 @@ use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip01::Metadata;
 use nostr::types::Timestamp;
-use nostrblue_bch::StrandedTipReceipt;
+use nostrblue_protocol::bch_types::StrandedTipReceipt;
 use nostrblue_protocol::bch_tips::{
     build_bch_tip_tags, build_legacy_bch_address_tags, build_legacy_bch_tip_event_parts,
     compute_bch_tip_op_return, normalize_cashaddr, parse_bch_tip_event, parse_kind0_bch_address,

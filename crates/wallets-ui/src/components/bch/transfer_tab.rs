@@ -1,7 +1,7 @@
 //! Send, Receive, and Paper Wallet / CashStamp / External Seed Sweep Tab for `/bchwallet`.
 
 use dioxus::prelude::*;
-use nostrblue_bch::{BchDerivationScheme, BchFeeEstimate};
+use nostrblue_protocol::bch_types::{BchDerivationScheme, BchFeeEstimate};
 use nostrblue_protocol::bch_tips::{format_bch_number_plain, normalize_cashaddr, BCH_DUST_FLOOR_SATS};
 use nostrblue_protocol::bch_uri::{
     explorer_tx_url, format_bch_payment_uri, parse_bch_input, ParsedBchInput,

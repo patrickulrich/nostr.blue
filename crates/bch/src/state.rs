@@ -44,137 +44,11 @@ const MAX_TX_CACHE_ENTRIES: usize = 2_000;
 const MAX_HEADER_CACHE_ENTRIES: usize = 1_000;
 const MAX_SYNTHETIC_MISSING_SYNCS: u32 = 3;
 
-/// Aggregated Bitcoin Cash wallet balance summary in satoshis (`1 BCH = 100,000,000 sats`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchBalanceSummary {
-    pub confirmed_spendable_sats: u64,
-    pub unconfirmed_spendable_sats: u64,
-    pub spendable_sats: u64,
-    pub frozen_sats: u64,
-    pub cashtokens_quarantined_sats: u64,
-    pub cashtokens_utxo_count: usize,
-    pub pending_outgoing_sats: u64,
-    pub total_sats: u64,
-    pub utxo_count: usize,
-    pub needs_consolidation_hint: bool,
-}
-
-/// Fee estimation preview for a BCH send or send-max transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchFeeEstimate {
-    pub fee_sats: u64,
-    pub fee_rate_per_byte: u64,
-    pub estimated_bytes: usize,
-    pub input_count: usize,
-    pub change_sats: u64,
-    pub sendable_amount_sats: u64,
-}
-
-/// Result of broadcasting a BCH transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchSendResult {
-    pub txid: String,
-    pub recipient_vout: u32,
-    pub amount_sats: u64,
-    pub fee_sats: u64,
-    pub change_sats: u64,
-    pub change_vout: Option<u32>,
-    pub raw_tx_hex: String,
-    pub size_bytes: usize,
-}
-
-/// Deduplicated wallet transaction history entry (newest-first).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchHistoryEntry {
-    pub txid: String,
-    pub height: Option<u64>,
-    pub timestamp: Option<u64>,
-    pub net_delta_sats: i64,
-    pub fee_sats: Option<u64>,
-    pub confirmed: bool,
-    /// Strictly local encrypted memo (NEVER broadcast on Nostr).
-    pub memo: Option<String>,
-}
-
-/// Broadcast lifecycle status for write-ahead tracked outgoing BCH transactions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum PendingTxStatus {
-    /// Persisted to WAL immediately before broadcasting (survives mid-RPC crash).
-    BroadcastPending,
-    /// Accepted by Fulcrum (or seen in mempool); awaiting confirmation.
-    #[default]
-    BroadcastAccepted,
-    /// Transport timeout / unknown outcome: spend locks stay active until confirmed,
-    /// rebroadcast, or explicitly verified absent and released.
-    Ambiguous,
-}
-
-/// One recipient output for multi-output [`BchWalletEngine::send_many`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchOutputRecipient {
-    pub cashaddr: String,
-    pub amount_sats: u64,
-}
-
-/// Locally broadcast unconfirmed outgoing transaction tracked until Fulcrum indexes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingBroadcastBchTx {
-    pub txid: String,
-    pub amount_sats: u64,
-    pub fee_sats: u64,
-    pub recipient_address: String,
-    pub recipient_vout: u32,
-    pub spent_outpoints: Vec<String>,
-    pub synthetic_change: Option<SpendableUtxo>,
-    pub created_at_secs: u64,
-    #[serde(default)]
-    pub local_memo: Option<String>,
-    #[serde(default)]
-    pub missing_sync_count: u32,
-    #[serde(default)]
-    pub status: PendingTxStatus,
-    /// Raw signed hex retained in WAL so ambiguous broadcasts can be safely rebroadcast.
-    #[serde(default)]
-    pub raw_tx_hex: Option<String>,
-}
-
-/// Broadcast BCH tip whose Nostr receipt event failed to publish (retryable without re-spending).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StrandedTipReceipt {
-    pub txid: String,
-    pub vout: u32,
-    pub amount_sats: u64,
-    pub recipient_pubkey: String,
-    pub recipient_address: String,
-    pub target_event_id: Option<String>,
-    pub target_coordinate: Option<String>,
-    pub target_kind: Option<u16>,
-    pub comment: String,
-    pub created_at_secs: u64,
-    /// Preserves anonymous tip intent across retries so retrying never de-anonymizes the sender.
-    #[serde(default)]
-    pub anonymous: bool,
-    #[serde(default)]
-    pub is_superchat: bool,
-    #[serde(default)]
-    pub target_relay_hint: Option<String>,
-}
-
-/// Result of verifying an on-chain BCH payment via Fulcrum raw-tx + DSProof + optional SPV Merkle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BchPaymentVerification {
-    pub txid: String,
-    pub matched_vout: u32,
-    pub paid_sats: u64,
-    pub confirmations: u32,
-    pub confirmed: bool,
-    pub block_height: Option<u64>,
-    #[serde(default)]
-    pub block_time: Option<u64>,
-    pub double_spend_detected: bool,
-    pub spv_merkle_verified: bool,
-    pub op_return_data: Option<Vec<u8>>,
-}
+pub use nostrblue_protocol::bch_types::{
+    BchBalanceSummary, BchFeeEstimate, BchHistoryEntry, BchOutputRecipient,
+    BchPaymentVerification, BchProjectedSnapshot, BchSendResult, PendingBroadcastBchTx,
+    PendingTxStatus, StrandedTipReceipt,
+};
 
 /// Persisted encrypted Bitcoin Cash wallet state (sealed inside `NBB1`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +246,29 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
 
     pub fn state(&self) -> &BchWalletState {
         &self.state
+    }
+
+    pub fn projected_snapshot(&self) -> BchProjectedSnapshot {
+        let state = &self.state;
+        BchProjectedSnapshot {
+            balance: state.balance_summary(),
+            server_url: state.server_url.clone(),
+            chain_tip: state.chain_tip,
+            fee_rate_sat_per_byte: state.fee_rate_sat_per_byte,
+            last_sync_secs: state.last_sync_secs,
+            current_receive_address: self.current_receive_address().ok().map(|a| a.cashaddr),
+            published_tip_address: self.published_tip_address().ok().map(|a| a.cashaddr),
+            all_external_addresses: self.all_external_cashaddrs(),
+            xpub: self.account_xpub().ok(),
+            utxos: state.utxos.clone(),
+            frozen_outpoints: state.frozen_outpoints.iter().cloned().collect(),
+            pending_spent_outpoints: state.pending_spent_outpoints.iter().cloned().collect(),
+            utxo_labels: state.utxo_labels.clone(),
+            history: state.history.clone(),
+            pending_outgoing: state.pending_outgoing.values().cloned().collect(),
+            dsproofs: state.dsproofs.clone(),
+            stranded_receipts: state.stranded_receipts.clone(),
+        }
     }
 
     pub fn balance_summary(&self) -> BchBalanceSummary {

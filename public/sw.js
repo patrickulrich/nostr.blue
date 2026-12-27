@@ -10,6 +10,7 @@ const ROOT_NETWORK_FIRST = new Set([
   '/spark-worker.js',
   '/qr-worker.js',
   '/marmot-worker.js',
+  '/bch-worker.js',
   '/moq-nest.js',
   '/hls-manager.js',
   '/google-drive.js',

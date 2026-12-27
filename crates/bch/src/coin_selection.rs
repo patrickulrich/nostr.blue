@@ -4,79 +4,16 @@
 use std::collections::BTreeSet;
 
 use nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS;
-use serde::{Deserialize, Serialize};
+pub use nostrblue_protocol::bch_types::{
+    estimate_tx_bytes, outpoint_key, SpendableUtxo, DEFAULT_MIN_FEE_PER_BYTE,
+    MAINNET_COINBASE_MATURITY, MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE,
+    P2PKH_COMPRESSED_INPUT_BYTES, P2PKH_OUTPUT_BYTES, P2PKH_UNCOMPRESSED_INPUT_BYTES,
+    UTXO_CONSOLIDATION_HINT_THRESHOLD,
+};
 
 use crate::error::{BchError, BchResult};
+#[cfg(test)]
 use crate::hd::BchChain;
-
-/// Default minimum relay fee rate on Bitcoin Cash (`1 sat/byte`).
-pub const DEFAULT_MIN_FEE_PER_BYTE: u64 = 1;
-
-/// Hard safety ceiling on fee rate (`50 sat/byte`) to prevent fee calculation bugs.
-pub const MAX_SAFE_FEE_PER_BYTE: u64 = 50;
-
-/// Mainnet coinbase maturity depth (`100` blocks).
-pub const MAINNET_COINBASE_MATURITY: u64 = 100;
-
-/// Threshold of spendable UTXOs above which the UI suggests 1-click UTXO consolidation.
-pub const UTXO_CONSOLIDATION_HINT_THRESHOLD: usize = 25;
-
-/// Maximum inputs batched into a single UTXO consolidation transaction.
-pub const MAX_CONSOLIDATION_INPUTS: usize = 100;
-
-/// Conservative P2PKH input byte size (compressed pubkey, worst-case 72-byte DER sig + 0x41).
-pub const P2PKH_COMPRESSED_INPUT_BYTES: usize = 149;
-
-/// Conservative P2PKH input byte size (uncompressed 65-byte pubkey for legacy WIF sweeps).
-pub const P2PKH_UNCOMPRESSED_INPUT_BYTES: usize = 181;
-
-/// P2PKH output byte size (`8 value + 1 len + 25 script`).
-pub const P2PKH_OUTPUT_BYTES: usize = 34;
-
-/// One UTXO tracked by the BCH wallet engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpendableUtxo {
-    pub txid: String,
-    pub vout: u32,
-    pub value_sats: u64,
-    /// Block height (`0` for unconfirmed mempool UTXOs).
-    pub height: u64,
-    #[serde(default)]
-    pub is_coinbase: bool,
-    /// Defense-in-depth CashTokens quarantine flag (`token_data` OR raw script prefix `0xef`).
-    #[serde(default)]
-    pub has_cashtokens: bool,
-    pub chain: BchChain,
-    pub hd_index: u32,
-    pub cashaddr: String,
-    pub script_pubkey_hex: String,
-    pub scripthash: String,
-    /// True when materialized locally as synthetic 0-conf HD change before Fulcrum indexes it.
-    #[serde(default)]
-    pub synthetic_local: bool,
-}
-
-impl SpendableUtxo {
-    pub fn outpoint_key(&self) -> String {
-        outpoint_key(&self.txid, self.vout)
-    }
-
-    pub fn is_confirmed(&self) -> bool {
-        self.height > 0
-    }
-
-    pub fn is_mature(&self, chain_tip: u64) -> bool {
-        if !self.is_coinbase {
-            return true;
-        }
-        self.height > 0 && chain_tip.saturating_sub(self.height).saturating_add(1) >= MAINNET_COINBASE_MATURITY
-    }
-}
-
-/// Canonical outpoint string key `"<txid>:<vout>"`.
-pub fn outpoint_key(txid: &str, vout: u32) -> String {
-    format!("{}:{vout}", txid.trim().to_ascii_lowercase())
-}
 
 /// Output of coin selection ready for transaction construction & signing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,44 +24,6 @@ pub struct CoinSelectionResult {
     pub fee_sats: u64,
     pub change_sats: u64,
     pub estimated_bytes: usize,
-}
-
-/// Compute exact conservative serialized transaction size in bytes.
-pub fn estimate_tx_bytes(
-    input_count: usize,
-    uncompressed_inputs: bool,
-    output_script_lens: &[usize],
-    has_p2pkh_change: bool,
-) -> usize {
-    let out_count = output_script_lens.len() + usize::from(has_p2pkh_change);
-    let overhead = 4 // version
-        + compact_size_len(input_count)
-        + compact_size_len(out_count)
-        + 4; // locktime
-    let per_input = if uncompressed_inputs {
-        P2PKH_UNCOMPRESSED_INPUT_BYTES
-    } else {
-        P2PKH_COMPRESSED_INPUT_BYTES
-    };
-    let inputs_bytes = input_count.saturating_mul(per_input);
-    let mut outputs_bytes = 0usize;
-    for &slen in output_script_lens {
-        outputs_bytes = outputs_bytes.saturating_add(8 + compact_size_len(slen) + slen);
-    }
-    if has_p2pkh_change {
-        outputs_bytes = outputs_bytes.saturating_add(P2PKH_OUTPUT_BYTES);
-    }
-    overhead + inputs_bytes + outputs_bytes
-}
-
-fn compact_size_len(n: usize) -> usize {
-    if n < 0xfd {
-        1
-    } else if n <= 0xffff {
-        3
-    } else {
-        5
-    }
 }
 
 /// Filter wallet UTXOs to those safe and eligible to spend right now.
